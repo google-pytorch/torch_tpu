@@ -17,9 +17,11 @@
 #ifndef TORCH_TPU_CSRC_COMMON_TPU_SUBSLICE_UTILS_H_
 #define TORCH_TPU_CSRC_COMMON_TPU_SUBSLICE_UTILS_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 #include "absl/status/statusor.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
@@ -27,14 +29,42 @@
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_dimensions.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/service/device_assignment.h"
 
 namespace torch_tpu {
 
-// Returns the chip coordinates (x, y, z) of the TPU subslice that
-// CompileAndLoadMaybeSubslice compiles `options` for, or nullopt if it compiles
-// them for the full slice. An executable compiled for a subslice must be loaded
-// at this origin.
-absl::StatusOr<std::optional<xla::PjRtDeviceDimensions>> GetSubsliceOrigin(
+// Subslice compilation result constructed from a `PjRtTopologyDescription`.
+struct TopologySubslice {
+  std::unique_ptr<xla::PjRtTopologyDescription> topology;
+  // Chip coordinates (x, y, z) of the subslice origin in the parent slice.
+  xla::PjRtDeviceDimensions origin;
+  // Chip bounding dimensions (x, y, z) of the subslice box.
+  xla::PjRtDeviceDimensions bounds;
+  // Device assignment remapped to subslice-local device IDs.
+  xla::DeviceAssignment device_assignment;
+};
+
+// Chip placement and subslice-local device assignment of a subslice program.
+struct SubslicePlacement {
+  xla::PjRtDeviceDimensions origin;
+  xla::PjRtDeviceDimensions bounds;
+  std::vector<int64_t> subslice_device_assignment;  // INT_VEC_OK
+};
+
+// Flattens `device_assignment` in row-major `(replica, computation)` order.
+[[nodiscard]] std::vector<int64_t> FlattenDeviceAssignment(  // INT_VEC_OK
+    const xla::DeviceAssignment& device_assignment);
+
+// Returns the subslice for `options` on `topology`, or nullopt to compile for
+// the full slice. Shared between live and deviceless TPU compilation paths.
+absl::StatusOr<std::optional<TopologySubslice>> MaybeMakeSubsliceFromTopology(
+    const xla::PjRtTopologyDescription& topology,
+    const xla::CompileOptions& options);
+
+// Returns the chip origin, bounding dimensions, and subslice-local device
+// assignment for `options` on `client`, or nullopt if `options` compiles for
+// the full slice.
+absl::StatusOr<std::optional<SubslicePlacement>> GetSubslicePlacement(
     const xla::PjRtClient& client, const xla::CompileOptions& options);
 
 // Compiles `module` and loads it. If the device assignment of `options` is one
@@ -45,8 +75,8 @@ CompileAndLoadMaybeSubslice(xla::PjRtClient& client,
                             xla::MaybeOwningMlirModule module,
                             xla::CompileOptions options);
 
-// Loads a serialized executable at `subslice_origin` (see GetSubsliceOrigin),
-// or for the full slice if nullopt.
+// Loads a serialized executable at `subslice_origin` (see
+// GetSubslicePlacement), or for the full slice if nullopt.
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
 LoadSerializedExecutableAtOrigin(
     xla::PjRtClient& client, std::string_view serialized,

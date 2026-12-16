@@ -26,6 +26,8 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -48,7 +50,12 @@
 #include "csrc/pjrt/pjrt_state.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "xla/hlo/builder/xla_builder.h"
+#include "xla/hlo/builder/xla_computation.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_device_dimensions.h"
+#include "xla/shape_util.h"
+#include "xla/xla_data.pb.h"
 
 namespace torch_tpu {
 namespace {
@@ -362,6 +369,45 @@ TEST_F(Tier2CacheTest, PjRtVersionOfTpuClientHasRuntimeAbiFingerprint) {
                           GetPjRtVersion(*client));
   EXPECT_THAT(pjrt_version,
               ContainsRegex("Runtime ABI fingerprint: [a-f0-9]{16}$"));
+}
+
+TEST_F(Tier2CacheTest,
+       GetFromTier2CachePropagatesSubsliceAndDeviceAssignmentMetadata) {
+  TT_ASSERT_OK_AND_ASSIGN(xla::PjRtClient* const client,
+                          PjrtBackend::GetInstance().GetClient());
+  xla::XlaBuilder builder("tier2_subslice_metadata");
+  const xla::XlaOp p0 = xla::Parameter(
+      &builder, 0, xla::ShapeUtil::MakeShape(xla::F32, {2, 3}), "p0");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation computation,
+                          builder.Build(p0));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::unique_ptr<xla::PjRtLoadedExecutable> raw_exec,
+      client->CompileAndLoad(computation, xla::CompileOptions()));
+  TT_ASSERT_OK_AND_ASSIGN(const std::string serialized,
+                          raw_exec->SerializeExecutable());
+
+  const auto key = MakeCacheKey(/*extentless_key=*/789, /*num_dims=*/2);
+  {
+    Tier2CacheEntryLock lock(key);
+    ASSERT_EQ(AtomicWriteToCacheFile(GetTier2CacheEntryPath(key), serialized),
+              absl::OkStatus());
+  }
+
+  ASSERT_FALSE(client->devices().empty());
+  const int64_t dev0 = client->devices()[0]->global_device_id().value();
+  const std::optional<xla::PjRtDeviceDimensions> expected_origin =
+      xla::PjRtDeviceDimensions{0, 0, 0};
+  const xla::PjRtDeviceDimensions expected_bounds{1, 1, 1};
+  const std::vector<int64_t> expected_da = {dev0};  // INT_VEC_OK
+  Tier2CacheEntryStats tier2_stats;
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata loaded,
+      GetFromTier2Cache(key, absl::Now(), tier2_stats, expected_origin,
+                        expected_bounds, expected_da));
+  EXPECT_EQ(loaded->subslice_origin(), expected_origin);
+  EXPECT_EQ(loaded->subslice_bounds(), expected_bounds);
+  ASSERT_TRUE(loaded->resolved_device_assignment().has_value());
+  EXPECT_THAT(*loaded->resolved_device_assignment(), ElementsAre(dev0));
 }
 
 }  // namespace

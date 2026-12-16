@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -299,7 +300,10 @@ LoadedExecutableWithMetadata::MakeShared(
     absl_nonnull std::unique_ptr<xla::PjRtLoadedExecutable> executable,
     Indices argument_indices,
     std::optional<UnboundedDynamicExecutionMetadata> dynamic_execution_metadata,
-    std::optional<xla::PjRtDeviceDimensions> subslice_origin) {
+    std::optional<xla::PjRtDeviceDimensions> subslice_origin,
+    std::optional<xla::PjRtDeviceDimensions> subslice_bounds,
+    std::optional<std::vector<int64_t>>  // INT_VEC_OK
+        resolved_device_assignment) {
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=executable is absl_nonnull and never
                  // null on OK XLA status.
       executable, error::kInternal)
@@ -335,22 +339,33 @@ LoadedExecutableWithMetadata::MakeShared(
               std::move(output_shapes)),
           output_shapes_kind, std::move(unique_identifier),
           std::move(argument_indices), std::move(dynamic_execution_metadata),
-          std::move(subslice_origin)));
+          std::move(subslice_origin), std::move(subslice_bounds),
+          std::move(resolved_device_assignment)));
 }
 
 absl::StatusOr<SharedLoadedExecutableWithMetadata> Compile(
     xla::PjRtClient& client, LoadedExecutableBuilder executable_builder,
     UniqueCompileOptions compile_options) {
-  // Compute the subslice origin before `compile_options` is consumed.
-  TT_ASSIGN_OR_RETURN(std::optional<xla::PjRtDeviceDimensions> subslice_origin,
-                      GetSubsliceOrigin(client, *compile_options));
+  // Compute subslice placement before `compile_options` is consumed.
+  TT_ASSIGN_OR_RETURN(std::optional<SubslicePlacement> placement,
+                      GetSubslicePlacement(client, *compile_options));
+  std::optional<xla::PjRtDeviceDimensions> subslice_origin =
+      placement.has_value() ? std::optional(placement->origin) : std::nullopt;
+  std::optional<xla::PjRtDeviceDimensions> subslice_bounds =
+      placement.has_value() ? std::optional(placement->bounds) : std::nullopt;
+  std::optional<std::vector<int64_t>> resolved_device_assignment;  // INT_VEC_OK
+  if (compile_options->executable_build_options.has_device_assignment()) {
+    resolved_device_assignment = FlattenDeviceAssignment(
+        compile_options->executable_build_options.device_assignment());
+  }
   TT_ASSIGN_OR_RETURN(
       std::unique_ptr<xla::PjRtLoadedExecutable> executable,
       std::move(executable_builder)(client, std::move(compile_options)));
   return LoadedExecutableWithMetadata::MakeShared(
       std::move(executable), /*argument_indices=*/{},
       /*unbounded_dynamic_execution_metadata=*/std::nullopt,
-      std::move(subslice_origin));
+      std::move(subslice_origin), std::move(subslice_bounds),
+      std::move(resolved_device_assignment));
 }
 
 absl::StatusOr<LoadedExecutableBuilder>
@@ -623,6 +638,32 @@ static CompilerOptionOverrides MakeCompilerOptionOverrides(
   return overrides;
 }
 
+static void MergeEnvOptionOverride(const std::string& key, std::string value,
+                                   const int original_size,
+                                   int& cur_override_idx,
+                                   xla::CompileOptions& compile_options) {
+  // Apply a new override by replacing the entry with the same key, if present,
+  // or by appending the new (key, value) pair at the end of the options.
+  // Since the keys in `overrides` and `compile_options.env_option_overrides`
+  // are both sorted alphabetically, we can continue searching from where we
+  // left off in the previous iteration up to `original_size`.
+  for (; cur_override_idx < original_size; ++cur_override_idx) {
+    const auto& [existing_key, existing_value] =
+        compile_options.env_option_overrides[cur_override_idx];
+    if (existing_key == key) {
+      compile_options.env_option_overrides[cur_override_idx].second =
+          std::move(value);
+      ++cur_override_idx;
+      return;
+    }
+    if (existing_key > key) {
+      break;
+    }
+  }
+  compile_options.env_option_overrides.push_back(
+      std::make_pair(key, std::move(value)));
+}
+
 // Updates `compile_options.env_option_overrides` with the given overrides.
 //
 // If a key in `overrides` is already present in the former, the corresponding
@@ -658,35 +699,8 @@ absl::Status ApplyCompilerOptionOverrides(
       compile_options.executable_build_options.set_memory_fitting_level(level);
       // LINT.ThenChange(:xla_executable_build_options_fingerprint)
     } else {
-      // Apply a new override by replacing the entry with the same key, if
-      // present, or by appending the new (key, value) pair at the end fo the
-      // options.
-      bool replaced = false;
-      // Since the keys in `overrides` and
-      // `compile_options.env_option_overrides` are both sorted alphabetically,
-      // to search for `key` in the latter, we can just continue from where we
-      // left off in the previous iteration.
-      //
-      // We search up to the original size, as there's no need to check the
-      // newly appended elements.
-      for (; cur_override_idx < original_size; ++cur_override_idx) {
-        auto& [existing_key, existing_value] =
-            compile_options.env_option_overrides[cur_override_idx];
-        if (existing_key == key) {
-          replaced = true;
-          existing_value = std::move(value);
-          ++cur_override_idx;
-          break;
-        }
-      }
-      if (!replaced) {
-        // This invalidates iterators on compile_options.env_option_overrides.
-        // This is why we use an index instead of an iterator.
-        compile_options.env_option_overrides.push_back(
-            // This move is safe despite the move in the for-loop above, as it's
-            // done when when replaced is false.
-            std::make_pair(key, std::move(value)));
-      }
+      MergeEnvOptionOverride(key, std::move(value), original_size,
+                             cur_override_idx, compile_options);
     }
   }
   ABSL_VLOG(1) << "Setting XLA compiler option override: end";
@@ -861,6 +875,32 @@ CompilationSpec GetCompilationSpec(const CompilationMode mode) {
   // Intentionally make a copy as the input `xla::CompileOptions` object is
   // moved into `PjRtClient::CompileAndLoad` for compilation.
   return spec.Copy();
+}
+
+absl::Status SetDeviceAssignmentOnCompileOptions(
+    absl::Span<const int64_t> device_assignment,
+    xla::CompileOptions& compile_options) {
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=C++-only helper covered by
+                 // compilation_test.
+      !device_assignment.empty(), error::kInvalidArgument)
+      << "expected device_assignment to be non-empty";
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=device_assignment exceeding INT_MAX
+                 // entries cannot practically be constructed.
+      device_assignment.size() <=
+          static_cast<size_t>(std::numeric_limits<int>::max()),
+      error::kInvalidArgument)
+      << "device_assignment size exceeds int max: " << device_assignment.size();
+  xla::ExecutableBuildOptions& build_opts =
+      compile_options.executable_build_options;
+  const int num_partitions = static_cast<int>(device_assignment.size());
+  build_opts.set_num_replicas(1);
+  build_opts.set_num_partitions(num_partitions);
+  xla::DeviceAssignment da(1, num_partitions);
+  for (int p = 0; p < num_partitions; ++p) {
+    da(0, p) = device_assignment[p];
+  }
+  build_opts.set_device_assignment(da);
+  return absl::OkStatus();
 }
 
 }  // namespace torch_tpu
