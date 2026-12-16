@@ -12,13 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# ryo-not-rio
-# agarwalt
-# zhanyong-wan
-# cbasile-g
-# lukeboyer
-
 load(
     "//build_files:build_defs.bzl",
     "internal_target",

@@ -12,15 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# leehowes
-# zhanyong-wan
-# chrishjones20
-# yilingyuan
-# lizlian
-# pgmoka
-# mkhanna15
-
 """Exported Colab/Jupyter notebooks for TorchTPU."""
 
 load("//build_files:build_defs.bzl", "torch_tpu_package_end")

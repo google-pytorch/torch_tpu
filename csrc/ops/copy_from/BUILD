@@ -12,10 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# benawilson
-# hotspur1997
-
 load(
     "//build_files:build_defs.bzl",
     "torch_tpu_cc_library",

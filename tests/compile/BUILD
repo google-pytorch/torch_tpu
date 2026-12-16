@@ -12,15 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# nvgrw
-# lukeboyer
-# chizhang529
-# zhanyong-wan
-# cbasile-g
-# tudorpip
-# basioli-k
-
 load(
     "//build_files:build_defs.bzl",
     "if_oss",

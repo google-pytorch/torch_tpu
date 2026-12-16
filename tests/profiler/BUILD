@@ -12,15 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# bdubey
-# muditgokhale2
-# zhanyong-wan
-# haifeng-jin
-# nvgrw
-# pganssle-google
-# yilingyuan
-
 load(
     "//build_files:build_defs.bzl",
     "torch_tpu_cc_test",

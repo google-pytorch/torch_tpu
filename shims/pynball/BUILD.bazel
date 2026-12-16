@@ -12,10 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# jialei-chen
-# chizhang529
-
 """OSS build rules for pynball."""
 
 load("//:visibility.bzl", "PACKAGE_DEFAULT_VISIBILITY")
