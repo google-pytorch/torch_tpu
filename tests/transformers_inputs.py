@@ -24,6 +24,13 @@ from typing import Any, overload
 import torch
 
 try:
+  import timm
+
+  _HAS_TIMM = True
+except ImportError:
+  _HAS_TIMM = False
+
+try:
   import transformers
 
   _HAS_TRANSFORMERS = True
@@ -118,6 +125,7 @@ _VISION_LANGUAGE_MODEL_TYPES = (
 
 _VIDEO_MODEL_TYPES: frozenset[str] = frozenset({
     # go/keep-sorted start
+    "pe_video",
     "timesformer",
     "videomae",
     "videomt",
@@ -1799,6 +1807,49 @@ _VISION_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
 )
 
 
+def _resolve_pe_video_spatial_size(
+    config: Any, default_h: int, default_w: int
+) -> tuple[int, int]:
+  """Resolves (height, width) for PeVideo / PeVideoEncoder timm backbones."""
+  raw_size = _cfg_lookup(
+      config,
+      "vision_config.model_args.img_size",
+      "video_config.vision_config.model_args.img_size",
+      "vision_config.image_size",
+      "video_config.vision_config.image_size",
+      "vision_config.pretrained_cfg.input_size",
+      "video_config.vision_config.pretrained_cfg.input_size",
+  )
+  if raw_size is None and _HAS_TIMM:
+    arch = _cfg_lookup(
+        config,
+        "vision_config.architecture",
+        "video_config.vision_config.architecture",
+    )
+    if isinstance(arch, str) and timm.models.is_model(arch):
+      if "." in arch and arch not in timm.models.get_arch_pretrained_cfgs(arch):
+        arch = arch.split(".", 1)[0]
+      timm_cfg = timm.models.get_pretrained_cfg(arch)
+      if timm_cfg is not None:
+        raw_size = timm_cfg.input_size
+
+  if isinstance(raw_size, (list, tuple)):
+    if len(raw_size) >= 2:
+      parsed_h = safe_int(raw_size[-2], default=None, min_val=1)
+      parsed_w = safe_int(raw_size[-1], default=None, min_val=1)
+      if parsed_h is not None and parsed_w is not None:
+        return parsed_h, parsed_w
+    elif len(raw_size) == 1:
+      parsed = safe_int(raw_size[0], default=None, min_val=1)
+      if parsed is not None:
+        return parsed, parsed
+  else:
+    parsed = safe_int(raw_size, default=None, min_val=1)
+    if parsed is not None:
+      return parsed, parsed
+  return default_h, default_w
+
+
 def _build_vision_inputs(
     ctx: InputContext,
     model_dir: str | None = None,
@@ -1858,13 +1909,27 @@ def _build_vision_inputs(
     num_frames = _cfg_int(
         ctx.config, "vision_config.num_frames", "num_frames", default=8
     )
-    dummy_video = ctx.randn(ctx.batch_size, num_frames, num_channels, h, w)
-    input_kwargs["pixel_values"] = dummy_video
-    if "vjepa2" in ctx.type_str:
+    if "pe_video" in ctx.type_str:
+      timm_h, timm_w = _resolve_pe_video_spatial_size(ctx.config, h, w)
+      dummy_video = ctx.randn(
+          ctx.batch_size, num_frames, num_channels, timm_h, timm_w
+      )
       input_kwargs["pixel_values_videos"] = dummy_video
-    elif "videomt" in ctx.type_str or "videoprism" in ctx.type_str:
-      input_kwargs["pixel_values_videos"] = dummy_video
-      input_kwargs.pop("pixel_values", None)
+      if ctx.model_type == "pe_video":
+        vocab_size = _cfg_int(
+            ctx.config, "text_config.vocab_size", "vocab_size", default=32000
+        )
+        input_kwargs.update(
+            _build_text_tokens(ctx, seq_len=8, vocab_size=vocab_size)
+        )
+    else:
+      dummy_video = ctx.randn(ctx.batch_size, num_frames, num_channels, h, w)
+      input_kwargs["pixel_values"] = dummy_video
+      if "vjepa2" in ctx.type_str:
+        input_kwargs["pixel_values_videos"] = dummy_video
+      elif "videomt" in ctx.type_str or "videoprism" in ctx.type_str:
+        input_kwargs["pixel_values_videos"] = dummy_video
+        input_kwargs.pop("pixel_values", None)
   elif any(k in ctx.type_str for k in _STEREO_PAIR_MODEL_TYPES):
     input_kwargs["pixel_values"] = ctx.randn(
         ctx.batch_size, 2, num_channels, h, w
@@ -2524,19 +2589,25 @@ _AUDIO_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
         _build_standalone_audio_encoder_inputs,
     ),
     (
-        _type_contains(
-            "w2v-bert",
-            "wav2vec2-bert",
-            "lasr_ctc",
-            "lasr_encoder",
-            "parakeet",
-            "nemotron",
-            "gemma4_audio",
-            "gemma4audio",
-            "qwen2_audio",
-            "qwen2-audio",
-            "qwen2audio",
-            "qwen2a",
+        lambda ctx: (
+            "nemo_speechlm" not in ctx.type_str
+            and any(
+                k in ctx.type_str
+                for k in (
+                    "w2v-bert",
+                    "wav2vec2-bert",
+                    "lasr_ctc",
+                    "lasr_encoder",
+                    "parakeet",
+                    "nemotron",
+                    "gemma4_audio",
+                    "gemma4audio",
+                    "qwen2_audio",
+                    "qwen2-audio",
+                    "qwen2audio",
+                    "qwen2a",
+                )
+            )
         ),
         _build_w2v_bert_audio_inputs,
     ),
@@ -2552,21 +2623,29 @@ _AUDIO_EXTRA_BUILDERS: tuple[tuple[_Matcher, _Builder], ...] = (
     ),
     (_type_contains("moshi"), _build_moshi_audio_inputs),
     (
-        _type_contains(
-            "glmasr",
-            "glm_asr",
-            "glm-asr",
-            "qwen3_asr",
-            "qwen3-asr",
-            "qwen3asr",
-            "vibevoice_asr",
-            "vibevoice-asr",
-            "vibevoiceasr",
+        lambda ctx: (
+            any(
+                k in ctx.type_str
+                for k in (
+                    "fun_asr_nano",
+                    "glmasr",
+                    "glm_asr",
+                    "glm-asr",
+                    "nemo_speechlm",
+                    "qwen3_asr",
+                    "qwen3-asr",
+                    "qwen3asr",
+                    "vibevoice_asr",
+                    "vibevoice-asr",
+                    "vibevoiceasr",
+                )
+            )
+            or ctx.model_type in {"omniasr", "vibevoice"}
         ),
         _build_glmasr_audio_inputs,
     ),
     (
-        _type_contains("cohere_asr", "cohere-asr"),
+        _type_contains("canary", "cohere_asr", "cohere-asr"),
         _build_cohere_asr_audio_inputs,
     ),
     (
@@ -3231,6 +3310,10 @@ def _build_multimodal_inputs(ctx: InputContext) -> dict[str, Any]:
       elif "llava_next" in ctx.model_type:
         input_kwargs["pixel_values"] = ctx.randn(
             batch_size, 3, num_channels, image_size, image_size
+        )
+      elif "instructblipvideo" in ctx.model_type:
+        input_kwargs["pixel_values"] = ctx.randn(
+            batch_size, 4, num_channels, image_size, image_size
         )
       elif "tvp" in ctx.type_str:
         input_kwargs["pixel_values"] = ctx.randn(

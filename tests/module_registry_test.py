@@ -2373,6 +2373,39 @@ class ModuleRegistryTest(seed_test_utils.RepeatableTest):
         module_registry.Modality.AUDIO,
     )
 
+  def test_determine_modality_asr_and_pe_video(self):
+    cases = (
+        ("canary", {"model_type": "canary"}, module_registry.Modality.AUDIO),
+        (
+            "fun_asr_nano",
+            {"model_type": "fun_asr_nano"},
+            module_registry.Modality.AUDIO,
+        ),
+        ("omniasr", {"model_type": "omniasr"}, module_registry.Modality.AUDIO),
+        (
+            "vibevoice",
+            {"model_type": "vibevoice"},
+            module_registry.Modality.AUDIO,
+        ),
+        (
+            "pe_video",
+            {
+                "model_type": "pe_video",
+                "text_config": {"vocab_size": 1000},
+                "video_config": {"vision_config": {}},
+            },
+            module_registry.Modality.VISION,
+        ),
+        (
+            "pe_video_encoder",
+            {"model_type": "pe_video_encoder"},
+            module_registry.Modality.VISION,
+        ),
+    )
+    for name, cfg, expected in cases:
+      with self.subTest(name=name):
+        self.assertEqual(module_registry._determine_modality(cfg), expected)
+
   def test_sanitize_transformers_config_dict(self):
     raw_config = {
         "model_type": "layoutlmv3",

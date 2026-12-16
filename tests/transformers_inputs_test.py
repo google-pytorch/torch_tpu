@@ -239,6 +239,160 @@ class MultimodalInputsTest(seed_test_utils.RepeatableTest):
     )
     self.assertEqual(lasr_inputs["input_features"].shape[-1], 80)
 
+  def test_multimodal_asr_and_video_inputs(self):
+    asr_cases = (
+        ("fun_asr_nano", {"model_type": "fun_asr_nano", "vocab_size": 1000}),
+        (
+            "nemo_speechlm",
+            {
+                "model_type": "nemo_speechlm",
+                "architectures": [
+                    "Nemotron3_5TranscribeForConditionalGeneration"
+                ],
+                "vocab_size": 1000,
+            },
+        ),
+        ("omniasr", {"model_type": "omniasr", "vocab_size": 1000}),
+        ("vibevoice", {"model_type": "vibevoice", "vocab_size": 1000}),
+    )
+    for model_type, cfg in asr_cases:
+      with self.subTest(model_type=model_type):
+        inputs = transformers_inputs.generate_transformers_inputs(cfg, "audio")
+        self.assertIn("input_ids", inputs)
+        self.assertIn("attention_mask", inputs)
+
+    canary_inputs = transformers_inputs.generate_transformers_inputs(
+        {"model_type": "canary", "num_mel_bins": 128}, "audio"
+    )
+    self.assertIn("input_features", canary_inputs)
+    self.assertIn("decoder_input_ids", canary_inputs)
+
+    pe_enc_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "pe_video_encoder",
+            "vision_config": {"model_args": {"img_size": [32, 32]}},
+            "num_frames": 4,
+        },
+        "vision",
+    )
+    self.assertEqual(
+        pe_enc_inputs["pixel_values_videos"].shape, (1, 4, 3, 32, 32)
+    )
+    self.assertNotIn("pixel_values", pe_enc_inputs)
+
+    pe_video_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "pe_video",
+            "video_config": {
+                "vision_config": {"model_args": {"img_size": [32, 32]}}
+            },
+            "text_config": {"vocab_size": 1000},
+            "num_frames": 4,
+        },
+        "vision",
+    )
+    self.assertEqual(
+        pe_video_inputs["pixel_values_videos"].shape, (1, 4, 3, 32, 32)
+    )
+    self.assertNotIn("pixel_values", pe_video_inputs)
+    self.assertIn("input_ids", pe_video_inputs)
+    self.assertIn("attention_mask", pe_video_inputs)
+
+    blip_video_inputs = transformers_inputs.generate_transformers_inputs(
+        {
+            "model_type": "instructblipvideo",
+            "vision_config": {"image_size": 32},
+            "text_config": {"vocab_size": 1000},
+        },
+        "multimodal",
+    )
+    self.assertEqual(blip_video_inputs["pixel_values"].shape, (1, 4, 3, 32, 32))
+
+  def test_pe_video_spatial_size_resolution(self):
+    cases = (
+        (
+            "pe_video_encoder_timm_arch_default",
+            {
+                "model_type": "pe_video_encoder",
+                "vision_config": {
+                    "architecture": "vit_pe_core_large_patch14_336",
+                    "model_args": None,
+                },
+                "num_frames": 4,
+            },
+            (1, 4, 3, 336, 336),
+        ),
+        (
+            "pe_video_timm_arch_default",
+            {
+                "model_type": "pe_video",
+                "video_config": {
+                    "vision_config": {
+                        "architecture": "vit_pe_core_large_patch14_336",
+                        "model_args": None,
+                    }
+                },
+                "text_config": {"vocab_size": 1000},
+                "num_frames": 4,
+            },
+            (1, 4, 3, 336, 336),
+        ),
+        (
+            "pe_video_timm_unregistered_tag",
+            {
+                "model_type": "pe_video_encoder",
+                "vision_config": {
+                    "architecture": "vit_pe_core_large_patch14_336.custom_tag",
+                },
+                "num_frames": 4,
+            },
+            (1, 4, 3, 336, 336),
+        ),
+        (
+            "pe_video_rectangular_model_args_overrides_arch",
+            {
+                "model_type": "pe_video_encoder",
+                "vision_config": {
+                    "architecture": "vit_pe_core_large_patch14_336",
+                    "model_args": {"img_size": [224, 336]},
+                },
+                "num_frames": 4,
+            },
+            (1, 4, 3, 224, 336),
+        ),
+        (
+            "pe_video_nested_image_size",
+            {
+                "model_type": "pe_video",
+                "video_config": {
+                    "vision_config": {"image_size": [192, 256]},
+                },
+                "text_config": {"vocab_size": 1000},
+                "num_frames": 4,
+            },
+            (1, 4, 3, 192, 256),
+        ),
+        (
+            "pe_video_nested_pretrained_cfg_input_size",
+            {
+                "model_type": "pe_video",
+                "video_config": {
+                    "vision_config": {
+                        "pretrained_cfg": {"input_size": [3, 288, 384]},
+                    }
+                },
+                "text_config": {"vocab_size": 1000},
+                "num_frames": 4,
+            },
+            (1, 4, 3, 288, 384),
+        ),
+    )
+    for name, cfg, expected_shape in cases:
+      with self.subTest(name=name):
+        inputs = transformers_inputs.generate_transformers_inputs(cfg, "vision")
+        self.assertEqual(inputs["pixel_values_videos"].shape, expected_shape)
+        self.assertNotIn("pixel_values", inputs)
+
 
 if __name__ == "__main__":
   absltest.main()
