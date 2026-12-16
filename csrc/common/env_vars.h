@@ -17,6 +17,7 @@
 #ifndef TORCH_TPU_CSRC_COMMON_ENV_VARS_H_
 #define TORCH_TPU_CSRC_COMMON_ENV_VARS_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -625,6 +626,13 @@ template <const char* name>
           name, internal::GetEnvOnceImpl<name>());
   return value;
 }
+
+// Extracts the next XLA flag token from `flags` starting at `pos`, matching
+// XLA's `ParseArgvFromString` in `xla/parse_flags_from_env.cc`. Unquotes values
+// immediately after `=` on `--flag=...` tokens and returns `std::nullopt` when
+// only whitespace remains or the next token does not begin with `-`.
+[[nodiscard]] std::optional<std::string> NextXlaFlagToken(
+    std::string_view flags, size_t& pos);
 
 // Ensures that the rank is expanded in environment variables that depend on it.
 // It may overwrite the env vars when called for the first time, and has no

@@ -21,12 +21,14 @@
 #include <sys/mman.h>
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "absl/base/no_destructor.h"
 #include "absl/cleanup/cleanup.h"
@@ -127,7 +129,10 @@ FingerprintType GetTorchTpuBinaryFingerprint() {
 
 absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutable(
     CacheTier tier, const CompilationCacheKey& key, const std::string_view data,
-    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin) {
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin,
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_bounds,
+    const std::optional<std::vector<int64_t>>&  // INT_VEC_OK
+        resolved_device_assignment) {
   TT_ASSIGN_OR_RETURN(
       xla::PjRtClient* const client, PjrtBackend::GetInstance().GetClient(),
       _ << "PjRtClient must be initialized before accessing the " << tier
@@ -142,7 +147,8 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutable(
               data.size(), " bytes")));
   return LoadedExecutableWithMetadata::MakeShared(
       std::move(pjrt_executable), /*argument_indices=*/{},
-      /*unbounded_dynamic_execution_metadata=*/std::nullopt, subslice_origin);
+      /*unbounded_dynamic_execution_metadata=*/std::nullopt, subslice_origin,
+      subslice_bounds, resolved_device_assignment);
 }
 
 absl::Status AtomicWriteToCacheFile(const std::string& cache_entry_path,

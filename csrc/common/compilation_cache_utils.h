@@ -17,10 +17,12 @@
 #ifndef TORCH_TPU_CSRC_COMMON_COMPILATION_CACHE_UTILS_H_
 #define TORCH_TPU_CSRC_COMMON_COMPILATION_CACHE_UTILS_H_
 
+#include <cstdint>
 #include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -65,11 +67,14 @@ absl::StatusOr<std::string> GetPjRtVersion(const xla::PjRtClient& client);
 absl::Status EnsureDirExistsRecursively(const std::string& path);
 
 // Loads a serialized executable read from the given cache, at
-// `subslice_origin` (see GetSubsliceOrigin), or with no computation origin if
-// nullopt.
+// `subslice_origin` with `subslice_bounds` (see GetSubslicePlacement), or with
+// no computation origin if nullopt.
 absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutable(
     CacheTier tier, const CompilationCacheKey& key, std::string_view data,
-    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin);
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin,
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_bounds,
+    const std::optional<std::vector<int64_t>>&  // INT_VEC_OK
+        resolved_device_assignment = std::nullopt);
 
 // Writes serialized bytes to the given tier-2 or tier-3 cache file. This is
 // best effort.
