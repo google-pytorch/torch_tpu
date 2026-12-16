@@ -16,8 +16,10 @@
 
 #include "csrc/common/compilation.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -189,11 +191,13 @@ CompiledDeviceShapes GetCompiledDeviceShapes(
   return result;
 }
 
+}  // namespace
+
 // Ranks that run an executable together have the same identifier if, and only
 // if, they compiled the same program for the same devices in the same order.
 // The identifier is valid only between these ranks, in one run.
 // Executables of different process groups can have the same identifier.
-absl::StatusOr<std::string> ComputeUniqueIdentifier(
+absl::StatusOr<std::string> ComputeExecutableUniqueIdentifier(
     const xla::PjRtExecutable& executable) {
   TT_ASSIGN_OR_RETURN(const std::string fingerprint,
                       executable.FingerprintExecutable());
@@ -211,8 +215,6 @@ absl::StatusOr<std::string> ComputeUniqueIdentifier(
   return absl::StrCat(absl::BytesToHexString(fingerprint),
                       ";device_assignment=", device_assignment);
 }
-
-}  // namespace
 
 absl_nonnull std::unique_ptr<mlir::MLIRContext> MakeMlirContext() {
   auto context = std::make_unique<mlir::MLIRContext>();
@@ -299,7 +301,10 @@ LoadedExecutableWithMetadata::MakeShared(
     absl_nonnull std::unique_ptr<xla::PjRtLoadedExecutable> executable,
     Indices argument_indices,
     std::optional<UnboundedDynamicExecutionMetadata> dynamic_execution_metadata,
-    std::optional<xla::PjRtDeviceDimensions> subslice_origin) {
+    std::optional<xla::PjRtDeviceDimensions> subslice_origin,
+    std::optional<xla::PjRtDeviceDimensions> subslice_bounds,
+    std::optional<std::vector<int64_t>>  // INT_VEC_OK
+        resolved_device_assignment) {
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=executable is absl_nonnull and never
                  // null on OK XLA status.
       executable, error::kInternal)
@@ -326,7 +331,7 @@ LoadedExecutableWithMetadata::MakeShared(
   }
 
   absl::StatusOr<std::string> unique_identifier =
-      ComputeUniqueIdentifier(*executable->GetExecutable());
+      ComputeExecutableUniqueIdentifier(*executable->GetExecutable());
   return std::shared_ptr<const LoadedExecutableWithMetadata>(
       new LoadedExecutableWithMetadata(
           std::move(executable), std::move(device_shapes.parameters),
@@ -335,22 +340,33 @@ LoadedExecutableWithMetadata::MakeShared(
               std::move(output_shapes)),
           output_shapes_kind, std::move(unique_identifier),
           std::move(argument_indices), std::move(dynamic_execution_metadata),
-          std::move(subslice_origin)));
+          std::move(subslice_origin), std::move(subslice_bounds),
+          std::move(resolved_device_assignment)));
 }
 
 absl::StatusOr<SharedLoadedExecutableWithMetadata> Compile(
     xla::PjRtClient& client, LoadedExecutableBuilder executable_builder,
     UniqueCompileOptions compile_options) {
-  // Compute the subslice origin before `compile_options` is consumed.
-  TT_ASSIGN_OR_RETURN(std::optional<xla::PjRtDeviceDimensions> subslice_origin,
-                      GetSubsliceOrigin(client, *compile_options));
+  // Compute subslice placement before `compile_options` is consumed.
+  TT_ASSIGN_OR_RETURN(std::optional<SubslicePlacement> placement,
+                      GetSubslicePlacement(client, *compile_options));
+  std::optional<xla::PjRtDeviceDimensions> subslice_origin =
+      placement.has_value() ? std::optional(placement->origin) : std::nullopt;
+  std::optional<xla::PjRtDeviceDimensions> subslice_bounds =
+      placement.has_value() ? std::optional(placement->bounds) : std::nullopt;
+  std::optional<std::vector<int64_t>> resolved_device_assignment;  // INT_VEC_OK
+  if (compile_options->executable_build_options.has_device_assignment()) {
+    resolved_device_assignment = FlattenDeviceAssignment(
+        compile_options->executable_build_options.device_assignment());
+  }
   TT_ASSIGN_OR_RETURN(
       std::unique_ptr<xla::PjRtLoadedExecutable> executable,
       std::move(executable_builder)(client, std::move(compile_options)));
   return LoadedExecutableWithMetadata::MakeShared(
       std::move(executable), /*argument_indices=*/{},
       /*unbounded_dynamic_execution_metadata=*/std::nullopt,
-      std::move(subslice_origin));
+      std::move(subslice_origin), std::move(subslice_bounds),
+      std::move(resolved_device_assignment));
 }
 
 absl::StatusOr<LoadedExecutableBuilder>
@@ -364,6 +380,27 @@ MlirComputationBuilderToExecutableBuilder(
         client, std::move(contexted_module).ToMaybeOwningMlirModule(),
         std::move(*options));
   };
+}
+
+void ApplyTupleArgumentsIfNeeded(mlir::ModuleOp module_op,
+                                 xla::CompileOptions& options) {
+  if (options.parameter_is_tupled_arguments) {
+    return;
+  }
+  mlir::func::FuncOp main = module_op.lookupSymbol<mlir::func::FuncOp>("main");
+  if (main &&
+      static_cast<int64_t>(main.getNumArguments()) > kTupleArgumentsThreshold) {
+    ABSL_VLOG(1) << "Passing the " << main.getNumArguments()
+                 << " arguments of the program as a tuple";
+    options.parameter_is_tupled_arguments = true;
+    // `argument_layouts` must have one shape per program parameter, and the
+    // program now has a single tuple parameter. So wrap the per-argument
+    // shapes into one tuple shape, e.g. [A, B, C] becomes [(A, B, C)].
+    if (options.argument_layouts.has_value()) {
+      options.argument_layouts = std::vector<xla::Shape>{
+          xla::ShapeUtil::MakeTupleShape(*options.argument_layouts)};
+    }
+  }
 }
 
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
@@ -384,23 +421,8 @@ CompileAndLoadMlirModule(xla::PjRtClient& client,
   // PJRT tuples the argument buffers at launch, and donated arguments still
   // alias the outputs. If the caller already tupled the arguments, keep its
   // options as they are.
-  if (!options.parameter_is_tupled_arguments &&
-      client.platform_id() == xla::TpuId()) {
-    mlir::func::FuncOp main =
-        module.mlir_module().lookupSymbol<mlir::func::FuncOp>("main");
-    if (main && static_cast<int64_t>(main.getNumArguments()) >
-                    kTupleArgumentsThreshold) {
-      ABSL_VLOG(1) << "Passing the " << main.getNumArguments()
-                   << " arguments of the program as a tuple";
-      options.parameter_is_tupled_arguments = true;
-      // `argument_layouts` must have one shape per program parameter, and the
-      // program now has a single tuple parameter. So wrap the per-argument
-      // shapes into one tuple shape, e.g. [A, B, C] becomes [(A, B, C)].
-      if (options.argument_layouts.has_value()) {
-        options.argument_layouts = std::vector<xla::Shape>{
-            xla::ShapeUtil::MakeTupleShape(*options.argument_layouts)};
-      }
-    }
+  if (client.platform_id() == xla::TpuId()) {
+    ApplyTupleArgumentsIfNeeded(module.mlir_module(), options);
   }
   return WrapXlaError(CompileAndLoadMaybeSubslice(client, std::move(module),
                                                   std::move(options)),
@@ -499,42 +521,49 @@ static void UpdateFromXlaFlags(xla::CompileOptions& options) {
   // LINT.ThenChange(:xla_flags_overrides_fingerprint)
 }
 
+static absl::Status SetSpmdDeviceAssignmentOptions(
+    const absl::Span<const int64_t> device_assignment,
+    xla::CompileOptions& compile_options) {
+  // Use of multiple partitions aligns with JAX collective behavior and is
+  // required by Pallas/Mosaic.
+  // LINT.IfChange
+  TT_RETURN_IF_ERROR(
+      SetDeviceAssignmentOnCompileOptions(device_assignment, compile_options));
+
+  // Enable SPMD partitioning in order to compile Pallas / Mosaic
+  // kernels with RDMAs. Enable Shardy as it is needed for ragged_dot. Since
+  // TorchTPU generates StableHLO without sharding annotations, the partitioning
+  // will be a no-op.
+  xla::ExecutableBuildOptions& options =
+      compile_options.executable_build_options;
+  options.set_use_spmd_partitioning(true);
+  options.set_use_shardy_partitioner(true);
+  // LINT.ThenChange(:xla_executable_build_options_fingerprint)
+  return absl::OkStatus();
+}
+
 static absl::Status SetDefaultDeviceAssignment(
-    xla::ExecutableBuildOptions& options) {
+    xla::CompileOptions& compile_options) {
   TT_ASSIGN_OR_RETURN(const int num_devices,
                       PjrtBackend::GetInstance().GetGlobalDeviceCount());
   // These options are sensible for 1 partition and 1 replica per device,
   // which aligns with typical single-host parallelism in native PyTorch.
   // Every device runs identical HLO and collectives are included explicitly.
   // We will revisit this as we explore multiple hosts, shardy, etc.
-
-  // Use of multiple partitions aligns with JAX collective behavior and is
-  // required by Pallas/Mosaic.
-  // LINT.IfChange
-  options.set_num_replicas(1);
-  options.set_num_partitions(num_devices);
-  xla::DeviceAssignment da(1, num_devices);
+  std::vector<int64_t> device_ids(num_devices);  // INT_VEC_OK
   if (num_devices == 1) {
     TT_ASSIGN_OR_RETURN(const int global_device_id,
                         PjrtBackend::GetInstance().GetGlobalDeviceId());
-    da(0, 0) = global_device_id;
+    device_ids[0] = global_device_id;
   } else {
     TT_ASSIGN_OR_RETURN(const xla::PjRtClient* const pjrt_client,
                         PjrtBackend::GetInstance().GetClient());
     for (int idx = 0; idx < num_devices; ++idx) {
-      da(0, idx) = pjrt_client->devices()[idx]->global_device_id().value();
+      device_ids[idx] = pjrt_client->devices()[idx]->global_device_id().value();
     }
   }
-  options.set_device_assignment(da);
-
-  // Enable SPMD partitioning in order to compile Pallas / Mosaic
-  // kernels with RDMAs. Enable Shardy as it is needed for ragged_dot. Since
-  // TorchTPU generates StableHLO without sharding annotations, the partitioning
-  // will be a no-op.
-  options.set_use_spmd_partitioning(true);
-  options.set_use_shardy_partitioner(true);
-  // LINT.ThenChange(:xla_executable_build_options_fingerprint)
-
+  TT_RETURN_IF_ERROR(
+      SetSpmdDeviceAssignmentOptions(device_ids, compile_options));
   return absl::OkStatus();
 }
 
@@ -562,6 +591,39 @@ static absl::Status SetDefaultDeviceAssignment(
 }
 // LINT.ThenChange()
 
+static void ApplyDefaultTpuEnvOptions(xla::CompileOptions& options) {
+  // WARNING: When assigning string values below, make sure to explicitly
+  // pass std::string objects as opposed to using string literals, since the
+  // C++ compiler used for the OSS version incorrectly casts const char* to
+  // bool as opposed to building an std::string object.
+  static const absl::NoDestructor<
+      xla::CompileOptions::EnvironmentOptionOverrides>
+      tpu_env_option_overrides({
+          // Important: keep the keys sorted alphabetically - the override
+          // merging logic relies on this.
+          // go/keep-sorted start
+          // XLA assigns each HBM tuple index table (such as async
+          // copy-start/done state for VMEM prefetching) its own non-reusable
+          // BufferAllocation. Aligning program HBM allocations to 1 KiB
+          // instead of 16 KiB avoids 16x alignment fragmentation across
+          // hundreds or thousands of async copies while remaining a multiple
+          // of TPU HBM word sizes across generations.
+          {"xla_jf_program_hbm_alignment_in_kib", int64_t{1}},
+          // Avoid overheads associated with fingerprinting XLA inputs to
+          // attempt looking up feedback-directed optimization profile data
+          // that is unlikely to be available.
+          {"xla_tpu_autofdo", false},
+          // TorchTPU routes long-sequence SDPA to its own Kiln FlashAttention
+          // kernel; disable XLA's HLO FlashAttention/online-softmax pattern
+          // rewrite so StableHLO SDPA stays on XLA's native TPU fusion path.
+          {"xla_tpu_enable_flash_attention", false},
+          {"xla_tpu_vmem_scavenging_mode",
+           std::string("SAFE_IFF_KERNEL_REQUIRED")},
+          // go/keep-sorted end
+      });
+  options.env_option_overrides = *tpu_env_option_overrides;
+}
+
 // Sets `options.env_option_overrides` to TPU-specific options, sorted by key
 // in ascending order.
 //
@@ -571,36 +633,7 @@ static absl::StatusOr<bool> SetTpuOptions(xla::CompileOptions& options) {
                       PjrtBackend::GetInstance().GetClient());
   const bool is_tpu = client->platform_id() == xla::TpuId();
   if (is_tpu) {
-    // WARNING: When assigning string values below, make sure to explicitly
-    // pass std::string objects as opposed to using string literals, since the
-    // C++ compiler used for the OSS version incorrectly casts const char* to
-    // bool as opposed to building an std::string object.
-    static const absl::NoDestructor<
-        xla::CompileOptions::EnvironmentOptionOverrides>
-        tpu_env_option_overrides({
-            // Important: keep the keys sorted alphabetically - the override
-            // merging logic relies on this.
-            // go/keep-sorted start
-            // XLA assigns each HBM tuple index table (such as async
-            // copy-start/done state for VMEM prefetching) its own non-reusable
-            // BufferAllocation. Aligning program HBM allocations to 1 KiB
-            // instead of 16 KiB avoids 16x alignment fragmentation across
-            // hundreds or thousands of async copies while remaining a multiple
-            // of TPU HBM word sizes across generations.
-            {"xla_jf_program_hbm_alignment_in_kib", int64_t{1}},
-            // Avoid overheads associated with fingerprinting XLA inputs to
-            // attempt looking up feedback-directed optimization profile data
-            // that is unlikely to be available.
-            {"xla_tpu_autofdo", false},
-            // TorchTPU routes long-sequence SDPA to its own Kiln FlashAttention
-            // kernel; disable XLA's HLO FlashAttention/online-softmax pattern
-            // rewrite so StableHLO SDPA stays on XLA's native TPU fusion path.
-            {"xla_tpu_enable_flash_attention", false},
-            {"xla_tpu_vmem_scavenging_mode",
-             std::string("SAFE_IFF_KERNEL_REQUIRED")},
-            // go/keep-sorted end
-        });
-    options.env_option_overrides = *tpu_env_option_overrides;
+    ApplyDefaultTpuEnvOptions(options);
   }
   return is_tpu;
 }
@@ -621,6 +654,32 @@ static CompilerOptionOverrides MakeCompilerOptionOverrides(
   // highest precedence.
   UpdateMap(overrides, context_overrides);
   return overrides;
+}
+
+static void MergeEnvOptionOverride(const std::string& key, std::string value,
+                                   const int original_size,
+                                   int& cur_override_idx,
+                                   xla::CompileOptions& compile_options) {
+  // Apply a new override by replacing the entry with the same key, if present,
+  // or by appending the new (key, value) pair at the end of the options.
+  // Since the keys in `overrides` and `compile_options.env_option_overrides`
+  // are both sorted alphabetically, we can continue searching from where we
+  // left off in the previous iteration up to `original_size`.
+  for (; cur_override_idx < original_size; ++cur_override_idx) {
+    const auto& [existing_key, existing_value] =
+        compile_options.env_option_overrides[cur_override_idx];
+    if (existing_key == key) {
+      compile_options.env_option_overrides[cur_override_idx].second =
+          std::move(value);
+      ++cur_override_idx;
+      return;
+    }
+    if (existing_key > key) {
+      break;
+    }
+  }
+  compile_options.env_option_overrides.push_back(
+      std::make_pair(key, std::move(value)));
 }
 
 // Updates `compile_options.env_option_overrides` with the given overrides.
@@ -658,35 +717,8 @@ absl::Status ApplyCompilerOptionOverrides(
       compile_options.executable_build_options.set_memory_fitting_level(level);
       // LINT.ThenChange(:xla_executable_build_options_fingerprint)
     } else {
-      // Apply a new override by replacing the entry with the same key, if
-      // present, or by appending the new (key, value) pair at the end fo the
-      // options.
-      bool replaced = false;
-      // Since the keys in `overrides` and
-      // `compile_options.env_option_overrides` are both sorted alphabetically,
-      // to search for `key` in the latter, we can just continue from where we
-      // left off in the previous iteration.
-      //
-      // We search up to the original size, as there's no need to check the
-      // newly appended elements.
-      for (; cur_override_idx < original_size; ++cur_override_idx) {
-        auto& [existing_key, existing_value] =
-            compile_options.env_option_overrides[cur_override_idx];
-        if (existing_key == key) {
-          replaced = true;
-          existing_value = std::move(value);
-          ++cur_override_idx;
-          break;
-        }
-      }
-      if (!replaced) {
-        // This invalidates iterators on compile_options.env_option_overrides.
-        // This is why we use an index instead of an iterator.
-        compile_options.env_option_overrides.push_back(
-            // This move is safe despite the move in the for-loop above, as it's
-            // done when when replaced is false.
-            std::make_pair(key, std::move(value)));
-      }
+      MergeEnvOptionOverride(key, std::move(value), original_size,
+                             cur_override_idx, compile_options);
     }
   }
   ABSL_VLOG(1) << "Setting XLA compiler option override: end";
@@ -781,8 +813,7 @@ absl::StatusOr<CompilationSpecsByMode> MakeCompilationSpecs(
 
     // Set device-related options, primarily global device count, in the
     // `executable_build_options` field.
-    TT_RETURN_IF_ERROR(
-        SetDefaultDeviceAssignment(compile_options->executable_build_options));
+    TT_RETURN_IF_ERROR(SetDefaultDeviceAssignment(*compile_options));
 
     // Finally, override the default flags if needed. The overrides are
     // eventually reflected in the `env_option_overrides` field.
@@ -798,6 +829,65 @@ absl::StatusOr<CompilationSpecsByMode> MakeCompilationSpecs(
   return specs;
 }
 // LINT.ThenChange(:compile_options_key)
+
+namespace {
+
+absl::Status ApplyDevicelessTpuCommonOptions(
+    const CompilationMode mode, xla::CompileOptions& compile_options) {
+  ApplyDefaultTpuEnvOptions(compile_options);
+  // Propagate `xla_allow_excess_precision` via `env_option_overrides` instead
+  // of calling `UpdateFromXlaFlags()`, so deviceless compilation does not
+  // memoize or expand `${RANK}` in `XLA_FLAGS` / `LIBTPU_INIT_ARGS` before
+  // distributed TPU initialization. Keep keys sorted alphabetically for
+  // `ApplyCompilerOptionOverrides()`.
+  constexpr std::string_view kExcessPrecisionKey = "xla_allow_excess_precision";
+  const auto insert_pos = std::lower_bound(
+      compile_options.env_option_overrides.begin(),
+      compile_options.env_option_overrides.end(), kExcessPrecisionKey,
+      [](const auto& entry, const std::string_view key) {
+        return entry.first < key;
+      });
+  if (insert_pos != compile_options.env_option_overrides.end() &&
+      insert_pos->first == kExcessPrecisionKey) {
+    insert_pos->second = GetAllowExcessPrecisionUnmemoized();
+  } else {
+    compile_options.env_option_overrides.insert(
+        insert_pos, {std::string(kExcessPrecisionKey),
+                     GetAllowExcessPrecisionUnmemoized()});
+  }
+
+  // Read overrides via `GetContextState()` instead of `GetCompilationContext()`
+  // so deviceless compilation never falls back to `EnsureInitialized()`.
+  const std::optional<CustomCompilerOptionsContextState> context_state =
+      GetContextState<CustomCompilerOptionsContextState>();
+  const CompilerOptionOverrides empty_overrides;
+  const CompilerOptionOverrides& context_overrides =
+      context_state.has_value() ? (*context_state)->compiler_option_overrides()
+                                : empty_overrides;
+  return ApplyCompilerOptionOverrides(
+      MakeCompilerOptionOverrides(/*is_tpu=*/true, mode, context_overrides),
+      compile_options);
+}
+
+}  // namespace
+
+absl::StatusOr<UniqueCompileOptions> MakeDevicelessTpuCompileOptions(
+    const CompilationMode mode,
+    const absl::Span<const int64_t> device_assignment) {
+  auto compile_options = std::make_unique<xla::CompileOptions>();
+  TT_RETURN_IF_ERROR(
+      SetSpmdDeviceAssignmentOptions(device_assignment, *compile_options));
+  TT_RETURN_IF_ERROR(ApplyDevicelessTpuCommonOptions(mode, *compile_options));
+  return compile_options;
+}
+
+absl::StatusOr<UniqueCompileOptions> MakePortableDevicelessTpuCompileOptions(
+    const CompilationMode mode) {
+  auto compile_options = std::make_unique<xla::CompileOptions>();
+  compile_options->compile_portable_executable = true;
+  TT_RETURN_IF_ERROR(ApplyDevicelessTpuCommonOptions(mode, *compile_options));
+  return compile_options;
+}
 
 static absl::StatusOr<CustomCompilerOptionsContextState> MakeCompilationContext(
     CompilerOptionOverrides overrides) {
@@ -831,15 +921,32 @@ static const CustomCompilerOptionsContextState& GetDefaultCompilationContext() {
 }
 
 absl::Status PushCompilerOptionOverrides(CompilerOptionOverrides overrides) {
-  auto current_state = GetContextState<CustomCompilerOptionsContextState>(
-      GetDefaultCompilationContext);
-
+  const std::optional<CustomCompilerOptionsContextState> current_state =
+      GetContextState<CustomCompilerOptionsContextState>();
   CompilerOptionOverrides merged_overrides =
-      current_state->compiler_option_overrides();
+      current_state.has_value() ? (*current_state)->compiler_option_overrides()
+                                : CompilerOptionOverrides{};
   UpdateMap(merged_overrides, std::move(overrides));
 
-  TT_ASSIGN_OR_RETURN(const auto compilation_context,
-                      MakeCompilationContext(std::move(merged_overrides)));
+  // Validate option names and effort levels eagerly without initializing PJRT
+  // so offline deviceless compilation can enter custom compiler option contexts
+  // in a cold process.
+  xla::CompileOptions validation_options;
+  TT_RETURN_IF_ERROR(ApplyCompilerOptionOverrides(
+      MakeCompilerOptionOverrides(
+          /*is_tpu=*/true, CompilationMode::kFastRuntime, merged_overrides),
+      validation_options));
+
+  auto compilation_context = std::make_shared<const CompilationContext>(
+      std::move(merged_overrides),
+      [](const CompilerOptionOverrides& ctx_overrides)
+          -> CompilationSpecsByMode {
+        TT_THROW_IF_ERROR(PjrtBackend::GetInstance().EnsureInitialized());
+        TT_ASSIGN_OR_THROW(CompilationSpecsByMode specs,
+                           MakeCompilationSpecs(ctx_overrides));
+        LockAllowExcessPrecision();
+        return specs;
+      });
   PushContextState<CustomCompilerOptionsContextState>(
       std::move(compilation_context));
 
@@ -851,8 +958,12 @@ void PopCompilerOptionOverrides() {
 }
 
 absl_nonnull std::shared_ptr<const CompilationContext> GetCompilationContext() {
-  return GetContextState<CustomCompilerOptionsContextState>(
+  auto ctx = GetContextState<CustomCompilerOptionsContextState>(
       GetDefaultCompilationContext);
+  // Materialize live specs on the calling thread so background workers never
+  // trigger lazy PJRT initialization or throw while reading specs.
+  static_cast<void>(ctx->compilation_specs());  // VOID_CAST_OK=materialize.
+  return ctx;
 }
 
 CompilationSpec GetCompilationSpec(const CompilationMode mode) {
@@ -861,6 +972,32 @@ CompilationSpec GetCompilationSpec(const CompilationMode mode) {
   // Intentionally make a copy as the input `xla::CompileOptions` object is
   // moved into `PjRtClient::CompileAndLoad` for compilation.
   return spec.Copy();
+}
+
+absl::Status SetDeviceAssignmentOnCompileOptions(
+    absl::Span<const int64_t> device_assignment,
+    xla::CompileOptions& compile_options) {
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=C++-only helper covered by
+                 // compilation_test.
+      !device_assignment.empty(), error::kInvalidArgument)
+      << "expected device_assignment to be non-empty";
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=device_assignment exceeding INT_MAX
+                 // entries cannot practically be constructed.
+      device_assignment.size() <=
+          static_cast<size_t>(std::numeric_limits<int>::max()),
+      error::kInvalidArgument)
+      << "device_assignment size exceeds int max: " << device_assignment.size();
+  xla::ExecutableBuildOptions& build_opts =
+      compile_options.executable_build_options;
+  const int num_partitions = static_cast<int>(device_assignment.size());
+  build_opts.set_num_replicas(1);
+  build_opts.set_num_partitions(num_partitions);
+  xla::DeviceAssignment da(1, num_partitions);
+  for (int p = 0; p < num_partitions; ++p) {
+    da(0, p) = device_assignment[p];
+  }
+  build_opts.set_device_assignment(da);
+  return absl::OkStatus();
 }
 
 }  // namespace torch_tpu
