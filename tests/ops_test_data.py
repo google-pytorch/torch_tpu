@@ -271,6 +271,17 @@ SDPA_CONFIGS = (
         attn_bias_type=torch.bfloat16,
         requires_grad=True,
     ),
+    # Causal with unaligned sequences, whose square flash backward tiles on the
+    # diagonal are computed in bands.
+    SdpaConfig(
+        q_seq_len=1000,
+        kv_seq_len=1000,
+        q_num_heads=2,
+        kv_num_heads=2,
+        qk_head_dim=128,
+        v_head_dim=128,
+        is_causal=True,
+    ),
     # Unaligned query and key sequences with different tails, where only the
     # last of several KV sub-blocks runs past the end of the KV sequence.
     SdpaConfig(
