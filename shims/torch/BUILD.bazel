@@ -258,27 +258,18 @@ cc_library(
     # ALLOW_CC_TARGETS=External PyTorch dependency
     name = "torch_python_runtime_libs",
     deps = select({
-        ":use_local_torch": [
-            "@local_torch//:libtorch_python",
-            "@local_torch//:torch_headers",
-        ],
-        ":use_cuda_torch": [
-            "@pypi_cuda//torch:libtorch_python",
-            "@pypi_cuda//torch:torch_headers",
-        ],
-        "//conditions:default": [
-            ":libtorch_python",
-            "@pypi//torch:torch_headers",
-        ],
+        ":use_local_torch": ["@local_torch//:libtorch_python"],
+        ":use_cuda_torch": ["@pypi_cuda//torch:libtorch_python"],
+        "//conditions:default": [":libtorch_python"],
     }),
 )
 
 cc_library(
     # ALLOW_CC_TARGETS=External PyTorch dependency
     name = "torch_python",
-    deps = select({
+    deps = [":torch_headers"] + select({
         # Per-version wheel glues: headers only, torch symbols resolved at runtime.
-        "//:torch_headers_only_enabled": [":torch_headers"],
+        "//:torch_headers_only_enabled": [],
         "//conditions:default": [":torch_python_runtime_libs"],
     }),
 )
