@@ -665,12 +665,14 @@ absl::StatusOr<mlir::MlirOp> Iota(mlir::MlirOp reference_op,
 
 // Reshapes `input` to `output_dims`, handling both static and bounded dynamic
 // shapes. Uses `stablehlo.dynamic_reshape` when `output_dims` has multiple
-// bounded dynamic dimensions (or `input` has a degenerate bounded dimension of
-// upper bound 1), and `stablehlo.reshape` otherwise. When `output_sizes` is
-// provided, it supplies the runtime size of each output dimension as an i32
-// scalar; otherwise runtime sizes are derived from `output_dims` (requiring
-// bounded entries to have a valid `boundOp` and `boundOpDim >= 0`, as returned
-// by `GetDimensions`).
+// bounded dynamic dimensions, `input` has a degenerate bounded dimension of
+// upper bound 1, or (when runtime sizes are available) a single bounded output
+// dimension does not preserve a single bounded input dimension's upper bound
+// and leading-dimension product or either shape has a size-0 dimension, and
+// `stablehlo.reshape` otherwise. When `output_sizes` is provided, it supplies
+// the runtime size of each output dimension as an i32 scalar; otherwise runtime
+// sizes are derived from `output_dims` (requiring bounded entries to have a
+// valid `boundOp` and `boundOpDim >= 0`, as returned by `GetDimensions`).
 [[nodiscard]] mlir::MlirOp Reshape(
     mlir::MlirOp input, const mlir::stablehlo::Dimensions& output_dims,
     absl::Span<const mlir::MlirOp> output_sizes = {});

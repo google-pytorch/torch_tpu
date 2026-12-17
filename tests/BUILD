@@ -2845,6 +2845,7 @@ torch_tpu_py_test(
     ],
     deps = [
         ":op_testing",
+        ":oss_utils",
         ":seed_test_utils",
         "//shims/absl_py/testing:absltest",
         "//shims/absl_py/testing:parameterized",

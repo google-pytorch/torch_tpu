@@ -30,6 +30,7 @@
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "stablehlo/transforms/StablehloBroadcastLowering.h"
 
 namespace torch_tpu {
 
@@ -48,9 +49,11 @@ mlir::MlirOp BuildIndexSelectShlo(mlir::MlirOp self, int64_t dim,
   gather_slice_sizes[dim] = gather_slice_sizes[dim] == 0 ? 0 : 1;
   const Indices offset_dims = GetBatchDimensions(self_type.getRank(), dim);
 
-  const int64_t num_indices =
-      index_type.getRank() == 0 ? 1 : GetStaticShape(index)[0];
-  index = mlir::stablehlo::Reshape(index, {num_indices, 1});
+  stablehlo::Dimensions index_2d_dims = index_type.getRank() == 0
+                                            ? stablehlo::Dimensions{{1}}
+                                            : GetDimensions(index);
+  index_2d_dims.push_back({1});
+  index = Reshape(index, index_2d_dims);
 
   ABSL_VLOG(2) << "BuildIndexSelectShlo: gather_slice_sizes = "
                << absl::StrJoin(gather_slice_sizes, ",");

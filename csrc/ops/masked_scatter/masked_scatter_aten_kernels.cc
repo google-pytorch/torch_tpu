@@ -19,10 +19,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 #include "ATen/ExpandUtils.h"
 #include "ATen/core/TensorBody.h"
+#include "absl/algorithm/container.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -33,6 +35,7 @@
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fixed_size_span.h"
+#include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/common/warnings.h"
 #include "csrc/eager/device_buffer.h"
@@ -55,6 +58,7 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "stablehlo/transforms/StablehloBroadcastLowering.h"
 
 namespace torch_tpu {
 
@@ -65,11 +69,11 @@ namespace {
 // implementation.
 struct RowPartition {
   // Number of trailing dimensions folded into one row.
-  int64_t num_folded_trailing_dims;
+  int64_t num_folded_trailing_dims = 0;
   // Number of elements per row, i.e. the product of the folded dimensions.
-  int64_t row_size;
+  int64_t row_size = 1;
   // Number of rows, the number of elements divided by `row_size`.
-  int64_t num_rows;
+  int64_t num_rows = 1;
 };
 
 bool IsBroadcastOrUnitOperandDim(const mlir::ArrayRef<int64_t> operand_shape,
@@ -127,39 +131,81 @@ mlir::MlirOp NarrowTrailingBroadcastMask(mlir::MlirOp mask) {
   return mlir::stablehlo::Slice(mask, start_indices, limit_indices, strides);
 }
 
-// Calculates the RowPartitions of a tensor of shape `input_shape` into the
-// rows that a mask of shape `mask_shape` selects.
-RowPartition ComputeRowPartition(const mlir::ArrayRef<int64_t> input_shape,
-                                 const mlir::ArrayRef<int64_t> mask_shape) {
-  const int64_t rank = input_shape.size();
-  const int64_t mask_rank = mask_shape.size();
+absl::StatusOr<int64_t> ValidateUpperBoundNumelFitsInt32(
+    mlir::MlirOp op, const std::string_view name) {
+  const Dimensions static_shape = GetStaticShape(op);
+  const absl::StatusOr<int64_t> bound_numel = NumElements(static_shape);
+  TT_RET_CHECK(
+      bound_numel.ok() && *bound_numel <= std::numeric_limits<int32_t>::max(),
+      error::kPythonNotImplementedError)
+      << "expected the " << name << " upper-bound shape to contain at most "
+      << std::numeric_limits<int32_t>::max()
+      << " elements because masked_scatter_ uses int32 source offsets, got "
+      << ToString(static_shape);
+  return *bound_numel;
+}
+
+// Calculates how `input_dims` partitions into rows over trailing static
+// dimensions where `mask_dims` has static size 1 (including implicit leading
+// 1s). Both inputs are already verified non-empty and `input_bound_numel` is
+// the product of `input_dims` extents.
+RowPartition ComputeRowPartition(const mlir::stablehlo::Dimensions& input_dims,
+                                 const mlir::stablehlo::Dimensions& mask_dims,
+                                 const int64_t input_bound_numel) {
+  const int64_t rank = static_cast<int64_t>(input_dims.size());
+  const int64_t mask_rank = static_cast<int64_t>(mask_dims.size());
   int64_t num_folded_trailing_dims = 0;
   int64_t row_size = 1;
   for (int64_t i = 0; i < rank; ++i) {
-    const int64_t mask_dim = i < mask_rank ? mask_shape[mask_rank - 1 - i] : 1;
-    if (mask_dim != 1) {
+    const mlir::stablehlo::DimensionInfo& input_dim = input_dims[rank - 1 - i];
+    if (input_dim.boundOp.has_value()) {
       break;
     }
-    row_size *= input_shape[rank - 1 - i];
+    if (i < mask_rank) {
+      const mlir::stablehlo::DimensionInfo& mask_dim =
+          mask_dims[mask_rank - 1 - i];
+      if (mask_dim.boundOp.has_value() || mask_dim.size != 1) {
+        break;
+      }
+    }
+    row_size *= input_dim.size;
     ++num_folded_trailing_dims;
   }
-  int64_t numel = 1;
-  for (const int64_t dim : input_shape) {
-    numel *= dim;
+  if (row_size == 1) {
+    num_folded_trailing_dims = 0;
   }
   return RowPartition{.num_folded_trailing_dims = num_folded_trailing_dims,
                       .row_size = row_size,
-                      .num_rows = numel / row_size};
+                      .num_rows = input_bound_numel / row_size};
+}
+
+// Returns true when `source_dims` has a static trailing suffix whose product
+// equals `row_size`, allowing a 2D reshape without slicing a dynamic dimension.
+bool HasStaticTrailingRowSize(const mlir::stablehlo::Dimensions& source_dims,
+                              const int64_t row_size) {
+  int64_t suffix_prod = 1;
+  for (int64_t i = static_cast<int64_t>(source_dims.size()) - 1; i >= 0; --i) {
+    if (source_dims[i].boundOp.has_value()) {
+      return false;
+    }
+    suffix_prod *= source_dims[i].size;
+    if (suffix_prod >= row_size) {
+      return suffix_prod == row_size;
+    }
+  }
+  return false;
 }
 
 // Replaces the elements of `input` that `mask` selects by the leading elements
 // of `source`, taken in row-major order.
 //
 // `mask` is right-aligned against `input`, so its rank must not exceed the rank
-// of `input`. Trailing dimensions that `mask` is uniform over are moved as
-// whole rows, so a caller holding a mask already expanded to the shape of
-// `input` should narrow those dimensions back to size one to avoid a much
-// slower scalar gather.
+// of `input`, and callers are expected to have aligned `mask` and `input`
+// bounds (matching `BroadcastIfNeeded`). Trailing static dimensions that `mask`
+// is uniform over are moved as whole rows (when `source` aligns for dynamic
+// sources), so a caller holding a mask already expanded to the shape of `input`
+// should narrow those dimensions back to size one to avoid a much slower scalar
+// gather.
 absl::StatusOr<mlir::MlirOp> BuildMaskedScatterShlo(mlir::MlirOp input,
                                                     mlir::MlirOp mask,
                                                     mlir::MlirOp source) {
@@ -168,64 +214,80 @@ absl::StatusOr<mlir::MlirOp> BuildMaskedScatterShlo(mlir::MlirOp input,
   const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
   const mlir::RankedTensorType mask_type = GetTensorTypeOrDie(mask);
   const mlir::RankedTensorType source_type = GetTensorTypeOrDie(source);
+  const bool is_static = input_type.hasStaticShape() &&
+                         mask_type.hasStaticShape() &&
+                         source_type.hasStaticShape();
 
-  const int64_t rank = input_type.getRank();
-  const int64_t numel = input_type.getNumElements();
-  if (numel == 0) {
+  if (absl::c_linear_search(GetStaticShape(input), 0) ||
+      absl::c_linear_search(GetStaticShape(source), 0)) {
     return input;
   }
 
+  int64_t input_bound_numel = 0;
+  int64_t source_bound_numel = 0;
+  if (is_static) {
+    input_bound_numel = input_type.getNumElements();
+    source_bound_numel = source_type.getNumElements();
+  } else {
+    TT_ASSIGN_OR_RETURN(input_bound_numel,
+                        ValidateUpperBoundNumelFitsInt32(input, "input"));
+    TT_ASSIGN_OR_RETURN(source_bound_numel,
+                        ValidateUpperBoundNumelFitsInt32(source, "source"));
+  }
+
   // 1. Partition `input` and `source` into rows of the same size.
-  const mlir::ArrayRef<int64_t> input_shape = input_type.getShape();
-  const RowPartition input_partition =
-      ComputeRowPartition(input_shape, mask_type.getShape());
-  const int64_t source_numel = source_type.getNumElements();
-  const int64_t num_source_rows = source_numel / input_partition.row_size;
+  const mlir::stablehlo::Dimensions input_dims = GetDimensions(input);
+  const int64_t rank = static_cast<int64_t>(input_dims.size());
+  RowPartition input_partition =
+      ComputeRowPartition(input_dims, GetDimensions(mask), input_bound_numel);
+  if (input_partition.row_size > 1 && !source_type.hasStaticShape() &&
+      !HasStaticTrailingRowSize(GetDimensions(source),
+                                input_partition.row_size)) {
+    input_partition = RowPartition{.num_rows = input_bound_numel};
+  }
+  const int64_t num_source_rows = source_bound_numel / input_partition.row_size;
   if (num_source_rows == 0) {
     // `source` holds less than a row, so selecting any row would already
     // overrun it, and the gather below needs a non-empty operand.
     return input;
   }
 
-  // 2. Reshape the input into rows and the mask into one element per row,
-  // broadcasting the mask only along the dimensions that are not folded.
-  Dimensions row_mask_shape = CopyIntVector(input_shape);
+  // 2. Reshape the mask into one element per row, broadcasting the mask only
+  // along the dimensions that are not folded.
+  mlir::stablehlo::Dimensions row_mask_dims = input_dims;
   for (int64_t i = rank - input_partition.num_folded_trailing_dims; i < rank;
        ++i) {
-    row_mask_shape[i] = 1;
+    row_mask_dims[i] = {1};
   }
-  TT_ASSIGN_OR_RETURN(
-      mlir::MlirOp broadcast_mask,
-      BroadcastIfNeeded(mask, absl::MakeConstSpan(row_mask_shape)));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp row_mask_nd,
+                      BroadcastIfNeeded(mask, row_mask_dims));
+  mlir::MlirOp row_mask = Flatten(row_mask_nd);
 
-  mlir::MlirOp input_rows = mlir::stablehlo::Reshape(
-      mlir::makeTensorType(builder.getContext(),
-                           {input_partition.num_rows, input_partition.row_size},
-                           input_type.getElementType()),
-      input);
-  mlir::MlirOp row_mask = mlir::stablehlo::Reshape(
-      mlir::makeTensorType(builder.getContext(), {input_partition.num_rows},
-                           mask_type.getElementType()),
-      broadcast_mask);
-
-  // 3. Reshape the source into rows, dropping a partial trailing one. Rows of
-  // `source` are consumed in order, one per selected row, so a legal call never
-  // reads past its last whole row.
+  // 3. Reshape the source into rows, dropping a partial trailing one for static
+  // sources. Rows of `source` are consumed in order, one per selected row, so a
+  // legal call never reads past its last whole row.
   mlir::MlirOp source_rows = source;
-  if (num_source_rows * input_partition.row_size != source_numel) {
-    mlir::MlirOp flat_source = mlir::stablehlo::Reshape(
-        mlir::makeTensorType(builder.getContext(), {source_numel},
+  if (source_type.hasStaticShape()) {
+    if (num_source_rows * input_partition.row_size != source_bound_numel) {
+      mlir::MlirOp flat_source = Flatten(source_rows);
+      source_rows = mlir::stablehlo::Slice(
+          flat_source, Dimensions{0},
+          Dimensions{num_source_rows * input_partition.row_size},
+          Dimensions{1});
+    }
+    source_rows = mlir::stablehlo::Reshape(
+        mlir::makeTensorType(builder.getContext(),
+                             {num_source_rows, input_partition.row_size},
                              source_type.getElementType()),
         source_rows);
-    source_rows = mlir::stablehlo::Slice(
-        flat_source, Dimensions{0},
-        Dimensions{num_source_rows * input_partition.row_size}, Dimensions{1});
+  } else if (input_partition.row_size == 1) {
+    TT_ASSIGN_OR_RETURN(source_rows, Unsqueeze(Flatten(source_rows), 1));
+  } else {
+    TT_ASSIGN_OR_RETURN(
+        source_rows,
+        ReshapeToStaticDimensions(source_rows,
+                                  {num_source_rows, input_partition.row_size}));
   }
-  source_rows = mlir::stablehlo::Reshape(
-      mlir::makeTensorType(builder.getContext(),
-                           {num_source_rows, input_partition.row_size},
-                           source_type.getElementType()),
-      source_rows);
 
   // 4. Convert the row mask from bool to i32 and prefix sum it. Keep the source
   // offsets in i32: TPU vector registers cannot materialize the i64 values with
@@ -247,7 +309,7 @@ absl::StatusOr<mlir::MlirOp> BuildMaskedScatterShlo(mlir::MlirOp input,
   // 6. Gather one source row per row of the input.
   mlir::MlirOp gathered_rows;
   const mlir::Type elem_type = input_type.getElementType();
-  if (input_partition.row_size >= 128 && num_source_rows > 0 &&
+  if (is_static && input_partition.row_size >= 128 && num_source_rows > 0 &&
       num_source_rows <= 1024 &&
       (elem_type.isBF16() || elem_type.isF16() || elem_type.isF32())) {
     const auto mat_i32_type = mlir::makeTensorType(
@@ -283,16 +345,16 @@ absl::StatusOr<mlir::MlirOp> BuildMaskedScatterShlo(mlir::MlirOp input,
     gathered_rows = BuildIndexSelectShlo(source_rows, 0, source_row_indices);
   }
 
-  // 7. Take the gathered rows where the mask is true, and reshape back.
-  mlir::MlirOp row_mask_2d = mlir::stablehlo::BroadcastInDim(
-      mlir::makeTensorType(builder.getContext(),
-                           {input_partition.num_rows, input_partition.row_size},
-                           mask_type.getElementType()),
-      row_mask, llvm::ArrayRef<int64_t>{0});
-  mlir::MlirOp output_rows =
-      mlir::stablehlo::Select(row_mask_2d, gathered_rows, input_rows);
-
-  return mlir::stablehlo::Reshape(input_type, output_rows);
+  // 7. Reshape before selecting into `input` so `input` is never flattened and
+  // the splitting reshape is never the module root (working around an XLA
+  // DynamicPadder bug in `RewriteDynamicReshapeSplitInput` that omits updating
+  // the root instruction).
+  mlir::MlirOp gathered = Reshape(gathered_rows, input_dims);
+  mlir::MlirOp broadcast_mask = row_mask_nd;
+  if (input_partition.num_folded_trailing_dims > 0) {
+    TT_ASSIGN_OR_RETURN(broadcast_mask, BroadcastIfNeeded(row_mask_nd, input));
+  }
+  return mlir::stablehlo::Select(broadcast_mask, gathered, input);
 }
 
 // Undoes the expansion of `mask` along its trailing dimensions. ATen's

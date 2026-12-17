@@ -36729,6 +36729,37 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
     self.assertIn("tensor<2048x64xf32>", mlir_text)
     self.assertNotIn("tensor<131072x1xf32>", mlir_text)
 
+  def test_masked_scatter_dynamic_broadcast_mask_lowers_to_row_gather(self):
+    """Static trailing size-1 mask dims fold into rows when source aligns."""
+    for source_shape, expected_slice in (
+        ((10, 64), "slice_sizes = array<i64: 1, 64>"),
+        # Rank-3 source whose static trailing dims multiply to row_size (64).
+        ((10, 8, 8), "slice_sizes = array<i64: 1, 64>"),
+        # Unaligned dynamic source falls back to element-wise gather.
+        ((10, 10), "slice_sizes = array<i64: 1, 1>"),
+    ):
+      with self.subTest(source_shape=source_shape):
+        base = torch.zeros(2, 16, 64, device="cpu").to("tpu")
+        mask = torch.zeros(2, 16, 1, dtype=torch.bool, device="cpu").to("tpu")
+        source = torch.ones(source_shape, device="cpu").to("tpu")
+        with execution_mode.set_eager_mode(
+            execution_mode.EagerMode.DEFER_AND_FUSE
+        ):
+          dynamism.mark_dynamic(base, 1, 2, 128)
+          dynamism.mark_dynamic(mask, 1, 2, 128)
+          dynamism.mark_dynamic(source, 0, 2, 64)
+          result = torch.masked_scatter(base, mask, source)
+        mlir_text = tpu_torch_compile.serialize_mlir_text(
+            tpu_torch_compile.build_mlir([result], [base, mask, source])
+        )
+        self.assertIn("stablehlo.gather", mlir_text)
+        self.assertIn(expected_slice, mlir_text)
+        if expected_slice.endswith("64>"):
+          self.assertIn("256", mlir_text)
+          self.assertNotIn("16384", mlir_text)
+        else:
+          self.assertIn("16384", mlir_text)
+
   def test_masked_scatter_elementwise_mask_lowers_to_element_gather(self):
     """A mask with no broadcast trailing dimension stays element-wise.
 

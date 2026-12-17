@@ -2892,8 +2892,167 @@ TEST(Reshape, DispatchesStaticAndDynamicReshapeForMultiBoundedModule) {
       mlir::cast<mlir::RankedTensorType>(bounded_scalar.getType()).getRank(),
       0);
 
-  mlir::func::Return(fb, {unsqueezed, split, single_reshaped, degen_unsq,
-                          scalar_squeezed, bounded_scalar});
+  // Splits and merges of a single bounded dim emit dynamic_reshape, including
+  // leading-dimension splits and collapses that change the upper bound.
+  mlir::MlirOp target_2d = MakeBoundedArg(fb, {5, 128}, {1});
+  mlir::MlirOp flat_bounded = MakeBoundedArg(fb, {640}, {0});
+  mlir::MlirOp split_non_outer =
+      Reshape(flat_bounded, GetDimensions(target_2d));
+  EXPECT_TRUE(split_non_outer.getValue()
+                  .getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+  EXPECT_THAT(GetStaticShape(split_non_outer), ElementsAre(5, 128));
+  EXPECT_THAT(GetBoundedDims(split_non_outer), ElementsAre(1));
+
+  mlir::MlirOp target_leading = MakeBoundedArg(fb, {128, 5}, {0});
+  mlir::MlirOp split_leading =
+      Reshape(flat_bounded, GetDimensions(target_leading));
+  EXPECT_TRUE(split_leading.getValue()
+                  .getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+  EXPECT_THAT(GetStaticShape(split_leading), ElementsAre(128, 5));
+  EXPECT_THAT(GetBoundedDims(split_leading), ElementsAre(0));
+
+  mlir::MlirOp target_unit_leading = MakeBoundedArg(fb, {1, 128, 5}, {1});
+  mlir::MlirOp split_unit_leading =
+      Reshape(flat_bounded, GetDimensions(target_unit_leading));
+  EXPECT_TRUE(split_unit_leading.getValue()
+                  .getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+
+  mlir::MlirOp flat_24 = MakeBoundedArg(fb, {24}, {0});
+  mlir::MlirOp target_mid = MakeBoundedArg(fb, {2, 4, 3}, {1});
+  mlir::MlirOp split_mid = Reshape(flat_24, GetDimensions(target_mid));
+  EXPECT_TRUE(
+      split_mid.getValue().getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+
+  mlir::MlirOp input_combine_split = MakeBoundedArg(fb, {4, 6}, {0});
+  mlir::MlirOp target_combine_split = MakeBoundedArg(fb, {12, 2}, {0});
+  mlir::MlirOp combine_split =
+      Reshape(input_combine_split, GetDimensions(target_combine_split));
+  EXPECT_TRUE(combine_split.getValue()
+                  .getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+
+  // Collapsing multiple or single bounded dims via ReshapeToStaticDimensions
+  // emits dynamic_reshape when the bounded dim count or upper bound changes.
+  mlir::MlirOp multi_bounded_collapse_in =
+      MakeBoundedArg(fb, {2, 5, 4}, {0, 1});
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp multi_bounded_collapse,
+      ReshapeToStaticDimensions(multi_bounded_collapse_in, {10, 4}));
+  EXPECT_TRUE(multi_bounded_collapse.getValue()
+                  .getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+  EXPECT_THAT(GetStaticShape(multi_bounded_collapse), ElementsAre(10, 4));
+  EXPECT_THAT(GetBoundedDims(multi_bounded_collapse), ElementsAre(0));
+
+  mlir::MlirOp single_bounded_collapse_in = MakeBoundedArg(fb, {2, 5, 4}, {1});
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp single_bounded_collapse,
+      ReshapeToStaticDimensions(single_bounded_collapse_in, {10, 4}));
+  EXPECT_TRUE(single_bounded_collapse.getValue()
+                  .getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+
+  // Preserving upper bound and prefix product (including with static size-1
+  // dims) keeps stablehlo.reshape; changing prefix product emits
+  // dynamic_reshape.
+  mlir::MlirOp static_unit_in = MakeBoundedArg(fb, {1, 4}, {1});
+  mlir::MlirOp static_unit_target = MakeBoundedArg(fb, {4}, {0});
+  mlir::MlirOp static_unit_squeezed =
+      Reshape(static_unit_in, GetDimensions(static_unit_target));
+  EXPECT_TRUE(static_unit_squeezed.getValue()
+                  .getDefiningOp<mlir::stablehlo::ReshapeOp>());
+
+  mlir::MlirOp same_prefix_in = MakeBoundedArg(fb, {2, 3, 4}, {2});
+  mlir::MlirOp same_prefix_target = MakeBoundedArg(fb, {6, 4}, {1});
+  mlir::MlirOp same_prefix_reshaped =
+      Reshape(same_prefix_in, GetDimensions(same_prefix_target));
+  EXPECT_TRUE(same_prefix_reshaped.getValue()
+                  .getDefiningOp<mlir::stablehlo::ReshapeOp>());
+
+  mlir::MlirOp diff_prefix_in = MakeBoundedArg(fb, {2, 4, 3}, {1});
+  mlir::MlirOp diff_prefix_target = MakeBoundedArg(fb, {6, 4}, {1});
+  mlir::MlirOp diff_prefix_reshaped =
+      Reshape(diff_prefix_in, GetDimensions(diff_prefix_target));
+  EXPECT_TRUE(diff_prefix_reshaped.getValue()
+                  .getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+
+  // Zero-sized dims before or after a bounded dim emit dynamic_reshape.
+  mlir::MlirOp zero_bounded_in = MakeBoundedArg(fb, {0, 4}, {1});
+  mlir::MlirOp zero_bounded_target = MakeBoundedArg(fb, {0, 1, 4}, {2});
+  mlir::MlirOp zero_bounded_reshaped =
+      Reshape(zero_bounded_in, GetDimensions(zero_bounded_target));
+  EXPECT_TRUE(zero_bounded_reshaped.getValue()
+                  .getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+
+  // Keep the bounded upper bound and prefix product unchanged to isolate the
+  // trailing size-0 check, and also verify a split with a trailing zero dim.
+  mlir::MlirOp trailing_zero_in = MakeBoundedArg(fb, {4, 0}, {0});
+  mlir::MlirOp trailing_zero_same_bound_target =
+      MakeBoundedArg(fb, {4, 1, 0}, {0});
+  mlir::MlirOp trailing_zero_same_bound =
+      Reshape(trailing_zero_in, GetDimensions(trailing_zero_same_bound_target));
+  EXPECT_TRUE(trailing_zero_same_bound.getValue()
+                  .getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+
+  mlir::MlirOp trailing_zero_target = MakeBoundedArg(fb, {2, 2, 0}, {0});
+  mlir::MlirOp trailing_zero_reshaped =
+      Reshape(trailing_zero_in, GetDimensions(trailing_zero_target));
+  EXPECT_TRUE(trailing_zero_reshaped.getValue()
+                  .getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+
+  // Without explicit `output_sizes`, a single bounded output dim with
+  // `boundOpDim < 0` cannot supply runtime sizes and falls back to
+  // stablehlo.reshape instead of failing in GetRuntimeSizes.
+  mlir::stablehlo::Dimensions unknown_bound_dim_target = {
+      {.size = 128, .boundOp = flat_bounded.getValue()}, {.size = 5}};
+  mlir::MlirOp unknown_bound_dim_reshaped =
+      Reshape(flat_bounded, unknown_bound_dim_target);
+  EXPECT_TRUE(unknown_bound_dim_reshaped.getValue()
+                  .getDefiningOp<mlir::stablehlo::ReshapeOp>());
+
+  // Prefix products overflowing int64_t conservatively emit dynamic_reshape
+  // even when the bounded upper bound and multiset of leading dims match.
+  constexpr int64_t kBillion = 1'000'000'000;
+  mlir::MlirOp overflow_prefix_in =
+      MakeBoundedArg(fb, {kBillion, kBillion, 10, 4}, {3});
+  mlir::MlirOp overflow_prefix_target =
+      MakeBoundedArg(fb, {10, kBillion, kBillion, 4}, {3});
+  mlir::MlirOp overflow_prefix_reshaped =
+      Reshape(overflow_prefix_in, GetDimensions(overflow_prefix_target));
+  EXPECT_TRUE(overflow_prefix_reshaped.getValue()
+                  .getDefiningOp<mlir::stablehlo::DynamicReshapeOp>());
+
+  mlir::func::Return(fb, {unsqueezed,
+                          split,
+                          single_reshaped,
+                          degen_unsq,
+                          scalar_squeezed,
+                          bounded_scalar,
+                          split_non_outer,
+                          split_leading,
+                          split_unit_leading,
+                          split_mid,
+                          combine_split,
+                          multi_bounded_collapse,
+                          single_bounded_collapse,
+                          static_unit_squeezed,
+                          same_prefix_reshaped,
+                          diff_prefix_reshaped,
+                          zero_bounded_reshaped,
+                          trailing_zero_same_bound,
+                          trailing_zero_reshaped,
+                          unknown_bound_dim_reshaped,
+                          overflow_prefix_reshaped});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+TEST(Flatten, BoundedUpperBoundUsesInt64Product) {
+  OpBuilderUtilsBuilder builder;
+  mlir::ModuleBuilder& mb = builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp large_bounded = MakeBoundedArg(fb, {65536, 65536}, {0});
+  mlir::MlirOp flattened = Flatten(large_bounded);
+  EXPECT_THAT(GetStaticShape(flattened), ElementsAre(int64_t{65536} * 65536));
+  EXPECT_THAT(GetBoundedDims(flattened), ElementsAre(0));
+  mlir::func::Return(fb, {flattened});
   mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
   EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
 }
