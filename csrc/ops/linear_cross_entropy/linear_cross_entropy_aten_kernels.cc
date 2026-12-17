@@ -16,11 +16,9 @@
 
 #include "csrc/ops/linear_cross_entropy/linear_cross_entropy_aten_kernels.h"
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <string>
@@ -33,38 +31,31 @@
 #include "ATen/core/TensorBody.h"
 #include "ATen/core/dispatch/Dispatcher.h"
 #include "ATen/core/ivalue.h"
-#include "ATen/ops/empty.h"
-#include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
 #include "absl/log/absl_check.h"
-#include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "c10/core/SymInt.h"
-#include "c10/core/SymIntArrayRef.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
-#include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/macro_utils.h"
 #include "csrc/common/to_string.h"
-#include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
-#include "csrc/ops/a_min_max/a_min_max.h"
 #include "csrc/ops/index_select/index_select.h"
+#include "csrc/ops/linear_cross_entropy/chunked_linear_utils.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/precision_context.h"
 #include "csrc/ops/reductions/reductions.h"
 #include "csrc/ops/reductions/sum.h"
-#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
@@ -87,17 +78,6 @@ enum class LceMode { kScalarFwdGrad, kNoReductionFwd, kNoReductionBwd };
 enum class LceReduction { kMean, kSum, kNone };
 enum class LceAccPolicy { kCompact, kAccurate };
 enum class LceTargetKind { kClassIndices, kProbabilities };
-enum class ChunkAccessMode { kDirect, kDynamicSlice };
-
-struct LceGradMask {
-  bool input = false;
-  bool linear_weight = false;
-  bool linear_bias = false;
-
-  [[nodiscard]] bool Any() const {
-    return input || linear_weight || linear_bias;
-  }
-};
 
 struct LceInputSlots {
   int input = 0;
@@ -122,7 +102,7 @@ struct LceBuildConfig {
   mlir::stablehlo::Precision precision{};
   int64_t ignore_index = -100;
   int64_t batch_chunk_size = 1;
-  LceGradMask grad_mask;
+  ChunkedLinearGradMask grad_mask;
   LceInputSlots slots;
 };
 
@@ -181,21 +161,12 @@ struct LceLoopInvariants {
   int64_t num_chunks = 1;
   int64_t n_pad = 0;
   bool need_row_valid = false;
-  bool use_i32_target = true;
 };
 
 struct LceLoopState {
   std::optional<mlir::MlirOp> total_loss;
   std::optional<mlir::MlirOp> per_sample_loss;
-  std::optional<mlir::MlirOp> grad_input;
-  std::optional<mlir::MlirOp> grad_weight;
-  std::optional<mlir::MlirOp> grad_bias;
-};
-
-struct ChunkStats {
-  mlir::MlirOp shifted;
-  std::optional<mlir::MlirOp> probs;
-  std::optional<mlir::MlirOp> log_denom;
+  ChunkedLinearGradAccumulators grads;
 };
 
 struct ChunkLossAndGrad {
@@ -206,57 +177,6 @@ struct ChunkLossAndGrad {
 // -----------------------------------------------------------------------------
 // Input Validation
 // -----------------------------------------------------------------------------
-
-absl::Status ValidateDtypeMatches(const at::Tensor& tensor,
-                                  const std::string_view name,
-                                  const at::ScalarType expected) {
-  TT_RET_CHECK(tensor.scalar_type() == expected, error::kInvalidArgument)
-      << "expected " << name << " dtype to match input dtype "
-      << ToString(expected) << ", got " << ToString(tensor.scalar_type());
-  return absl::OkStatus();
-}
-
-absl::Status ValidateFloatingNonLowPrecision(const at::Tensor& tensor,
-                                             const std::string_view name) {
-  const at::ScalarType dtype = tensor.scalar_type();
-  TT_RET_CHECK(tensor.is_floating_point(), error::kInvalidArgument)
-      << "expected " << name << " to have floating point dtype, got "
-      << ToString(dtype);
-  return ValidateNotLowPrecisionFloat(dtype);
-}
-
-absl::Status ValidateOnTpu(const at::Tensor& tensor) {
-  TT_RET_CHECK(IsPrivateUse1Device(tensor), error::kInvalidArgument)
-      << "expected tensor to be on " << GetPrivateUse1DeviceDebugName()
-      << ", got " << tensor.device();
-  return absl::OkStatus();
-}
-
-// Returns true if `tensor` (or any upstream deferred op) may have a dynamic
-// on-device shape. During `kInternalCompileFxGraph` lowering, `tensor.sizes()`
-// holds static upper bounds that may differ across coupled operands; exact
-// per-axis compatibility is validated in `SanitizeDynamicInputs`.
-[[nodiscard]] bool HasDynamicTensor(const at::Tensor& tensor) {
-  if (!tensor.defined() || !tensor.is_privateuseone() ||
-      !tensor.has_storage()) {
-    return false;
-  }
-  const absl::StatusOr<DeviceBufferRef> base = PeekBaseBuffer(tensor);
-  return base.ok() && base->may_have_dynamic_on_device_shape();
-}
-
-absl::Status ValidateShape(const at::Tensor& tensor,
-                           const std::string_view name,
-                           const absl::Span<const int64_t> expected,
-                           const bool allow_bound_mismatch = false) {
-  const Dimensions actual = CopyIntVector(tensor.sizes());
-  const bool ok = allow_bound_mismatch ? (actual.size() == expected.size())
-                                       : absl::c_equal(actual, expected);
-  TT_RET_CHECK(ok, error::kInvalidArgument)
-      << "expected " << name << " shape " << ToString(expected) << ", got "
-      << ToString(actual);
-  return absl::OkStatus();
-}
 
 absl::StatusOr<LceReduction> ParseScalarReduction(
     const std::string_view reduction) {
@@ -273,29 +193,6 @@ absl::StatusOr<LceAccPolicy> ParseAccPolicy(const std::string_view acc_policy) {
   return TT_ERROR(error::kInvalidArgument)
          << "expected acc_policy to be 'compact' or 'accurate', got '"
          << acc_policy << "'";
-}
-
-struct PaddedBatchDims {
-  int64_t chunk_size = 1;
-  int64_t num_chunks = 1;
-  int64_t n_pad = 0;
-};
-
-absl::StatusOr<PaddedBatchDims> ComputeValidatedPaddedBatchSize(
-    const int64_t num_batches, const int64_t batch_chunk_size) {
-  constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
-  const int64_t chunk_size = std::min(batch_chunk_size, num_batches);
-  const int64_t num_chunks = 1 + (num_batches - 1) / chunk_size;
-  const absl::int128 n_pad_128 = absl::int128{num_chunks} * chunk_size;
-  TT_RET_CHECK(n_pad_128 <= kMaxInt32, error::kInvalidArgument)
-      << "expected padded batch size (batch size " << num_batches
-      << " rounded up to a multiple of chunk size " << chunk_size
-      << ") to be <= " << kMaxInt32 << ", got " << n_pad_128;
-  return PaddedBatchDims{
-      .chunk_size = chunk_size,
-      .num_chunks = num_chunks,
-      .n_pad = static_cast<int64_t>(n_pad_128),
-  };
 }
 
 absl::StatusOr<ValidatedLceParams> ValidateLinearCrossEntropyInputs(
@@ -325,14 +222,7 @@ absl::StatusOr<ValidatedLceParams> ValidateLinearCrossEntropyInputs(
   TT_RETURN_IF_ERROR(ValidateFloatingNonLowPrecision(input, "input"));
   TT_RETURN_IF_ERROR(
       ValidateDtypeMatches(linear_weight, "linear_weight", in_dtype));
-  const bool is_valid_acc_dtype =
-      (acc_dtype == in_dtype) || ((in_dtype == at::ScalarType::Half ||
-                                   in_dtype == at::ScalarType::BFloat16) &&
-                                  acc_dtype == at::ScalarType::Float);
-  TT_RET_CHECK(is_valid_acc_dtype, error::kInvalidArgument)
-      << "expected acc_dtype to match input dtype " << ToString(in_dtype)
-      << " (or float32 for float16/bfloat16 input), got "
-      << ToString(acc_dtype);
+  TT_RETURN_IF_ERROR(ValidateLinearAccDtype(in_dtype, acc_dtype));
   const at::ScalarType target_dtype = target.scalar_type();
   const bool is_prob_target = target.is_floating_point();
   TT_RET_CHECK(is_prob_target ? (target_dtype == in_dtype)
@@ -433,49 +323,8 @@ absl::StatusOr<ValidatedLceParams> ValidateLinearCrossEntropyInputs(
 }
 
 // -----------------------------------------------------------------------------
-// StableHLO Utilities
+// Bounded-Dynamic Input Sanitization & Empty-Batch Fast Path
 // -----------------------------------------------------------------------------
-
-absl::StatusOr<mlir::MlirOp> MakeZeroTensor(mlir::MlirBuilder& builder,
-                                            const mlir::ElementType elem_type,
-                                            const Dimensions& shape) {
-  if (absl::c_linear_search(shape, 0)) {
-    return MakeZeroSizedTensor(builder, elem_type, AsArrayRef<int64_t>(shape));
-  }
-  const mlir::RankedTensorType type = mlir::makeTensorType(
-      builder.getContext(), AsArrayRef<int64_t>(shape), elem_type);
-  return MakeConstant(builder, 0.0, type);
-}
-
-[[nodiscard]] mlir::MlirOp BuildLinearDot(
-    mlir::MlirOp lhs, mlir::MlirOp rhs,
-    const absl::Span<const int64_t> lhs_contracting,
-    const absl::Span<const int64_t> rhs_contracting,
-    const mlir::ElementType out_dtype,
-    const mlir::stablehlo::Precision precision) {
-  const mlir::stablehlo::DotDimensionNumbersAttr dim_numbers =
-      mlir::stablehlo::DotDimensionNumbersAttr::get(
-          &lhs.getContext(), /*lhs_batching_dimensions=*/{},
-          /*rhs_batching_dimensions=*/{},
-          /*lhs_contracting_dimensions=*/AsArrayRef(lhs_contracting),
-          /*rhs_contracting_dimensions=*/AsArrayRef(rhs_contracting));
-  const mlir::stablehlo::Precision precisions[2] = {precision, precision};
-  const mlir::ArrayAttr precision_config =
-      mlir::stablehlo::PrecisionConfigAttr::get(&lhs.getContext(), precisions);
-  return mlir::stablehlo::DotGeneral(lhs, rhs, dim_numbers, precision_config,
-                                     out_dtype);
-}
-
-[[nodiscard]] mlir::MlirOp RebindOp(mlir::MlirBuilder& builder,
-                                    mlir::MlirOp op) {
-  return mlir::MlirOp(builder, op.getValue());
-}
-
-[[nodiscard]] std::optional<mlir::MlirOp> RebindOptionalOp(
-    mlir::MlirBuilder& builder, std::optional<mlir::MlirOp> op) {
-  return op.has_value() ? std::optional<mlir::MlirOp>(RebindOp(builder, *op))
-                        : std::nullopt;
-}
 
 [[nodiscard]] LceLoopInvariants RebindInvariants(mlir::MlirBuilder& builder,
                                                  const LceLoopInvariants& inv) {
@@ -495,118 +344,22 @@ absl::StatusOr<mlir::MlirOp> MakeZeroTensor(mlir::MlirBuilder& builder,
   return rebound;
 }
 
-[[nodiscard]] mlir::MlirOp AlignStaticDim(mlir::MlirOp op, const int64_t dim,
-                                          const int64_t target_size,
-                                          mlir::MlirOp pad_value) {
-  const Dimensions shape = GetStaticShape(op);
-  if (shape[dim] == target_size) return op;
-  const int64_t rank = static_cast<int64_t>(shape.size());
-  if (shape[dim] > target_size) {
-    Dimensions starts(rank, 0);
-    Dimensions limits = shape;
-    limits[dim] = target_size;
-    Dimensions strides(rank, 1);
-    return mlir::stablehlo::Slice(op, AsArrayRef<int64_t>(starts),
-                                  AsArrayRef<int64_t>(limits),
-                                  AsArrayRef<int64_t>(strides));
-  }
-  Dimensions low(rank, 0);
-  Dimensions high(rank, 0);
-  Dimensions interior(rank, 0);
-  high[dim] = target_size - shape[dim];
-  return mlir::stablehlo::Pad(op, pad_value, low, high, interior);
-}
-
-[[nodiscard]] mlir::MlirOp PadDim0(mlir::MlirOp op, const int64_t pad_high,
-                                   mlir::MlirOp pad_value) {
-  if (pad_high == 0) return op;
-  const int64_t rank = GetTensorTypeOrDie(op).getRank();
-  Dimensions low(rank, 0), high(rank, 0), interior(rank, 0);
-  high[0] = pad_high;
-  return mlir::stablehlo::Pad(op, pad_value, low, high, interior);
-}
-
-[[nodiscard]] mlir::MlirOp SliceChunk(mlir::MlirOp op, mlir::MlirOp offset,
-                                      mlir::MlirOp zero_i32,
-                                      const int64_t chunk_size,
-                                      const ChunkAccessMode mode) {
-  if (mode == ChunkAccessMode::kDirect) return op;
-  const Dimensions shape = GetStaticShape(op);
-  if (shape.size() == 1) {
-    return mlir::stablehlo::DynamicSlice(op, {offset}, {chunk_size});
-  }
-  return mlir::stablehlo::DynamicSlice(op, {offset, zero_i32},
-                                       {chunk_size, shape[1]});
-}
-
-[[nodiscard]] mlir::MlirOp ZeroPastColRuntime(
-    mlir::MlirBuilder& builder, mlir::MlirOp op,
-    std::optional<mlir::MlirOp> c_runtime) {
-  if (!c_runtime.has_value()) return op;
-  mlir::MlirOp zero =
-      MakeScalarConstant(builder, 0.0, GetTensorTypeOrDie(op).getElementType());
-  return FillPastRuntimeSizes(op, zero, {std::nullopt, c_runtime});
-}
-
-[[nodiscard]] mlir::MlirOp MaskRows2D(mlir::MlirBuilder& builder,
-                                      mlir::MlirOp op, mlir::MlirOp row_mask) {
-  const Dimensions shape = GetStaticShape(op);
-  const mlir::RankedTensorType mask_2d_type =
-      mlir::makeTensorType(builder.getContext(), AsArrayRef<int64_t>(shape),
-                           mlir::ElementType::PRED);
-  mlir::MlirOp mask_2d =
-      mlir::stablehlo::BroadcastInDim(mask_2d_type, row_mask, {0});
-  mlir::MlirOp zero_2d = MakeConstantLike(op, 0.0);
-  return mlir::stablehlo::Select(mask_2d, op, zero_2d);
-}
-
-[[nodiscard]] std::optional<mlir::MlirOp> FirstRuntimeSize(
-    std::initializer_list<std::optional<mlir::MlirOp>> candidates) {
-  for (std::optional<mlir::MlirOp> candidate : candidates) {
-    if (candidate.has_value()) return candidate;
-  }
-  return std::nullopt;
-}
-
-// -----------------------------------------------------------------------------
-// Bounded-Dynamic Input Sanitization & Empty-Batch Fast Path
-// -----------------------------------------------------------------------------
-
-struct AxisBound {
-  int64_t bound = 0;
-  bool is_dynamic = false;
-};
-
-[[nodiscard]] AxisBound MakeAxisBound(const StaticAtBounds& sb,
-                                      const int64_t dim) {
-  return AxisBound{
-      .bound = GetStaticShape(sb.op)[dim],
-      .is_dynamic = sb.runtime_sizes[dim].has_value(),
+[[nodiscard]] ChunkedLinearGradFinalizeSpec MakeLceGradFinalizeSpec(
+    const LceBuildConfig& config, const SanitizedLceInputs& in,
+    const int64_t n_pad) {
+  return ChunkedLinearGradFinalizeSpec{
+      .grad_mask = config.grad_mask,
+      .in_dtype = config.in_dtype,
+      .n_bound = in.n_bound,
+      .d_bound = in.d_bound,
+      .c_bound = in.c_bound,
+      .lw_d_bound = in.lw_d_bound,
+      .n_pad = n_pad,
+      .input_n_runtime = in.input_n_runtime,
+      .input_d_runtime = in.input_d_runtime,
+      .lw_c_runtime = in.lw_c_runtime,
+      .lw_d_runtime = in.lw_d_runtime,
   };
-}
-
-absl::Status ValidateAxisCompatibility(
-    const std::string_view axis_name,
-    const absl::Span<const AxisBound> operands) {
-  std::optional<int64_t> static_size;
-  int64_t min_dynamic_bound = std::numeric_limits<int64_t>::max();
-  for (const AxisBound& op : operands) {
-    if (op.is_dynamic) {
-      min_dynamic_bound = std::min(min_dynamic_bound, op.bound);
-    } else {
-      TT_RET_CHECK(!static_size.has_value() || *static_size == op.bound,
-                   error::kInvalidArgument)
-          << "expected matching static " << axis_name << " dimensions, got "
-          << *static_size << " and " << op.bound;
-      static_size = op.bound;
-    }
-  }
-  TT_RET_CHECK(!static_size.has_value() || *static_size <= min_dynamic_bound,
-               error::kInvalidArgument)
-      << "expected static " << axis_name
-      << " dimension <= " << min_dynamic_bound << " (dynamic upper bound), got "
-      << *static_size;
-  return absl::OkStatus();
 }
 
 absl::StatusOr<SanitizedLceInputs> SanitizeDynamicInputs(
@@ -706,23 +459,16 @@ absl::StatusOr<SanitizedLceInputs> SanitizeDynamicInputs(
     clean_target = FillPastRuntimeSizes(clean_target, ignore_i64, {n_runtime});
   }
 
-  auto clean_1d_opt =
-      [&builder](
-          const std::optional<StaticAtBounds>& sb, const int64_t target_bound,
-          std::optional<mlir::MlirOp> rt) -> std::optional<mlir::MlirOp> {
-    if (!sb.has_value()) return std::nullopt;
-    mlir::MlirOp zero_opt = MakeScalarConstant(
-        builder, 0.0, GetTensorTypeOrDie(sb->op).getElementType());
-    mlir::MlirOp aligned = AlignStaticDim(sb->op, 0, target_bound, zero_opt);
-    return FillPastRuntimeSizes(aligned, zero_opt, {rt});
-  };
   return SanitizedLceInputs{
       .input = clean_input,
       .linear_weight = clean_lw,
       .target = clean_target,
-      .linear_bias = clean_1d_opt(static_bias, c_bound, c_runtime),
-      .weight = clean_1d_opt(static_weight, c_bound, c_runtime),
-      .grad_output = clean_1d_opt(static_grad_out, n_bound, n_runtime),
+      .linear_bias =
+          SanitizeOptional1DInput(builder, static_bias, c_bound, c_runtime),
+      .weight =
+          SanitizeOptional1DInput(builder, static_weight, c_bound, c_runtime),
+      .grad_output =
+          SanitizeOptional1DInput(builder, static_grad_out, n_bound, n_runtime),
       .n_runtime = n_runtime,
       .d_runtime = d_runtime,
       .c_runtime = c_runtime,
@@ -741,44 +487,26 @@ absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildEmptyBatchOutputs(
     mlir::MlirBuilder& builder, const LceBuildConfig& config,
     const SanitizedLceInputs& in) {
   if (config.mode == LceMode::kNoReductionFwd) {
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp empty_loss,
-                        MakeZeroTensor(builder, config.in_dtype, {0}));
+    mlir::MlirOp empty_loss = MakeZeroTensor(builder, config.in_dtype, {0});
     return mlir::SmallVector<mlir::MlirOp>{
         RestoreDynamicDimSizes(empty_loss, {in.input_n_runtime})};
   }
 
-  auto make_empty_grad =
-      [&builder, &config](
-          const bool active, const Dimensions& active_shape,
-          const Dimensions& inactive_shape,
-          absl::Span<const std::optional<mlir::MlirOp>> rt_sizes)
-      -> absl::StatusOr<mlir::MlirOp> {
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp out,
-                        MakeZeroTensor(builder, config.in_dtype,
-                                       active ? active_shape : inactive_shape));
-    return active ? RestoreDynamicDimSizes(out, rt_sizes) : out;
-  };
-  TT_ASSIGN_OR_RETURN(
-      mlir::MlirOp grad_input,
-      make_empty_grad(config.grad_mask.input, {0, in.d_bound}, {0, 0},
-                      {in.input_n_runtime, in.input_d_runtime}));
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp grad_weight,
-                      make_empty_grad(config.grad_mask.linear_weight,
-                                      {in.c_bound, in.lw_d_bound}, {0, 0},
-                                      {in.lw_c_runtime, in.lw_d_runtime}));
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp grad_bias,
-                      make_empty_grad(config.grad_mask.linear_bias,
-                                      {in.c_bound}, {0}, {in.lw_c_runtime}));
+  TT_ASSIGN_OR_RETURN(const ChunkedLinearGradOutputs empty_grads,
+                      FinalizeLinearGradOutputs(
+                          builder, MakeLceGradFinalizeSpec(config, in, 0)));
 
   if (config.mode == LceMode::kNoReductionBwd) {
-    return mlir::SmallVector<mlir::MlirOp>{grad_input, grad_weight, grad_bias};
+    return mlir::SmallVector<mlir::MlirOp>{
+        empty_grads.grad_input, empty_grads.grad_weight, empty_grads.grad_bias};
   }
   const double loss_val = (config.reduction == LceReduction::kMean)
                               ? std::numeric_limits<double>::quiet_NaN()
                               : 0.0;
   mlir::MlirOp loss = MakeScalarConstant(builder, loss_val, config.in_dtype);
-  return mlir::SmallVector<mlir::MlirOp>{loss, grad_input, grad_weight,
-                                         grad_bias};
+  return mlir::SmallVector<mlir::MlirOp>{loss, empty_grads.grad_input,
+                                         empty_grads.grad_weight,
+                                         empty_grads.grad_bias};
 }
 
 // -----------------------------------------------------------------------------
@@ -790,39 +518,13 @@ absl::Status PrepareIndexTargetPreLoop(mlir::MlirBuilder& builder,
                                        const SanitizedLceInputs& in,
                                        LceLoopInvariants& inv) {
   mlir::MLIRContext& ctx = builder.getContext();
-  const int64_t pad_n = inv.n_pad - inv.n_bound;
-  mlir::MlirOp ignore_i64 =
-      MakeScalarConstant(builder, config.ignore_index, mlir::ElementType::I64);
-  mlir::MlirOp target_i64 = PadDim0(in.target, pad_n, ignore_i64);
-  const mlir::RankedTensorType target_i64_type =
-      mlir::makeTensorType(ctx, {inv.n_pad}, mlir::ElementType::I64);
-  mlir::MlirOp ignore_bcast =
-      mlir::stablehlo::BroadcastInDim(target_i64_type, ignore_i64, {});
-  mlir::MlirOp is_ignored = mlir::stablehlo::Compare(
-      target_i64, ignore_bcast, mlir::stablehlo::ComparisonDirection::EQ);
-  mlir::MlirOp active = mlir::stablehlo::Not(is_ignored);
-
-  std::optional<mlir::MlirOp> global_row_valid;
-  if (inv.need_row_valid) {
-    const mlir::RankedTensorType i32_pad_type =
-        mlir::makeTensorType(ctx, {inv.n_pad}, mlir::ElementType::I32);
-    mlir::MlirOp row_iota = mlir::stablehlo::Iota(builder, i32_pad_type, 0);
-    mlir::MlirOp n_rt_bcast =
-        mlir::stablehlo::BroadcastInDim(i32_pad_type, inv.n_runtime_i32, {});
-    global_row_valid = mlir::stablehlo::Compare(
-        row_iota, n_rt_bcast, mlir::stablehlo::ComparisonDirection::LT);
-    active = mlir::stablehlo::And(active, *global_row_valid);
-  }
-
-  mlir::MlirOp zero_i64_pad =
-      MakeConstant(builder, int64_t{0}, target_i64_type);
-  mlir::MlirOp safe_target_i64 =
-      mlir::stablehlo::Select(active, target_i64, zero_i64_pad);
-  inv.use_i32_target = (inv.c_bound <= std::numeric_limits<int32_t>::max());
-  inv.target_pad = inv.use_i32_target
-                       ? mlir::stablehlo::ConvertElementType(
-                             safe_target_i64, mlir::ElementType::I32)
-                       : safe_target_i64;
+  const ChunkedTargetMaskResult target_mask =
+      PrepareChunkedTargetMaskAndSafeIndices(
+          builder, in.target, inv.n_pad, inv.c_bound, config.ignore_index,
+          inv.n_runtime_i32, inv.need_row_valid);
+  inv.target_pad = target_mask.target_pad;
+  mlir::MlirOp active = target_mask.active;
+  std::optional<mlir::MlirOp> global_row_valid = target_mask.global_row_valid;
 
   const mlir::RankedTensorType w_pad_type =
       mlir::makeTensorType(ctx, {inv.n_pad}, config.reduce_dtype);
@@ -885,9 +587,8 @@ absl::Status PrepareProbTargetPreLoop(mlir::MlirBuilder& builder,
                                       const LceBuildConfig& config,
                                       const SanitizedLceInputs& in,
                                       LceLoopInvariants& inv) {
-  const int64_t pad_n = inv.n_pad - inv.n_bound;
   mlir::MlirOp zero_in = MakeScalarConstant(builder, 0.0, config.in_dtype);
-  inv.target_pad = PadDim0(in.target, pad_n, zero_in);
+  inv.target_pad = AlignStaticDim(in.target, 0, inv.n_pad, zero_in);
 
   if (in.weight.has_value()) {
     TT_ASSIGN_OR_RETURN(mlir::MlirOp w_cast,
@@ -920,13 +621,12 @@ absl::StatusOr<LceLoopInvariants> PrepareLoopInvariants(
   const int64_t chunk_size = padded.chunk_size;
   const int64_t num_chunks = padded.num_chunks;
   const int64_t n_pad = padded.n_pad;
-  const int64_t pad_n = n_pad - in.n_bound;
 
   mlir::MlirOp zero_in = MakeScalarConstant(builder, 0.0, config.in_dtype);
-  mlir::MlirOp x_pad = PadDim0(in.input, pad_n, zero_in);
+  mlir::MlirOp x_pad = AlignStaticDim(in.input, 0, n_pad, zero_in);
   std::optional<mlir::MlirOp> grad_out_pad;
   if (in.grad_output.has_value()) {
-    grad_out_pad = PadDim0(*in.grad_output, pad_n, zero_in);
+    grad_out_pad = AlignStaticDim(*in.grad_output, 0, n_pad, zero_in);
   }
   std::optional<mlir::MlirOp> linear_bias_logits;
   if (in.linear_bias.has_value()) {
@@ -952,7 +652,7 @@ absl::StatusOr<LceLoopInvariants> PrepareLoopInvariants(
       .chunk_size = chunk_size,
       .num_chunks = num_chunks,
       .n_pad = n_pad,
-      .need_row_valid = (pad_n > 0) || in.n_runtime.has_value(),
+      .need_row_valid = (n_pad > in.n_bound) || in.n_runtime.has_value(),
   };
 
   if (config.target_kind == LceTargetKind::kClassIndices) {
@@ -967,88 +667,10 @@ absl::StatusOr<LceLoopInvariants> PrepareLoopInvariants(
 // Chunk Body Builders
 // -----------------------------------------------------------------------------
 
-[[nodiscard]] std::optional<mlir::MlirOp> BuildChunkRowValid(
-    mlir::MlirBuilder& builder, mlir::MlirOp offset,
-    const LceLoopInvariants& inv) {
-  if (!inv.need_row_valid) return std::nullopt;
-  const mlir::RankedTensorType i32_chunk_type = mlir::makeTensorType(
-      builder.getContext(), {inv.chunk_size}, mlir::ElementType::I32);
-  mlir::MlirOp iota = mlir::stablehlo::Iota(builder, i32_chunk_type, 0);
-  mlir::MlirOp offset_bcast =
-      mlir::stablehlo::BroadcastInDim(i32_chunk_type, offset, {});
-  mlir::MlirOp row_indices = mlir::stablehlo::Add(iota, offset_bcast);
-  mlir::MlirOp n_rt = inv.n_runtime_i32;
-  mlir::MlirOp n_rt_bcast =
-      mlir::stablehlo::BroadcastInDim(i32_chunk_type, n_rt, {});
-  return mlir::stablehlo::Compare(row_indices, n_rt_bcast,
-                                  mlir::stablehlo::ComparisonDirection::LT);
-}
-
-absl::StatusOr<ChunkStats> BuildChunkLogitsAndStats(
-    mlir::MlirBuilder& builder, const LceBuildConfig& config,
-    const LceLoopInvariants& inv, std::optional<mlir::MlirOp> x_chunk) {
-  const mlir::RankedTensorType logits_type = mlir::makeTensorType(
-      builder.getContext(), {inv.chunk_size, inv.c_bound}, config.logits_dtype);
-  mlir::MlirOp logits;
-  if (inv.d_bound == 0) {
-    if (inv.linear_bias_logits.has_value()) {
-      mlir::MlirOp bias = *inv.linear_bias_logits;
-      logits = mlir::stablehlo::BroadcastInDim(logits_type, bias, {1});
-    } else {
-      logits = MakeConstant(builder, 0.0, logits_type);
-    }
-  } else {
-    ABSL_CHECK(x_chunk.has_value())  // CRASH_OK=internal invariant
-        << "Expected x_chunk when d_bound > 0. This is a TorchTPU bug.";
-    logits = BuildLinearDot(*x_chunk, inv.linear_weight, {1}, {1},
-                            config.logits_dtype, config.precision);
-    if (inv.linear_bias_logits.has_value()) {
-      mlir::MlirOp bias = *inv.linear_bias_logits;
-      mlir::MlirOp bias_bcast =
-          mlir::stablehlo::BroadcastInDim(logits_type, bias, {1});
-      logits = mlir::stablehlo::Add(logits, bias_bcast);
-    }
-  }
-
-  if (inv.c_runtime.has_value()) {
-    mlir::MlirOp neg_inf = MakeScalarConstant(
-        builder, -std::numeric_limits<double>::infinity(), config.logits_dtype);
-    logits =
-        FillPastRuntimeSizes(logits, neg_inf, {std::nullopt, inv.c_runtime});
-  }
-
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp row_max,
-                      BuildAMinMaxShlo(Dimensions{1}, ReductionMode::kDropDims,
-                                       AMinMaxOp::kAmax, logits));
-  mlir::MlirOp row_max_bcast =
-      mlir::stablehlo::BroadcastInDim(logits_type, row_max, {0});
-  mlir::MlirOp shifted = mlir::stablehlo::Subtract(logits, row_max_bcast);
-  mlir::MlirOp exp_shifted = mlir::stablehlo::Exp(shifted);
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp exp_shifted_sum,
-                      CastIfNeeded(exp_shifted, config.reduce_dtype));
-  exp_shifted_sum = ZeroPastColRuntime(builder, exp_shifted_sum, inv.c_runtime);
-  TT_ASSIGN_OR_RETURN(
-      mlir::MlirOp sumexp,
-      BuildSumShlo(exp_shifted_sum, {1}, ReductionMode::kDropDims,
-                   config.reduce_dtype));
-
-  ChunkStats stats{.shifted = shifted};
-  if (config.mode != LceMode::kNoReductionBwd) {
-    stats.log_denom = mlir::stablehlo::Log(sumexp);
-  }
-  if (config.grad_mask.Any()) {
-    mlir::MlirOp sumexp_bcast = mlir::stablehlo::BroadcastInDim(
-        GetTensorTypeOrDie(exp_shifted_sum), sumexp, {0});
-    stats.probs = mlir::stablehlo::Div(exp_shifted_sum, sumexp_bcast);
-  }
-  return stats;
-}
-
 absl::StatusOr<ChunkLossAndGrad> BuildChunkIndexLossAndGrad(
     mlir::MlirBuilder& builder, const LceBuildConfig& config,
-    const LceLoopInvariants& inv, ChunkStats stats, mlir::MlirOp offset,
+    const LceLoopInvariants& inv, ChunkSoftmaxStats stats, mlir::MlirOp offset,
     mlir::MlirOp zero_i32, const ChunkAccessMode mode) {
-  mlir::MLIRContext& ctx = builder.getContext();
   mlir::MlirOp t_chunk =
       SliceChunk(inv.target_pad, offset, zero_i32, inv.chunk_size, mode);
   mlir::MlirOp w_chunk =
@@ -1056,27 +678,14 @@ absl::StatusOr<ChunkLossAndGrad> BuildChunkIndexLossAndGrad(
   mlir::MlirOp effective_mask =
       SliceChunk(*inv.active, offset, zero_i32, inv.chunk_size, mode);
 
-  const mlir::ElementType idx_dtype =
-      inv.use_i32_target ? mlir::ElementType::I32 : mlir::ElementType::I64;
-  const mlir::RankedTensorType iota_type =
-      mlir::makeTensorType(ctx, {inv.chunk_size, inv.c_bound}, idx_dtype);
-  mlir::MlirOp col_iota = mlir::stablehlo::Iota(builder, iota_type, 1);
-  mlir::MlirOp t_bcast =
-      mlir::stablehlo::BroadcastInDim(iota_type, t_chunk, {0});
-  mlir::MlirOp is_target_col = mlir::stablehlo::Compare(
-      col_iota, t_bcast, mlir::stablehlo::ComparisonDirection::EQ);
+  mlir::MlirOp is_target_col =
+      BuildTargetColumnMask(builder, t_chunk, inv.c_bound);
 
   ChunkLossAndGrad out;
   if (stats.log_denom.has_value()) {
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp shifted_loss,
-                        CastIfNeeded(stats.shifted, config.reduce_dtype));
-    mlir::MlirOp zero_2d = MakeConstantLike(shifted_loss, 0.0);
-    mlir::MlirOp target_masked =
-        mlir::stablehlo::Select(is_target_col, shifted_loss, zero_2d);
-    TT_ASSIGN_OR_RETURN(
-        mlir::MlirOp target_logit,
-        BuildSumShlo(target_masked, {1}, ReductionMode::kDropDims,
-                     config.reduce_dtype));
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp target_logit,
+                        GatherChunkTargetColumn(is_target_col, stats.shifted,
+                                                config.reduce_dtype));
     mlir::MlirOp nll =
         mlir::stablehlo::Subtract(*stats.log_denom, target_logit);
     mlir::MlirOp per_row = mlir::stablehlo::Mul(nll, w_chunk);
@@ -1102,7 +711,7 @@ absl::StatusOr<ChunkLossAndGrad> BuildChunkIndexLossAndGrad(
 
 absl::StatusOr<ChunkLossAndGrad> BuildChunkProbLossAndGrad(
     mlir::MlirBuilder& builder, const LceBuildConfig& config,
-    const LceLoopInvariants& inv, ChunkStats stats, mlir::MlirOp offset,
+    const LceLoopInvariants& inv, ChunkSoftmaxStats stats, mlir::MlirOp offset,
     mlir::MlirOp zero_i32, std::optional<mlir::MlirOp> row_valid,
     const ChunkAccessMode mode) {
   mlir::MLIRContext& ctx = builder.getContext();
@@ -1189,59 +798,6 @@ absl::StatusOr<ChunkLossAndGrad> BuildChunkProbLossAndGrad(
   return out;
 }
 
-absl::Status BuildChunkBackwardMatmuls(
-    const LceBuildConfig& config, const LceLoopInvariants& inv,
-    mlir::MlirOp grad_logits, std::optional<mlir::MlirOp> x_chunk,
-    mlir::MlirOp offset, mlir::MlirOp zero_i32, const ChunkAccessMode mode,
-    LceLoopState& state) {
-  if (config.grad_mask.linear_bias) {
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp db_chunk,
-                        BuildSumShlo(grad_logits, {0}, ReductionMode::kDropDims,
-                                     config.reduce_dtype));
-    state.grad_bias = (mode == ChunkAccessMode::kDirect)
-                          ? db_chunk
-                          : mlir::stablehlo::Add(*state.grad_bias, db_chunk);
-  }
-  if (inv.d_bound == 0 ||
-      (!config.grad_mask.input && !config.grad_mask.linear_weight)) {
-    return absl::OkStatus();
-  }
-
-  const mlir::ElementType bwd_mm_dtype =
-      (config.acc_policy == LceAccPolicy::kAccurate && config.use_acc)
-          ? config.acc_dtype
-          : config.in_dtype;
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp gl_mm,
-                      CastIfNeeded(grad_logits, bwd_mm_dtype));
-
-  if (config.grad_mask.input) {
-    mlir::MlirOp dx_acc = BuildLinearDot(gl_mm, inv.linear_weight, {1}, {0},
-                                         config.reduce_dtype, config.precision);
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp dx_chunk,
-                        CastIfNeeded(dx_acc, config.in_dtype));
-    state.grad_input =
-        (mode == ChunkAccessMode::kDirect)
-            ? dx_chunk
-            : mlir::stablehlo::DynamicUpdateSlice(*state.grad_input, dx_chunk,
-                                                  {offset, zero_i32});
-  }
-  if (config.grad_mask.linear_weight) {
-    ABSL_CHECK(x_chunk.has_value())  // CRASH_OK=internal invariant
-        << "Expected x_chunk when d_bound > 0. This is a TorchTPU bug.";
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp x_mm,
-                        CastIfNeeded(*x_chunk, bwd_mm_dtype));
-    mlir::MlirOp dw_acc = BuildLinearDot(gl_mm, x_mm, {0}, {0},
-                                         config.reduce_dtype, config.precision);
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp dw_chunk,
-                        CastIfNeeded(dw_acc, config.grad_weight_acc_dtype));
-    state.grad_weight =
-        (mode == ChunkAccessMode::kDirect)
-            ? dw_chunk
-            : mlir::stablehlo::Add(*state.grad_weight, dw_chunk);
-  }
-  return absl::OkStatus();
-}
-
 absl::StatusOr<LceLoopState> ExecuteChunkStep(mlir::MlirBuilder& builder,
                                               const LceBuildConfig& config,
                                               const LceLoopInvariants& inv,
@@ -1255,8 +811,16 @@ absl::StatusOr<LceLoopState> ExecuteChunkStep(mlir::MlirBuilder& builder,
     x_chunk = SliceChunk(inv.x_pad, offset, zero_i32, inv.chunk_size, mode);
   }
 
-  TT_ASSIGN_OR_RETURN(const ChunkStats stats,
-                      BuildChunkLogitsAndStats(builder, config, inv, x_chunk));
+  mlir::MlirOp logits = BuildChunkLinearLogits(
+      builder, x_chunk, inv.linear_weight, inv.linear_bias_logits,
+      inv.chunk_size, inv.d_bound, inv.c_bound, config.logits_dtype,
+      config.precision);
+  TT_ASSIGN_OR_RETURN(
+      const ChunkSoftmaxStats stats,
+      BuildChunkSoftmaxStats(
+          builder, logits, inv.c_runtime, config.reduce_dtype,
+          /*compute_log_denom=*/config.mode != LceMode::kNoReductionBwd,
+          /*compute_probs=*/config.grad_mask.Any()));
 
   ChunkLossAndGrad lg;
   if (config.target_kind == LceTargetKind::kClassIndices) {
@@ -1264,8 +828,8 @@ absl::StatusOr<LceLoopState> ExecuteChunkStep(mlir::MlirBuilder& builder,
         lg, BuildChunkIndexLossAndGrad(builder, config, inv, stats, offset,
                                        zero_i32, mode));
   } else {
-    std::optional<mlir::MlirOp> row_valid =
-        BuildChunkRowValid(builder, offset, inv);
+    std::optional<mlir::MlirOp> row_valid = BuildChunkRowValid(
+        builder, offset, inv.n_runtime_i32, inv.chunk_size, inv.need_row_valid);
     TT_ASSIGN_OR_RETURN(
         lg, BuildChunkProbLossAndGrad(builder, config, inv, stats, offset,
                                       zero_i32, row_valid, mode));
@@ -1291,8 +855,22 @@ absl::StatusOr<LceLoopState> ExecuteChunkStep(mlir::MlirBuilder& builder,
   }
 
   if (lg.grad_logits.has_value()) {
+    const mlir::ElementType bwd_mm_dtype =
+        (config.acc_policy == LceAccPolicy::kAccurate && config.use_acc)
+            ? config.acc_dtype
+            : config.in_dtype;
+    const ChunkedLinearBackwardMatmulConfig matmul_config{
+        .grad_mask = config.grad_mask,
+        .in_dtype = config.in_dtype,
+        .bwd_mm_dtype = bwd_mm_dtype,
+        .reduce_dtype = config.reduce_dtype,
+        .grad_weight_acc_dtype = config.grad_weight_acc_dtype,
+        .precision = config.precision,
+        .d_bound = inv.d_bound,
+    };
     TT_RETURN_IF_ERROR(BuildChunkBackwardMatmuls(
-        config, inv, *lg.grad_logits, x_chunk, offset, zero_i32, mode, state));
+        matmul_config, inv.linear_weight, *lg.grad_logits, x_chunk, offset,
+        zero_i32, mode, state.grads));
   }
   return state;
 }
@@ -1301,64 +879,66 @@ absl::StatusOr<LceLoopState> ExecuteChunkStep(mlir::MlirBuilder& builder,
 // While Loop Packaging & Output Finalization
 // -----------------------------------------------------------------------------
 
-absl::StatusOr<LceLoopState> InitLoopState(mlir::MlirBuilder& builder,
-                                           const LceBuildConfig& config,
-                                           const LceLoopInvariants& inv) {
+LceLoopState InitLoopState(mlir::MlirBuilder& builder,
+                           const LceBuildConfig& config,
+                           const LceLoopInvariants& inv) {
   LceLoopState state;
   if (config.mode == LceMode::kScalarFwdGrad) {
     state.total_loss = MakeScalarConstant(builder, 0.0, config.reduce_dtype);
   } else if (config.mode == LceMode::kNoReductionFwd) {
-    TT_ASSIGN_OR_RETURN(state.per_sample_loss,
-                        MakeZeroTensor(builder, config.in_dtype, {inv.n_pad}));
+    state.per_sample_loss =
+        MakeZeroTensor(builder, config.in_dtype, {inv.n_pad});
   }
   if (config.grad_mask.input && inv.d_bound > 0) {
-    TT_ASSIGN_OR_RETURN(
-        state.grad_input,
-        MakeZeroTensor(builder, config.in_dtype, {inv.n_pad, inv.d_bound}));
+    state.grads.grad_input =
+        MakeZeroTensor(builder, config.in_dtype, {inv.n_pad, inv.d_bound});
   }
-  if (config.grad_mask.linear_weight && inv.d_bound > 0) {
-    TT_ASSIGN_OR_RETURN(state.grad_weight,
-                        MakeZeroTensor(builder, config.grad_weight_acc_dtype,
-                                       {inv.c_bound, inv.d_bound}));
+  if (config.grad_mask.weight && inv.d_bound > 0) {
+    state.grads.grad_weight = MakeZeroTensor(
+        builder, config.grad_weight_acc_dtype, {inv.c_bound, inv.d_bound});
   }
-  if (config.grad_mask.linear_bias) {
-    TT_ASSIGN_OR_RETURN(
-        state.grad_bias,
-        MakeZeroTensor(builder, config.reduce_dtype, {inv.c_bound}));
+  if (config.grad_mask.bias) {
+    state.grads.grad_bias =
+        MakeZeroTensor(builder, config.reduce_dtype, {inv.c_bound});
   }
   return state;
 }
 
-[[nodiscard]] mlir::SmallVector<mlir::MlirOp> PackLoopArgs(
-    mlir::MlirOp iter, const LceLoopState& state) {
-  mlir::SmallVector<mlir::MlirOp> args{iter};
+[[nodiscard]] mlir::SmallVector<mlir::MlirOp> PackLoopState(
+    const LceLoopState& state) {
+  mlir::SmallVector<mlir::MlirOp> args;
   for (const std::optional<mlir::MlirOp>* field :
-       {&state.total_loss, &state.per_sample_loss, &state.grad_input,
-        &state.grad_weight, &state.grad_bias}) {
+       {&state.total_loss, &state.per_sample_loss, &state.grads.grad_input,
+        &state.grads.grad_weight, &state.grads.grad_bias}) {
     if (field->has_value()) args.push_back(**field);
   }
   return args;
 }
 
-[[nodiscard]] LceLoopState UnpackLoopArgs(
+[[nodiscard]] LceLoopState UnpackLoopState(
     mlir::SmallVectorImpl<mlir::MlirOp>& args,
     const LceLoopState& template_state) {
   LceLoopState out;
-  size_t idx = 1;
+  size_t idx = 0;
   if (template_state.total_loss.has_value()) out.total_loss = args[idx++];
   if (template_state.per_sample_loss.has_value()) {
     out.per_sample_loss = args[idx++];
   }
-  if (template_state.grad_input.has_value()) out.grad_input = args[idx++];
-  if (template_state.grad_weight.has_value()) out.grad_weight = args[idx++];
-  if (template_state.grad_bias.has_value()) out.grad_bias = args[idx++];
+  if (template_state.grads.grad_input.has_value()) {
+    out.grads.grad_input = args[idx++];
+  }
+  if (template_state.grads.grad_weight.has_value()) {
+    out.grads.grad_weight = args[idx++];
+  }
+  if (template_state.grads.grad_bias.has_value()) {
+    out.grads.grad_bias = args[idx++];
+  }
   return out;
 }
 
-absl::StatusOr<LceLoopState> RunChunkedLoop(mlir::MlirBuilder& builder,
-                                            const LceBuildConfig& config,
-                                            const LceLoopInvariants& inv,
-                                            const bool is_dynamic_batch) {
+absl::StatusOr<LceLoopState> RunChunkedLoop(
+    mlir::MlirBuilder& builder, const LceBuildConfig& config,
+    const LceLoopInvariants& inv, std::optional<mlir::MlirOp> n_runtime) {
   if (inv.num_chunks == 1) {
     mlir::MlirOp zero_i32 =
         MakeScalarConstant(builder, int32_t{0}, mlir::ElementType::I32);
@@ -1366,63 +946,27 @@ absl::StatusOr<LceLoopState> RunChunkedLoop(mlir::MlirBuilder& builder,
                             ChunkAccessMode::kDirect);
   }
 
-  TT_ASSIGN_OR_RETURN(const LceLoopState init_state,
-                      InitLoopState(builder, config, inv));
-  mlir::MlirOp init_iter =
-      MakeScalarConstant(builder, int32_t{0}, mlir::ElementType::I32);
-  mlir::SmallVector<mlir::MlirOp> init_args =
-      PackLoopArgs(init_iter, init_state);
-
-  absl::Status body_status = absl::OkStatus();
-  mlir::SmallVector<mlir::MlirOp> loop_results = mlir::stablehlo::While(
-      builder, init_args,
-      [&inv, is_dynamic_batch](
-          mlir::RegionBuilder& cond) {  // REF_CAPTURE_OK=called synchronously
-        mlir::SmallVector<mlir::MlirOp> args = mlir::stablehlo::Arguments(
-            cond, cond.getOp<mlir::stablehlo::WhileOp>());
-        mlir::MlirOp limit = MakeScalarConstant(
-            cond, static_cast<int32_t>(inv.num_chunks), mlir::ElementType::I32);
-        mlir::MlirOp cond_val = mlir::stablehlo::Compare(
-            args[0], limit, mlir::stablehlo::ComparisonDirection::LT);
-        if (is_dynamic_batch) {
-          mlir::MlirOp chunk_i32 =
-              MakeScalarConstant(cond, static_cast<int32_t>(inv.chunk_size),
-                                 mlir::ElementType::I32);
-          mlir::MlirOp offset = mlir::stablehlo::Mul(args[0], chunk_i32);
-          mlir::MlirOp n_rt = RebindOp(cond, inv.n_runtime_i32);
-          mlir::MlirOp cond_n = mlir::stablehlo::Compare(
-              offset, n_rt, mlir::stablehlo::ComparisonDirection::LT);
-          cond_val = mlir::stablehlo::And(cond_val, cond_n);
-        }
-        mlir::stablehlo::Return(cond, cond_val);
-      },
-      [&config, &inv, &init_state,
-       &body_status](  // REF_CAPTURE_OK=called synchronously
-          mlir::RegionBuilder& body) {
-        mlir::SmallVector<mlir::MlirOp> args = mlir::stablehlo::Arguments(
-            body, body.getOp<mlir::stablehlo::WhileOp>());
-        mlir::MlirOp iter = args[0];
-        mlir::MlirOp chunk_i32 = MakeScalarConstant(
-            body, static_cast<int32_t>(inv.chunk_size), mlir::ElementType::I32);
-        mlir::MlirOp offset = mlir::stablehlo::Mul(iter, chunk_i32);
-        mlir::MlirOp one_i32 =
-            MakeScalarConstant(body, int32_t{1}, mlir::ElementType::I32);
-        mlir::MlirOp next_iter = mlir::stablehlo::Add(iter, one_i32);
-
-        const LceLoopInvariants body_inv = RebindInvariants(body, inv);
-        const LceLoopState curr_state = UnpackLoopArgs(args, init_state);
-        absl::StatusOr<LceLoopState> next_state =
-            ExecuteChunkStep(body, config, body_inv, curr_state, offset,
-                             ChunkAccessMode::kDynamicSlice);
-        if (!next_state.ok()) {
-          body_status = next_state.status();
-          mlir::stablehlo::Return(body, args);
-          return;
-        }
-        mlir::stablehlo::Return(body, PackLoopArgs(next_iter, *next_state));
-      });
-  TT_RETURN_IF_ERROR(body_status);
-  return UnpackLoopArgs(loop_results, init_state);
+  const LceLoopState init_state = InitLoopState(builder, config, inv);
+  TT_ASSIGN_OR_RETURN(
+      mlir::SmallVector<mlir::MlirOp> loop_results,
+      RunChunkedWhile(
+          builder, PackLoopState(init_state), inv.num_chunks, inv.chunk_size,
+          n_runtime,
+          [&config, &inv, &init_state](  // REF_CAPTURE_OK=called synchronously
+              mlir::RegionBuilder& body,
+              mlir::SmallVector<mlir::MlirOp> curr_state_args,
+              mlir::MlirOp offset)
+              -> absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> {
+            const LceLoopInvariants body_inv = RebindInvariants(body, inv);
+            const LceLoopState curr_state =
+                UnpackLoopState(curr_state_args, init_state);
+            TT_ASSIGN_OR_RETURN(
+                const LceLoopState next_state,
+                ExecuteChunkStep(body, config, body_inv, curr_state, offset,
+                                 ChunkAccessMode::kDynamicSlice));
+            return PackLoopState(next_state);
+          }));
+  return UnpackLoopState(loop_results, init_state);
 }
 
 absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> FinalizeLceOutputs(
@@ -1438,59 +982,15 @@ absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> FinalizeLceOutputs(
         RestoreDynamicDimSizes(loss, {in.input_n_runtime})};
   }
 
-  mlir::MlirOp grad_input;
-  if (!config.grad_mask.input) {
-    TT_ASSIGN_OR_RETURN(grad_input,
-                        MakeZeroTensor(builder, config.in_dtype, {0, 0}));
-  } else if (inv.d_bound == 0) {
-    TT_ASSIGN_OR_RETURN(
-        mlir::MlirOp empty_gi,
-        MakeZeroTensor(builder, config.in_dtype, {inv.n_bound, 0}));
-    grad_input = RestoreDynamicDimSizes(
-        empty_gi, {in.input_n_runtime, in.input_d_runtime});
-  } else {
-    grad_input = *state.grad_input;
-    if (inv.n_pad > inv.n_bound) {
-      grad_input = mlir::stablehlo::Slice(grad_input, {0, 0},
-                                          {inv.n_bound, inv.d_bound}, {1, 1});
-    }
-    grad_input = RestoreDynamicDimSizes(
-        grad_input, {in.input_n_runtime, in.input_d_runtime});
-  }
-
-  mlir::MlirOp grad_weight;
-  if (!config.grad_mask.linear_weight) {
-    TT_ASSIGN_OR_RETURN(grad_weight,
-                        MakeZeroTensor(builder, config.in_dtype, {0, 0}));
-  } else if (inv.d_bound == 0) {
-    TT_ASSIGN_OR_RETURN(
-        mlir::MlirOp empty_gw,
-        MakeZeroTensor(builder, config.in_dtype, {inv.c_bound, in.lw_d_bound}));
-    grad_weight =
-        RestoreDynamicDimSizes(empty_gw, {in.lw_c_runtime, in.lw_d_runtime});
-  } else {
-    TT_ASSIGN_OR_RETURN(grad_weight,
-                        CastIfNeeded(*state.grad_weight, config.in_dtype));
-    if (in.lw_d_bound != inv.d_bound) {
-      mlir::MlirOp zero_in = MakeScalarConstant(builder, 0.0, config.in_dtype);
-      grad_weight = AlignStaticDim(grad_weight, 1, in.lw_d_bound, zero_in);
-    }
-    grad_weight =
-        RestoreDynamicDimSizes(grad_weight, {in.lw_c_runtime, in.lw_d_runtime});
-  }
-
-  mlir::MlirOp grad_bias;
-  if (!config.grad_mask.linear_bias) {
-    TT_ASSIGN_OR_RETURN(grad_bias,
-                        MakeZeroTensor(builder, config.in_dtype, {0}));
-  } else {
-    TT_ASSIGN_OR_RETURN(grad_bias,
-                        CastIfNeeded(*state.grad_bias, config.in_dtype));
-    grad_bias = RestoreDynamicDimSizes(grad_bias, {in.lw_c_runtime});
-  }
+  TT_ASSIGN_OR_RETURN(
+      const ChunkedLinearGradOutputs grads,
+      FinalizeLinearGradOutputs(builder,
+                                MakeLceGradFinalizeSpec(config, in, inv.n_pad),
+                                state.grads));
 
   if (config.mode == LceMode::kNoReductionBwd) {
-    return mlir::SmallVector<mlir::MlirOp>{grad_input, grad_weight, grad_bias};
+    return mlir::SmallVector<mlir::MlirOp>{grads.grad_input, grads.grad_weight,
+                                           grads.grad_bias};
   }
 
   mlir::MlirOp total_loss = *state.total_loss;
@@ -1506,8 +1006,8 @@ absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> FinalizeLceOutputs(
   }
   TT_ASSIGN_OR_RETURN(mlir::MlirOp loss_out,
                       CastIfNeeded(total_loss, config.in_dtype));
-  return mlir::SmallVector<mlir::MlirOp>{loss_out, grad_input, grad_weight,
-                                         grad_bias};
+  return mlir::SmallVector<mlir::MlirOp>{loss_out, grads.grad_input,
+                                         grads.grad_weight, grads.grad_bias};
 }
 
 absl::StatusOr<mlir::SmallVector<mlir::MlirOp>>
@@ -1524,9 +1024,8 @@ BuildLinearCrossEntropyChunkedShlo(absl::Span<mlir::MlirOp> raw_inputs,
   }
   TT_ASSIGN_OR_RETURN(const LceLoopInvariants inv,
                       PrepareLoopInvariants(builder, config, in));
-  TT_ASSIGN_OR_RETURN(
-      const LceLoopState final_state,
-      RunChunkedLoop(builder, config, inv, in.n_runtime.has_value()));
+  TT_ASSIGN_OR_RETURN(const LceLoopState final_state,
+                      RunChunkedLoop(builder, config, inv, in.n_runtime));
   return FinalizeLceOutputs(builder, config, in, inv, final_state);
 }
 
@@ -1544,7 +1043,7 @@ absl::StatusOr<std::array<at::Tensor, kNumOutputs>> DispatchLce(
     const std::optional<std::string_view> reduction_str,
     const c10::SymInt ignore_index, const double label_smoothing,
     const c10::SymInt batch_chunk_size, const std::string_view acc_policy,
-    const at::ScalarType acc_dtype, const LceGradMask grad_mask,
+    const at::ScalarType acc_dtype, const ChunkedLinearGradMask grad_mask,
     OpParamCacheKeys param_keys) {
   const std::optional<at::Tensor> sanitized_bias =
       SanitizeOptionalTensor(linear_bias);
@@ -1635,12 +1134,11 @@ absl::StatusOr<std::array<at::Tensor, kNumOutputs>> DispatchLce(
             ? Dimensions{validated.num_batches, validated.in_features}
             : Dimensions{0, 0};
     const Dimensions gw_dims =
-        grad_mask.linear_weight
+        grad_mask.weight
             ? Dimensions{validated.num_classes, validated.lw_in_features}
             : Dimensions{0, 0};
-    const Dimensions gb_dims = grad_mask.linear_bias
-                                   ? Dimensions{validated.num_classes}
-                                   : Dimensions{0};
+    const Dimensions gb_dims =
+        grad_mask.bias ? Dimensions{validated.num_classes} : Dimensions{0};
     const Dimensions loss_dims = {};
 
     std::array<mlir::ElementType, kNumOutputs> out_dtypes;
@@ -1821,8 +1319,8 @@ TorchNnLinearCrossEntropyBatchChunked(
                            ignore_index, label_smoothing, batch_chunk_size,
                            acc_policy, acc_dtype,
                            {.input = compute_input_grad,
-                            .linear_weight = compute_linear_weight_grad,
-                            .linear_bias = compute_linear_bias_grad},
+                            .weight = compute_linear_weight_grad,
+                            .bias = compute_linear_bias_grad},
                            std::move(param_keys)));
         return {std::move(out[0]), std::move(out[1]), std::move(out[2]),
                 std::move(out[3])};
@@ -1835,19 +1333,20 @@ at::Tensor TorchNnLinearCrossEntropyBatchChunkedNoReduction(
     const std::optional<at::Tensor>& weight, const c10::SymInt ignore_index,
     const c10::SymInt batch_chunk_size, const std::string_view acc_policy,
     const at::ScalarType acc_dtype) {
-  TT_KERNEL(OpName::kLinearCrossEntropyBatchChunkedNoReduction, param_keys,
-            (input, linear_weight, target, linear_bias, weight, ignore_index,
-             batch_chunk_size, acc_policy, acc_dtype),
-            {
-              TT_ASSIGN_OR_THROW(
-                  (std::array<at::Tensor, 1> out),
-                  DispatchLce<1>(LceMode::kNoReductionFwd, input, linear_weight,
-                                 target, linear_bias, weight, std::nullopt,
-                                 std::nullopt, ignore_index, 0.0,
-                                 batch_chunk_size, acc_policy, acc_dtype,
-                                 LceGradMask{}, std::move(param_keys)));
-              return std::move(out[0]);
-            });
+  TT_KERNEL(
+      OpName::kLinearCrossEntropyBatchChunkedNoReduction, param_keys,
+      (input, linear_weight, target, linear_bias, weight, ignore_index,
+       batch_chunk_size, acc_policy, acc_dtype),
+      {
+        TT_ASSIGN_OR_THROW(
+            (std::array<at::Tensor, 1> out),
+            DispatchLce<1>(LceMode::kNoReductionFwd, input, linear_weight,
+                           target, linear_bias, weight, std::nullopt,
+                           std::nullopt, ignore_index, 0.0, batch_chunk_size,
+                           acc_policy, acc_dtype, ChunkedLinearGradMask{},
+                           std::move(param_keys)));
+        return std::move(out[0]);
+      });
 }
 
 at::Tensor TorchNnLinearCrossEntropyBatchChunkedNoReductionAutograd(
@@ -1897,8 +1396,8 @@ TpuLinearCrossEntropyBatchChunkedNoReductionBackward(
                                  std::nullopt, ignore_index, 0.0,
                                  batch_chunk_size, acc_policy, acc_dtype,
                                  {.input = compute_input_grad,
-                                  .linear_weight = compute_linear_weight_grad,
-                                  .linear_bias = compute_linear_bias_grad},
+                                  .weight = compute_linear_weight_grad,
+                                  .bias = compute_linear_bias_grad},
                                  std::move(param_keys)));
               return {std::move(out[0]), std::move(out[1]), std::move(out[2])};
             });
@@ -1914,19 +1413,9 @@ MetaTpuLinearCrossEntropyBatchChunkedNoReductionBackward(
     const std::string_view /*acc_policy*/, const at::ScalarType /*acc_dtype*/,
     const bool compute_input_grad, const bool compute_linear_weight_grad,
     const bool compute_linear_bias_grad) {
-  at::Tensor grad_input =
-      compute_input_grad ? at::empty_symint(input.sym_sizes(), input.options())
-                         : at::empty({0, 0}, input.options());
-  at::Tensor grad_linear_weight =
-      compute_linear_weight_grad
-          ? at::empty_symint(linear_weight.sym_sizes(), input.options())
-          : at::empty({0, 0}, input.options());
-  at::Tensor grad_linear_bias =
-      compute_linear_bias_grad
-          ? at::empty_symint({linear_weight.sym_size(0)}, input.options())
-          : at::empty({0}, input.options());
-  return {std::move(grad_input), std::move(grad_linear_weight),
-          std::move(grad_linear_bias)};
+  return MakeMetaLinearGrads(input, linear_weight, compute_input_grad,
+                             compute_linear_weight_grad,
+                             compute_linear_bias_grad);
 }
 
 #endif  // TT_TORCH_VERSION_GE(2, 14)

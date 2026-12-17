@@ -216,6 +216,9 @@ _PUBLIC_MODULES: Mapping[str, ModuleSpec] = {
             "all_gather_dim": (
                 "torch_tpu._internal.ops.collectives:all_gather_dim"
             ),
+            "linear_cross_entropy": (
+                "torch_tpu._internal.ops.ops:linear_cross_entropy"
+            ),
             "max_pool1d": "torch_tpu._internal.ops.ops:max_pool1d",
             "max_pool1d_backward": (
                 "torch_tpu._internal.ops.ops:max_pool1d_backward"

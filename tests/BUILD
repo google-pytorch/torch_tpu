@@ -2102,6 +2102,22 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "tpu_linear_cross_entropy_test",
+    srcs = ["tpu_linear_cross_entropy_test.py"],
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":seed_test_utils",
+        "//csrc/eager:tpu_aten_kernels",
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal:testing",
+        "//src/torch_tpu/_internal/utils:test_utils",
+    ],
+)
+
+torch_tpu_py_test(
     name = "fp4_test",
     srcs = ["fp4_test.py"],
     tags = [

@@ -165,6 +165,7 @@
 #include "csrc/ops/linalg/vector_norm/aten_vector_norm_kernels.h"
 #include "csrc/ops/linear/linear_aten_kernels.h"
 #include "csrc/ops/linear_cross_entropy/linear_cross_entropy_aten_kernels.h"
+#include "csrc/ops/linear_cross_entropy/tpu_linear_cross_entropy_aten_kernels.h"
 #include "csrc/ops/linspace/linspace_aten_kernels.h"
 #include "csrc/ops/logaddexp/logaddexp_aten_kernels.h"
 #include "csrc/ops/logcumsumexp/logcumsumexp_aten_kernels.h"
@@ -1396,6 +1397,18 @@ TORCH_LIBRARY(tpu, m) {
       "bool compute_linear_bias_grad) -> (Tensor, Tensor, Tensor)");
 #endif  // TT_TORCH_VERSION_GE(2, 14)
   m.def(
+      "_linear_cross_entropy(Tensor input, Tensor weight, "
+      "Tensor target, Tensor? bias, float temperature, float? logit_softcap, "
+      "SymInt ignore_index, bool return_entropy, bool return_lse, "
+      "SymInt chunk_size, ScalarType acc_dtype) -> (Tensor, Tensor, Tensor)");
+  m.def(
+      "_linear_cross_entropy_backward(Tensor? grad_loss, "
+      "Tensor? grad_entropy, Tensor? grad_lse, Tensor input, Tensor weight, "
+      "Tensor target, Tensor? bias, float temperature, float? logit_softcap, "
+      "SymInt ignore_index, SymInt chunk_size, ScalarType acc_dtype, "
+      "bool compute_input_grad, bool compute_weight_grad, "
+      "bool compute_bias_grad) -> (Tensor, Tensor, Tensor)");
+  m.def(
       "_lstm_input(Tensor input, Tensor[] hx, Tensor[] params, "
       "bool has_biases, int num_layers, float dropout, bool train, "
       "bool bidirectional, bool batch_first) -> (Tensor, Tensor, Tensor)",
@@ -1902,6 +1915,9 @@ TORCH_LIBRARY_IMPL(tpu, Meta, m) {
   ImplInternal<OpName::kTpuLinearCrossEntropyBatchChunkedNoReductionBackward>(
       m, MetaTpuLinearCrossEntropyBatchChunkedNoReductionBackward);
 #endif  // TT_TORCH_VERSION_GE(2, 14)
+  ImplInternal<OpName::kTpuLinearCrossEntropy>(m, MetaTpuLinearCrossEntropy);
+  ImplInternal<OpName::kTpuLinearCrossEntropyBackward>(
+      m, MetaTpuLinearCrossEntropyBackward);
   ImplInternal<OpName::kTpuLstmInput>(m, MetaTpuLstmInput);
   ImplInternal<OpName::kTpuLstmInputForwardCached>(
       m, MetaTpuLstmInputForwardCached);
@@ -1960,6 +1976,9 @@ TORCH_LIBRARY_IMPL(tpu, PrivateUse1, m) {
   ImplInternal<OpName::kTpuLinearCrossEntropyBatchChunkedNoReductionBackward>(
       m, TpuLinearCrossEntropyBatchChunkedNoReductionBackward);
 #endif  // TT_TORCH_VERSION_GE(2, 14)
+  ImplInternal<OpName::kTpuLinearCrossEntropy>(m, TpuLinearCrossEntropy);
+  ImplInternal<OpName::kTpuLinearCrossEntropyBackward>(
+      m, TpuLinearCrossEntropyBackward);
   ImplInternal<OpName::kTpuLstmInput>(m, TpuLstmInput);
   ImplInternal<OpName::kTpuLstmInputForwardCached>(m,
                                                    TpuLstmInputForwardCached);
@@ -1968,6 +1987,8 @@ TORCH_LIBRARY_IMPL(tpu, PrivateUse1, m) {
 
 // Registers custom autograd for torch.ops.tpu ops.
 TORCH_LIBRARY_IMPL(tpu, AutogradPrivateUse1, m) {
+  ImplInternal<OpName::kTpuLinearCrossEntropy>(m,
+                                               TpuLinearCrossEntropyAutograd);
   ImplInternal<OpName::kRaggedDot>(
       m, +[](const at::Tensor& lhs, const at::Tensor& rhs,
              const at::Tensor& group_sizes) {

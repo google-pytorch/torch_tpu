@@ -1265,6 +1265,29 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "tpu_linear_cross_entropy_test",
+    srcs = ["tpu_linear_cross_entropy_test.py"],
+    tags = if_oss(
+        ["exclusive"],
+        [],
+    ) + [
+        "noasan",  # TODO(b/497035517): fix the test in asan mode.
+        "nomsan",  # TODO(b/497035517): fix the test in msan mode.
+        "notsan",  # TODO(b/497035517): fix the test in tsan mode.
+        "requires-tpu-v5lite:8",
+    ],
+    deps = [
+        ":continuous_test_utils",
+        "//examples/fsdp:simple_fsdp",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/distributed:multiprocessing",
+        "//src/torch_tpu/_internal/utils:test_utils",
+    ],
+)
+
+torch_tpu_py_test(
     name = "largest_common_spanning_subgraph_test",
     srcs = ["largest_common_spanning_subgraph_test.py"],
     env = {"TORCH_TPU_ENABLE_DEBUG_CHECKS": "1"},
