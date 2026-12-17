@@ -31,6 +31,74 @@ from torch.nn.attention import flex_attention
 import torch.nn.functional as F
 
 
+def _has_valid_block_grid(
+    block_mask: flex_attention.BlockMask, q_len: int, kv_len: int
+) -> bool:
+  """Returns True if `block_mask` matches `(q_len, kv_len)` for redirect."""
+  q_block, kv_block = block_mask.BLOCK_SIZE
+  if q_block <= 0 or kv_block <= 0:
+    return False
+  sentinel = getattr(flex_attention, "_LARGE_SPARSE_BLOCK_SIZE", None)
+  if block_mask.BLOCK_SIZE != (sentinel, sentinel) and block_mask.shape[
+      -2:
+  ] != (q_len, kv_len):
+    return False
+  num_q_blocks = (q_len + q_block - 1) // q_block
+  if block_mask.kv_indices.shape[-2] < num_q_blocks:
+    return False
+  return (
+      block_mask.full_kv_indices is None
+      or block_mask.full_kv_indices.shape[-2] >= num_q_blocks
+  )
+
+
+def _materialize_bool_mask(
+    block_mask: flex_attention.BlockMask,
+    q_len: int,
+    kv_len: int,
+    device: torch.device,
+) -> torch.Tensor:
+  """Returns the [B, H, q_len, kv_len] bool mask for `block_mask`."""
+  q_block, kv_block = block_mask.BLOCK_SIZE
+  num_kv_blocks = (kv_len + kv_block - 1) // kv_block
+  # Index by block coordinate instead of repeating by BLOCK_SIZE so sentinel
+  # block sizes (e.g. _LARGE_SPARSE_BLOCK_SIZE) never allocate huge tensors.
+  q_block_idx = torch.arange(q_len, device=device) // q_block
+  kv_block_idx = torch.arange(kv_len, device=device) // kv_block
+
+  def _expand(num_blocks: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    valid = torch.arange(indices.shape[-1], device=device) < (
+        num_blocks.unsqueeze(-1)
+    )
+    # Route inactive or out-of-range entries into a trailing sentinel column.
+    safe_indices = torch.where(
+        valid & (indices >= 0) & (indices < num_kv_blocks),
+        indices.to(torch.int64),
+        num_kv_blocks,
+    )
+    dense = torch.zeros(
+        (*indices.shape[:-1], num_kv_blocks + 1),
+        dtype=torch.bool,
+        device=device,
+    ).scatter(-1, safe_indices, True)
+    return dense.index_select(-2, q_block_idx).index_select(-1, kv_block_idx)
+
+  mask = _expand(block_mask.kv_num_blocks, block_mask.kv_indices)
+  if block_mask.mask_mod is not flex_attention.noop_mask:
+    b_mask, h_mask = block_mask.kv_num_blocks.shape[:2]
+    mask = mask & flex_attention.create_mask(
+        block_mask.mask_mod, b_mask, h_mask, q_len, kv_len, device=device
+    )
+  if (
+      block_mask.full_kv_num_blocks is not None
+      and block_mask.full_kv_indices is not None
+  ):
+    mask = mask | _expand(
+        block_mask.full_kv_num_blocks, block_mask.full_kv_indices
+    )
+  return mask
+
+
 def equal_square_tile_size(mask: torch.Tensor) -> int | None:
   """Returns d if `mask` is T // d identical d x d tiles along its diagonal.
 
@@ -101,16 +169,12 @@ def _wrap_flex_attention(original_flex_attention):
         and b_mask == 1
         and h_mask == 1
         # Sliced BlockMasks carry an error-raising mask_mod stub.
-        and block_mask.mask_mod
-        not in (
-            flex_attention.noop_mask,
-            getattr(flex_attention, "_sliced_mask_mod_error", None),
+        and block_mask.mask_mod is not getattr(
+            flex_attention, "_sliced_mask_mod_error", None
         )
     ):
       with torch.no_grad():
-        mask = flex_attention.create_mask(
-            block_mask.mask_mod, 1, 1, q_len, kv_len, device=device
-        )
+        mask = _materialize_bool_mask(block_mask, q_len, kv_len, device)
       doc_len = equal_square_tile_size(mask[0, 0])
     return cache.setdefault(key, doc_len)
 
@@ -135,9 +199,7 @@ def _wrap_flex_attention(original_flex_attention):
     if not (is_square and is_broadcastable):
       return cache.setdefault(key, False)
 
-    bool_mask = flex_attention.create_mask(
-        block_mask.mask_mod, 1, 1, q_len, kv_len, device=device
-    )
+    bool_mask = _materialize_bool_mask(block_mask, q_len, kv_len, device)
     expected = torch.ones(
         (q_len, kv_len), dtype=torch.bool, device=device
     ).tril_()
@@ -158,16 +220,8 @@ def _wrap_flex_attention(original_flex_attention):
     cache = block_mask.__dict__.setdefault("_tpu_sdpa_mask_cache", {})
     key = (q_len, kv_len, dtype, device)
     if key not in cache:
-      b_mask, h_mask = block_mask.kv_num_blocks.shape[:2]
       with torch.no_grad():
-        bool_mask = flex_attention.create_mask(
-            block_mask.mask_mod,
-            b_mask,
-            h_mask,
-            q_len,
-            kv_len,
-            device=device,
-        )
+        bool_mask = _materialize_bool_mask(block_mask, q_len, kv_len, device)
         attn_bias = torch.zeros(
             bool_mask.shape, dtype=dtype, device=device
         ).masked_fill_(~bool_mask, float("-inf"))
@@ -201,6 +255,10 @@ def _wrap_flex_attention(original_flex_attention):
         and not need_aux
         and query.dtype in (torch.bfloat16, torch.float32)
         and out_dtype is None
+        and (
+            block_mask is None
+            or _has_valid_block_grid(block_mask, query.shape[-2], key.shape[-2])
+        )
     ):
       q_len = query.shape[-2]
       kv_len = key.shape[-2]
