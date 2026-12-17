@@ -40,6 +40,7 @@ import collections
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import inspect
+import itertools
 import os
 import re
 import tempfile
@@ -73,7 +74,10 @@ from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.compiler import StaticCompiler
 from torch_tpu._internal.device import _device_ops_backend
+from torch_tpu._internal.distributed import device_utils
 from torch_tpu._internal.distributed import distributed as internal_distributed
+from torch_tpu._internal.distributed import gpu_env
+from torch_tpu._internal.distributed import largest_common_spanning_subgraph as lcs
 from torch_tpu._internal.distributed import spmd_util
 from torch_tpu._internal.export import export as torch_tpu_export
 from torch_tpu._internal.pallas import tpu_torch_pallas
@@ -177,6 +181,25 @@ def _call_fused_optimizer(
         is_first_step=False,
         **kwargs,
     )
+
+
+def _make_tpu_devices(
+    shape: tuple[int, int, int],
+) -> list[types.SimpleNamespace]:
+  """Builds synthetic TPU device stubs laid out on a 3D grid of `shape`."""
+  return [
+      types.SimpleNamespace(
+          id=idx,
+          coords=coords,
+          core_on_chip=0,
+          device_kind="TPU v4",
+          platform="tpu",
+          slice_index=0,
+      )
+      for idx, coords in enumerate(
+          itertools.product(range(shape[0]), range(shape[1]), range(shape[2]))
+      )
+  ]
 
 
 class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
@@ -7716,6 +7739,90 @@ module {
       else:
         torch.linspace(0, 1, steps=0, out=out)
 
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_device_mesh_requires_split_physical_axes(self):
+    devices = _make_tpu_devices((4, 1, 1))
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""create_device_mesh(): failed to find assignment for logical axis 1 of size 2 with remaining assignable physical mesh [4, 1, 1]; each logical mesh axis size must equal the product of a subset of the physical mesh axis sizes (e.g. logical mesh (4, 16) is compatible with physical mesh 4x4x4 since 4=4 and 16=4x4), or set allow_split_physical_axes=True to split physical axes""",
+    ):
+      device_utils.create_device_mesh((2, 2), devices=devices)
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_device_mesh_contiguous_submeshes_unsupported_topology(self):
+    devices = _make_tpu_devices((2, 1, 1))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_device_mesh(): cannot create contiguous submeshes for physical mesh topology (2, 1, 1)""",
+    ):
+      device_utils.create_device_mesh(
+          (2,), devices=devices, contiguous_submeshes=True
+      )
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_device_mesh_contiguous_submeshes_unsupported_shape(self):
+    devices = _make_tpu_devices((2, 2, 1))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_device_mesh(): cannot create contiguous submeshes for mesh_shape (4,) and physical mesh topology (2, 2, 1); available mesh_shapes: [(2, 2)]""",
+    ):
+      device_utils.create_device_mesh(
+          (4,), devices=devices, contiguous_submeshes=True
+      )
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_device_mesh_devices_none(self):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_device_mesh(): expected devices to be provided, got None""",
+    ):
+      device_utils.create_device_mesh((2,))
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_device_mesh_non_int_mesh_shape(self):
+    devices = _make_tpu_devices((1, 1, 1))
+    bad_shape: Any = ("bad",)
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_device_mesh(): expected mesh_shape to be a sequence of ints, got ('bad',)""",
+    ):
+      device_utils.create_device_mesh(bad_shape, devices=devices)
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_device_mesh_device_count_mismatch(self):
+    devices = _make_tpu_devices((2, 1, 1))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_device_mesh(): expected number of devices to equal the product of mesh_shape (2, 2), got 2""",
+    ):
+      device_utils.create_device_mesh((2, 2), devices=devices)
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_hybrid_device_mesh_devices_none(self):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_hybrid_device_mesh(): expected devices to be provided, got None""",
+    ):
+      device_utils.create_hybrid_device_mesh((2,), (1,))
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_hybrid_device_mesh_missing_granule_attribute(self):
+    device = types.SimpleNamespace(id=0)
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_hybrid_device_mesh(): device namespace(id=0) does not have attribute 'slice_index'; see the process_is_granule option""",
+    ):
+      device_utils.create_hybrid_device_mesh((1,), (1,), devices=[device])
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_hybrid_device_mesh_slice_count_mismatch(self):
+    devices = _make_tpu_devices((2, 1, 1))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_hybrid_device_mesh(): expected number of slices to equal the product of dcn_mesh_shape (2,), got 1""",
+    ):
+      device_utils.create_hybrid_device_mesh((2,), (2,), devices=devices)
+
 
 class PyBindErrorUtilsErrorsTest(et.TpuOnlyErrorTestBase):
 
@@ -9436,6 +9543,183 @@ class SlicebuilderDiscoveryErrorsTest(et.TpuOnlyErrorTestBase):
                 pass
             except mp.ProcessRaisedException as e:
               raise RuntimeError(str(e)) from e
+
+
+class LargestCommonSpanningSubgraphErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests input validation errors for `largest_common_spanning_subgraph`.
+
+  All tests exercise `ValueError` checks on the `graphs` and `anchors` arguments
+  of `_internal.distributed.largest_common_spanning_subgraph` using a shared FX
+  graph helper.
+  """
+
+  @staticmethod
+  def _make_graph() -> tuple[torch.fx.Graph, dict[str, torch.fx.Node]]:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    scale = graph.get_attr("scale")
+    sin = graph.call_function(torch.sin, (x,))
+    cos = graph.call_function(torch.cos, (x,))
+    out = graph.output((sin, cos, scale))
+    return graph, {
+        "placeholder": x,
+        "get_attr": scale,
+        "sin": sin,
+        "cos": cos,
+        "output": out,
+    }
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_empty_graphs(self):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): graphs must be a non-empty sequence of fx.Graph""",
+    ):
+      lcs.largest_common_spanning_subgraph([], [])
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_anchor_wrong_length(self):
+    g0, n0 = self._make_graph()
+    g1, _ = self._make_graph()
+    anchors = [(n0["sin"],)]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): expected anchor at index 0 to have length 2, got 1""",
+    ):
+      lcs.largest_common_spanning_subgraph([g0, g1], anchors)
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_anchor_node_from_other_graph(self):
+    g0, n0 = self._make_graph()
+    g1, _ = self._make_graph()
+    anchors = [(n0["sin"], n0["sin"])]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): anchor 0 element 1 ('sin') does not belong to graphs[1]""",
+    ):
+      lcs.largest_common_spanning_subgraph([g0, g1], anchors)
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_anchor_placeholder_node(self):
+    g0, n0 = self._make_graph()
+    g1, n1 = self._make_graph()
+    anchors = [(n0["placeholder"], n1["placeholder"])]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): anchor 0 element 0 ('x') has op 'placeholder', which split_module does not partition""",
+    ):
+      lcs.largest_common_spanning_subgraph([g0, g1], anchors)
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_anchor_get_attr_node(self):
+    g0, n0 = self._make_graph()
+    g1, n1 = self._make_graph()
+    anchors = [(n0["get_attr"], n1["get_attr"])]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): anchor 0 element 0 ('scale') has op 'get_attr', which split_module does not partition""",
+    ):
+      lcs.largest_common_spanning_subgraph([g0, g1], anchors)
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_anchor_output_node(self):
+    g0, n0 = self._make_graph()
+    g1, n1 = self._make_graph()
+    anchors = [(n0["output"], n1["output"])]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): anchor 0 element 0 ('output') has op 'output', which split_module does not partition""",
+    ):
+      lcs.largest_common_spanning_subgraph([g0, g1], anchors)
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_anchor_shared_node(self):
+    g0, n0 = self._make_graph()
+    g1, n1 = self._make_graph()
+    anchors = [(n0["sin"], n1["sin"]), (n0["sin"], n1["sin"])]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): anchor 1 element 0 ('sin') is also in an earlier anchor; anchors must not share nodes""",
+    ):
+      lcs.largest_common_spanning_subgraph([g0, g1], anchors)
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_anchor_mismatched_nodes(self):
+    g0, n0 = self._make_graph()
+    g1, n1 = self._make_graph()
+    anchors = [(n0["sin"], n1["cos"])]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): anchor 0 nodes ['sin', 'cos'] do not match across graphs""",
+    ):
+      lcs.largest_common_spanning_subgraph([g0, g1], anchors)
+
+
+class GpuEnvErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests startup validation errors for `_internal.distributed.gpu_env`.
+
+  All tests exercise `RuntimeError` preconditions in `gpu_env.run_in_workers`
+  (worker environment variables and CUDA availability) before process group
+  initialization.
+  """
+
+  @et.why_tpu_only("gpu_env.run_in_workers is a TorchTPU-specific helper.")
+  def test_run_in_workers_missing_rank_or_world_size(self):
+    with mock.patch.object(
+        env,
+        "get_int_env_once",
+        autospec=True,
+        side_effect=lambda name, default_value=None: default_value,
+    ):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""run_in_workers(): expected RANK and WORLD_SIZE to be set to integers when running distributed workers, got RANK=None, WORLD_SIZE=None""",
+      ):
+        gpu_env.run_in_workers(lambda *args: None)
+
+  @et.why_tpu_only(
+      "gpu_env.run_in_workers is a TorchTPU-specific helper and CUDA is"
+      " unavailable on TPU."
+  )
+  def test_run_in_workers_cuda_unavailable(self):
+    values = {"RANK": 0, "WORLD_SIZE": 1, "LOCAL_RANK": 0}
+    with mock.patch.object(
+        env,
+        "get_int_env_once",
+        autospec=True,
+        side_effect=lambda name, default_value=None: values.get(
+            name, default_value
+        ),
+    ):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""run_in_workers(): no CUDA device is available on rank 0""",
+      ):
+        gpu_env.run_in_workers(lambda *args: None)
 
 
 class NativeBatchNormErrorsTest(et.TpuOnlyErrorTestBase):

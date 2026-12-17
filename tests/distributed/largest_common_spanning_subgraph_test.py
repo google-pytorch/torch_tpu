@@ -12,11 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests `largest_common_spanning_subgraph` with input validation turned on.
-
-The BUILD target sets `TORCH_TPU_ENABLE_DEBUG_CHECKS=1`, which the `*_raise`
-tests rely on.
-"""
+"""Tests `largest_common_spanning_subgraph` with input validation turned on."""
 
 import graphlib
 import itertools
@@ -406,45 +402,6 @@ class LargestCommonSpanningSubgraphTest(seed_test_utils.RepeatableTest):
           ValueError, "do not match"
       ):
         lcs.largest_common_spanning_subgraph([g0, g1], [(n0["sin"], n1["cos"])])
-
-  def test_empty_graphs_raise(self):
-    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python input validation.
-        ValueError, "non-empty"
-    ):
-      lcs.largest_common_spanning_subgraph([], [])
-
-  @parameterized.parameters("placeholder", "get_attr", "output")
-  def test_anchors_on_unpartitioned_nodes_raise(self, op):
-    (g0, _), (g1, _) = _traced_model(), _traced_model()
-    anchor = (g0.find_nodes(op=op)[0], g1.find_nodes(op=op)[0])
-
-    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python input validation.
-        ValueError, "does not partition"
-    ):
-      lcs.largest_common_spanning_subgraph([g0, g1], [anchor])
-
-  @parameterized.named_parameters(
-      ("wrong_length", lambda a, b: [(a,)], "has length 1, expected 2"),
-      ("other_graph", lambda a, b: [(a, a)], "does not belong to graphs"),
-      ("shared_node", lambda a, b: [(a, b), (a, b)], "must not share nodes"),
-  )
-  def test_malformed_anchors_raise(self, make_anchors, message):
-    (g0, n0), (g1, n1) = _traced_model(), _traced_model()
-
-    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python input validation.
-        ValueError, message
-    ):
-      lcs.largest_common_spanning_subgraph(
-          [g0, g1], make_anchors(n0["add"], n1["add"])
-      )
-
-  def test_anchors_whose_nodes_do_not_match_raise(self):
-    (g0, n0), (g1, n1) = _traced_model(), _traced_model()
-
-    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Python input validation.
-        ValueError, "do not match"
-    ):
-      lcs.largest_common_spanning_subgraph([g0, g1], [(n0["sin"], n1["cos"])])
 
   def test_partitions_are_not_cut_at_unrelated_graph_specific_nodes(self):
     def build(with_extra_op):
