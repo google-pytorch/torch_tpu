@@ -65,6 +65,7 @@
 #include "csrc/distributed/handshake.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_gen_impl.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/tensor_to_buffer.h"
@@ -2711,6 +2712,19 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("make_export_mode_device_generator", &PyMakeExportModeDeviceGenerator,
         py::arg("generator"),
         "Creates a new export-mode generator for the given generator.");
+  m.def(
+      "make_export_mode_placeholder_generator",
+      [](const c10::DeviceIndex device_index) -> at::Generator {
+        TT_ASSIGN_OR_THROW(at::Generator gen,
+                           MakeExportModePlaceholderGenerator(device_index));
+        return gen;
+      },
+      py::arg("device_index") = -1,
+      "Creates an export-mode placeholder generator for the given device "
+      "index without initializing eager default generators.");
+  m.def("set_deviceless_tracing", &SetDevicelessTracing, py::arg("enabled"),
+        "Sets whether the current thread is tracing for offline deviceless "
+        "compilation and returns the previous value.");
   m.def("clear_export_mode_default_device_generators",
         &PyClearExportModeDefaultDeviceGenerators,
         "Clears all export-mode default generator overrides.");
