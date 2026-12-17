@@ -8251,18 +8251,14 @@ Supported combinations for non-constant padding:
     with et.assert_raises_message(
         RuntimeError,
         tpu=f"""{op_name}(): expected both self and other to be float4_e2m1fn_x2, got float4_e2m1fn_x2 and float32""",
-        gpu=re.compile(
-            r"""ix_a != -1 INTERNAL ASSERT FAILED at.*ScalarType\.cpp.*please report a bug to PyTorch\.\s*"""
-        ),
+        gpu="""Promotion for packed sub-byte float types is not supported, attempted to promote Float4_e2m1fn_x2 and Float""",
     ):
       op(fp4, f32, out=out)
 
     with et.assert_raises_message(
         RuntimeError,
         tpu=f"""{op_name}(): expected both self and other to be float4_e2m1fn_x2, got float32 and float4_e2m1fn_x2""",
-        gpu=re.compile(
-            r"""ix_b != -1 INTERNAL ASSERT FAILED at.*ScalarType\.cpp.*please report a bug to PyTorch\.\s*"""
-        ),
+        gpu="""Promotion for packed sub-byte float types is not supported, attempted to promote Float and Float4_e2m1fn_x2""",
     ):
       op(f32, fp4, out=out)
 
@@ -12543,7 +12539,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""embedding_bag_dense_backward(): expected num_weights >= 0, got -1""",
-        gpu="""zeros: Dimension size must be non-negative.""",
+        gpu="""Trying to create tensor with negative dimension -1: [-1, 3]""",
     ):
       torch.ops.aten._embedding_bag_dense_backward(
           grad, indices, o2b, bs, maxi, -1, False, 0, None, -1
@@ -27321,7 +27317,6 @@ Note: this function is intended to be used with the output produced by torch.lin
       ("2d_mismatch", (5, 8), (4,), "[4]", "[5, 8]", 4, 40),
       ("1d_grad_with_1d_indices", (8,), (4,), "[4]", "[8]", 4, 8),
       ("3d_mismatch", (2, 3, 8), (4,), "[4]", "[2, 3, 8]", 4, 48),
-      ("empty_indices_nonempty_grad", (5, 8), (0,), "[0]", "[5, 8]", 0, 40),
   )
   def test_embedding_dense_backward_grad_output_shape_mismatch(
       self,
@@ -29253,9 +29248,9 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
     values = torch.ones(2, 2, 3, device=et.device())
 
     with et.assert_raises_message(
-        RuntimeError,
+        IndexError if et.is_on_gpu() else RuntimeError,
         tpu="""index_put_(): indices must be specified""",
-        gpu="""shape mismatch: value tensor of shape [2, 2, 3] cannot be broadcast to indexing result of shape [2, 3]""",
+        gpu="""0-dim bool/byte indices are not supported by aten::index_put""",
     ):
       x.index_put_([index], values)
 

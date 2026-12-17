@@ -1640,14 +1640,6 @@ def _skip_logspace_sample(unused_variant: OpVariant, op_input: OpInput) -> bool:
 # TODO(wan): Fix these ops and make this empty.
 SYMBOLIC_SHAPES_KNOWN_FAILURES = {
     # go/keep-sorted start
-    # The CPU control of the fused RNN cells runs their Python reference
-    # (`OpInfo.ref`).
-    "_thnn_fused_gru_cell": (
-        "TorchTPU's autograd pins all input and hidden dims"
-    ),
-    "_thnn_fused_lstm_cell": (
-        "TorchTPU's autograd pins all input and hidden dims"
-    ),
     "nn.functional.max_pool1d": "TorchTPU's max_pool pins the channel dim",
     "nn.functional.max_pool2d": (
         "TorchTPU's max_pool pins the channel and spatial dims"
@@ -1657,6 +1649,17 @@ SYMBOLIC_SHAPES_KNOWN_FAILURES = {
     ),
     # go/keep-sorted end
 }
+if test_utils.get_torch_version() < (2, 17, 0):
+  # The CPU control of the fused RNN cells runs their Python reference
+  # (`OpInfo.ref`).
+  SYMBOLIC_SHAPES_KNOWN_FAILURES.update({
+      "_thnn_fused_gru_cell": (
+          "TorchTPU's autograd pins all input and hidden dims"
+      ),
+      "_thnn_fused_lstm_cell": (
+          "TorchTPU's autograd pins all input and hidden dims"
+      ),
+  })
 
 
 def _if_tpu_vs_gpu_compiled(true_value: Any, false_value: Any) -> Any:

@@ -9356,6 +9356,20 @@ class OpsTpuOnlyErrorCoverageTest(et.TpuOnlyErrorTestBase):
       with et.assert_raises_message(RuntimeError, tpu=expected_msg):
         (x.reshape(*target_shape) + 1.0).cpu()
 
+  @et.why_tpu_only(
+      "CUDA embedding_backward returns early when indices are empty."
+  )
+  def test_embedding_dense_backward_empty_indices_nonempty_grad(self):
+    grad_output = torch.ones((5, 8), dtype=torch.float32, device=et.device())
+    indices = torch.zeros((0,), dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""embedding_dense_backward(): expected grad_output leading dimensions to have 0 elements matching indices shape [0], got grad_output shape [5, 8]""",
+    ):
+      torch.ops.aten.embedding_dense_backward(
+          grad_output, indices, 10, -1, False
+      )
+
 
 def _trigger_discovery_in_fresh_process(
     local_rank: int, env_overrides: Mapping[str, str | None]
