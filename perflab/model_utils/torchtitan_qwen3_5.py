@@ -361,9 +361,7 @@ def text_config(
       attention per 4 layers). Values <= 0 keep all layers.
     seq_len: Max context length used to size the RoPE cache.
   """
-  config = qwen3_5.model_registry(
-      flavor, seq_len=seq_len, attn_backend="sdpa"
-  ).model
+  config = qwen3_5.model_registry(flavor, seq_len=seq_len, attn_backend="sdpa")
   if not isinstance(config, qwen3_5.Qwen35Model.Config):
     raise TypeError(f"Unexpected config type {type(config).__name__}")
   if num_layers > 0:
