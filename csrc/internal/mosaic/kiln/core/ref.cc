@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <variant>
 
 #include "absl/log/absl_check.h"
@@ -35,9 +36,12 @@
 #include "llvm/Support/Casting.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "xla/mosaic/dialect/tpu/tpu_dialect.h"
@@ -128,6 +132,41 @@ mlir::Value EmitMemRefSlice(mlir::ImplicitLocOpBuilder& b, mlir::Value source,
                             base_type.getMemorySpace());
   return tpu::MemRefSliceOp::create(b, sliced_type, source, base_indices,
                                     dynamic_sizes);
+}
+
+struct ExpandedDims {
+  llvm::SmallVector<int64_t, 4> shape_dims;
+  llvm::SmallVector<mlir::OpFoldResult, 4> ofrs;
+  bool has_dynamic = false;
+  int64_t static_product = 1;
+};
+
+ExpandedDims ParseExpandedDims(mlir::ImplicitLocOpBuilder& b,
+                               llvm::ArrayRef<IndexArg> dims) {
+  ExpandedDims parsed;
+  parsed.shape_dims.reserve(dims.size());
+  parsed.ofrs.reserve(dims.size());
+  for (const IndexArg& dim : dims) {
+    if (dim.IsInt()) {
+      ABSL_CHECK_NE(dim.AsInt(), kDynamic)  // CRASH_OK
+          << "Pass a runtime Scalar for dynamic dims in Expand()";
+      internal::ValidateI32IndexArg(dim, internal::IndexBounds::kPositive,
+                                    "Expand dim");
+      parsed.shape_dims.push_back(dim.AsInt());
+      parsed.ofrs.push_back(b.getIndexAttr(dim.AsInt()));
+      if (!parsed.has_dynamic) {
+        parsed.static_product *= dim.AsInt();
+      }
+      continue;
+    }
+    parsed.has_dynamic = true;
+    parsed.shape_dims.push_back(kDynamic);
+    mlir::Value size_i32 = internal::ToValidatedI32Value(
+        dim, internal::IndexBounds::kPositive, "Expand dim");
+    parsed.ofrs.push_back(
+        arith::IndexCastOp::create(b, b.getIndexType(), size_i32).getResult());
+  }
+  return parsed;
 }
 
 }  // namespace
@@ -312,6 +351,136 @@ ValueHandle RefBase::BitcastImpl(DType dtype) const {
       mlir::MemRefType::get(shape, ToMlirType(dtype), nullptr,
                             type.getMemorySpace()),
       unwrap(*this)));
+}
+
+ValueHandle RefBase::CollapseImpl(int64_t start_dim, int64_t end_dim) const {
+  const mlir::MemRefType base_type = MemRefTypeOf(*this);
+  const llvm::ArrayRef<int64_t> src_shape = base_type.getShape();
+  const int64_t src_rank = src_shape.size();
+  ABSL_CHECK_GE(start_dim, 0)  // CRASH_OK
+      << "Collapse() start_dim must be non-negative";
+  ABSL_CHECK_LT(start_dim, end_dim)  // CRASH_OK
+      << "Collapse() requires start_dim < end_dim (got [" << start_dim << ", "
+      << end_dim << "))";
+  ABSL_CHECK_LE(end_dim, src_rank)  // CRASH_OK
+      << "Collapse() end_dim " << end_dim << " out of bounds for rank "
+      << src_rank;
+  if (end_dim - start_dim == 1) {
+    return handle_;
+  }
+
+  int64_t collapsed_dim = 1;
+  mlir::ReassociationIndices collapsed_group;
+  collapsed_group.reserve(end_dim - start_dim);
+  for (int64_t d = start_dim; d < end_dim; ++d) {
+    collapsed_group.push_back(d);
+    if (mlir::ShapedType::isDynamic(src_shape[d])) {
+      collapsed_dim = kDynamic;
+    } else if (!mlir::ShapedType::isDynamic(collapsed_dim)) {
+      collapsed_dim *= src_shape[d];
+    }
+  }
+
+  const int64_t result_rank = src_rank - (end_dim - start_dim) + 1;
+  llvm::SmallVector<int64_t, 4> result_shape;
+  result_shape.reserve(result_rank);
+  llvm::SmallVector<mlir::ReassociationIndices, 4> reassociation;
+  reassociation.reserve(result_rank);
+  for (int64_t d = 0; d < start_dim; ++d) {
+    result_shape.push_back(src_shape[d]);
+    reassociation.push_back({d});
+  }
+  result_shape.push_back(collapsed_dim);
+  reassociation.push_back(std::move(collapsed_group));
+  for (int64_t d = end_dim; d < src_rank; ++d) {
+    result_shape.push_back(src_shape[d]);
+    reassociation.push_back({d});
+  }
+
+  const mlir::MemRefType result_type =
+      mlir::MemRefType::get(result_shape, base_type.getElementType(), nullptr,
+                            base_type.getMemorySpace());
+  return ValueHandle(
+      memref::CollapseShapeOp::create(CurrentBuilder(), result_type,
+                                      handle_.value(), reassociation)
+          .getResult());
+}
+
+ValueHandle RefBase::ExpandImpl(int64_t axis,
+                                llvm::ArrayRef<IndexArg> dims) const {
+  const mlir::MemRefType base_type = MemRefTypeOf(*this);
+  const llvm::ArrayRef<int64_t> src_shape = base_type.getShape();
+  const int64_t src_rank = src_shape.size();
+  ABSL_CHECK_GE(axis, 0)  // CRASH_OK
+      << "Expand() axis must be non-negative";
+  ABSL_CHECK_LT(axis, src_rank)  // CRASH_OK
+      << "Expand() axis " << axis << " out of bounds for rank " << src_rank;
+  ABSL_CHECK(!dims.empty())  // CRASH_OK
+      << "Expand() requires at least one dimension";
+
+  mlir::ImplicitLocOpBuilder& b = CurrentBuilder();
+  const ExpandedDims expanded = ParseExpandedDims(b, dims);
+
+  const bool src_is_dynamic = mlir::ShapedType::isDynamic(src_shape[axis]);
+  if (!src_is_dynamic && !expanded.has_dynamic) {
+    ABSL_CHECK_EQ(expanded.static_product, src_shape[axis])  // CRASH_OK
+        << "Expand() product of dims (" << expanded.static_product
+        << ") must equal dimension " << axis << " size (" << src_shape[axis]
+        << ")";
+  }
+
+  mlir::Value current = handle_.value();
+  // `memref.expand_shape` requires the collapsed source dim to be dynamic iff
+  // at least one expanded dim in its group is dynamic.
+  if (src_is_dynamic != expanded.has_dynamic) {
+    llvm::SmallVector<int64_t, 4> cast_shape(src_shape.begin(),
+                                             src_shape.end());
+    cast_shape[axis] =
+        expanded.has_dynamic ? kDynamic : expanded.static_product;
+    const mlir::MemRefType cast_type =
+        mlir::MemRefType::get(cast_shape, base_type.getElementType(), nullptr,
+                              base_type.getMemorySpace());
+    current = memref::CastOp::create(b, cast_type, current);
+  }
+  if (dims.size() == 1 && !expanded.has_dynamic) {
+    return ValueHandle(current);
+  }
+
+  const int64_t expanded_rank = static_cast<int64_t>(dims.size());
+  const int64_t result_rank = src_rank - 1 + expanded_rank;
+  llvm::SmallVector<int64_t, 4> result_shape;
+  result_shape.reserve(result_rank);
+  llvm::SmallVector<mlir::OpFoldResult, 4> output_shape;
+  output_shape.reserve(result_rank);
+  llvm::SmallVector<mlir::ReassociationIndices, 4> reassociation;
+  reassociation.reserve(src_rank);
+
+  int64_t dst_dim = 0;
+  for (int64_t d = 0; d < axis; ++d) {
+    reassociation.push_back({dst_dim++});
+    result_shape.push_back(src_shape[d]);
+    output_shape.push_back(memref::getMixedSize(b, b.getLoc(), current, d));
+  }
+  mlir::ReassociationIndices expanded_group;
+  expanded_group.reserve(expanded_rank);
+  for (int64_t k = 0; k < expanded_rank; ++k) {
+    expanded_group.push_back(dst_dim++);
+    result_shape.push_back(expanded.shape_dims[k]);
+    output_shape.push_back(expanded.ofrs[k]);
+  }
+  reassociation.push_back(std::move(expanded_group));
+  for (int64_t d = axis + 1; d < src_rank; ++d) {
+    reassociation.push_back({dst_dim++});
+    result_shape.push_back(src_shape[d]);
+    output_shape.push_back(memref::getMixedSize(b, b.getLoc(), current, d));
+  }
+
+  const mlir::MemRefType result_type =
+      mlir::MemRefType::get(result_shape, base_type.getElementType(), nullptr,
+                            base_type.getMemorySpace());
+  return ValueHandle(memref::ExpandShapeOp::create(b, result_type, current,
+                                                   reassociation, output_shape)
+                         .getResult());
 }
 
 ValueHandle SliceMemRefImpl(ValueHandle base, llvm::ArrayRef<DimDesc> dims) {

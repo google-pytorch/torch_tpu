@@ -89,6 +89,7 @@ torch_tpu_cc_library(
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
+        "@xla//xla/mosaic:tpu_dialect",
     ],
 )
 
@@ -285,6 +286,7 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/log:absl_check",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:DialectUtils",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:MemRefDialect",
         "@llvm-project//mlir:VectorDialect",

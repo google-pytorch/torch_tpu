@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/casts.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/escaping.h"
@@ -33,6 +34,7 @@
 #include "absl/types/span.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/common/utils.h"
 #include "csrc/experimental/precompiled_kernels/kernel_test_utils.h"
 #include "csrc/internal/mosaic/kiln/kiln.h"
 #include "csrc/internal/mosaic/kiln/mlir/stablehlo_splice.h"
@@ -1329,6 +1331,119 @@ TEST_F(KilnE2eTest, WindowedLoadConcatAndValueIf) {
       });
 
   RunAndCompare(std::move(kernel), {&x_in, &bias_in}, expected);
+}
+
+TEST_F(KilnE2eTest, MemRefCollapseAndExpandDynamicStridedBandDma) {
+  // TODO(b/578862046): Remove once the OSS libtpu pin advances past
+  // 0.0.55.dev20261216.
+  if constexpr (!TT_IS_INTERNAL_TORCH_TPU) {
+    GTEST_SKIP() << "Requires libtpu >= 0.0.55.dev20261216 for dynamic memref "
+                    "collapse/expand.";
+  }
+
+  constexpr int64_t kHbmRows = 64;
+  constexpr int64_t kCols = 128;
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      Kernel kernel,
+      CreateKernel(
+          GridSpec{.name = "collapse_expand_strided_band_dma_e2e"},
+          ScalarPrefetchSpec{i32(4)}, InSpec::Hbm(u32(kHbmRows, 1, kCols)),
+          OutSpec::Hbm(u32(kHbmRows, 1, kCols)),
+          [](SmemRef meta, HbmRef in, HbmRef out) {
+            const Scalar bands = Load(meta(0));
+            const Scalar width = Load(meta(1));
+            const Scalar in_stride = Load(meta(2));
+            const Scalar out_stride = Load(meta(3));
+
+            VmemRef stage = AllocaVmem(u32(kHbmRows, 1, kCols));
+            Store(stage, Zeros(stage.shape()));
+            SyncCopy(stage, out);
+
+            HbmRef in_bands =
+                in(Slice(0, bands * in_stride), all, all)
+                    .Collapse(0, 2)
+                    .Expand(0, {bands, in_stride})(
+                        Slice(0, bands), Slice(0, width), Slice(0, kCols));
+            VmemRef stage_bands = stage(Slice(0, bands * width), all, all)
+                                      .Collapse(0, 2)
+                                      .Expand(0, {bands, width});
+            SyncCopy(in_bands, stage_bands);
+
+            HbmRef out_bands =
+                out(Slice(0, bands * out_stride), all, all)
+                    .Collapse(0, 2)
+                    .Expand(0, {bands, out_stride})(
+                        Slice(0, bands), Slice(0, width), Slice(0, kCols));
+            SyncCopy(stage_bands, out_bands);
+          }));
+
+  const xla::Literal meta_lit =
+      xla::LiteralUtil::CreateR1<int32_t>({3, 8, 16, 20});
+  xla::Literal in_lit(
+      xla::ShapeUtil::MakeShape(xla::U32, {kHbmRows, 1, kCols}));
+  xla::Literal expected(
+      xla::ShapeUtil::MakeShape(xla::U32, {kHbmRows, 1, kCols}));
+  for (int64_t r = 0; r < kHbmRows; ++r) {
+    for (int64_t c = 0; c < kCols; ++c) {
+      in_lit.Set<uint32_t>({r, 0, c}, static_cast<uint32_t>(r * 1000 + c + 1));
+      expected.Set<uint32_t>({r, 0, c}, 0u);
+    }
+  }
+  for (int64_t b = 0; b < 3; ++b) {
+    for (int64_t w = 0; w < 8; ++w) {
+      for (int64_t c = 0; c < kCols; ++c) {
+        expected.Set<uint32_t>({b * 20 + w, 0, c},
+                               in_lit.Get<uint32_t>({b * 16 + w, 0, c}));
+      }
+    }
+  }
+  RunAndCompare(std::move(kernel), {&meta_lit, &in_lit}, expected);
+}
+
+TEST_F(KilnE2eTest, CrossBitwidthTileBitcast) {
+  constexpr int64_t kWordRows = 8;
+  constexpr int64_t kBf16Rows = kWordRows * 2;
+  constexpr int64_t kCols = 128;
+
+  // Unpacks u32 words to bf16 rows, adds distinct even/odd row biases so the
+  // bitcasts cannot fold and halfword order is checked, then repacks to u32.
+  TT_ASSERT_OK_AND_ASSIGN(
+      Kernel kernel,
+      CreateKernel(GridSpec{.name = "cross_bitwidth_tile_bitcast_e2e"},
+                   InSpec::Vmem(u32(kWordRows, kCols)),
+                   InSpec::Vmem(bf16(kBf16Rows, kCols)),
+                   OutSpec::Vmem(u32(kWordRows, kCols)),
+                   [](VmemRef words_in, VmemRef bias, VmemRef words_out) {
+                     Tile unpacked = Load(words_in).Bitcast(bf16);
+                     Tile shifted = unpacked + Load(bias);
+                     Store(words_out, shifted.Bitcast(u32));
+                   }));
+
+  const auto pack_bf16 = [](float lo, float hi) -> uint32_t {
+    const uint32_t lo_bits =
+        absl::bit_cast<uint16_t>(static_cast<xla::bfloat16>(lo));
+    const uint32_t hi_bits =
+        absl::bit_cast<uint16_t>(static_cast<xla::bfloat16>(hi));
+    return lo_bits | (hi_bits << 16);
+  };
+
+  xla::Literal words_in(
+      xla::ShapeUtil::MakeShape(xla::U32, {kWordRows, kCols}));
+  xla::Literal bias(xla::ShapeUtil::MakeShape(xla::BF16, {kBf16Rows, kCols}));
+  xla::Literal expected(
+      xla::ShapeUtil::MakeShape(xla::U32, {kWordRows, kCols}));
+  for (int64_t r = 0; r < kWordRows; ++r) {
+    for (int64_t c = 0; c < kCols; ++c) {
+      const float lo = static_cast<float>((r * 3 + c) % 16);
+      const float hi = static_cast<float>((r * 5 + c + 1) % 16);
+      words_in.Set<uint32_t>({r, c}, pack_bf16(lo, hi));
+      bias.Set<xla::bfloat16>({2 * r, c}, static_cast<xla::bfloat16>(1.0f));
+      bias.Set<xla::bfloat16>({2 * r + 1, c}, static_cast<xla::bfloat16>(2.0f));
+      expected.Set<uint32_t>({r, c}, pack_bf16(lo + 1.0f, hi + 2.0f));
+    }
+  }
+  RunAndCompare(std::move(kernel), {&words_in, &bias}, expected);
 }
 
 }  // namespace
