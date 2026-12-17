@@ -100,6 +100,7 @@ _ACTION_INPUT_RE = re.compile(
     r'^\s+(?:workload_)?action_inputs \{ key: "(\w+)" value: "([^"]*)" \}$'
 )
 _ENVIRONMENT_RE = re.compile(r'^    id: "([^"]+)"$')
+_CONTAINER_IMAGE_RE = re.compile(r'^    container_image: "([^"]+)"$')
 
 
 @dataclasses.dataclass
@@ -484,6 +485,18 @@ class BenchmarkRegistryTest(seed_test_utils.RepeatableTest):
             # distributed_runner, the only other script that
             # test_registry_is_parsed allows, runs on several devices.
             self.assertGreater(num_devices, 1)
+
+  def test_container_images_are_pinned_by_digest(self):
+    for benchmark in self.benchmarks:
+      for environment, lines in benchmark.environments.items():
+        with self.subTest(benchmark=benchmark.name, environment=environment):
+          images = [
+              match.group(1)
+              for line in lines
+              if (match := _CONTAINER_IMAGE_RE.match(line))
+          ]
+          self.assertLen(images, 1)
+          self.assertRegex(images[0], r"@sha256:[0-9a-f]{64}$")
 
 
 if __name__ == "__main__":

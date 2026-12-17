@@ -46,6 +46,13 @@ verify_pinned_torch() {
   fi
 }
 
+# Capture the pinned transformers version for the benchmark locks before the
+# lowest-direct loop below deletes and regenerates requirements_3_14.txt down
+# to pyproject.toml's floor.
+LATEST_PYTHON_VERSION="3.14"
+latest_version_und=$(echo "$LATEST_PYTHON_VERSION" | tr '.' '_')
+BENCHMARK_TRANSFORMERS=$(sed -nE 's/^transformers==([^[:space:]\\]+).*/\1/p' "requirements/requirements_${latest_version_und}.txt" | head -n 1)
+
 # Loop over supported Python versions and generate the full-environment locks.
 for version in "3.11" "3.12" "3.13" "3.14" "3.15"; do
   version_und=$(echo "$version" | tr '.' '_')
@@ -102,8 +109,6 @@ done
 # bazel/supported_python_versions.bzl) while Python 3.15 requires package
 # exclusions in requirements/overrides_3_15.txt; passes overrides_3_15.txt so
 # torchax resolves to the PyTorch-2.15-compatible 0.0.14 pre-release.
-LATEST_PYTHON_VERSION="3.14"
-latest_version_und=$(echo "$LATEST_PYTHON_VERSION" | tr '.' '_')
 REQUIREMENTS_FILE="requirements/requirements_${latest_version_und}_latest.txt"
 
 echo "Generating latest lock file for Python $LATEST_PYTHON_VERSION -> $REQUIREMENTS_FILE"
@@ -119,6 +124,47 @@ uv pip compile pyproject.toml \
   --generate-hashes \
   --overrides requirements/overrides_3_15.txt \
   --output-file "$REQUIREMENTS_FILE"
+
+# Benchmark locks (CPU and CUDA) on DEFAULT_PYTHON_VERSION, anchored to
+# perflab/benchmark_registry.pbtxt (torch, libtpu) and
+# requirements/requirements_3_14.txt (transformers), with all other dependencies
+# resolved at --resolution highest against PyPI so CPU and CUDA share identical
+# non-CUDA package versions.
+REGISTRY_FILE="perflab/benchmark_registry.pbtxt"
+[ -f "$REGISTRY_FILE" ] || REGISTRY_FILE="../$REGISTRY_FILE"
+if [ ! -f "$REGISTRY_FILE" ]; then
+  echo "ERROR: could not find perflab/benchmark_registry.pbtxt." >&2
+  exit 1
+fi
+BENCHMARK_TORCH=$(sed -nE 's/.*key: "torch_spec" value: "torch==([^"]+)".*/\1/p' "$REGISTRY_FILE" | head -n 1)
+BENCHMARK_LIBTPU=$(sed -nE 's/.*key: "libtpu_spec" value: "libtpu==([^"]+)".*/\1/p' "$REGISTRY_FILE" | head -n 1)
+if [ -z "$BENCHMARK_TORCH" ] || [ -z "$BENCHMARK_LIBTPU" ] || [ -z "$BENCHMARK_TRANSFORMERS" ]; then
+  echo "ERROR: failed to extract benchmark pins (torch='$BENCHMARK_TORCH', libtpu='$BENCHMARK_LIBTPU', transformers='$BENCHMARK_TRANSFORMERS')." >&2
+  exit 1
+fi
+BENCHMARK_PINS=$(printf 'torch==%s\nlibtpu==%s\ntransformers==%s\n' \
+  "$BENCHMARK_TORCH" "$BENCHMARK_LIBTPU" "$BENCHMARK_TRANSFORMERS")
+for prefix in "requirements_benchmark" "requirements_benchmark_cuda"; do
+  BENCHMARK_FILE="requirements/${prefix}_${latest_version_und}.txt"
+  EXTRA_LOCK_ARGS=()
+  if [ "$prefix" = "requirements_benchmark_cuda" ]; then
+    EXTRA_LOCK_ARGS=(--no-sources)
+  fi
+  echo "Generating benchmark lock file -> $BENCHMARK_FILE"
+  rm -f "$BENCHMARK_FILE"
+  uv pip compile pyproject.toml \
+    "${EXTRA_LOCK_ARGS[@]}" \
+    --all-extras \
+    --python-version "$LATEST_PYTHON_VERSION" \
+    --python-platform "$PYTHON_PLATFORM" \
+    --resolution highest \
+    --generate-hashes \
+    --index-url https://pypi.org/simple \
+    --custom-compile-command "./requirements/lock_environments.sh" \
+    --overrides requirements/overrides_3_15.txt \
+    --constraint - \
+    --output-file "$BENCHMARK_FILE" <<< "$BENCHMARK_PINS"
+done
 
 # Torch-only locks for the extra PyTorch versions the multi-ABI wheel ships a
 # glue for. The default version's torch is already pinned by the full locks

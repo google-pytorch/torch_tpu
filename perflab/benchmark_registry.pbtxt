@@ -18,7 +18,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -26,8 +26,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -81,7 +81,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -89,8 +89,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -144,7 +144,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -152,8 +152,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -207,7 +207,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -215,8 +215,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -270,7 +270,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -278,8 +278,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -333,7 +333,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -341,8 +341,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -396,7 +396,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -404,8 +404,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -459,7 +459,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -467,8 +467,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -522,7 +522,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -530,8 +530,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -585,7 +585,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -593,8 +593,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -648,7 +648,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -656,8 +656,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -711,7 +711,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -719,8 +719,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -774,7 +774,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -782,8 +782,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -837,7 +837,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -845,8 +845,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -900,7 +900,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -908,8 +908,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -963,7 +963,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -971,8 +971,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1026,7 +1026,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -1034,8 +1034,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1084,7 +1084,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -1092,8 +1092,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1142,7 +1142,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -1150,8 +1150,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1200,7 +1200,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -1208,8 +1208,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1258,7 +1258,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -1266,8 +1266,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1316,7 +1316,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -1324,8 +1324,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1374,7 +1374,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -1382,8 +1382,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1432,7 +1432,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1" }
   }
@@ -1440,8 +1440,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1489,7 +1489,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-224-4tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_2x2x1" }
   }
@@ -1497,8 +1497,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_8,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1546,7 +1546,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-56-1tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x1x1_2tc" }
   }
@@ -1554,8 +1554,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_2,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1603,7 +1603,7 @@ benchmarks {
     runner_label: "linux-x86-tpu7x-224-4tpu"
     container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449"
     workload_action_inputs { key: "torch_index" value: "https://download.pytorch.org/whl/cpu" }
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "libtpu_spec" value: "libtpu==0.0.50" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=v7_1x2x1" }
   }
@@ -1611,8 +1611,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_4,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1691,8 +1691,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1744,8 +1744,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1797,8 +1797,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1850,8 +1850,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1903,8 +1903,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -1956,8 +1956,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -2009,8 +2009,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -2062,8 +2062,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -2115,8 +2115,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -2168,8 +2168,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -2221,8 +2221,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -2274,8 +2274,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -2327,8 +2327,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -2380,8 +2380,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -2433,8 +2433,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -2486,8 +2486,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -2539,8 +2539,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
@@ -2592,8 +2592,8 @@ benchmarks {
   environment_configs {
     id: "gpu-b200"
     runner_label: "linux-x86-a4-224-b200-8gpu"
-    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15:latest"
-    workload_action_inputs { key: "torch_spec" value: "torch==2.14.0" }
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
     workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
   }
 
