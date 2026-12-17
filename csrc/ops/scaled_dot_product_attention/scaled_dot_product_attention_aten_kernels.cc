@@ -183,12 +183,27 @@ bool IsSupportedFlashAttentionShape(
   const bool flash_padding_meets_or_exceeds_score =
       flash_pad_bytes_per_head >= score_tensor_bytes_per_head;
 
+  const int64_t head_group_size =
+      std::max<int64_t>(1, llvm::divideCeil(num_head_q, num_head_kv));
+
   // In training, StableHLO backward has no online-softmax fusion and
-  // materializes the [B, N, S_q, S_kv] softmax and dP tensors across its
-  // backward contractions when total_score_bytes exceeds VMEM.
+  // materializes [B, N, S_q, S_kv] softmax and dP tensors when
+  // total_score_bytes exceeds VMEM. Above VMEM, keep aligned head dims and
+  // multi-block (> 256) sequences on FlashAttention to avoid regressing
+  // large-batch training; within a single split tile (<= 256) with unaligned
+  // head dims, FlashAttention pays 128-lane padding across forward, dKV, and dQ
+  // kernels, so prefer StableHLO when one GQA group's three live fp32 backward
+  // score tiles (S/P, dP, dS) fit in VMEM.
   if (requires_grad) {
-    return (within_single_split_tile || has_sub_tile_seq) &&
-           total_score_bytes <= static_cast<double>(vmem_limit_bytes);
+    if (total_score_bytes <= static_cast<double>(vmem_limit_bytes)) {
+      return within_single_split_tile || has_sub_tile_seq;
+    }
+    const double backward_group_live_score_bytes =
+        3.0 * static_cast<double>(head_group_size) * score_elems_per_head *
+        sizeof(float);
+    return within_single_split_tile && (qk_pad_lanes > 0 || vo_pad_lanes > 0) &&
+           backward_group_live_score_bytes <=
+               static_cast<double>(vmem_limit_bytes);
   }
 
   // When the total score footprint fits within the VMEM budget, prefer
@@ -202,8 +217,6 @@ bool IsSupportedFlashAttentionShape(
 
   // In forward inference, XLA fuses softmax per GQA head group with two live
   // fp32 score tiles in VMEM.
-  const int64_t head_group_size =
-      std::max<int64_t>(1, llvm::divideCeil(num_head_q, num_head_kv));
   const double group_live_score_bytes = 2.0 *
                                         static_cast<double>(head_group_size) *
                                         score_elems_per_head * sizeof(float);

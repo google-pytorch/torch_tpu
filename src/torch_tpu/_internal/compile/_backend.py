@@ -30,9 +30,10 @@ The `torch.compile()` function has the following relevant arguments:
     Disables the compilation. No ops for us.
 """
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 import concurrent.futures
 import contextlib
+import copy
 import dataclasses
 import functools
 import hashlib
@@ -57,7 +58,11 @@ from torch._functorch._aot_autograd import graph_compile as _graph_compile
 from torch._functorch._aot_autograd.schemas import AOTAutogradCacheInfo
 from torch._functorch._aot_autograd.schemas import SerializableAOTDispatchCompiler
 import torch._functorch.config as functorch_config
+from torch._subclasses import fake_tensor
 import torch.compiler.config as compiler_config
+from torch.fx.experimental import symbolic_shapes
+from torch.fx.passes import shape_prop
+from torch.multiprocessing import reductions
 from torch.utils import _python_dispatch
 from torch.utils import _pytree
 from torch_tpu._internal import execution_mode
@@ -221,6 +226,260 @@ def _propagate_must_save_through_views(
           inp.meta["recompute"] = must_save
 
 
+# Manually curated denylist of pure ATen ops/packets whose validity or result
+# depends on input strides or storage offsets when a saved activation is cloned
+# to contiguous zero-offset layout. PyTorch has no single tag covering these:
+# `torch._library.utils.get_layout_constraint_tag` defaults builtin ATen ops to
+# `flexible_layout`, while `torch.Tag.view_copy` also includes layout-agnostic
+# ops such as `permute_copy` and `slice_copy`.
+#
+# `_collect_canonicalizable_backward_users` checks both the `OpOverload` (e.g.
+# `view.dtype`, so `view.default` can still be rewritten to `reshape.default`)
+# and its `OpOverloadPacket` (e.g. `view_copy`, covering `.default`/`.dtype`/
+# `.out`). Current entries fall into three categories:
+#   - Explicit-stride / raw-storage views: `as_strided*`, `_reshape_alias*`.
+#   - Stride-checked bitcast views and `view_copy`: `view.dtype`,
+#     `view_as_complex*`, `view_as_real*`, and `view_copy` (note `*_copy` view
+#     variants check underlying view strides before cloning).
+#   - Metadata assertions and queries: `_assert_tensor_metadata`,
+#     `is_contiguous`, `storage_offset`, `stride`, and their `sym_*` forms.
+#
+# When to add an op:
+#   Add an `OpOverload` (or its packet if all overloads are affected) when
+#   canonicalizing an ancestor—directly or after a downstream `permute` turns
+#   it non-contiguous—can make the op fail a stride/alignment check, change its
+#   output or assertion result, or break non-aliasing copy semantics, and it is
+#   not safely rewritten to a layout-agnostic op below. Skip mutable ops and
+#   non-`OpOverload` targets (e.g. `HigherOrderOperator`); those are already
+#   rejected by `_collect_canonicalizable_backward_users`. Note that ATen ops
+#   tagged `needs_exact_strides` (e.g. `_scaled_mm`) and custom ops are not
+#   filtered automatically and must be listed here (or gated via
+#   `get_layout_constraint_tag`) if encountered.
+#
+# When to remove an op:
+#   Remove an entry only when it is already rejected earlier (mutable or
+#   non-`OpOverload`), is explicitly rewritten to a layout-agnostic op during
+#   backward refresh (like `view.default` / `_unsafe_view.default` ->
+#   `reshape.default`), or is verified across PyTorch meta/FakeTensor and TPU
+#   lowerings to preserve semantics and preconditions for arbitrary strides and
+#   offsets (add a regression test covering a downstream non-contiguous view).
+_STRIDE_SENSITIVE_OPS = frozenset({
+    torch.ops.aten._assert_tensor_metadata,  # pylint: disable=protected-access
+    torch.ops.aten._reshape_alias,  # pylint: disable=protected-access
+    torch.ops.aten._reshape_alias_copy,  # pylint: disable=protected-access
+    torch.ops.aten.as_strided,
+    torch.ops.aten.as_strided_copy,
+    torch.ops.aten.as_strided_scatter,
+    torch.ops.aten.is_contiguous,
+    torch.ops.aten.storage_offset,
+    torch.ops.aten.stride,
+    torch.ops.aten.sym_is_contiguous,
+    torch.ops.aten.sym_storage_offset,
+    torch.ops.aten.sym_stride,
+    torch.ops.aten.view.dtype,
+    torch.ops.aten.view_as_complex,
+    torch.ops.aten.view_as_complex_copy,
+    torch.ops.aten.view_as_real,
+    torch.ops.aten.view_as_real_copy,
+    torch.ops.aten.view_copy,
+})
+
+
+def _has_overlapping_or_broadcast_stride(
+    shape: Sequence[int], stride: Sequence[int]
+) -> bool:
+  """Returns whether any non-singleton dim is broadcast or overlaps another."""
+  max_right_index = 0
+  for dim_stride, size in sorted(
+      (s, n) for n, s in zip(shape, stride) if n > 1
+  ):
+    if dim_stride <= max_right_index:
+      return True
+    max_right_index += (size - 1) * dim_stride
+  return False
+
+
+def _storage_weak_ref(val: Any) -> reductions.StorageWeakRef | None:
+  """Returns a weak storage handle for `val`, or `None` if unsupported.
+
+  Returns:
+    A `StorageWeakRef` for a plain strided `FakeTensor`, or `None` for
+    non-`FakeTensor` values, traceable wrapper subclasses, or non-strided
+    layouts.
+  """
+  if (
+      not isinstance(val, fake_tensor.FakeTensor)
+      or _python_dispatch.is_traceable_wrapper_subclass(val)
+      or val.layout is not torch.strided
+  ):
+    return None
+  return reductions.StorageWeakRef(val.untyped_storage())
+
+
+def _collect_canonicalizable_backward_users(
+    bw_ph: torch.fx.Node,
+) -> Set[torch.fx.Node] | None:
+  """Collects backward nodes affected by canonicalizing `bw_ph`.
+
+  Returns:
+    Transitive backward `call_function` users of `bw_ph`, or `None` if any user
+    is not a `call_function`, carries `unbacked_bindings`, has an input missing
+    `meta["val"]`, or calls a non-`getitem` target that is not a pure
+    `OpOverload` (including `HigherOrderOperator`) or is in
+    `_STRIDE_SENSITIVE_OPS`.
+  """
+  affected: set[torch.fx.Node] = set()
+  stack = list(bw_ph.users)
+  while stack:
+    user = stack.pop()
+    if user in affected or user.op == "output":
+      continue
+    if user.op != "call_function" or "unbacked_bindings" in user.meta:
+      return None
+    if any("val" not in inp.meta for inp in user.all_input_nodes):
+      return None
+    target = user.target
+    if target is not operator.getitem:
+      if (
+          not isinstance(target, torch._ops.OpOverload)  # pylint: disable=protected-access
+          or target._schema.is_mutable  # pylint: disable=protected-access
+          or target in _STRIDE_SENSITIVE_OPS
+          or target.overloadpacket in _STRIDE_SENSITIVE_OPS
+      ):
+        return None
+    affected.add(user)
+    stack.extend(user.users)
+  return affected
+
+
+def _set_node_fake_val(node: torch.fx.Node, new_val: Any) -> None:
+  """Replaces `val` (and `tensor_meta` if present) on a shallow-copied meta."""
+  node.meta = dict(node.meta)
+  node.meta["val"] = new_val
+  if "tensor_meta" in node.meta:
+    if isinstance(new_val, torch.Tensor):
+      # pylint: disable-next=protected-access
+      node.meta["tensor_meta"] = shape_prop._extract_tensor_metadata(new_val)
+    else:
+      node.meta.pop("tensor_meta", None)
+
+
+def _canonicalize_saved_tensors_for_backward(
+    fw_module: torch.fx.GraphModule,
+    bw_module: torch.fx.GraphModule,
+    num_fwd_outputs: int,
+) -> None:
+  """Clones non-contiguous intermediate TPU activations saved for backward.
+
+  Compiled TPU graphs emit contiguous output buffers, so returning a strided or
+  offset-shifted view (such as transposed `qkv.chunk(3, -1)` slices) forces
+  `FxOutputReconstructor` to call `ForceStrides` (`ContiguousToView`) and
+  allocate the full strided span between forward and backward. Cloning those
+  intermediate saved tensors to contiguous format in `fw_module` shares the
+  contiguous buffer with no extra HLO copy while keeping user-visible outputs
+  and input aliases untouched.
+  """
+  fw_output_node = fw_module.graph.output_node()
+  fw_outs = fw_output_node.args[0] if fw_output_node.args else None
+  if not isinstance(fw_outs, (tuple, list)) or num_fwd_outputs >= len(fw_outs):
+    return
+
+  excluded_storages = {
+      ref
+      for node in (
+          *fw_module.graph.find_nodes(op="placeholder"),
+          *fw_outs[:num_fwd_outputs],
+      )
+      if isinstance(node, torch.fx.Node)
+      and (ref := _storage_weak_ref(node.meta.get("val"))) is not None
+  }
+  bw_ph_by_name = {
+      n.name: n for n in bw_module.graph.find_nodes(op="placeholder")
+  }
+
+  accepted: list[
+      tuple[int, torch.fx.Node, fake_tensor.FakeTensor, torch.fx.Node]
+  ] = []
+  affected_nodes: set[torch.fx.Node] = set()
+  for out_idx, fw_node in enumerate(fw_outs[num_fwd_outputs:], num_fwd_outputs):
+    if not isinstance(fw_node, torch.fx.Node) or fw_node.op != "call_function":
+      continue
+    val = fw_node.meta.get("val")
+    ref = _storage_weak_ref(val)
+    if (
+        ref is None
+        or ref in excluded_storages
+        or not isinstance(val, fake_tensor.FakeTensor)
+        or val.device.type != "tpu"
+        or val.dtype == torch.float4_e2m1fn_x2
+        or val.is_conj()
+        or val.is_neg()
+        or _is_ao_op(fw_node, "offload")
+        or fw_node.meta.get("saved_tensor_with_no_vc_check", False)
+        or symbolic_shapes.has_symbolic_sizes_strides(val)
+        or val.numel() == 0
+        or (val.storage_offset() == 0 and val.is_contiguous())
+        or _has_overlapping_or_broadcast_stride(val.shape, val.stride())
+    ):
+      continue
+    bw_ph = bw_ph_by_name.pop(fw_node.name, None)
+    if bw_ph is None or bw_ph.meta.get("val") is not val:
+      continue
+    bw_users = _collect_canonicalizable_backward_users(bw_ph)
+    if bw_users is None:
+      continue
+    accepted.append((out_idx, fw_node, val, bw_ph))
+    affected_nodes.update(bw_users)
+
+  if not accepted:
+    return
+
+  new_fw_outs = list(fw_outs)
+  with torch.no_grad(), accepted[0][2].fake_mode:
+    for out_idx, fw_node, val, bw_ph in accepted:
+      clone_val = torch.ops.aten.clone.default(
+          val, memory_format=torch.contiguous_format
+      )
+      with fw_module.graph.inserting_before(fw_output_node):
+        clone_node = fw_module.graph.call_function(
+            torch.ops.aten.clone.default,
+            args=(fw_node,),
+            kwargs={"memory_format": torch.contiguous_format},
+        )
+      if "custom" in fw_node.meta:
+        clone_node.meta["custom"] = copy.deepcopy(fw_node.meta["custom"])
+      for key in ("tensor_meta", "stack_trace"):
+        if key in fw_node.meta:
+          clone_node.meta[key] = fw_node.meta[key]
+      _set_node_fake_val(clone_node, clone_val)
+      new_fw_outs[out_idx] = clone_node
+      _set_node_fake_val(bw_ph, clone_val)
+
+    # Refresh `val` and `tensor_meta` downstream of canonicalized placeholders
+    # so subsequent FX passes (e.g. barrier flattening) observe updated strides.
+    for node in bw_module.graph.nodes:
+      if node not in affected_nodes:
+        continue
+      if node.target in (
+          torch.ops.aten.view.default,
+          torch.ops.aten._unsafe_view.default,  # pylint: disable=protected-access
+      ):
+        node.target = torch.ops.aten.reshape.default
+        if "size" in node.kwargs:
+          updated_kwargs = dict(node.kwargs)
+          updated_kwargs["shape"] = updated_kwargs.pop("size")
+          node.kwargs = updated_kwargs
+      args, kwargs = _pytree.tree_map_only(
+          torch.fx.Node, lambda n: n.meta["val"], (node.args, node.kwargs)
+      )
+      target = cast(Callable[..., Any], node.target)
+      _set_node_fake_val(node, target(*args, **kwargs))
+
+  fw_output_node.args = (type(fw_outs)(new_fw_outs), *fw_output_node.args[1:])
+  fw_module.recompile()
+  bw_module.recompile()
+
+
 def min_cut_rematerialization_partition(
     joint_module: torch.fx.GraphModule,
     _joint_inputs: Any,
@@ -231,13 +490,19 @@ def min_cut_rematerialization_partition(
 ) -> tuple[torch.fx.GraphModule, torch.fx.GraphModule]:
   """Wraps PyTorch's `min_cut_rematerialization_partition` for TorchTPU."""
   _propagate_must_save_through_views(joint_module)
-  return _functorch_partitioners.min_cut_rematerialization_partition(
-      joint_module,
-      _joint_inputs,
-      compiler=compiler,
-      num_fwd_outputs=num_fwd_outputs,
-      static_lifetime_input_indices=static_lifetime_input_indices,
+  fw_module, bw_module = (
+      _functorch_partitioners.min_cut_rematerialization_partition(
+          joint_module,
+          _joint_inputs,
+          compiler=compiler,
+          num_fwd_outputs=num_fwd_outputs,
+          static_lifetime_input_indices=static_lifetime_input_indices,
+      )
   )
+  _canonicalize_saved_tensors_for_backward(
+      fw_module, bw_module, num_fwd_outputs
+  )
+  return fw_module, bw_module
 
 
 def _extract_tensor_node(node: torch.fx.Node) -> torch.fx.Node | None:
