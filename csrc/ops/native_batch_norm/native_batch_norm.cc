@@ -424,7 +424,7 @@ absl::StatusOr<MlirOpResults<3>> BuildBatchNorm(
     std::optional<mlir::MlirOp> running_variance_opt, bool training,
     double momentum, double eps, mlir::ElementType acc_dtype) {
   // `momentum` is not used here: it only matters when the running stats are
-  // updated, which BuildBatchNormTrainingAndUpdateStats does.
+  // updated, which BuildBatchNormTrainingStats does.
 
   ABSL_VLOG(1) << "BuildBatchNorm "
                << " input=" << input.ToString() << " training=" << training
@@ -478,58 +478,88 @@ absl::StatusOr<MlirOpResults<3>> BuildBatchNorm(
   }
 }
 
-absl::StatusOr<MlirOpResults<5>> BuildBatchNormTrainingAndUpdateStats(
-    mlir::MlirOp input, std::optional<mlir::MlirOp> weight_opt,
-    std::optional<mlir::MlirOp> bias_opt, mlir::MlirOp running_mean,
-    mlir::MlirOp running_variance, mlir::MlirOp momentum, double eps,
-    mlir::ElementType acc_dtype) {
-  ABSL_VLOG(1) << "BuildBatchNormTrainingAndUpdateStats "
+absl::StatusOr<MlirOpResults<4>> BuildBatchNormTrainingStats(
+    mlir::MlirOp input, mlir::MlirOp running_mean,
+    mlir::MlirOp running_variance, mlir::MlirOp momentum, const double eps,
+    const mlir::ElementType acc_dtype) {
+  ABSL_VLOG(1) << "BuildBatchNormTrainingStats "
                << " input=" << input.ToString() << " eps=" << eps;
   mlir::MlirBuilder& builder = input.getBuilder();
+  const Dimensions reduce_dims = GetBatchDimensions(
+      GetTensorTypeOrDie(input).getRank(), kTorchFeaturesDimensionIndex);
 
-  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
-  const mlir::ElementType input_dtype = GetElementTypeOrDie(input);
-  const int64_t num_features =
-      input_type.getDimSize(kTorchFeaturesDimensionIndex);
-  mlir::MlirOp weight =
-      weight_opt ? *weight_opt
-                 : MakeConstant(builder, 1.0, input_dtype, {num_features});
-  mlir::MlirOp bias =
-      bias_opt ? *bias_opt
-               : MakeConstant(builder, 0.0, input_dtype, {num_features});
-
-  auto [output_tensor, output_mean, output_variance] =
-      BuildBatchNormTrainingWithVariance(input, weight, bias, eps, acc_dtype);
-  auto output_inverted_variance = ComputeInvStd(output_variance, eps);
+  // Two-pass biased variance: mean(x), then mean((x - mean(x))^2).
+  mlir::MlirOp x = mlir::stablehlo::ConvertElementType(input, acc_dtype);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp sum, BuildSumShlo(x, reduce_dims));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp inv_n,
+                      ComputeReductionNormFactor(input, sum, reduce_dims));
+  mlir::MlirOp mean = mlir::stablehlo::Mul(sum, inv_n);
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp broadcasted_mean,
+      BroadcastIfNeeded(mean, x, {kTorchFeaturesDimensionIndex}));
+  mlir::MlirOp centered = mlir::stablehlo::Subtract(x, broadcasted_mean);
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp squared_sum,
+      BuildSumShlo(mlir::stablehlo::Mul(centered, centered), reduce_dims));
+  mlir::MlirOp variance = mlir::stablehlo::Mul(squared_sum, inv_n);
+  mlir::MlirOp invstd = ComputeInvStd(variance, eps);
 
   // Like PyTorch, update running_var with the unbiased batch variance,
   // var * n / (n - 1), where n is the number of elements per channel.
-  const Dimensions reduce_dims =
-      GetBatchDimensions(input_type.getRank(), kTorchFeaturesDimensionIndex);
   const mlir::Type stats_elem_type =
-      GetTensorTypeOrDie(output_variance).getElementType();
+      GetTensorTypeOrDie(variance).getElementType();
   mlir::MlirOp n = GetNumElements(input, stats_elem_type, reduce_dims);
   mlir::MlirOp one = MakeScalarConstant(builder, 1.0, stats_elem_type);
   mlir::MlirOp n_minus_one = mlir::stablehlo::Subtract(n, one);
   mlir::MlirOp n_over_n_minus_one = mlir::stablehlo::Div(n, n_minus_one);
   TT_ASSIGN_OR_RETURN(mlir::MlirOp unbiased_factor,
-                      BroadcastIfNeeded(n_over_n_minus_one, output_variance));
-  auto unbiased_variance =
-      mlir::stablehlo::Mul(output_variance, unbiased_factor);
+                      BroadcastIfNeeded(n_over_n_minus_one, variance));
+  mlir::MlirOp unbiased_variance =
+      mlir::stablehlo::Mul(variance, unbiased_factor);
 
   // `momentum` is a scalar input rather than a constant, so the program does
   // not depend on its value (with `momentum=None`, nn.BatchNorm passes a new
   // value on every step).
-  momentum = mlir::stablehlo::ConvertElementType(
-      momentum, GetElementTypeOrDie(output_mean));
-  TT_ASSIGN_OR_RETURN(momentum, BroadcastIfNeeded(momentum, output_mean));
-  auto new_running_mean =
-      UpdateRunningStat(running_mean, output_mean, momentum);
-  auto new_running_variance =
+  momentum =
+      mlir::stablehlo::ConvertElementType(momentum, GetElementTypeOrDie(mean));
+  TT_ASSIGN_OR_RETURN(momentum, BroadcastIfNeeded(momentum, mean));
+  mlir::MlirOp new_running_mean =
+      UpdateRunningStat(running_mean, mean, momentum);
+  mlir::MlirOp new_running_variance =
       UpdateRunningStat(running_variance, unbiased_variance, momentum);
+  return {{mean, invstd, new_running_mean, new_running_variance}};
+}
 
-  return {{output_tensor, output_mean, output_inverted_variance,
-           new_running_mean, new_running_variance}};
+absl::StatusOr<mlir::MlirOp> BuildBatchNormTrainingOutput(
+    mlir::MlirOp input, std::optional<mlir::MlirOp> weight_opt,
+    std::optional<mlir::MlirOp> bias_opt, mlir::MlirOp save_mean,
+    mlir::MlirOp save_invstd, const mlir::ElementType acc_dtype) {
+  const mlir::ElementType input_dtype = GetElementTypeOrDie(input);
+  mlir::MlirOp x = mlir::stablehlo::ConvertElementType(input, acc_dtype);
+  mlir::MlirOp mean = mlir::stablehlo::ConvertElementType(save_mean, acc_dtype);
+  mlir::MlirOp scale =
+      mlir::stablehlo::ConvertElementType(save_invstd, acc_dtype);
+  if (weight_opt) {
+    mlir::MlirOp weight =
+        mlir::stablehlo::ConvertElementType(*weight_opt, acc_dtype);
+    scale = mlir::stablehlo::Mul(scale, weight);
+  }
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp broadcasted_mean,
+      BroadcastIfNeeded(mean, x, {kTorchFeaturesDimensionIndex}));
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp broadcasted_scale,
+      BroadcastIfNeeded(scale, x, {kTorchFeaturesDimensionIndex}));
+  mlir::MlirOp centered = mlir::stablehlo::Subtract(x, broadcasted_mean);
+  mlir::MlirOp output = mlir::stablehlo::Mul(centered, broadcasted_scale);
+  if (bias_opt) {
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp broadcasted_bias,
+                        BroadcastIfNeeded(mlir::stablehlo::ConvertElementType(
+                                              *bias_opt, acc_dtype),
+                                          x, {kTorchFeaturesDimensionIndex}));
+    output = mlir::stablehlo::Add(output, broadcasted_bias);
+  }
+  return mlir::stablehlo::ConvertElementType(output, input_dtype);
 }
 
 }  // namespace torch_tpu
