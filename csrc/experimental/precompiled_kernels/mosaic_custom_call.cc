@@ -21,6 +21,7 @@
 #include <string_view>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/escaping.h"
@@ -32,9 +33,14 @@
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
+#include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
+#include "xla/xla_data.pb.h"
 
 namespace torch_tpu {
 
@@ -47,13 +53,37 @@ absl::StatusOr<std::unique_ptr<xla::HloModule>> BuildMosaicCustomCall(
       error::kInvalidArgument)
       << "aliased parameter " << aliased_parameter << " is out of range for "
       << parameters.size() << " parameters";
+  if (aliased_parameter >= 0) {
+    ABSL_CHECK_NE(  // CRASH_OK=aliased parameter must be in device memory
+        xla::LayoutUtil::MemorySpace(parameters[aliased_parameter]),
+        xla::Layout::kHostMemorySpace)
+        << "Aliased parameter " << aliased_parameter
+        << " must be in device memory, got "
+        << parameters[aliased_parameter].ToString(/*print_layout=*/true)
+        << ". This is a TorchTPU bug.";
+  }
   xla::HloComputation::Builder builder("main");
   std::vector<xla::HloInstruction*> operands;
   operands.reserve(parameters.size());
   for (const xla::Shape& shape : parameters) {
     const int p = operands.size();
-    operands.push_back(builder.AddInstruction(
-        xla::HloInstruction::CreateParameter(p, shape, absl::StrCat("p", p))));
+    xla::HloInstruction* operand = builder.AddInstruction(
+        xla::HloInstruction::CreateParameter(p, shape, absl::StrCat("p", p)));
+    if (xla::LayoutUtil::MemorySpace(shape) == xla::Layout::kHostMemorySpace) {
+      xla::Shape device_shape = shape;
+      device_shape.mutable_layout()->set_memory_space(
+          xla::Layout::kDefaultMemorySpace);
+      // CopyStart returns (destination, source, context).
+      xla::HloInstruction* const copy_start =
+          builder.AddInstruction(xla::HloInstruction::CreateCopyStart(
+              xla::ShapeUtil::MakeTupleShape(
+                  {device_shape, shape,
+                   xla::ShapeUtil::MakeShape(xla::U32, {})}),
+              operand));
+      operand = builder.AddInstruction(xla::HloInstruction::CreateUnary(
+          device_shape, xla::HloOpcode::kCopyDone, copy_start));
+    }
+    operands.push_back(operand);
   }
   const xla::HloInstruction* aliased =
       aliased_parameter >= 0 ? operands[aliased_parameter] : nullptr;
@@ -85,9 +115,17 @@ absl::StatusOr<std::unique_ptr<xla::HloModule>> BuildMosaicCustomCall(
   auto hlo = std::make_unique<xla::HloModule>("dynamic_kernel", config);
 
   auto* entry = hlo->AddEntryComputationWithLayouts(builder.Build());
-  // Backend-only compilation requires an explicit schedule.
+  // Backend-only compilation requires an explicit schedule. Start every
+  // parameter copy before waiting for the first so the copies overlap.
+  std::vector<xla::HloInstruction*> sequence =
+      entry->MakeInstructionPostOrder();
+  absl::c_stable_partition(
+      sequence, [](const xla::HloInstruction* const instruction) {
+        return instruction->opcode() == xla::HloOpcode::kParameter ||
+               instruction->opcode() == xla::HloOpcode::kCopyStart;
+      });
   xla::HloSchedule schedule(hlo.get());
-  schedule.set_sequence(entry, entry->MakeInstructionPostOrder());
+  schedule.set_sequence(entry, sequence);
   TT_RETURN_IF_ERROR(WrapXlaError(hlo->set_schedule(schedule),
                                   "failed to schedule dynamic kernel"));
   if (aliased_parameter >= 0) {
