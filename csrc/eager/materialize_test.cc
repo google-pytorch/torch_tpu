@@ -416,13 +416,24 @@ TEST_F(MaterializeTest,
     EXPECT_TRUE(ref.is_deferred());
   }
 
-  // Running the postponed materialization inserts the requested graph break,
-  // which executes all the ops.
+  // Running the postponed materialization detects the loop and executes the
+  // first iteration (the first two ops).
   ASSERT_EQ(internal::RunPostponedMaterialization(), absl::OkStatus());
-  for (const DeviceBufferRef& ref : refs) {
-    ASSERT_TRUE(WaitUntilNotDeferred(ref, absl::Minutes(1)));
-    EXPECT_EQ(ref.Synchronize(), absl::OkStatus());
-  }
+  ASSERT_TRUE(WaitUntilNotDeferred(refs[0], absl::Minutes(1)));
+  EXPECT_EQ(refs[0].Synchronize(), absl::OkStatus());
+  ASSERT_TRUE(WaitUntilNotDeferred(refs[1], absl::Minutes(1)));
+  EXPECT_EQ(refs[1].Synchronize(), absl::OkStatus());
+  EXPECT_TRUE(refs[2].is_deferred());
+  EXPECT_TRUE(refs[3].is_deferred());
+
+  // The second iteration (last two ops) will wait until either another loop
+  // iteration or an explicit materialization is requested.
+  ASSERT_TRUE(
+      EagerlyExecuteCurrentStream(MaterializationReason::kUnknown).ok());
+  ASSERT_TRUE(WaitUntilNotDeferred(refs[2], absl::Minutes(1)));
+  EXPECT_EQ(refs[2].Synchronize(), absl::OkStatus());
+  ASSERT_TRUE(WaitUntilNotDeferred(refs[3], absl::Minutes(1)));
+  EXPECT_EQ(refs[3].Synchronize(), absl::OkStatus());
 }
 
 absl::StatusOr<DeviceBufferRef> CreateIotaOp(const bool record_on_stream = true,
