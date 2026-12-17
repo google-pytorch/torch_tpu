@@ -17,7 +17,9 @@
 #ifndef TORCH_TPU_CSRC_EAGER_EXECUTION_TASK_H_
 #define TORCH_TPU_CSRC_EAGER_EXECUTION_TASK_H_
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -142,6 +144,10 @@ class ExecutionTask {
     return core_pinning_mode_;
   }
 
+  void set_trace_context_id(const uint64_t trace_context_id) {
+    trace_context_id_ = trace_context_id;
+  }
+
  private:
   explicit ExecutionTask(
       std::string name, std::vector<DeviceBufferRef> arguments,
@@ -197,6 +203,9 @@ class ExecutionTask {
   // The core pinning mode of the originating Traversal, or kUnpinned for
   // pre-compiled executables.
   CorePinningMode core_pinning_mode_;
+  // Optional XProf TraceMe context ID linking execution back to the enqueueing
+  // thread so step grouping propagates across MaterializationWorker threads.
+  std::optional<uint64_t> trace_context_id_;
   // Controls whether PJRT may donate logical inputs marked `jax.buffer_donor`.
   BufferDonationPolicy donation_policy_;
   // The parameters that the compiled kernel must not donate.

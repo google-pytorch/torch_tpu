@@ -61,6 +61,8 @@
 #include "csrc/pjrt/pjrt_execute.h"
 #include "llvm/ADT/STLExtras.h"
 #include "mlir/IR/MLIRContext.h"
+#include "tsl/profiler/lib/connected_traceme.h"
+#include "tsl/profiler/lib/context_types.h"
 #include "tsl/profiler/lib/traceme.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/shape.h"
@@ -691,7 +693,15 @@ absl::Status ExecutionTask::SetOutputNodesAsMaterialized(
 }
 
 absl::Status ExecutionTask::RunInternal() {
-  tsl::profiler::TraceMe trace("ExecutionTask::Run");
+  std::optional<tsl::profiler::TraceMe> trace;
+  std::optional<tsl::profiler::TraceMeConsumer> trace_consumer;
+  if (trace_context_id_.has_value()) {
+    trace_consumer.emplace("ExecutionTask::Run",
+                           tsl::profiler::ContextType::kGeneric,
+                           *trace_context_id_);
+  } else {
+    trace.emplace("ExecutionTask::Run");
+  }
   std::string_view task_name = "anonymous";
   if (!name_.empty()) {
     task_name = name_;
@@ -745,6 +755,10 @@ absl::Status ExecutionTask::RunInternal() {
                                std::move(non_donatable_parameters_)),
       TranslateXlaTensorOomError(_, ToString(output.element_type()),
                                  output.dimensions()));
+
+  // End the span before materialization futures resolve to exclude their hooks.
+  trace.reset();
+  trace_consumer.reset();
 
   // Assign the final results to the output nodes.
   TT_RETURN_IF_ERROR(SetOutputNodesAsMaterialized(

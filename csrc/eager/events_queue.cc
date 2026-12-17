@@ -63,6 +63,9 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "tsl/profiler/lib/connected_traceme.h"
+#include "tsl/profiler/lib/context_types.h"
+#include "tsl/profiler/lib/traceme.h"
 #include "xla/future.h"
 #include "xla/pjrt/pjrt_client.h"
 
@@ -994,13 +997,30 @@ class StreamState {
     const GraphSplitMode effective_mode =
         is_capturing_graph_ ? GraphSplitMode::kFullGraph : mode;
     if (!must_execute.empty() || !must_materialize.empty()) {
+      std::optional<uint64_t> trace_context_id;
+      std::optional<tsl::profiler::TraceMeProducer> trace_producer;
+      if (!is_capturing_graph_ &&
+          ABSL_PREDICT_FALSE(tsl::profiler::TraceMe::Active())) {
+        trace_producer.emplace("EnqueueEagerExecution",
+                               tsl::profiler::ContextType::kGeneric);
+        trace_context_id = trace_producer->GetContextId();
+      }
       EnqueueCrossStreamDependenciesLocked(cross_stream_data_dependencies);
       work_queue_.push_back(EagerExecution{
           std::move(must_execute), std::move(must_materialize),
           core_pinning_mode_.load(std::memory_order_acquire),
-          MaterializationSettings(reason, effective_mode, eager_mode)});
+          MaterializationSettings(reason, effective_mode, eager_mode),
+          trace_context_id});
     }
     if (execution_task.has_value()) {
+      std::optional<tsl::profiler::TraceMeProducer> trace_producer;
+      if (!is_capturing_graph_ &&
+          ABSL_PREDICT_FALSE(tsl::profiler::TraceMe::Active())) {
+        trace_producer.emplace("EnqueueCompiledExecution",
+                               tsl::profiler::ContextType::kGeneric);
+        execution_task->task.set_trace_context_id(
+            trace_producer->GetContextId());
+      }
       if (!is_capturing_graph_) {
         CollectCompiledExecutionCrossStreamDeps(
             execution_task->task, execution_task->stream.device_index,

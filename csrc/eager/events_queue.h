@@ -320,6 +320,9 @@ struct EagerExecution {
   CorePinningMode core_pinning_mode = CorePinningMode::kUnpinned;
   // Settings for the materialization.
   MaterializationSettings settings;
+  // Optional XProf TraceMe context ID linking materialization back to the
+  // enqueueing thread.
+  std::optional<uint64_t> trace_context_id = std::nullopt;
 };
 
 using CompiledExecution = ExecutionTask;

@@ -65,6 +65,9 @@
 #include "csrc/eager/traversal_utils.h"
 #include "csrc/pjrt/pjrt_execute.h"
 #include "mlir/IR/MLIRContext.h"
+#include "tsl/profiler/lib/connected_traceme.h"
+#include "tsl/profiler/lib/context_types.h"
+#include "tsl/profiler/lib/traceme.h"
 #include "xla/future.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/shape.h"
@@ -306,6 +309,12 @@ void ProcessEagerExecution(
     std::vector<xla::Future<void>>& materialization_futures,
     std::optional<DeviceBufferRef>& last_device_output,
     absl::Status& materialization_error) {
+  std::optional<tsl::profiler::TraceMeConsumer> trace_consumer;
+  if (eager_execution.trace_context_id.has_value()) {
+    trace_consumer.emplace("ProcessEagerExecution",
+                           tsl::profiler::ContextType::kGeneric,
+                           *eager_execution.trace_context_id);
+  }
   PrepareTraversalsOptions options{
       .graph_split_mode = eager_execution.settings.graph_split_mode,
       .core_pinning_mode = eager_execution.core_pinning_mode,
@@ -329,6 +338,12 @@ void ProcessEagerExecution(
     materialization_error = tasks_result.first_error;
   }
   for (auto& execution_task : tasks_result.execution_tasks) {
+    std::optional<tsl::profiler::TraceMeProducer> trace_producer;
+    if (ABSL_PREDICT_FALSE(tsl::profiler::TraceMe::Active())) {
+      trace_producer.emplace("EnqueueExecutionTask",
+                             tsl::profiler::ContextType::kGeneric);
+      execution_task.set_trace_context_id(trace_producer->GetContextId());
+    }
     const DeviceOutputTracking output_tracking =
         execution_task.core_pinning_mode() == CorePinningMode::kSparseCore
             ? DeviceOutputTracking::kRecordReadyFuture
