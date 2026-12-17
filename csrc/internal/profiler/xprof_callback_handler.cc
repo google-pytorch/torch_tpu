@@ -16,14 +16,20 @@
 
 #include "csrc/internal/profiler/xprof_callback_handler.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "ATen/record_function.h"
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
+#include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
+#include "absl/strings/str_replace.h"
+#include "absl/strings/strip.h"
 #include "csrc/common/context_manager.h"
 #include "csrc/common/context_states.h"
 #include "torch/csrc/profiler/orchestration/observer.h"
@@ -77,6 +83,33 @@ class XProfObserverContext : public at::ObserverContext {
          ProfilerStatus::kEnabled;
 }
 
+// Encodes a PyTorch RecordFunction into a TraceMe string.
+//
+// PyTorch emits `ProfilerStep#<N>` for `torch.profiler.profile.step()`. Because
+// `#` is the TraceMe metadata delimiter, passing it verbatim causes XProf's
+// annotation parser to truncate the step number and trailing metadata.
+// Re-encode it with explicit XProf root (`_r=1`) and `step_num` stats.
+[[nodiscard]] std::string EncodeRecordFunction(const at::RecordFunction& fn) {
+  const std::string_view name(fn.name());
+  std::string_view step_str = name;
+  int64_t step_num = 0;
+  if (absl::ConsumePrefix(&step_str, "ProfilerStep#") &&
+      absl::SimpleAtoi(step_str, &step_num) && step_num >= 0) {
+    return tsl::profiler::TraceMeEncode("ProfilerStep",
+                                        {{"_r", 1},
+                                         {"step_num", step_num},
+                                         {"pt_correlation_id", fn.handle()}});
+  }
+  // Any other `#` would also be parsed as the start of TraceMe metadata, which
+  // truncates the name and drops `pt_correlation_id`, so replace it.
+  if (absl::StrContains(name, '#')) {
+    return tsl::profiler::TraceMeEncode(absl::StrReplaceAll(name, {{"#", "_"}}),
+                                        {{"pt_correlation_id", fn.handle()}});
+  }
+  return tsl::profiler::TraceMeEncode(name,
+                                      {{"pt_correlation_id", fn.handle()}});
+}
+
 // The callback function that is called when a RecordFunction is pushed.
 // It creates a TraceMe instance and returns a XProfObserverContext.
 // Returns nullptr if there is no active XProf session, allowing PyTorch to
@@ -92,8 +125,7 @@ absl_nullable std::unique_ptr<at::ObserverContext> OnFunctionEnter(
   }
   return std::make_unique<XProfObserverContext>(
       tsl::profiler::TraceMe([&] {  // REF_CAPTURE_OK=called synchronously
-        return tsl::profiler::TraceMeEncode(
-            fn.name(), {{"pt_correlation_id", std::to_string(fn.handle())}});
+        return EncodeRecordFunction(fn);
       }));
 }
 
