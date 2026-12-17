@@ -248,7 +248,13 @@ class InplaceBufferDonationTest(seed_test_utils.RepeatableTest):
       torch.accelerator.synchronize()
       return torch.accelerator.max_memory_allocated() - base_mem
 
-    with execution_mode.set_eager_mode(EagerMode.DEFER_NEVER):
+    # Launch blocking, so that without donation the old running stats are still
+    # allocated while the new ones are: training-mode batch norm dispatches the
+    # running stats update and the output as separate ops, so in DeferNever the
+    # old running stats may be freed before the output is allocated.
+    with execution_mode.set_eager_mode(
+        EagerMode.DEFER_NEVER_AND_LAUNCH_BLOCKING
+    ):
       execution_mode.disable_inplace_buffer_donation = True
       try:
         extra_mem_without_donation = training_step_extra_memory()

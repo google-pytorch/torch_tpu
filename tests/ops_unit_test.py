@@ -3987,6 +3987,141 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     atol = 5e-2 if dtype == torch.bfloat16 else 1e-4
     self.assert_close_tpu_vs_cpu(run_backward, rtol=rtol, atol=atol)
 
+  def test_batch_norm_training_frees_forward_output(self):
+    # `x` and `y` are 32 MiB each; the running stats are 256 bytes each.
+    x_shape = (8, 64, 128, 128)
+
+    def alloc_bytes():
+      torch.accelerator.synchronize()
+      gc.collect()
+      return torch.accelerator.memory_allocated()
+
+    for eager_mode in (
+        execution_mode.EagerMode.DEFER_NEVER,
+        execution_mode.EagerMode.DEFER_AND_FUSE,
+    ):
+      with (
+          self.subTest(eager_mode=eager_mode),
+          execution_mode.set_eager_mode(eager_mode),
+      ):
+        bn = torch.nn.BatchNorm2d(x_shape[1]).to("tpu").train()
+        with torch.no_grad():
+          x = torch.ones(*x_shape, device="tpu", dtype=torch.float32)
+          x_nbytes = x.nbytes
+          y = bn(x)
+          mem_with_output = alloc_bytes()
+          del y
+          mem_without_output = alloc_bytes()
+          del x
+        self.assertGreaterEqual(
+            mem_with_output - mem_without_output, x_nbytes // 2
+        )
+        bn.eval()
+        mem_before_del_bn = alloc_bytes()
+        del bn
+        self.assertLess(mem_before_del_bn - alloc_bytes(), 1024 * 1024)
+
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      for iteration in ("warm-up", "measured"):
+        bn = torch.nn.BatchNorm2d(x_shape[1]).to("tpu").train()
+        with torch.no_grad():
+          x = torch.ones(*x_shape, device="tpu", dtype=torch.float32)
+          mem_before = alloc_bytes()
+          y = bn(x)
+          # Dropped before the deferred forward output is materialized.
+          del y
+          held = alloc_bytes() - mem_before
+          del x
+        del bn
+        _ = alloc_bytes()
+        if iteration == "measured":
+          self.assertLess(held, 1024 * 1024)
+
+  def test_batch_norm_training_with_grad_frees_forward_output(self):
+    # Autograd saves `save_mean` and `save_invstd` for the backward. They must
+    # not keep the 32 MiB output `y` allocated after it is dropped.
+    x_shape = (8, 64, 128, 128)
+
+    def alloc_bytes():
+      torch.accelerator.synchronize()
+      gc.collect()
+      return torch.accelerator.memory_allocated()
+
+    for eager_mode in (
+        execution_mode.EagerMode.DEFER_NEVER,
+        execution_mode.EagerMode.DEFER_AND_FUSE,
+    ):
+      with (
+          self.subTest(eager_mode=eager_mode),
+          execution_mode.set_eager_mode(eager_mode),
+      ):
+        bn = torch.nn.BatchNorm2d(x_shape[1]).to("tpu").train()
+        x = torch.ones(*x_shape, device="tpu", dtype=torch.float32)
+        y = bn(x)
+        z = y.relu()
+        mem_with_output = alloc_bytes()
+        del y
+        mem_without_output = alloc_bytes()
+        self.assertGreaterEqual(
+            mem_with_output - mem_without_output, x.nbytes // 2
+        )
+        z.sum().backward()
+        del z, x
+        bn.eval()
+        mem_before_del_bn = alloc_bytes()
+        del bn
+        self.assertLess(mem_before_del_bn - alloc_bytes(), 1024 * 1024)
+
+  @parameterized.parameters(
+      "out_shares_storage_with_running_mean",
+      "out_is_input",
+  )
+  def test_native_batch_norm_training_out_aliasing(self, case):
+    # Each case makes both ops of the training-mode batch norm try to donate
+    # the same buffer: either `out` and `running_mean` are disjoint slices of
+    # one buffer, or `out` is the input that the stats op also reads.
+    x = torch.randn(4, 3, 5, 6)
+    init_mean = torch.randn(3)
+    init_var = torch.rand(3) + 0.5
+
+    def run_out(device):
+      running_mean = init_mean.clone().to(device)
+      running_var = init_var.clone().to(device)
+      input_val = x.to(device)
+      if case == "out_is_input":
+        buf = x.clone().to(device)
+        input_val = buf
+        out = buf
+      else:
+        buf = torch.zeros(x.numel() + 3, device=device)
+        out = buf[: x.numel()].view(x.shape)
+        running_mean = buf[x.numel() :]
+        running_mean.copy_(init_mean.to(device))
+      torch.ops.aten.native_batch_norm.out(
+          input_val,
+          None,
+          None,
+          running_mean,
+          running_var,
+          True,
+          0.3,
+          1e-5,
+          out=out,
+          save_mean=torch.empty(3, device=device),
+          save_invstd=torch.empty(3, device=device),
+      )
+      return buf, running_mean, running_var
+
+    for eager_mode in (
+        execution_mode.EagerMode.DEFER_NEVER,
+        execution_mode.EagerMode.DEFER_AND_FUSE,
+    ):
+      with (
+          self.subTest(eager_mode=eager_mode),
+          execution_mode.set_eager_mode(eager_mode),
+      ):
+        self.assert_close_tpu_vs_cpu(run_out, rtol=1e-5, atol=1e-5)
+
   def test_batch_norm_backward_frees_grad_input(self):
     # `x` and its gradient are 32 MiB each, the gradients of the weight and the
     # bias are 256 bytes each.
