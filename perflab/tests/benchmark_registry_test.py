@@ -20,13 +20,15 @@ metric that no pattern matches never reaches the benchmark dashboards.
 """
 
 from collections.abc import Set
+import contextlib
 import dataclasses
 import os
 import re
 
 from absl.testing import absltest
-from absl.testing import flagsaver
 from perflab import batch_sweep_benchmarks
+from perflab import config as config_lib
+from perflab import device_ops as device_ops_lib
 from perflab import export as export_lib
 from perflab import flags as flags_lib
 from perflab import measure as measure_lib
@@ -188,23 +190,28 @@ def _parse_registry(text: str) -> list[_Benchmark]:
   return benchmarks
 
 
-class _Stepper:
-  """Stepper whose step does nothing."""
+class _Step:
+  """Step whose execution is a no-op."""
 
-  supports_pipelined_steps = False
+  supports_pipelining = False
 
-  def get_step_fn(self):
-    return lambda: None
-
-  def pre_warmup_init(self):
+  def prepare(self):
     pass
 
-  def post_warmup_hook(self):
+  def materialize(self):
+    pass
+
+  def run(self):
+    return None
+
+  def reset(self):
     pass
 
 
-class _DeviceOps:
-  """DeviceOps of a device that reports its peak memory but is not profiled."""
+class _BackendOps:
+  """Minimal capability bundle reporting peak memory and synthetic event time."""
+
+  can_reset_peak = True
 
   def await_result(self, out):
     del out
@@ -215,35 +222,48 @@ class _DeviceOps:
   def check_result(self, out):
     del out
 
-  def reset_peak_memory(self):
+  def is_out_of_memory(self, exc):
+    del exc
+    return False
+
+  def reset_peak(self):
     pass
 
-  def release_cached_memory(self):
+  def release_cached(self):
     pass
 
-  def agree_on_step_count(self, steps):
-    return steps
+  def all_max(self, value):
+    return value
 
   def host_barrier(self) -> None:
     pass
 
-  def peak_memory_mb(self):
+  def peak_mb(self):
     return 1.0
 
-  def allocated_memory_mb(self):
+  def allocated_mb(self):
     return 1.0
 
-  def supports_event_device_time(self) -> bool:
-    return True
-
-  def measure_step_device_time(self, step_fn):
-    out = step_fn()
-    self.await_result(out)
-    self.check_result(out)
-    return 0.5
-
-  def compile_count(self):
+  def count(self):
     return 0
+
+
+class _ConstantDeviceTimeSession:
+
+  def step(self, step_index):
+    del step_index
+    return contextlib.nullcontext()
+
+  def result(self):
+    return device_ops_lib.DeviceTimeResult(average_seconds=0.5)
+
+
+class _ConstantDeviceTimeProbe:
+
+  @contextlib.contextmanager
+  def session(self, num_steps, *, clock):
+    del num_steps, clock
+    yield _ConstantDeviceTimeSession()
 
 
 def _exported_metrics(count_flops: bool = False) -> Set[str]:
@@ -253,23 +273,37 @@ def _exported_metrics(count_flops: bool = False) -> Set[str]:
     count_flops: Whether the case is run with `--count_flops`, which also
       exports the FLOPs metrics of the case.
   """
-  with flagsaver.flagsaver(
-      min_warmup_steps=2, max_warmup_steps=2, post_warmup_steps=1
-  ):
-    metrics = measure_lib.measure(
-        _Stepper(), _DeviceOps(), name="registry_test", enable_xprof=False
-    )
+  ops = _BackendOps()
+  backend = device_ops_lib.Backend(
+      sync=ops,
+      coordinator=ops,
+      memory=ops,
+      compile_counter=ops,
+      device_time=_ConstantDeviceTimeProbe(),
+  )
+  config = config_lib.MeasureConfig(
+      min_warmup_steps=2,
+      max_warmup_steps=2,
+      post_warmup_steps=1,
+  )
+  metrics = measure_lib.measure(_Step(), backend, config, name="registry_test")
   # As the benchmark binaries set it for a case whose workload is known.
-  metrics.step_work = workload_lib.StepWork(
-      workload=workload_lib.Workload(batch_size=2, seq_len=8),
-      samples_per_step=2,
-      tokens_per_step=16,
+  metrics = dataclasses.replace(
+      metrics,
+      step_work=workload_lib.StepWork(
+          workload=workload_lib.Workload(batch_size=2, seq_len=8),
+          samples_per_step=2,
+          tokens_per_step=16,
+      ),
   )
   if count_flops:
     # As torch_benchmark_test sets them for a counted case on a device whose
     # peak FLOP/s are known.
-    metrics.model_flops_per_step = 1e12
-    metrics.peak_flops_per_second = 1e15
+    metrics = dataclasses.replace(
+        metrics,
+        model_flops_per_step=1e12,
+        peak_flops_per_second=1e15,
+    )
   return set(metrics.metric_map()) | set(_STATUS_METRICS)
 
 

@@ -21,7 +21,6 @@ the benchmark, which is declared on the spec.
 import dataclasses
 import enum
 
-from absl import flags
 from perflab import target as target_lib
 from perflab import workload as workload_lib
 
@@ -38,14 +37,6 @@ class RunScope(enum.Enum):
   PRESUBMIT = "presubmit"
 
 
-RUN_SCOPE = flags.DEFINE_enum_class(  # PYTHON_FLAG_OK=benchmark
-    "run_scope",
-    RunScope.FULL,
-    RunScope,
-    "The execution scope of the benchmark run (full vs. presubmit).",
-)
-
-
 @dataclasses.dataclass(frozen=True)
 class Context:
   """Context needed to build a benchmark workload.
@@ -60,11 +51,15 @@ class Context:
       `BenchmarkSpec.workload`), or None for a benchmark that declares none. The
       harness resolves it for each case; factories read it with
       `require_workload`.
+    fake_tensor_smoke: Whether the case runs under the FakeTensorMode CPU smoke
+      test (controls reduced smoke model sizing and disabling the weights cache
+      directory without reading global flags inside factories).
   """
 
   target: target_lib.Target
   run_scope: RunScope
   workload: workload_lib.Workload | None = None
+  fake_tensor_smoke: bool = False
 
   def require_workload(self) -> workload_lib.Workload:
     """Returns the workload to build the benchmark at.

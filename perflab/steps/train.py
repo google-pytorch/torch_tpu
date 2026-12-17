@@ -17,86 +17,54 @@ import functools
 from typing import Any
 from absl import logging
 import torch
+from perflab import descriptors
 from perflab import loss as loss_lib
 from perflab import single_trace_trainer_adapter
-from perflab import step_lib
 from perflab import target as target_lib
 from perflab.steps import common
 from perflab.steps import standard_train
 
 
-def _to_single_trace_optimizer(
-    optimizer: Any = None, use_bfloat16_moments: bool = False
-) -> single_trace_trainer_adapter.Optimizer | None:
-  """Converts a torch.optim.Optimizer into a SingleTraceTrainer Optimizer.
-
-  Args:
-    optimizer: The optimizer from the benchmark factory, or None for a
-      gradient-only step.
-    use_bfloat16_moments: Whether AdamW keeps its moments in bfloat16.
-
-  Returns:
-    The SingleTraceTrainer optimizer, or None if `optimizer` is None.
-  """
+def _build_torch_optimizer(
+    model: torch.nn.Module, optimizer: descriptors.AdamW | None
+) -> torch.optim.Optimizer | None:
+  """Builds the PyTorch optimizer for `optimizer`, or None if gradient-only."""
   if optimizer is None:
     return None
-  if isinstance(optimizer, single_trace_trainer_adapter.Optimizer):
-    return optimizer
-  defaults = getattr(optimizer, "defaults", {})
-  param_groups = getattr(optimizer, "param_groups", ())
-  if isinstance(optimizer, torch.optim.SGD):
-    return single_trace_trainer_adapter.Sgd(
-        lr=defaults.get("lr", 1e-3),
-        momentum=defaults.get("momentum", 0.0),
-        dampening=defaults.get("dampening", 0.0),
-        weight_decay=defaults.get("weight_decay", 0.0),
-        nesterov=defaults.get("nesterov", False),
-        maximize=defaults.get("maximize", False),
-        foreach=defaults.get("foreach", False),
-        fused=defaults.get("fused", True),
+  if not isinstance(optimizer, descriptors.AdamW):
+    raise TypeError(  # RAW_RAISE_OK=benchmark
+        f"Unsupported optimizer descriptor: {type(optimizer).__name__}"
+        " (expected AdamW or None)"
     )
-  if defaults.get("amsgrad", False) or defaults.get("maximize", False):
-    raise ValueError(
-        "Unsupported Adam/AdamW options (amsgrad or maximize) for"
-        f" SingleTraceTrainer: {type(optimizer).__name__}"
+  return torch.optim.AdamW(
+      model.parameters(),
+      lr=optimizer.lr,
+      betas=optimizer.betas,
+      eps=optimizer.eps,
+      weight_decay=optimizer.weight_decay,
+      capturable=True,
+      fused=True,
+  )
+
+
+def _build_single_trace_optimizer(
+    optimizer: descriptors.AdamW | None, *, use_bfloat16_moments: bool
+) -> single_trace_trainer_adapter.Optimizer | None:
+  """Builds the SingleTraceTrainer optimizer for `optimizer`, or None."""
+  if optimizer is None:
+    return None
+  if not isinstance(optimizer, descriptors.AdamW):
+    raise TypeError(  # RAW_RAISE_OK=benchmark
+        f"Unsupported optimizer descriptor: {type(optimizer).__name__}"
+        " (expected AdamW or None)"
     )
-  if isinstance(optimizer, torch.optim.AdamW):
-    beta1, beta2 = defaults.get("betas", (0.9, 0.999))
-    return single_trace_trainer_adapter.ReferenceAdamW(
-        lr=defaults.get("lr", 1e-4),
-        weight_decay=defaults.get("weight_decay", 1e-2),
-        beta1=beta1,
-        beta2=beta2,
-        eps=defaults.get("eps", 1e-8),
-        use_bfloat16_moments=use_bfloat16_moments,
-    )
-  if (
-      isinstance(optimizer, torch.optim.Adam)
-      and defaults.get("weight_decay", 0.0) == 0.0
-      and all(
-          isinstance(g, dict) and g.get("weight_decay", 0.0) == 0.0
-          for g in param_groups
-      )
-  ):
-    beta1, beta2 = defaults.get("betas", (0.9, 0.999))
-    return single_trace_trainer_adapter.ReferenceAdamW(
-        lr=defaults.get("lr", 1e-3),
-        weight_decay=0.0,
-        beta1=beta1,
-        beta2=beta2,
-        eps=defaults.get("eps", 1e-8),
-        use_bfloat16_moments=use_bfloat16_moments,
-    )
-  if isinstance(optimizer, torch.optim.Adam):
-    raise ValueError(
-        "SingleTraceTrainer does not support torch.optim.Adam with"
-        f" weight_decay={defaults.get('weight_decay')!r} (expected 0.0 or"
-        " AdamW with decoupled weight decay)"
-    )
-  raise ValueError(
-      "Unsupported torch optimizer for SingleTraceTrainer:"
-      f" {type(optimizer).__name__} (expected AdamW, SGD, or Adam with"
-      " weight_decay=0.0)"
+  return single_trace_trainer_adapter.ReferenceAdamW(
+      lr=optimizer.lr,
+      weight_decay=optimizer.weight_decay,
+      beta1=optimizer.betas[0],
+      beta2=optimizer.betas[1],
+      eps=optimizer.eps,
+      use_bfloat16_moments=use_bfloat16_moments,
   )
 
 
@@ -105,8 +73,9 @@ class SingleTraceTrainingStepper(common.BaseStepper):
 
   def __init__(
       self,
-      accum_steps: int = step_lib.DEFAULT_ACCUM_STEPS,
-      compute_loss=loss_lib.real_loss,
+      optimizer: descriptors.AdamW | None = descriptors.AdamW(),
+      loss: descriptors.LossFn | None = None,
+      accum_steps: int = descriptors.DEFAULT_ACCUM_STEPS,
   ):
     super().__init__()
     if accum_steps != 1:
@@ -114,51 +83,47 @@ class SingleTraceTrainingStepper(common.BaseStepper):
           "SingleTraceTrainingStepper only supports accum_steps=1, got"
           f" {accum_steps}"
       )
+    self._optimizer = optimizer
+    self._loss = loss
     self._accum_steps = accum_steps
-    self._compute_loss = compute_loss
     self._input_args = ()
-    self._input_kwargs = {}
+    self._input_kwargs: Mapping[str, Any] = {}
     self._trainer = None
     self._step_fn = None
 
-  def init_with_benchmark_args(
-      self, model, input_args, input_kwargs, optimizer=None, *args, **kwargs
-  ) -> None:
-    super().init_with_benchmark_args(model, *args, **kwargs)
+  def init_with_benchmark_args(self, inputs: descriptors.ModelInputs) -> None:
+    super().init_with_benchmark_args(inputs)
     assert self._model is not None
-    self._input_args = input_args
-    self._input_kwargs = input_kwargs
+    self._input_args = inputs.args
+    self._input_kwargs = inputs.kwargs
     self._step_fn = None
     params = list(self._model.parameters())
     use_bfloat16_moments = bool(params) and all(
         p.dtype == torch.bfloat16 for p in params
     )
     if self._input_args and self._input_kwargs:
-      compute_loss = self._compute_loss
+      loss_fn = loss_lib.real_loss if self._loss is None else self._loss
 
       def compute_loss_fn(m, a, _kw):
-        return compute_loss(m, a[0], a[1])
+        return loss_fn(m, a[0], a[1])
 
-    elif self._compute_loss is loss_lib.real_loss:
-      compute_loss_fn = None
     else:
-      compute_loss_fn = self._compute_loss
+      compute_loss_fn = self._loss
     self._trainer = single_trace_trainer_adapter.SingleTraceTrainerAdapter(
         model=self._model,
-        optimizer=_to_single_trace_optimizer(
-            optimizer, use_bfloat16_moments=use_bfloat16_moments
+        optimizer=_build_single_trace_optimizer(
+            self._optimizer, use_bfloat16_moments=use_bfloat16_moments
         ),
-        # Keep the built-in loss for the default `real_loss` unless both
-        # positional and keyword inputs are packed together. Both pick the
-        # same loss when `real_loss` succeeds, and the built-in loss falls back
-        # to averaging `logits` or the first output tensor where `real_loss`
-        # raises.
+        # Keep the built-in loss when `loss` is None unless both positional and
+        # keyword inputs are packed together. Both pick the same loss when
+        # `real_loss` succeeds, and the built-in loss falls back to averaging
+        # `logits` or the first output tensor where `real_loss` raises.
         compute_loss_fn=compute_loss_fn,
     )
 
-  def compile(self, compile_config, target):
+  def compile(self, compile_config, target, compile_fn=None):
     # SingleTraceTrainerAdapter always compiles using StaticCompiler with input donation.
-    del compile_config, target
+    del compile_config, target, compile_fn
 
   @staticmethod
   def _step_function(step_fn, inputs):
@@ -172,7 +137,11 @@ class SingleTraceTrainingStepper(common.BaseStepper):
       return dict(self._model.named_parameters())
     return {}
 
-  def get_step_fn(self):
+  @property
+  def is_materialized(self) -> bool:
+    return self._step_fn is not None
+
+  def materialize(self) -> None:
     assert self._trainer is not None
     if self._step_fn is None:
       if self._input_args and self._input_kwargs:
@@ -183,7 +152,12 @@ class SingleTraceTrainingStepper(common.BaseStepper):
         inputs = self._input_args
       step_fn = self._trainer.make_compiled_train_step(example_inputs=inputs)
       self._step_fn = functools.partial(self._step_function, step_fn, inputs)
-    return self._step_fn
+
+  def run(self) -> Any:
+    if self._step_fn is None:
+      self.materialize()
+    assert self._step_fn is not None
+    return self._step_fn()
 
 
 class TrainingStepper:
@@ -191,33 +165,31 @@ class TrainingStepper:
 
   def __init__(
       self,
-      accum_steps: int = step_lib.DEFAULT_ACCUM_STEPS,
-      compute_loss=loss_lib.real_loss,
-      use_single_trace: bool = True,
+      optimizer: descriptors.AdamW | None = descriptors.AdamW(),
+      loss: descriptors.LossFn | None = None,
+      accum_steps: int = descriptors.DEFAULT_ACCUM_STEPS,
+      single_trace: bool = True,
   ):
+    self._optimizer = optimizer
+    self._loss = loss
     self._accum_steps = accum_steps
-    self._compute_loss = compute_loss
-    self._use_single_trace = use_single_trace and accum_steps == 1
-    self._init_args = ()
-    self._init_kwargs = {}
+    self._use_single_trace = single_trace and accum_steps == 1
+    self._inputs: descriptors.ModelInputs | None = None
     self._compile_args = ()
     self._standard_stepper = standard_train.StandardTrainingStepper(
-        accum_steps=accum_steps, compute_loss=compute_loss
+        accum_steps=accum_steps,
+        compute_loss=loss_lib.real_loss if loss is None else loss,
     )
     self._single_trace_stepper: SingleTraceTrainingStepper | None = None
 
-  def init_with_benchmark_args(
-      self, model, input_args, input_kwargs, optimizer, *args, **kwargs
-  ) -> None:
-    self._init_args = (model, input_args, input_kwargs, optimizer, *args)
-    self._init_kwargs = kwargs
+  def init_with_benchmark_args(self, inputs: descriptors.ModelInputs) -> None:
+    self._inputs = inputs
     self._single_trace_stepper = None
-    self._standard_stepper.init_with_benchmark_args(
-        model, input_args, input_kwargs, optimizer, *args, **kwargs
-    )
+    torch_optimizer = _build_torch_optimizer(inputs.model, self._optimizer)
+    self._standard_stepper.init_with_benchmark_args(inputs, torch_optimizer)
 
-  def compile(self, compile_config, target) -> None:
-    self._compile_args = (compile_config, target)
+  def compile(self, compile_config, target, compile_fn) -> None:
+    self._compile_args = (compile_config, target, compile_fn)
     # SingleTraceTrainer compiles through the torch_tpu StaticCompiler, so it
     # only applies to TPU targets. Other devices keep the standard stepper.
     if (
@@ -225,22 +197,23 @@ class TrainingStepper:
         and target.device_kind == target_lib.DeviceKind.TPU
     ):
       try:
+        assert self._inputs is not None
         single_trace_stepper = SingleTraceTrainingStepper(
-            accum_steps=self._accum_steps, compute_loss=self._compute_loss
+            optimizer=self._optimizer,
+            loss=self._loss,
+            accum_steps=self._accum_steps,
         )
-        single_trace_stepper.init_with_benchmark_args(
-            *self._init_args, **self._init_kwargs
-        )
-        single_trace_stepper.compile(compile_config, target)
+        single_trace_stepper.init_with_benchmark_args(self._inputs)
+        single_trace_stepper.compile(compile_config, target, compile_fn)
         self._single_trace_stepper = single_trace_stepper
       except Exception as e:  # pylint: disable=broad-except
         self._fall_back_to_standard(e)
     else:
-      self._standard_stepper.compile(compile_config, target)
+      self._standard_stepper.compile(compile_config, target, compile_fn)
 
   @property
-  def supports_pipelined_steps(self) -> bool:
-    return self._active_stepper.supports_pipelined_steps
+  def supports_pipelining(self) -> bool:
+    return self._active_stepper.supports_pipelining
 
   @property
   def _active_stepper(
@@ -260,11 +233,11 @@ class TrainingStepper:
     """Returns the current model parameters from the active stepper."""
     return self._active_stepper.get_params()
 
-  def pre_warmup_init(self) -> None:
-    self._active_stepper.pre_warmup_init()
+  def prepare(self) -> None:
+    self._active_stepper.prepare()
 
-  def post_warmup_hook(self) -> None:
-    self._active_stepper.post_warmup_hook()
+  def reset(self) -> None:
+    self._active_stepper.reset()
 
   def _fall_back_to_standard(self, reason: BaseException) -> None:
     """Disables single-tracing for this benchmark and compiles the normal path."""
@@ -278,38 +251,49 @@ class TrainingStepper:
     self._single_trace_stepper = None
     self._standard_stepper.compile(*self._compile_args)
 
-  def get_step_fn(self):
+  def materialize(self) -> None:
     if self._single_trace_stepper is None:
-      return self._standard_stepper.get_step_fn()
+      self._standard_stepper.materialize()
+      return
     try:
-      return self._single_trace_stepper.get_step_fn()
+      self._single_trace_stepper.materialize()
     except Exception as e:  # pylint: disable=broad-except
       self._fall_back_to_standard(e)
-      return self._standard_stepper.get_step_fn()
+      self._standard_stepper.materialize()
+
+  def run(self) -> Any:
+    if (
+        self._single_trace_stepper is not None
+        and not self._single_trace_stepper.is_materialized
+    ):
+      self.materialize()
+    return self._active_stepper.run()
 
 
-@step_lib.register_stepper(step_lib.StepperType.TRAINING)
 def training(
-    accum_steps: int = step_lib.DEFAULT_ACCUM_STEPS,
-    compute_loss=loss_lib.real_loss,
-    use_single_trace: bool = True,
-) -> step_lib.Stepper:
+    optimizer: descriptors.AdamW | None = descriptors.AdamW(),
+    loss: descriptors.LossFn | None = None,
+    accum_steps: int = descriptors.DEFAULT_ACCUM_STEPS,
+    single_trace: bool = True,
+) -> TrainingStepper:
   """Forward+backward over accum_steps micro-batches, then one optimizer step.
 
-  If the benchmark factory returns `None` as the optimizer, the step is
-  gradient-only: it calls `model.zero_grad(set_to_none=True)`, runs
-  forward+backward, and takes no optimizer step, so the params stay unchanged
-  and `param.grad` holds the gradients of the last step. The single-trace path
-  builds `SingleTraceTrainer(optimizer=None)`, which computes the gradients in
-  the compiled step and writes them to `param.grad`.
+  If `optimizer` is `None`, the step is gradient-only: it calls
+  `model.zero_grad(set_to_none=True)`, runs forward+backward, and takes no
+  optimizer step, so the params stay unchanged and `param.grad` holds the
+  gradients of the last step. The single-trace path builds
+  `SingleTraceTrainer(optimizer=None)`, which computes the gradients in the
+  compiled step and writes them to `param.grad`.
 
   Args:
+    optimizer: Math-only optimizer descriptor, or `None` for gradient-only.
+    loss: Optional callable computing a scalar loss from `(model, args,
+      kwargs)`. `None` uses `real_loss` on the standard path and preserves the
+      built-in `SingleTraceTrainer` fallback when only positional or keyword
+      inputs are present.
     accum_steps: The number of micro-batches to accumulate gradients over before
       taking an optimizer step.
-    compute_loss: A callable to compute the loss from the model output. Defaults
-      to `real_loss`. Override the compute_loss function if you want to measure
-      a different backward graph than the one measured by the default.
-    use_single_trace: Whether to use SingleTraceTrainer for compiled execution.
+    single_trace: Whether to request `SingleTraceTrainer` for compiled TPU runs.
 
   Returns:
     A composite TrainingStepper instance.
@@ -317,34 +301,35 @@ def training(
   if accum_steps < 1:
     raise ValueError(f"accum_steps must be >= 1, got {accum_steps}")
   return TrainingStepper(
+      optimizer=optimizer,
+      loss=loss,
       accum_steps=accum_steps,
-      compute_loss=compute_loss,
-      use_single_trace=use_single_trace,
+      single_trace=single_trace,
   )
 
 
-@step_lib.register_stepper(step_lib.StepperType.SINGLE_TRACE_TRAINING)
 def single_trace_training(
-    accum_steps: int = step_lib.DEFAULT_ACCUM_STEPS,
-    compute_loss=loss_lib.real_loss,
-) -> step_lib.Stepper:
+    optimizer: descriptors.AdamW | None = descriptors.AdamW(),
+    loss: descriptors.LossFn | None = None,
+    accum_steps: int = descriptors.DEFAULT_ACCUM_STEPS,
+) -> SingleTraceTrainingStepper:
   """Forward+backward over accum_steps micro-batches, then one optimizer step.
 
-  If the benchmark factory returns `None` as the optimizer, the step is
-  gradient-only: `SingleTraceTrainer(optimizer=None)` computes the gradients in
-  the compiled step and writes them to `param.grad`, and the params stay
-  unchanged.
+  If `optimizer` is `None`, the step is gradient-only:
+  `SingleTraceTrainer(optimizer=None)` computes the gradients in the compiled
+  step and writes them to `param.grad`, and the params stay unchanged.
 
   Args:
+    optimizer: Math-only optimizer descriptor, or `None` for gradient-only.
+    loss: Optional callable computing a scalar loss from `(model, args,
+      kwargs)`.
     accum_steps: The number of micro-batches to accumulate gradients over before
       taking an optimizer step.
-    compute_loss: A callable to compute the loss from the model output. Defaults
-      to `real_loss`. Override the compute_loss function if you want to measure
-      a different backward graph than the one measured by the default.
   """
   if accum_steps < 1:
     raise ValueError(f"accum_steps must be >= 1, got {accum_steps}")
   return SingleTraceTrainingStepper(
+      optimizer=optimizer,
+      loss=loss,
       accum_steps=accum_steps,
-      compute_loss=compute_loss,
   )

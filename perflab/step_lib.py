@@ -12,100 +12,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stepper types and protocols for benchmarking."""
+"""Step lifecycle protocol for benchmarking."""
 
-from collections.abc import Callable
-import enum
-from typing import Any, Protocol, TypeAlias, TypeVar, runtime_checkable
-
-# The callable that is actually benchmarked. Nullary as all inputs/model are bound within the factory.
-StepFn: TypeAlias = Callable[[], Any]
+from typing import Any, Protocol, runtime_checkable
 
 
-# Relates one-to-one with the actual stepper implementations registered in steps/....
-# Individual benchmarks specify desired stepper via this enum upon registration.
-class StepperType(enum.Enum):
-  """The closed set of step types."""
-
-  # Single trivial forward pass per benchmark step.
-  FORWARD = "forward"
-
-  # Training loop with fwd+bwd+loss+opt.step(). Configurable grad acc & loss function.
-  TRAINING = "training"
-
-  # Training loop traced with functorch. Only works with compiled.
-  SINGLE_TRACE_TRAINING = "single_trace_training"
-
-  # For decoder-only models (e.g. LLama) that have a distinct prefill and decode step.
-  # This stepper facilitates an unmeasured prefill, followed by `n` measured decode steps.
-  DECODER_ONLY_DECODE = "decoder_only_decode"
-
-
-# The default number of micro-batches that a training step runs before its
-# optimizer step (`accum_steps` of the TRAINING and SINGLE_TRACE_TRAINING
-# steppers).
-DEFAULT_ACCUM_STEPS = 1
-
-# The default number of tokens that a DECODER_ONLY_DECODE step decodes per
-# sequence (`output_tokens` of the decode stepper).
-DEFAULT_DECODE_OUTPUT_TOKENS = 16
-
-
-# Basic stepper functionality, single step fn and compile hook.
 @runtime_checkable
-class Stepper(Protocol):
+class Step(Protocol):
+  """Minimal lifecycle protocol driven by `measure()`.
 
-  # Whether steps can be dispatched back to back without waiting for each
-  # step's result, so that measure() times pipelined steps and takes the
-  # throughput from them. Steppers that don't support it keep the throughput of
-  # the synchronized steps.
+  `measure()` invokes the lifecycle hooks in a strict order:
+    1. `prepare()` once before `gc.freeze()` and before the step-0 timer starts.
+    2. `materialize()` once inside the step-0 timing window, immediately before
+       the first `run()`.
+    3. `run()` repeatedly across warmup, synchronized, peak-memory, pipelined,
+       and device-time windows, with `reset()` called after each step to restore
+       per-step state.
+  """
+
   @property
-  def supports_pipelined_steps(self) -> bool:
+  def supports_pipelining(self) -> bool:
+    """Whether `measure()` may dispatch back-to-back steps without syncing."""
     ...
 
-  # Initialize the stepper with the arguments returned from a benchmark spec's factory.
-  def init_with_benchmark_args(self, *args: Any, **kwargs: Any) -> None:
+  def prepare(self) -> None:
+    """Runs one-time pre-warmup setup (e.g.
+
+    decode prefill) before `gc.freeze()`.
+    """
     ...
 
-  # Get actual step callable usable for benchmarking. Any stepper-specific args
-  # are bound within this method and the returned callable is nullary.
-  def get_step_fn(self) -> StepFn:
+  def materialize(self) -> None:
+    """Constructs or traces the runnable step inside the step-0 wall clock."""
     ...
 
-  # Apply compilation to the internals based on config.
-  def compile(self, compile_config: Any, target: Any) -> None:
+  def run(self) -> Any:
+    """Executes one benchmark step and returns output tensor(s) on the target device."""
     ...
 
-  # Optional initialization hook called before warmup (e.g. for prefill)
-  def pre_warmup_init(self) -> None:
+  def reset(self) -> None:
+    """Resets mutable per-step state (e.g.
+
+    KV caches) without triggering recompilation.
+    """
     ...
-
-  # Optional hook called after warmup (e.g. for cache resets)
-  def post_warmup_hook(self) -> None:
-    ...
-
-
-# Convenience aliases removed, simple forward and training share same Stepper protocol.
-
-# A factory of a specific stepper type.
-StepperT = TypeVar("StepperT", bound=Stepper)
-StepperFactory: TypeAlias = Callable[..., StepperT]
-
-STEPPERS: dict[StepperType, Callable[..., Stepper]] = {}
-
-
-def register_stepper(name: StepperType):
-  """Register a step factory under `name`."""
-
-  def deco(factory):
-    if name in STEPPERS:
-      raise ValueError(f"duplicate step: {name}")
-    STEPPERS[name] = factory
-    return factory
-
-  return deco
-
-
-def resolve_stepper(name: StepperType, **kwargs) -> Stepper:
-  """Build the stepper with the provided kwargs."""
-  return STEPPERS[name](**kwargs)

@@ -43,10 +43,14 @@ torch_tpu_py_test(
     tags = ["notsan"],  # TODO(b/584257115): Fails under OSS TSan.
     deps = [
         "//perflab:compile",
+        "//perflab:config",
         "//perflab:context",
+        "//perflab:descriptors",
         "//perflab:registry",
+        "//perflab:run_mode",
         "//perflab:step_lib",
         "//perflab:target",
+        "//perflab/torchax:framework",
         "//perflab/torchax:torchax_step",
         "//shims/absl_py/testing:absltest",
         "//shims/absl_py/testing:parameterized",
@@ -64,6 +68,7 @@ torch_tpu_py_test(
     srcs = ["optimizer_test.py"],
     tags = ["notsan"],  # TODO(b/584257115): Fails under OSS TSan.
     deps = [
+        "//perflab:descriptors",
         "//perflab/torchax:optimizer",
         "//shims/absl_py/testing:absltest",
         "//shims/absl_py/testing:parameterized",
