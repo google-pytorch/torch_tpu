@@ -20,7 +20,6 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
-#include <mutex>  // NOLINT(build/c++11) - std::mutex required by PyTorch
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1222,8 +1221,7 @@ absl::Status SetManualSeed(uint64_t seed, c10::DeviceIndex idx) {
   TT_ASSIGN_OR_RETURN(at::Generator* const gen,
                       instances->GetEagerDefaultGenerator(idx));
   auto* const gen_impl = gen->get<EagerModeDeviceGeneratorImpl>();
-  // NOLINTNEXTLINE(build/c++11) - std::mutex required by PyTorch
-  const std::scoped_lock<std::mutex> lock(gen_impl->mutex_);
+  const ScopedGeneratorLock lock(*gen_impl);
   return gen_impl->SetCurrentSeedStatus(seed);
 }
 

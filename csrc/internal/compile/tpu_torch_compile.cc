@@ -1552,9 +1552,11 @@ class MultiGeneratorLocker {
   // Extracts mutexes from generators, sorts them by address to prevent
   // deadlocks, and removes duplicates to prevent self-deadlocking.
   explicit MultiGeneratorLocker(std::vector<at::Generator>& generators) {
-    // Extract the underlying std::mutex pointers
+    // Extract the underlying std::mutex pointers. Address-sorted
+    // multi-generator locking releases the GIL before blocking in Enter().
     for (auto& gen : generators) {
-      sorted_unique_mutexes_.push_back(&gen.mutex());
+      sorted_unique_mutexes_.push_back(
+          &gen.mutex());  // GENERATOR_MUTEX_OK=see above
     }
 
     // Sort by memory address to prevent AB-BA deadlocks across threads.
@@ -2137,8 +2139,10 @@ class ScopedGeneratorLocks {
       return;
     }
     absl::InlinedVector<std::mutex*, 2> unique_mutexes;
+    // Address-sorted multi-generator locking uses non-blocking try_lock() or
+    // releases the GIL before blocking.
     for (at::Generator& gen : generators) {
-      unique_mutexes.push_back(&gen.mutex());
+      unique_mutexes.push_back(&gen.mutex());  // GENERATOR_MUTEX_OK=see above
     }
     if (unique_mutexes.size() > 1) {
       std::sort(unique_mutexes.begin(), unique_mutexes.end());

@@ -37,7 +37,6 @@ torch_tpu_cc_library(
         "//csrc/eager:tensor_to_buffer",
         "//csrc/ops:op_builder_utils",
         "//csrc/ops:op_names",
-        "//csrc/ops:python_context",
         "//csrc/ops:rng_utils",
         "//csrc/ops/macros:kernel",
         "//csrc/ops/min_max",

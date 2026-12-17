@@ -1831,3 +1831,31 @@ presubmit {
       "ALLOW_COPYRIGHT_YEAR_UPDATE=<reason> to your CL description."
   }
 }
+
+# Disallow locking a generator's `mutex_` directly in csrc/ code.
+presubmit {
+  path_regexp: "torch_tpu/csrc/.*\\.(cc|cpp|h)"
+  path_expression_exclusion: "torch_tpu/csrc/eager/device_gen_impl.h"
+
+  check_contents {
+    base {
+      id: "CheckDirectGeneratorMutexLock"
+      disable_tags: "ROLLBACK_OF"
+    }
+    prohibited_regexp: "(->|\\.)(mutex_\\b|mutex\\(\\))"
+    suppression_regexp:
+      "\\bGENERATOR_MUTEX_OK=.+|"
+      "^\\s*//.*(->|\\.)(mutex_\\b|mutex\\(\\))"
+    failure_status: ERROR
+    failure_message:
+      "Please do not lock `gen->mutex_` or `gen.mutex()` directly in TorchTPU "
+      "C++ code. With lazy Python traceback capture, dispatching a "
+      "`DeferredOp` while holding a generator's mutex can acquire the GIL "
+      "under the mutex and deadlock with PyTorch's `GIL -> gen->mutex_` lock "
+      "order. Use `ScopedGeneratorLock` (in `csrc/eager/device_gen_impl.h`) or "
+      "`DispatchRngOp*` (in `csrc/ops/rng_utils.h`) instead. If this is not a "
+      "generator mutex or you have a legitimate reason to access it directly, "
+      "add a `// GENERATOR_MUTEX_OK=<reason>` comment on the same line."
+    check_delta_only: true
+  }
+}

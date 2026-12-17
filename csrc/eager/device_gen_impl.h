@@ -47,6 +47,7 @@
 //   instances are returned.
 
 #include <cstdint>
+#include <mutex>  // NOLINT(build/c++11) - std::mutex required by PyTorch
 #include <optional>
 #include <string>
 #include <utility>
@@ -61,6 +62,7 @@
 #include "c10/core/TensorImpl.h"
 #include "c10/util/Optional.h"
 #include "c10/util/intrusive_ptr.h"
+#include "csrc/ops/python_context.h"
 #include "torch/headeronly/core/DeviceType.h"
 
 namespace torch_tpu {
@@ -224,6 +226,26 @@ class DeviceGeneratorImplBase : public c10::GeneratorImpl {
   // `t` must be a 1D tensor of dtype UInt64 and size 2 on this generator's TPU
   // device containing {seed, offset} with the generator's current seed.
   virtual absl::Status SetDeviceStateTensor(at::Tensor t) = 0;
+};
+
+// Acquires `gen.mutex_` after ensuring any pending lazy Python traceback
+// capture has run, preserving PyTorch's `GIL -> gen.mutex_` lock ordering.
+class [[nodiscard]] ScopedGeneratorLock {
+ public:
+  explicit ScopedGeneratorLock(DeviceGeneratorImplBase& gen)
+      : lock_(gen.mutex_, std::defer_lock) {
+    CapturePythonTracebackIfNeeded();
+    lock_.lock();
+  }
+
+  ScopedGeneratorLock(const ScopedGeneratorLock&) = delete;
+  ScopedGeneratorLock& operator=(const ScopedGeneratorLock&) = delete;
+  ScopedGeneratorLock(ScopedGeneratorLock&&) = delete;
+  ScopedGeneratorLock& operator=(ScopedGeneratorLock&&) = delete;
+
+ private:
+  // NOLINTNEXTLINE(build/c++11) - std::mutex required by PyTorch
+  std::unique_lock<std::mutex> lock_;
 };
 
 // Concrete generator implementation used during normal eager execution.
