@@ -18,8 +18,7 @@ Every extracted event gets an integer timestamp. Program order, DMA causality
 (start < read done <= write done), and counting-semaphore semantics (a wait
 completes only after enough signals, including progressive byte arrival on DMA
 semaphores) become difference and pseudo-Boolean constraints over those
-timestamps. The checker then asks the Google OR-Tools CP-SAT solver
-(`cp_model`):
+timestamps. The checker then asks the Z3 SMT solver (`z3`):
 
 * whether any complete schedule exists at all; if not, some wait can never be
   satisfied and the kernel deadlocks, and
@@ -35,30 +34,20 @@ import dataclasses
 import importlib
 import importlib.util
 import itertools
-import types
+import math
 from typing import Any, TYPE_CHECKING
 
 from torch_tpu._internal.pallas.verify import findings
 from torch_tpu._internal.pallas.verify import jaxpr_model
 
 
-def _load_optional_module(module_name: str) -> types.ModuleType | None:
-  """Imports `module_name` if installed, returning None when unavailable.
-
-  In OSS builds, `ortools` belongs to the optional `torch_tpu[verify]` extra.
-  """
-  parts = module_name.split(".")
-  for idx in range(1, len(parts) + 1):
-    if importlib.util.find_spec(".".join(parts[:idx])) is None:
-      return None
-  return importlib.import_module(module_name)
-
-
 if TYPE_CHECKING:
-  from ortools.sat.python import cp_model
+  import z3
 else:
-  cp_model = _load_optional_module(
-      "ortools.sat.python.cp_model"
+  z3 = (
+      importlib.import_module("z3")
+      if importlib.util.find_spec("z3") is not None
+      else None
   )
 
 _PHASE = findings.Phase.MODEL_CHECK
@@ -67,8 +56,11 @@ _Category = findings.FindingCategory
 _SHARED_MEMORY_SPACES = frozenset({"hbm", "vmem_shared"})
 # Cap on conflicting access pairs checked by the solver per kernel model.
 _MAX_RACE_CANDIDATES = 2048
-# Default time budget per CP-SAT solver query.
+# Default time budget per Z3 solver query.
 DEFAULT_SOLVER_TIMEOUT_SECONDS = 5.0
+# Signed 32-bit bounds for Z3's `PbGe` C API (`Z3_mk_pbge` takes `int`).
+_CINT_MIN = -(1 << 31)
+_CINT_MAX = (1 << 31) - 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -78,8 +70,8 @@ class ModelCheckConfig:
   Attributes:
     max_unrolled_iterations: Bound on unrolled grid points, loop iterations, and
       scan steps per kernel.
-    solver_timeout_seconds: Time budget for each solver query (`0` disables
-      CP-SAT solving).
+    solver_timeout_seconds: Time budget for each solver query (`0` disables Z3
+      solving).
     tpu_version: Target TPU generation used for generation-specific hardware and
       DMA done-count rules and when synthesizing a compile-only abstract mesh.
   """
@@ -176,7 +168,7 @@ class _Access:
 
 @dataclasses.dataclass(frozen=True)
 class _RaceCandidate:
-  """A pair of potentially conflicting memory accesses encoded in CP-SAT."""
+  """A pair of potentially conflicting memory accesses encoded in Z3."""
 
   first: _Access
   second: _Access
@@ -184,7 +176,7 @@ class _RaceCandidate:
   buf_name: str
   category: findings.FindingCategory
   bucket_key: tuple[Any, ...]
-  lit: cp_model.IntVar
+  lit: z3.BoolRef
 
 
 @dataclasses.dataclass(frozen=True)
@@ -591,21 +583,20 @@ def _check_conservation(
 class _Encoder:
   """Builds the difference-logic model of a schedule."""
 
-  def __init__(self, max_time: int) -> None:
-    self.model = cp_model.CpModel()
-    self._max_time = max(max_time, 1)
-    self._bool_count = 0
-    self.vars: dict[str, cp_model.IntVar] = {}
+  def __init__(self) -> None:
+    # Dedicated context per solve so concurrent callers do not share Z3's global
+    # context (important under free-threaded Python).
+    self.ctx = z3.Context()
+    self.solver = z3.Solver(ctx=self.ctx)
+    self.vars: dict[str, z3.ArithRef] = {}
 
-  def new_bool_var(self) -> cp_model.IntVar:
-    idx = self._bool_count
-    self._bool_count += 1
-    return self.model.new_bool_var(f"b_{idx}")
+  def new_bool_var(self) -> z3.BoolRef:
+    return z3.FreshBool("b", self.ctx)
 
-  def var(self, point: _TimePoint) -> cp_model.IntVar:
+  def var(self, point: _TimePoint) -> z3.ArithRef:
     var = self.vars.get(point.key)
     if var is None:
-      var = self.model.new_int_var(0, self._max_time, point.key)
+      var = z3.Int(point.key, self.ctx)
       self.vars[point.key] = var
     return var
 
@@ -613,37 +604,42 @@ class _Encoder:
       self,
       a: _TimePoint,
       b: _TimePoint,
-      guard: cp_model.BoolVarT | None = None,
+      guard: z3.BoolRef | None = None,
   ) -> None:
     """Adds `t[a] + 1 <= t[b]`."""
-    ct = self.model.add(self.var(a) + 1 <= self.var(b))
-    if guard is not None:
-      ct.only_enforce_if(guard)
+    ct = self.var(a) + 1 <= self.var(b)
+    self.solver.add(ct if guard is None else z3.Implies(guard, ct))
 
   def not_after(
       self,
       a: _TimePoint,
       b: _TimePoint,
-      guard: cp_model.BoolVarT | None = None,
+      guard: z3.BoolRef | None = None,
   ) -> None:
     """Adds `t[a] <= t[b]`."""
-    ct = self.model.add(self.var(a) <= self.var(b))
-    if guard is not None:
-      ct.only_enforce_if(guard)
+    ct = self.var(a) <= self.var(b)
+    self.solver.add(ct if guard is None else z3.Implies(guard, ct))
 
   def add_pb_ge(
       self,
-      terms: Sequence[tuple[int, cp_model.BoolVarT]],
+      terms: Sequence[tuple[int, z3.BoolRef]],
       rhs: int,
   ) -> None:
     """Adds `sum(coeff * lit for coeff, lit in terms) >= rhs`."""
     if not terms:
       if rhs > 0:
-        self.model.add_bool_or([])
+        self.solver.add(False)
       return
-    lits = [lit for _, lit in terms]
-    coeffs = [coeff for coeff, _ in terms]
-    self.model.add(cp_model.LinearExpr.weighted_sum(lits, coeffs) >= rhs)
+    # Prefer native `PbGe` when weights fit in signed 32-bit `c_int`; fall back
+    # to arbitrary-precision `Sum`/`If` for larger DMA byte counts.
+    if _CINT_MIN <= rhs <= _CINT_MAX and all(
+        _CINT_MIN <= coeff <= _CINT_MAX for coeff, _ in terms
+    ):
+      self.solver.add(z3.PbGe([(lit, coeff) for coeff, lit in terms], rhs))
+      return
+    self.solver.add(
+        z3.Sum([z3.If(lit, coeff, 0) for coeff, lit in terms]) >= rhs
+    )
 
 
 def _encode_semaphore(
@@ -651,7 +647,7 @@ def _encode_semaphore(
 ) -> None:
   """Encodes counting-semaphore semantics for the waits on one semaphore."""
   # order[(i, j)] states whether wait i completes before wait j (i < j).
-  order: dict[tuple[int, int], cp_model.BoolVarT | bool] = {}
+  order: dict[tuple[int, int], z3.BoolRef | bool] = {}
   for i, j in itertools.combinations(range(len(waits)), 2):
     rel = _static_order(waits[i].point, waits[j].point)
     if rel:
@@ -659,14 +655,14 @@ def _encode_semaphore(
       continue
     lit = enc.new_bool_var()
     enc.before(waits[i].point, waits[j].point, lit)
-    enc.before(waits[j].point, waits[i].point, lit.negated())
+    enc.before(waits[j].point, waits[i].point, z3.Not(lit))
     order[(i, j)] = lit
 
-  def wait_precedes(i: int, j: int) -> cp_model.BoolVarT | bool:
+  def wait_precedes(i: int, j: int) -> z3.BoolRef | bool:
     if i < j:
       return order[(i, j)]
     rel = order[(j, i)]
-    return (not rel) if isinstance(rel, bool) else rel.negated()
+    return (not rel) if isinstance(rel, bool) else z3.Not(rel)
 
   dma_sigs = [
       s
@@ -682,9 +678,9 @@ def _encode_semaphore(
   for j, wait in enumerate(waits):
     # A wait completes once the signals before it cover its own amount plus
     # what earlier decrementing waits consumed.
-    terms: list[tuple[int, cp_model.BoolVarT]] = []
+    terms: list[tuple[int, z3.BoolRef]] = []
     rhs = wait.amount
-    unordered_wait_terms: list[tuple[int, cp_model.BoolVarT]] = []
+    unordered_wait_terms: list[tuple[int, z3.BoolRef]] = []
     for i, other in enumerate(waits):
       if i == j or not other.decrement:
         continue
@@ -731,16 +727,16 @@ def _encode_semaphore(
         elif start_rel == 0:
           start_lit = enc.new_bool_var()
           enc.before(sig.dma_start_point, wait.point, start_lit)
-          enc.not_after(wait.point, sig.dma_start_point, start_lit.negated())
+          enc.not_after(wait.point, sig.dma_start_point, z3.Not(start_lit))
           terms.append((sig.amount - 1, start_lit))
         done_lit = enc.new_bool_var()
         enc.before(sig.point, wait.point, done_lit)
-        enc.not_after(wait.point, sig.point, done_lit.negated())
+        enc.not_after(wait.point, sig.point, z3.Not(done_lit))
         terms.append((1, done_lit))
       else:
         lit = enc.new_bool_var()
         enc.before(sig.point, wait.point, lit)
-        enc.not_after(wait.point, sig.point, lit.negated())
+        enc.not_after(wait.point, sig.point, z3.Not(lit))
         terms.append((sig.amount, lit))
     terms.extend(unordered_wait_terms)
     enc.add_pb_ge(terms, rhs)
@@ -752,8 +748,7 @@ def _encode_schedule(
     *,
     skipped_waits: Collection[jaxpr_model.SemaphoreKey] = (),
 ) -> _Encoder:
-  max_time = max(len(sched.trace) * 2 + 16, 64)
-  enc = _Encoder(max_time)
+  enc = _Encoder()
   for entry in sched.trace:
     enc.var(entry.point)
   for event_ids in model.actor_event_orders.values():
@@ -927,7 +922,7 @@ def _check_parallel_grid_conflicts(
     model: jaxpr_model.KernelVerificationModel,
     sched: _Schedule,
 ) -> tuple[list[findings.VerificationFinding], set[tuple[str, str]]]:
-  """Detects parallel-grid conflicts in `pallas_call` without CP-SAT."""
+  """Detects parallel-grid conflicts in `pallas_call` without Z3."""
   if model.core_axis_names or "parallel" not in model.dimension_semantics:
     return [], set()
   detected: list[findings.VerificationFinding] = []
@@ -1002,21 +997,34 @@ def _counterexample(
 
 
 def _solve(
-    solver: cp_model.CpSolver,
-    model: cp_model.CpModel,
+    solver: z3.Solver,
     timeout_seconds: float,
-) -> cp_model.CpSolverStatus:
-  if timeout_seconds <= 0.0:
-    return cp_model.UNKNOWN
-  solver.parameters.max_time_in_seconds = float(timeout_seconds)
-  solver.parameters.random_seed = 0
-  # Pin single-worker search so solver status and counterexamples are
-  # deterministic across runs.
-  if hasattr(solver.parameters, "num_workers"):
-    solver.parameters.num_workers = 1
-  else:
-    solver.parameters.num_search_workers = 1
-  return solver.solve(model)
+    *assumptions: z3.BoolRef,
+) -> z3.CheckSatResult:
+  if math.isnan(timeout_seconds) or timeout_seconds <= 0.0:
+    return z3.unknown
+  # Clamp positive timeouts to [1, UINT_MAX] ms (Z3 treats 0 and UINT_MAX as no
+  # timeout).
+  timeout_ms = math.ceil(min(timeout_seconds * 1000, (1 << 32) - 1))
+  # Pin the seed so solver status and counterexamples are deterministic across
+  # runs.
+  solver.set(timeout=timeout_ms, random_seed=0)
+  return solver.check(*assumptions)
+
+
+def _unknown_detail(solver: z3.Solver, timeout_seconds: float) -> str:
+  """Describes why Z3 returned `unknown` for an incomplete finding."""
+  reason = solver.reason_unknown()
+  if reason == "timeout":
+    if math.isfinite(timeout_seconds):
+      return (
+          f"timed out after {timeout_seconds:g}s"
+          " (increase solver_timeout_seconds)"
+      )
+    return "timed out"
+  if reason == "unknown":
+    return "returned unknown"
+  return f"returned unknown ({reason})"
 
 
 def _deadlock_finding(
@@ -1093,7 +1101,7 @@ def _check_races(
   """Checks feasibility, then checks race candidates across unresolved buckets.
 
   Returns:
-    The findings, and whether CP-SAT found a schedule of the unrelaxed model in
+    The findings, and whether Z3 found a schedule of the unrelaxed model in
     which every wait completes.
   """
   op_name = model.kernel_name
@@ -1102,33 +1110,22 @@ def _check_races(
     return [
         _finding(
             _Category.VERIFICATION_INCOMPLETE,
-            "CP-SAT schedule and data-race checks were skipped because"
+            "Z3 schedule and data-race checks were skipped because"
             " solver_timeout_seconds is 0",
             op_name,
             severity=findings.Severity.WARNING,
         )
     ], False
-  solver = cp_model.CpSolver()
   detected: list[findings.VerificationFinding] = []
   relaxed_schedule = False
-  base_status = _solve(solver, enc.model, timeout)
-  if base_status == cp_model.MODEL_INVALID:
-    return [
-        _finding(
-            _Category.VERIFICATION_INCOMPLETE,
-            "CP-SAT reported an invalid schedule model; deadlocks and races"
-            " were not checked",
-            op_name,
-            severity=findings.Severity.WARNING,
-        )
-    ], False
-  if base_status == cp_model.INFEASIBLE and model.sync_truncated:
+  base_status = _solve(enc.solver, timeout)
+  if base_status == z3.unsat and model.sync_truncated:
     relax_sems = _under_signaled_truncated_sems(model, sched)
     if not relax_sems:
       return [_deadlock_finding(sched, op_name)], False
     relaxed_enc = _encode_schedule(model, sched, skipped_waits=relax_sems)
-    relaxed_status = _solve(solver, relaxed_enc.model, timeout)
-    if relaxed_status == cp_model.INFEASIBLE:
+    relaxed_status = _solve(relaxed_enc.solver, timeout)
+    if relaxed_status == z3.unsat:
       return [_deadlock_finding(sched, op_name)], False
     detected.append(
         _finding(
@@ -1141,30 +1138,18 @@ def _check_races(
             severity=findings.Severity.WARNING,
         )
     )
-    if relaxed_status == cp_model.MODEL_INVALID:
-      detected.append(
-          _finding(
-              _Category.VERIFICATION_INCOMPLETE,
-              "CP-SAT reported an invalid relaxed schedule model; races were"
-              " not checked",
-              op_name,
-              severity=findings.Severity.WARNING,
-          )
-      )
-      return detected, False
-    if relaxed_status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+    if relaxed_status != z3.sat:
       return detected, False
     enc = relaxed_enc
     relaxed_schedule = True
-  elif base_status == cp_model.INFEASIBLE:
+  elif base_status == z3.unsat:
     return [_deadlock_finding(sched, op_name)], False
-  elif base_status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+  elif base_status != z3.sat:
+    detail = _unknown_detail(enc.solver, timeout)
     return [
         _finding(
             _Category.VERIFICATION_INCOMPLETE,
-            f"model checking timed out after {timeout:g}s before finding a"
-            " schedule; deadlocks and races were not checked (increase"
-            " solver_timeout_seconds)",
+            f"model checking {detail}; deadlocks and races were not checked",
             op_name,
             severity=findings.Severity.WARNING,
         )
@@ -1177,8 +1162,7 @@ def _check_races(
   }
   resolved_buckets: set[tuple[Any, ...]] = set()
   approx_buffers: list[str] = []
-  timeouts = 0
-  model_invalid = False
+  incomplete_reason: str | None = None
   unchecked_candidates = 0
   unchecked_buffers = 0
   candidate_list = (
@@ -1267,10 +1251,10 @@ def _check_races(
     )
 
   # Fast path: check just the first pair of each bucket using direct overlap
-  # constraints (`a0_start <= b0_end` and `b0_start <= a0_end`) on a cloned
-  # model. Without conditional boolean variables, CP-SAT solves this much
-  # faster, and if the first pair already races we skip encoding the rest of
-  # the bucket to save time.
+  # constraints (`a0_start <= b0_end` and `b0_start <= a0_end`) as solver
+  # assumptions. Without conditional boolean variables, Z3 solves this
+  # much faster, and if the first pair already races we skip encoding the rest
+  # of the bucket to save time.
   remaining_by_bucket: dict[
       tuple[Any, ...],
       list[tuple[_Access, _Access, bool, str, findings.FindingCategory]],
@@ -1284,40 +1268,40 @@ def _check_races(
     a0_end = enc.var(a0.end)
     b0_start = enc.var(b0.start)
     b0_end = enc.var(b0.end)
-    probe = enc.model.clone()
-    probe.add(a0_start <= b0_end)
-    probe.add(b0_start <= a0_end)
-    probe_status = _solve(solver, probe, timeout)
+    probe_status = _solve(
+        enc.solver, timeout, a0_start <= b0_end, b0_start <= a0_end
+    )
 
-    if probe_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+    if probe_status == z3.sat:
       # First pair races: record the finding and skip the rest of this bucket.
       resolved_buckets.add(bucket_key)
-      times = {k: solver.value(v) for k, v in enc.vars.items()}
+      z3_model = enc.solver.model()
+      times = {
+          k: z3_model.evaluate(v, model_completion=True).as_long()
+          for k, v in enc.vars.items()
+      }
       _record_bucket_hit(a0, b0, exact0, buf0, cat0, times)
       continue
 
-    if probe_status == cp_model.INFEASIBLE:
+    if probe_status == z3.unsat:
       # First pair is safe: save any remaining pairs for the slow path below.
       if len(group) > 1:
         remaining_by_bucket[bucket_key] = group[1:]
       continue
 
-    # Reaching here means the solver timed out or failed. Stop checking and
-    # count all remaining pairs so we can report a warning below.
+    # Reaching here means the solver timed out or returned unknown. Stop
+    # checking and count all remaining pairs so we can report a warning below.
     tail_count = sum(len(g) for _, g in bucket_items[idx:])
     prev_count = sum(len(g) for g in remaining_by_bucket.values())
     unchecked_candidates = prev_count + tail_count
     unchecked_buffers = len(remaining_by_bucket) + (len(bucket_items) - idx)
-    if probe_status == cp_model.MODEL_INVALID:
-      model_invalid = True
-    else:
-      timeouts += 1
+    incomplete_reason = _unknown_detail(enc.solver, timeout)
     break
 
   # Slow path: check any leftover pairs from buckets whose first pair was safe.
-  if not model_invalid and not timeouts and remaining_by_bucket:
+  if incomplete_reason is None and remaining_by_bucket:
     cand_entries: list[_RaceCandidate] = []
-    bucket_lits: dict[tuple[Any, ...], list[cp_model.IntVar]] = {}
+    bucket_lits: dict[tuple[Any, ...], list[z3.BoolRef]] = {}
 
     # Guard each remaining pair's overlap constraints with a boolean (`lit`)
     # so the solver can only set `lit` to True if the pair can race.
@@ -1341,11 +1325,11 @@ def _check_races(
 
     # Force the solver to find at least one racing pair (otherwise it could
     # trivially set every `lit` to False).
-    enc.model.add_bool_or([entry.lit for entry in cand_entries])
+    enc.solver.add(z3.Or([entry.lit for entry in cand_entries]))
 
-    # Find one racing pair per bucket: each iteration asks CP-SAT for any
+    # Find one racing pair per bucket: each iteration asks Z3 for any
     # remaining race, records that bucket's finding, and forces that bucket's
-    # literals to 0 so the next iteration looks for races in other buckets.
+    # literals to False so the next iteration looks for races in other buckets.
     while True:
       active = [
           entry
@@ -1354,26 +1338,27 @@ def _check_races(
       ]
       if not active:
         break
-      status = _solve(solver, enc.model, timeout)
-      if status == cp_model.INFEASIBLE:
+      status = _solve(enc.solver, timeout)
+      if status == z3.unsat:
         break
-      if status == cp_model.MODEL_INVALID:
-        model_invalid = True
+      if status != z3.sat:
+        incomplete_reason = _unknown_detail(enc.solver, timeout)
         unchecked_candidates = len(active)
         unchecked_buffers = len({entry.bucket_key for entry in active})
         break
-      if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        timeouts += 1
-        unchecked_candidates = len(active)
-        unchecked_buffers = len({entry.bucket_key for entry in active})
-        break
-      times = {k: solver.value(v) for k, v in enc.vars.items()}
+      z3_model = enc.solver.model()
+      times = {
+          k: z3_model.evaluate(v, model_completion=True).as_long()
+          for k, v in enc.vars.items()
+      }
       for entry in active:
-        if entry.bucket_key in resolved_buckets or not solver.value(entry.lit):
+        if entry.bucket_key in resolved_buckets or not z3.is_true(
+            z3_model.evaluate(entry.lit, model_completion=True)
+        ):
           continue
         resolved_buckets.add(entry.bucket_key)
         for other_lit in bucket_lits[entry.bucket_key]:
-          enc.model.add(other_lit == 0)
+          enc.solver.add(z3.Not(other_lit))
         _record_bucket_hit(
             entry.first,
             entry.second,
@@ -1403,25 +1388,13 @@ def _check_races(
             severity=findings.Severity.INFO,
         )
     )
-  if model_invalid:
+  if incomplete_reason is not None:
     detected.append(
         _finding(
             _Category.VERIFICATION_INCOMPLETE,
-            "CP-SAT reported an invalid race-check model leaving"
+            f"race query {incomplete_reason}, leaving"
             f" {unchecked_candidates} candidate pair(s) across"
             f" {unchecked_buffers} buffer bucket(s) unchecked",
-            op_name,
-            severity=findings.Severity.WARNING,
-        )
-    )
-  if timeouts:
-    detected.append(
-        _finding(
-            _Category.VERIFICATION_INCOMPLETE,
-            f"{timeouts} race query timed out after {timeout:g}s leaving"
-            f" {unchecked_candidates} candidate pair(s) across"
-            f" {unchecked_buffers} buffer bucket(s) unchecked (increase"
-            " solver_timeout_seconds)",
             op_name,
             severity=findings.Severity.WARNING,
         )
@@ -1500,11 +1473,11 @@ def _verify_model(
     return detected, False
   if not (sched.waits or all_candidates):
     return detected, sync_complete
-  if cp_model is None:
+  if z3 is None:
     detected.append(
         _finding(
             _Category.VERIFICATION_INCOMPLETE,
-            "OR-Tools CP-SAT solver is not installed (install with `pip install"
+            "Z3 SMT solver is not installed (install with `pip install"
             ' "torch_tpu[verify]"`), so schedule-feasibility and data-race'
             " checks were skipped",
             op_name,
@@ -1549,7 +1522,7 @@ def _check_kernel_models(
               phase=_PHASE,
               op_name=model.kernel_name,
               message=(
-                  "could not complete CP-SAT concurrency model checking"
+                  "could not complete Z3 concurrency model checking"
                   f" ({type(exc).__name__}: {exc})"
               ),
           )
@@ -1649,10 +1622,10 @@ def interpret_block_reason(
           "only some semaphore operations were modeled; raise"
           " max_unrolled_iterations"
       )
-    elif cp_model is None:
-      cause = "the OR-Tools CP-SAT solver is not installed"
+    elif z3 is None:
+      cause = "the Z3 SMT solver is not installed"
     else:
-      cause = "CP-SAT found no schedule that completes every wait"
+      cause = "Z3 did not prove that every wait completes"
     return (
         f"{model.kernel_name} might block forever on a semaphore or DMA wait"
         f" ({cause})"

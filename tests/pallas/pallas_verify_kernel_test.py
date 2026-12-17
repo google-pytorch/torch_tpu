@@ -3211,7 +3211,7 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     )
 
   # ==========================================================================
-  # Concurrency, Semaphore Conservation, and CP-SAT Schedule Model Checking
+  # Concurrency, Semaphore Conservation, and Z3 Schedule Model Checking
   # ==========================================================================
 
   def test_valid_double_buffered_async_dma_pipeline_passes_all_phases(self):
@@ -3835,6 +3835,122 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     incomplete = report.findings_by_category(Category.VERIFICATION_INCOMPLETE)
     self.assertNotEmpty(incomplete, msg=report.summary())
     self.assertEqual(incomplete[0].severity, verifier.Severity.WARNING)
+
+  def test_solver_timeout_maps_infinite_and_clamps_submillisecond(self):
+    x_spec = jax.ShapeDtypeStruct((16, 128), jnp.float32)
+    real_set = smt_checker.z3.Solver.set
+    for timeout_s, expected_ms in [
+        (float("inf"), (1 << 32) - 1),
+        (1e-9, 1),
+    ]:
+      with self.subTest(timeout_s=timeout_s):
+        seen_calls: list[tuple[int, int]] = []
+
+        def _record_set(solver, *args, _seen=seen_calls, **kwargs):
+          result = real_set(solver, *args, **kwargs)
+          _seen.append((kwargs["timeout"], kwargs["random_seed"]))
+          return result
+
+        with mock.patch.object(
+            smt_checker.z3.Solver,
+            "set",
+            autospec=True,
+            side_effect=_record_set,
+        ):
+          report = verifier.verify(
+              _shared_sem_race_jax,
+              (x_spec,),
+              mode=STATIC,
+              options=verifier.VerificationOptions(
+                  solver_timeout_seconds=timeout_s
+              ),
+          )
+        internal_errors = [
+            f
+            for f in report.findings_by_category(
+                Category.VERIFICATION_INCOMPLETE
+            )
+            if "could not complete" in f.message
+        ]
+        self.assertEmpty(internal_errors, msg=report.summary())
+        self.assertNotEmpty(seen_calls)
+        self.assertTrue(
+            all(call == (expected_ms, 0) for call in seen_calls),
+            msg=f"timeout_s={timeout_s}: got {seen_calls}",
+        )
+
+    solver = smt_checker.z3.Solver(ctx=smt_checker.z3.Context())
+    for bad_timeout in (0.0, -1.0, float("nan")):
+      with self.subTest(bad_timeout=bad_timeout):
+        self.assertEqual(
+            smt_checker._solve(solver, bad_timeout), smt_checker.z3.unknown
+        )
+
+  def test_solver_non_timeout_unknown_reports_reason(self):
+    x_spec = jax.ShapeDtypeStruct((16, 128), jnp.float32)
+    with (
+        mock.patch.object(
+            smt_checker.z3.Solver,
+            "check",
+            autospec=True,
+            return_value=smt_checker.z3.unknown,
+        ),
+        mock.patch.object(
+            smt_checker.z3.Solver,
+            "reason_unknown",
+            autospec=True,
+            return_value="memout",
+        ),
+    ):
+      report = verifier.verify(
+          _shared_sem_race_jax,
+          (x_spec,),
+          mode=STATIC,
+          options=verifier.VerificationOptions(
+              solver_timeout_seconds=float("inf")
+          ),
+      )
+    incomplete = report.findings_by_category(Category.VERIFICATION_INCOMPLETE)
+    self.assertNotEmpty(incomplete, msg=report.summary())
+    self.assertTrue(
+        any("returned unknown (memout)" in f.message for f in incomplete),
+        msg=report.summary(),
+    )
+    self.assertFalse(
+        any("infs" in f.message for f in incomplete),
+        msg=report.summary(),
+    )
+
+  def test_add_pb_ge_large_and_signed_weights(self):
+    big = 1 << 32
+    cint_max = (1 << 31) - 1
+    cint_min = -(1 << 31)
+    cases = [
+        ([(big, True), (-1, False)], big, smt_checker.z3.sat),
+        ([(big, True), (-1, True)], big, smt_checker.z3.unsat),
+        ([(cint_min, False)], 0, smt_checker.z3.sat),
+        ([(cint_min, True)], 0, smt_checker.z3.unsat),
+        ([(cint_min - 1, False)], 0, smt_checker.z3.sat),
+        ([(cint_min - 1, True)], 0, smt_checker.z3.unsat),
+        ([(cint_max, True), (cint_max, True)], 1 << 31, smt_checker.z3.sat),
+        ([(cint_max, True), (1, False)], 1 << 31, smt_checker.z3.unsat),
+        ([(-1, True)], -big, smt_checker.z3.sat),
+        ([(cint_min, True), (cint_min, True)], -big + 1, smt_checker.z3.unsat),
+        ([], 0, smt_checker.z3.sat),
+        ([], 1, smt_checker.z3.unsat),
+    ]
+    for terms, rhs, expected in cases:
+      with self.subTest(terms=terms, rhs=rhs):
+        enc = smt_checker._Encoder()
+        encoded_terms = []
+        for coeff, val in terms:
+          lit = enc.new_bool_var()
+          enc.solver.add(lit if val else smt_checker.z3.Not(lit))
+          encoded_terms.append((coeff, lit))
+        enc.add_pb_ge(encoded_terms, rhs)
+        self.assertEqual(
+            enc.solver.check(), expected, msg=f"terms={terms}, rhs={rhs}"
+        )
 
   def test_torch_program_checks_each_dtype_specialization(self):
     """The same op called on f32 and bf16 inputs is checked per dtype."""
@@ -4521,7 +4637,7 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
         i = pl.program_id(0)
         # Properly awaited per-step DMA + VPU traffic on `vpu_buf` is pruned by
         # static completion bounds, while the concurrent unawaited DMA-DMA WAW
-        # race on `waw_buf` reaches CP-SAT.
+        # race on `waw_buf` reaches Z3.
         vpu_copy = pltpu.make_async_copy(
             x_hbm.at[pl.ds(i * 8, 8)], vpu_buf, vpu_sem
         )
@@ -4666,17 +4782,17 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     self.assertIs(interp_skip[0].category, Category.VERIFICATION_INCOMPLETE)
     self.assertIs(interp_skip[0].severity, verifier.Severity.INFO)
 
-  def test_parallel_grid_conflict_when_cpsat_unavailable_and_race_loop_timeout(
+  def test_parallel_grid_conflict_when_solver_unavailable_and_race_loop_timeout(
       self,
   ):
     x_spec = jax.ShapeDtypeStruct((16, 128), jnp.float32)
 
-    # Without `ortools` (`cp_model is None`), a sequential single-actor kernel
+    # Without `z3-solver` (`z3 is None`), a sequential single-actor kernel
     # with no waits or race candidates emits zero `VERIFICATION_INCOMPLETE`
     # warnings, whereas an async DMA kernel emits a `WARNING` note.
-    with mock.patch.object(smt_checker, "cp_model", None):
+    with mock.patch.object(smt_checker, "z3", None):
       seq_rep = verifier.verify(_make_tiled_copy(2), (x_spec,), mode=STATIC)
-      dma_no_cpsat_rep = verifier.verify(
+      dma_no_solver_rep = verifier.verify(
           _shared_sem_race_jax, (x_spec,), mode=STATIC
       )
     self.assertTrue(seq_rep.passed, msg=seq_rep.summary())
@@ -4686,12 +4802,12 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     )
     dma_warnings = [
         f
-        for f in dma_no_cpsat_rep.findings_by_category(
+        for f in dma_no_solver_rep.findings_by_category(
             Category.VERIFICATION_INCOMPLETE
         )
         if f.severity is verifier.Severity.WARNING
     ]
-    self.assertNotEmpty(dma_warnings, msg=dma_no_cpsat_rep.summary())
+    self.assertNotEmpty(dma_warnings, msg=dma_no_solver_rep.summary())
 
     def parallel_overlap(x: jax.Array) -> jax.Array:
       return pl.pallas_call(
@@ -4705,16 +4821,16 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
           ),
       )(x)
 
-    with mock.patch.object(smt_checker, "cp_model", None):
-      no_cpsat_rep = verifier.verify(parallel_overlap, (x_spec,), mode=STATIC)
-    self.assertFalse(no_cpsat_rep.passed, msg=no_cpsat_rep.summary())
+    with mock.patch.object(smt_checker, "z3", None):
+      no_solver_rep = verifier.verify(parallel_overlap, (x_spec,), mode=STATIC)
+    self.assertFalse(no_solver_rep.passed, msg=no_solver_rep.summary())
     self.assertNotEmpty(
-        no_cpsat_rep.findings_by_category(Category.PARALLEL_GRID_CONFLICT),
-        msg=no_cpsat_rep.summary(),
+        no_solver_rep.findings_by_category(Category.PARALLEL_GRID_CONFLICT),
+        msg=no_solver_rep.summary(),
     )
     self.assertNotEmpty(
-        no_cpsat_rep.findings_by_category(Category.VERIFICATION_INCOMPLETE),
-        msg=no_cpsat_rep.summary(),
+        no_solver_rep.findings_by_category(Category.VERIFICATION_INCOMPLETE),
+        msg=no_solver_rep.summary(),
     )
 
     zero_timeout_par_rep = verifier.verify(
@@ -4738,12 +4854,12 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     real_solve = smt_checker._solve
     call_count = 0
 
-    def _timeout_on_race_query(solver, model, timeout_seconds):
+    def _timeout_on_race_query(solver, timeout_seconds, *assumptions):
       nonlocal call_count
       call_count += 1
       if call_count == 1:
-        return real_solve(solver, model, timeout_seconds)
-      return smt_checker.cp_model.UNKNOWN
+        return real_solve(solver, timeout_seconds, *assumptions)
+      return smt_checker.z3.unknown
 
     with mock.patch.object(
         smt_checker,
@@ -6645,7 +6761,7 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     def wait_before_signal_jax(x: jax.Array) -> jax.Array:
       def kernel(x_ref, y_ref, sem):
         # Balanced (+1 / -1) wait-before-signal cycle passes conservation when
-        # CP-SAT is unavailable, leaving the deadlock unproven statically.
+        # Z3 is unavailable, leaving the deadlock unproven statically.
         pl.semaphore_wait(sem, 1)
         pl.semaphore_signal(sem, 1)
         y_ref[...] = x_ref[...] * 2.0
@@ -6667,7 +6783,7 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
 
     op.register_autograd(_bwd)
     x = torch.ones((8, 128), dtype=torch.float32, requires_grad=True)
-    with mock.patch.object(smt_checker, "cp_model", None):
+    with mock.patch.object(smt_checker, "z3", None):
       rep = verifier.verify(op, (x,))
       direct_rep = interpret_verifier.verify_with_cpu_interpret(
           wait_before_signal_jax,
@@ -6695,7 +6811,7 @@ class KernelVerifierTest(seed_test_utils.RepeatableTest):
     )
     for skip in skips:
       self.assertIs(skip.severity, verifier.Severity.INFO)
-      self.assertIn("CP-SAT solver is not installed", skip.message)
+      self.assertIn("Z3 SMT solver is not installed", skip.message)
     self.assertNotIn(verifier.Phase.INTERPRET, direct_rep.checked_phases)
     self.assertLen(
         direct_rep.findings_by_category(Category.VERIFICATION_INCOMPLETE),

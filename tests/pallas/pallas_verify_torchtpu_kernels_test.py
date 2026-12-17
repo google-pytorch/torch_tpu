@@ -187,9 +187,9 @@ class PallasVerifyTorchTpuKernelsTest(seed_test_utils.RepeatableTest):
         f
         for f in report.findings_by_severity(verifier.Severity.WARNING)
         if not (
-            smt_checker.cp_model is None
+            smt_checker.z3 is None
             and f.category == verifier.FindingCategory.VERIFICATION_INCOMPLETE
-            and "OR-Tools" in f.message
+            and "Z3" in f.message
         )
     ]
     self.assertEmpty(warnings, msg=report.summary())

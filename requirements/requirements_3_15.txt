@@ -8,7 +8,6 @@ absl-py==2.0.0 \
     #   optax
     #   orbax-checkpoint
     #   orbax-export
-    #   ortools
     #   tensorboard
 accelerate==1.12.0 \
     --hash=sha256:3e2091cd341423207e2f084a6654b1efcd250dc326f2a37d6dde446e07cabb11 \
@@ -1173,9 +1172,7 @@ idna==3.20 \
 immutabledict==4.0.0 \
     --hash=sha256:7b28ffd8a0fbd7c6068ba8ba7a6aa0e50a158e9aae33b22d1dedd03f9aac33b6 \
     --hash=sha256:fabf47437531e8bf65a3b5b47d501e65579323b2d1fe58f8ae01491c1fd29bf7
-    # via
-    #   torch-tpu (pyproject.toml)
-    #   ortools
+    # via torch-tpu (pyproject.toml)
 importlib-metadata==10.1.0 \
     --hash=sha256:82b04047fa09792c1a8cfeddfe08bec79e4b13c29c8469b0d3949860f61017e8 \
     --hash=sha256:cf45ce66a929c64e994185a809c04840d0501db17e663810d993d0f4829265c7
@@ -2254,7 +2251,6 @@ numpy==2.5.2 \
     #   optax
     #   orbax-checkpoint
     #   orbax-export
-    #   ortools
     #   pandas
     #   peft
     #   scipy
@@ -2284,37 +2280,6 @@ orbax-export==0.0.8 \
     --hash=sha256:544eef564e2a6f17cd11b1167febe348b7b7cf56d9575de994a33d5613dd568a \
     --hash=sha256:f8037e1666ad28411cdb08d0668a2737b1281a32902c623ceda12109a089bc36
     # via flax
-ortools==10.0.0rc1 \
-    --hash=sha256:05959c43009dc03093d0c4f66f078664fc132d94298573e353990d70e4a73bb5 \
-    --hash=sha256:116af1e548261130fdb83088ee7d30f29eef07930f09ddc275f11d1445a22c1e \
-    --hash=sha256:1e57937ddfb1596dd27274e5db2a841a41a324615ded773befaae087af79c855 \
-    --hash=sha256:21df0b7819cc1123abaaa1403177baf7cda0900115257e680e3a096dd61294a3 \
-    --hash=sha256:2957dbfecf45532346d79a29ebb3b5c5cc426f7df87d988c4c8753d44321134c \
-    --hash=sha256:2a08c2885adc3e65b612c74df3239e39024ec9bec827720b507d4f59dab90c40 \
-    --hash=sha256:2cc27d17a5d5beb49cc361c11a2ab29b145a2d7eec6d09d20661f9c2826f6423 \
-    --hash=sha256:40ad575f3a5e852bdc4d50b38bf5f23a8512a3374f5ffa307ddfba3c64baa973 \
-    --hash=sha256:42b17180f2ad680113a3e66b025cb86d59dd12f94547d38d8dbc90b0309f8476 \
-    --hash=sha256:49169644e9516e716de1c1c87278b129dd1ab98f64673e80a430b748895bc922 \
-    --hash=sha256:4a8ac1f8833e7a956415711fee82365663198348134312b4abd0215eaf0b3a24 \
-    --hash=sha256:5d4c6108d278065d80990e8d3915016aa4657299b623d60d2e3f4c9d3f37dbc4 \
-    --hash=sha256:6379c1a91e615aaf462c8ffe8f2c3bd4baea20fc9169bbd2f7cd7b777b905651 \
-    --hash=sha256:6af08a0cb8d6e7f6bcf5a9c51817198cb37d19f66006c09e5ff008e5cfcc7ea4 \
-    --hash=sha256:6b13823959fa7ade20df35da1055f22eb6526847d5177e32adf6274692eea8d6 \
-    --hash=sha256:71d0fb1577381699127798dec2b6502157afe1d7f518c927da27e9b2224c1246 \
-    --hash=sha256:7548c927d3a79fcc60bfce772c436f435cd5d43686a51128ec25c03b41dd291c \
-    --hash=sha256:8794dbbf2f426bf75446c97d8427faf9babf51e2b7128b9ec4fc1e1abeb5eb54 \
-    --hash=sha256:9b7e065efdce869261e5054429b8f0b7a31801f6717cc1ebbc5596577e471c6f \
-    --hash=sha256:a8ac95dcb0e4b9d01f5163a93e69dc89e3fc83c401908480d21ed31b7e003813 \
-    --hash=sha256:a917baaf07e339fc412f0e08f74135ed2ef10b08d205b0fd516999d26c2f9427 \
-    --hash=sha256:ad29ae33b05389141e7013f90ede1e50647ea16ffe79f15a916f29daa1234ef0 \
-    --hash=sha256:b2cd218788e9d28f12c3c15ed7f6fc4045e356e695fa815428163ad76006d851 \
-    --hash=sha256:cb5264f4e11fb75fb9a5162184e822c59733eb4379dbc0c97f7d2637a2e8718c \
-    --hash=sha256:dbd823a10ac129e337faea763f17d9b236045172a082e172dd64a1c126fdf4ac \
-    --hash=sha256:de3842884e59b4f9301bc1ec5b52a9aebcdfdc41611fbb4efe2e5f8f566b8d1d \
-    --hash=sha256:eaffbc9c3ca1f2f676d8b0d61ab393f1c94634528192ac985fb6ca28f0bbcad0 \
-    --hash=sha256:f4033758b25e8e35f203b96d11effaef6c2ea60e5abebb9efd90e7a5bb0ccbd4 \
-    --hash=sha256:faa09c94cba2157b609d6a9734c469b0b4d1b6e498057bb3533f9b7bcac8903f
-    # via torch-tpu (pyproject.toml)
 packaging==26.3 \
     --hash=sha256:94edc256424af38762eb31306eed28beb9f0efc50a8837492c9d6fd6004aed79 \
     --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
@@ -2389,9 +2354,7 @@ pandas==3.1.0 \
     --hash=sha256:eee72bba8a72f0bf9522132e5c87cd10fce9d77440b50f65326b093ec9fb8d43 \
     --hash=sha256:f1a93c24175129bfc9922ef748ddae1d8137c743ed835e2615be329f606fed4d \
     --hash=sha256:f4772320b7735d96dbbef437129f840dec4175f8a18a2391bd1222ed8943825c
-    # via
-    #   datasets
-    #   ortools
+    # via datasets
 parameterized==0.9.0 \
     --hash=sha256:4e0758e3d41bea3bbd05ec14fc2c24736723f243b28d702081aef438c9372b1b \
     --hash=sha256:7fc905272cefa4f364c1a3429cbbe9c0f98b793988efb5bf90aac80f08db09b1
@@ -2669,7 +2632,6 @@ protobuf==7.36.2 \
     #   grpcio-tools
     #   orbax-checkpoint
     #   orbax-export
-    #   ortools
     #   proto-plus
     #   tensorboard
     #   tensorboardx
@@ -3749,7 +3711,6 @@ typing-extensions==4.16.0 \
     #   grpcio
     #   huggingface-hub
     #   orbax-checkpoint
-    #   ortools
     #   pydantic
     #   pydantic-core
     #   torch
@@ -4206,6 +4167,16 @@ yarl==1.25.1 \
     --hash=sha256:f61964f235a43738bfac50da46fc4254943a7eea3051aeb0b6fc7c992c29fadc \
     --hash=sha256:fe01645169a2112aa1d4ebc3e4c5f029c5c8f97adfc32e5d37c993b39a994d75
     # via aiohttp
+z3-solver==4.16.0.0 \
+    --hash=sha256:263d9ad668966e832c2b246ba0389298a599637793da2dc01cc5e4ef4b0b6c78 \
+    --hash=sha256:28729eae2c89112e37697acce4d4517f5e44c6c54d36fed9cf914b06f380cbd6 \
+    --hash=sha256:358648c3b5ef82b9ec9a25711cf4fc498c7881f03a9f4a2ea6ffa9304ca65d94 \
+    --hash=sha256:afae2551f795670f0522cfce82132d129c408a2694adff71eb01ba0f2ece44f9 \
+    --hash=sha256:cc52843cfdd3d3f2cd24bedc62e71c18af8c8b7b23fb05e639ab60b01b5f8f2f \
+    --hash=sha256:cc64c4d41fbebe419fccddb044979c3d95b41214547db65eecdaa67fafef7fe0 \
+    --hash=sha256:e292df40951523e4ecfbc8dee549d93dee00a3fe4ee4833270d19876b713e210 \
+    --hash=sha256:eb5df383cb6a3d6b7767dbdca348ac71f6f41e82f76c9ac42002a1f55e35f462
+    # via torch-tpu (pyproject.toml)
 zipp==4.1.2 \
     --hash=sha256:b30cb6cd253122169c47de245ca24a86bac2a5d3802ba15bf7ba6414eb9e144d \
     --hash=sha256:cf474b90b07ea932637e17c6b9479de2b2882900b0d311bdaf4f5c000a15a97f
