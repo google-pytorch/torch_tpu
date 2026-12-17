@@ -253,6 +253,8 @@ class DynamicLinearCrossEntropyTest(seed_test_utils.RepeatableTest):
           shapes=[(6, 8, 12), (9, 8, 12), (4, 8, 12)],
           marks={"x": (0, 2, 12), "t": (0, 2, 18)},
           use_direct_op=False,
+          # TODO(b/598116748): Remove once minimum libtpu >= 0.0.54.
+          min_libtpu=(0, 0, 54),
       ),
       dict(
           testcase_name="static_w_dyn_cw_c_mean",
@@ -344,11 +346,21 @@ class DynamicLinearCrossEntropyTest(seed_test_utils.RepeatableTest):
       marks: Mapping[str, tuple[int, int, int]],
       use_direct_op: bool,
       bias_requires_grad: bool = True,
+      min_libtpu: tuple[int, ...] | None = None,
   ):
     if is_prob and reduction == "none" and utils.get_torch_version() < (2, 15):
       self.skipTest(
           "Chunked probability targets with reduction='none' require PyTorch"
           " >= 2.15."
+      )
+    if (
+        min_libtpu is not None
+        and (libtpu_ver := utils.libtpu_version()) is not None
+        and libtpu_ver < min_libtpu
+    ):
+      self.skipTest(
+          f"Requires libtpu >= {'.'.join(map(str, min_libtpu))} for in-graph"
+          " PadRealToStatic."
       )
     options = torch.nn.LinearCrossEntropyOptions(
         batch_chunk_size=4, allow_retain_graph=True
@@ -477,6 +489,10 @@ class DynamicLinearCrossEntropyTest(seed_test_utils.RepeatableTest):
   @parameterized.named_parameters(
       ("bf16_mean", "mean"),
       ("bf16_none", "none"),
+  )
+  @utils.skip_if_msan(
+      "b/507536079: 3p py/torch MSan use-of-uninitialized-value in"
+      " reduced_float_type_copy."
   )
   def test_linear_cross_entropy_dynamic_mixed_bias_and_weight_dtypes(
       self, reduction: str
