@@ -62,6 +62,7 @@ from torch_tpu._internal.distributed import multiprocessing
 from perflab import cases
 from perflab import common
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import device_ops as device_ops_lib
 from perflab import discovery as discovery_lib
 from perflab import export as export_lib
@@ -87,63 +88,6 @@ SUBPROCESS_TIMEOUT_SECONDS = 900.0
 
 CaseParams = cases.CaseParams
 
-# The smallest batch size at which each benchmark ran out of device memory in
-# this process's batch sweep, by benchmark name and run mode (memory use differs
-# between run modes). Batch sweep cases at larger batch sizes are skipped,
-# assuming that memory use grows with the batch size.
-_out_of_memory_batch_sizes: dict[tuple[str, common.RunMode], int] = {}
-
-
-def note_out_of_memory(
-    spec_name: str, mode: common.RunMode, batch_size: int
-) -> None:
-  """Records that a benchmark ran out of device memory at a batch size.
-
-  Args:
-    spec_name: The name of the benchmark.
-    mode: The run mode of the case that ran out of memory.
-    batch_size: The batch size that ran out of memory.
-  """
-  key = (spec_name, mode)
-  current = _out_of_memory_batch_sizes.get(key)
-  if current is None or batch_size < current:
-    _out_of_memory_batch_sizes[key] = batch_size
-
-
-def get_out_of_memory_skip_reason(
-    spec_name: str, mode: common.RunMode, batch_size: int | None
-) -> str | None:
-  """Returns why a batch sweep case is skipped as too large, or None.
-
-  Args:
-    spec_name: The name of the benchmark.
-    mode: The run mode of the case.
-    batch_size: The batch size of the case, or None if it is not a batch sweep
-      case.
-  """
-  if batch_size is None:
-    return None
-  out_of_memory_batch_size = _out_of_memory_batch_sizes.get((spec_name, mode))
-  if out_of_memory_batch_size is None or batch_size < out_of_memory_batch_size:
-    return None
-  return (
-      f"Benchmark {spec_name} ran out of device memory in run mode"
-      f" {mode.value} at batch size {out_of_memory_batch_size}, so batch size"
-      f" {batch_size} is not run"
-  )
-
-
-# The smallest batch size at which each benchmark failed (crashed, timed out
-# or raised) in this process's batch sweep, by benchmark name and run mode. Its
-# larger batch sizes are skipped, as they are likely to fail the same way.
-_failed_batch_sizes: dict[tuple[str, common.RunMode], int] = {}
-
-# The throughput (samples, or else tokens, per second) that each benchmark
-# measured in this process's batch sweep, by batch size, by benchmark name and
-# run mode.
-_throughputs: dict[tuple[str, common.RunMode], dict[int, float]] = {}
-
-
 @dataclasses.dataclass(frozen=True)
 class _ThroughputStop:
   """Where the throughput of a benchmark stopped improving in its sweep.
@@ -162,26 +106,9 @@ class _ThroughputStop:
   batch_sizes: tuple[int, ...]
 
 
-# Where the throughput of each benchmark stopped improving in this process's
-# batch sweep, by benchmark name and run mode.
-_stopped_batch_sizes: dict[tuple[str, common.RunMode], _ThroughputStop] = {}
-
-
-def note_failure(spec_name: str, mode: common.RunMode, batch_size: int) -> None:
-  """Records that a batch sweep case of a benchmark failed at a batch size.
-
-  Args:
-    spec_name: The name of the benchmark.
-    mode: The run mode of the case that failed.
-    batch_size: The batch size that failed.
-  """
-  key = (spec_name, mode)
-  current = _failed_batch_sizes.get(key)
-  if current is None or batch_size < current:
-    _failed_batch_sizes[key] = batch_size
-
-
-def _throughput(metrics: metrics_lib.MetricsInterface) -> float | None:
+def _throughput(
+    metrics: metrics_lib.MetricsInterface | metrics_lib.PerformanceMetrics,
+) -> float | None:
   """Returns the samples, or else tokens, per second of a case, if known."""
   metric_map = metrics.metric_map()
   for key in ("samples_per_second", "tokens_per_second"):
@@ -236,121 +163,175 @@ def _find_throughput_stop(
   return None
 
 
-def note_throughput(
-    spec_name: str, mode: common.RunMode, batch_size: int, throughput: float
-) -> None:
-  """Records the throughput of a benchmark at a batch size.
+class SweepController:
+  """Tracks per-run batch sweep OOMs, failures, and throughput plateaus."""
 
-  The sweep of the benchmark in the run mode stops once
-  `--batch_sweep_patience` consecutive batch sizes of at least
-  `--batch_sweep_patience_min_bs` each fail to beat the best throughput
-  of the smaller batch sizes by `--batch_sweep_min_improvement`.
+  def __init__(self) -> None:
+    self._out_of_memory_batch_sizes: dict[tuple[str, common.RunMode], int] = {}
+    self._failed_batch_sizes: dict[tuple[str, common.RunMode], int] = {}
+    self._throughputs: dict[tuple[str, common.RunMode], dict[int, float]] = {}
+    self._stopped_batch_sizes: dict[
+        tuple[str, common.RunMode], _ThroughputStop
+    ] = {}
 
-  Args:
-    spec_name: The name of the benchmark.
-    mode: The run mode of the case.
-    batch_size: The batch size of the case.
-    throughput: The samples, or else tokens, per second of the case.
-  """
-  key = (spec_name, mode)
-  _throughputs.setdefault(key, {})[batch_size] = throughput
-  min_improvement = flags_lib.BATCH_SWEEP_MIN_IMPROVEMENT.value
-  if min_improvement <= 0:
-    return
-  stop = _find_throughput_stop(
-      _throughputs[key],
-      min_improvement,
-      flags_lib.BATCH_SWEEP_PATIENCE.value,
-      flags_lib.BATCH_SWEEP_PATIENCE_MIN_BS.value,
-  )
-  # Recompute the stop from all the throughputs so far rather than keeping an
-  # earlier one: the default case runs before the sweep cases, so its batch size
-  # can complete the patience before smaller sweep batch sizes run, and one of
-  # those may then improve the throughput and undo the stop.
-  if stop is None:
-    _stopped_batch_sizes.pop(key, None)
-  else:
-    _stopped_batch_sizes[key] = stop
+  def clear(self) -> None:
+    """Clears all recorded batch sweep state."""
+    self._out_of_memory_batch_sizes.clear()
+    self._failed_batch_sizes.clear()
+    self._throughputs.clear()
+    self._stopped_batch_sizes.clear()
 
+  def note_out_of_memory(
+      self, spec_name: str, mode: common.RunMode, batch_size: int
+  ) -> None:
+    """Records that a benchmark ran out of device memory at a batch size."""
+    key = (spec_name, mode)
+    current = self._out_of_memory_batch_sizes.get(key)
+    if current is None or batch_size < current:
+      self._out_of_memory_batch_sizes[key] = batch_size
 
-def note_batch_sweep_record(data: export_lib.BenchmarkData) -> None:
-  """Records what a case's result means for the rest of its batch sweep.
+  def get_out_of_memory_skip_reason(
+      self, spec_name: str, mode: common.RunMode, batch_size: int | None
+  ) -> str | None:
+    """Returns why a batch sweep case is skipped as too large, or `None`.
 
-  A batch sweep case that ran out of memory or failed, or measured cases
-  (including the default case, at its default batch size) whose throughput
-  stopped improving, end the batch sweep of their benchmark in their run mode.
-  A case without a throughput (e.g. a decode benchmark, or one whose pipelined
-  steps ran out of memory) does not count towards stopping.
+    Args:
+      spec_name: Name of the benchmark spec being evaluated.
+      mode: Execution run mode of the case.
+      batch_size: Swept batch size, or `None` for the default (non-sweep) case,
+        which is never skipped by sweep OOM tracking.
 
-  Args:
-    data: The exported result of a case.
-  """
-  if data.out_of_memory:
-    if data.batch_size is not None:
-      note_out_of_memory(data.spec_name, data.run_mode, data.batch_size)
-    return
-  if data.skipped:
-    return
-  if not data.succeeded:
-    if data.batch_size is not None:
-      note_failure(data.spec_name, data.run_mode, data.batch_size)
-    return
-  if data.metrics is None:
-    return
-  batch_size = data.batch_size
-  step_work = getattr(data.metrics, "step_work", None)
-  if batch_size is None and step_work is not None:
-    batch_size = step_work.workload.batch_size
-  throughput = _throughput(data.metrics)
-  if batch_size is not None and throughput is not None:
-    note_throughput(data.spec_name, data.run_mode, batch_size, throughput)
-
-
-def get_stop_reason(
-    spec_name: str, mode: common.RunMode, batch_size: int | None
-) -> str | None:
-  """Returns why a batch sweep case is not run, or None.
-
-  A case is not run if a smaller batch size of its benchmark ran out of memory
-  or failed in its run mode, or if the throughput stopped improving at a smaller
-  batch size.
-
-  Args:
-    spec_name: The name of the benchmark.
-    mode: The run mode of the case.
-    batch_size: The batch size of the case, or None if it is not a batch sweep
-      case.
-  """
-  if batch_size is None:
-    return None
-  out_of_memory_reason = get_out_of_memory_skip_reason(
-      spec_name, mode, batch_size
-  )
-  if out_of_memory_reason is not None:
-    return out_of_memory_reason
-  key = (spec_name, mode)
-  failed_batch_size = _failed_batch_sizes.get(key)
-  if failed_batch_size is not None and batch_size >= failed_batch_size:
-    return (
-        f"Benchmark {spec_name} failed in run mode {mode.value} at batch size"
-        f" {failed_batch_size}, so batch size {batch_size} is not run"
+    Returns:
+      Human-readable skip reason if an equal or smaller batch size already hit
+      OOM for `(spec_name, mode)`; otherwise `None`.
+    """
+    if batch_size is None:
+      return None
+    out_of_memory_batch_size = self._out_of_memory_batch_sizes.get(
+        (spec_name, mode)
     )
-  stop = _stopped_batch_sizes.get(key)
-  if stop is not None and batch_size > stop.batch_size:
-    sizes = ", ".join(str(b) for b in stop.batch_sizes)
-    if len(stop.batch_sizes) == 1:
-      not_improved = f"batch size {sizes} improved"
+    if (
+        out_of_memory_batch_size is None
+        or batch_size < out_of_memory_batch_size
+    ):
+      return None
+    return (
+        f"Benchmark {spec_name} ran out of device memory in run mode"
+        f" {mode.value} at batch size {out_of_memory_batch_size}, so batch size"
+        f" {batch_size} is not run"
+    )
+
+  def note_failure(
+      self, spec_name: str, mode: common.RunMode, batch_size: int
+  ) -> None:
+    """Records that a batch sweep case of a benchmark failed at a batch size."""
+    key = (spec_name, mode)
+    current = self._failed_batch_sizes.get(key)
+    if current is None or batch_size < current:
+      self._failed_batch_sizes[key] = batch_size
+
+  def note_throughput(
+      self,
+      spec_name: str,
+      mode: common.RunMode,
+      batch_size: int,
+      throughput: float,
+  ) -> None:
+    """Records the throughput of a benchmark at a batch size."""
+    key = (spec_name, mode)
+    self._throughputs.setdefault(key, {})[batch_size] = throughput
+    min_improvement = flags_lib.BATCH_SWEEP_MIN_IMPROVEMENT.value
+    if min_improvement <= 0:
+      return
+    stop = _find_throughput_stop(
+        self._throughputs[key],
+        min_improvement,
+        flags_lib.BATCH_SWEEP_PATIENCE.value,
+        flags_lib.BATCH_SWEEP_PATIENCE_MIN_BS.value,
+    )
+    # Recompute the stop from all the throughputs so far rather than keeping an
+    # earlier one: the default case runs before the sweep cases, so its batch
+    # size can complete the patience before smaller sweep batch sizes run, and
+    # one of those may then improve the throughput and undo the stop.
+    if stop is None:
+      self._stopped_batch_sizes.pop(key, None)
     else:
-      not_improved = f"batch sizes {sizes} each improved"
-    return (
-        f"Benchmark {spec_name} stopped improving its throughput in run mode"
-        f" {mode.value}: {not_improved} on the best"
-        " throughput of the smaller batch sizes by less than"
-        f" {flags_lib.BATCH_SWEEP_MIN_IMPROVEMENT.value:.0%} (the best is at"
-        f" batch size {stop.best_batch_size}), so batch size {batch_size} is"
-        " not run"
+      self._stopped_batch_sizes[key] = stop
+
+  def note_record(self, data: export_lib.BenchmarkData) -> None:
+    """Records what a case's result means for the rest of its batch sweep.
+
+    Includes default cases (`data.batch_size is None`) at their default
+    workload batch size so throughput plateaus include the baseline case.
+    """
+    if data.out_of_memory:
+      if data.batch_size is not None:
+        self.note_out_of_memory(data.spec_name, data.run_mode, data.batch_size)
+      return
+    if data.skipped:
+      return
+    if not data.succeeded:
+      if data.batch_size is not None:
+        self.note_failure(data.spec_name, data.run_mode, data.batch_size)
+      return
+    if data.metrics is None:
+      return
+    batch_size = data.batch_size
+    step_work = getattr(data.metrics, "step_work", None)
+    if batch_size is None and step_work is not None:
+      batch_size = step_work.workload.batch_size
+    throughput = _throughput(data.metrics)
+    if batch_size is not None and throughput is not None:
+      self.note_throughput(
+          data.spec_name, data.run_mode, batch_size, throughput
+      )
+
+  def get_stop_reason(
+      self, spec_name: str, mode: common.RunMode, batch_size: int | None
+  ) -> str | None:
+    """Returns why a batch sweep case is stopped before execution, or `None`.
+
+    Args:
+      spec_name: Name of the benchmark spec being evaluated.
+      mode: Execution run mode of the case.
+      batch_size: Swept batch size, or `None` for the default (non-sweep) case,
+        which is never stopped by batch-sweep early stopping.
+
+    Returns:
+      Human-readable stop reason if an equal or smaller batch size hit OOM,
+      failed, or reached the throughput plateau for `(spec_name, mode)`;
+      otherwise `None`.
+    """
+    if batch_size is None:
+      return None
+    out_of_memory_reason = self.get_out_of_memory_skip_reason(
+        spec_name, mode, batch_size
     )
-  return None
+    if out_of_memory_reason is not None:
+      return out_of_memory_reason
+    key = (spec_name, mode)
+    failed_batch_size = self._failed_batch_sizes.get(key)
+    if failed_batch_size is not None and batch_size >= failed_batch_size:
+      return (
+          f"Benchmark {spec_name} failed in run mode {mode.value} at batch size"
+          f" {failed_batch_size}, so batch size {batch_size} is not run"
+      )
+    stop = self._stopped_batch_sizes.get(key)
+    if stop is not None and batch_size > stop.batch_size:
+      sizes = ", ".join(str(b) for b in stop.batch_sizes)
+      if len(stop.batch_sizes) == 1:
+        not_improved = f"batch size {sizes} improved"
+      else:
+        not_improved = f"batch sizes {sizes} each improved"
+      return (
+          f"Benchmark {spec_name} stopped improving its throughput in run mode"
+          f" {mode.value}: {not_improved} on the best"
+          " throughput of the smaller batch sizes by less than"
+          f" {flags_lib.BATCH_SWEEP_MIN_IMPROVEMENT.value:.0%} (the best is at"
+          f" batch size {stop.best_batch_size}), so batch size {batch_size} is"
+          " not run"
+      )
+    return None
 
 
 class Outcome(enum.Enum):
@@ -545,6 +526,8 @@ class BaseBenchmarkTest(
     in_isolated_child: True while the method runs inside the child process.
     isolated_payload: Set by the test method in the child; exported by the
       parent. Must be picklable.
+    sweep_controller: Per-subclass `SweepController` tracking batch-sweep OOM
+      ceilings and skip state across test methods.
   """
 
   framework: mode_lib.Framework
@@ -553,6 +536,12 @@ class BaseBenchmarkTest(
   import_failures: Sequence[discovery_lib.ImportFailure] = ()
   in_isolated_child: bool = False
   isolated_payload: Any = None
+  sweep_controller: SweepController
+
+  def __init_subclass__(cls, **kwargs: Any) -> None:
+    super().__init_subclass__(**kwargs)
+    if "sweep_controller" not in cls.__dict__:
+      cls.sweep_controller = SweepController()
 
   def setUp(self):
     super().setUp()
@@ -587,11 +576,10 @@ class BaseBenchmarkTest(
     if params is None:
       return None
     spec, mode, _ = cases.unpack_case_params(params)
-    if (
-        self.framework == mode_lib.Framework.TORCHAX
-        and spec.stepper == step_lib.StepperType.DECODER_ONLY_DECODE
+    if self.framework == mode_lib.Framework.TORCHAX and isinstance(
+        spec.step, descriptors.Decode
     ):
-      return f"TorchAx benchmark does not support stepper {spec.stepper}"
+      return f"TorchAx benchmark does not support stepper {spec.step}"
     skip_reason = cases.get_skip_reason(
         spec,
         mode,
@@ -641,7 +629,9 @@ class BaseBenchmarkTest(
           _record(result, self, Outcome.SKIPPED, skip_reason)
           return result
         if batch_size is not None:
-          skip_reason = get_stop_reason(spec.name, mode, batch_size)
+          skip_reason = self.sweep_controller.get_stop_reason(
+              spec.name, mode, batch_size
+          )
           if skip_reason is not None:
             self.report_batch_sweep_skip(spec, mode, batch_size)
             _record(result, self, Outcome.SKIPPED, skip_reason)
@@ -654,7 +644,7 @@ class BaseBenchmarkTest(
       )
       if payload is not None:
         export_lib.export(payload)
-        note_batch_sweep_record(payload)
+        self.sweep_controller.note_record(payload)
       elif outcome in (Outcome.CRASHED, Outcome.TIMED_OUT):
         # No payload: the case was skipped, failed before measuring, or the
         # child died. Only the last has no record of its own yet. Reporting
@@ -673,7 +663,7 @@ class BaseBenchmarkTest(
         # sweep of its benchmark.
         spec, mode, batch_size = cases.unpack_case_params(params)
         if batch_size is not None:
-          note_failure(spec.name, mode, batch_size)
+          self.sweep_controller.note_failure(spec.name, mode, batch_size)
       _record(result, self, outcome, detail)
     finally:
       result.stopTest(self)
@@ -689,7 +679,9 @@ class BaseBenchmarkTest(
       mode: common.RunMode,
       *,
       succeeded: bool,
-      metrics: metrics_lib.MetricsInterface | None = None,
+      metrics: (
+          metrics_lib.MetricsInterface | metrics_lib.PerformanceMetrics | None
+      ) = None,
       batch_size: int | None = None,
       failure_reason: str | None = None,
   ) -> None:
@@ -783,7 +775,7 @@ class BaseBenchmarkTest(
       self.isolated_payload = data
       return
     export_lib.export(data)
-    note_batch_sweep_record(data)
+    self.sweep_controller.note_record(data)
 
   def report_skip(
       self, spec: registry_lib.BenchmarkSpec, mode: common.RunMode
@@ -819,18 +811,25 @@ class BaseBenchmarkTest(
     with open(txt_path, mode="a", encoding="utf-8") as f:
       f.write(self._testMethodName + "\n")
 
-  def make_device_ops(
-      self, target: target_lib.Target
-  ) -> device_ops_lib.DeviceOps:
+  def make_device_ops(self, target: target_lib.Target) -> Any:
     """Returns the device operations that measure the cases on `target`."""
     raise NotImplementedError
+
+  def make_backend(self, device_ops: Any) -> device_ops_lib.Backend:
+    """Builds the capability `Backend` for `device_ops`."""
+    raise NotImplementedError
+
+  def uses_xprof_device_time(self, device_ops: Any) -> bool:
+    """Returns whether device-time stepping is gated on `--enable_xprof`."""
+    del device_ops  # Unused.
+    return True
 
   def make_run_step(
       self,
       spec: registry_lib.BenchmarkSpec,
       ctx: context_lib.Context,
       mode: common.RunMode,
-  ) -> tuple[step_lib.Stepper, workload_lib.StepWork | None]:
+  ) -> tuple[step_lib.Step, workload_lib.StepWork | None]:
     """Builds the stepper of a benchmark and the work of one of its steps.
 
     Called inside `run_context`.
@@ -849,17 +848,21 @@ class BaseBenchmarkTest(
   def reset_state(
       self,
       target: target_lib.Target,
-      device_ops: device_ops_lib.DeviceOps,
+      device_ops: Any,
       mode: common.RunMode,
   ) -> None:
     """Resets framework and hardware compilation/runtime state before a case."""
     raise NotImplementedError
 
   def run_context(
-      self, mode: common.RunMode, target: target_lib.Target
+      self,
+      mode: common.RunMode,
+      target: target_lib.Target,
+      *,
+      allow_data_dependent_fake_outputs: bool = False,
   ) -> contextlib.AbstractContextManager[Any]:
     """Returns the context to build and measure a case in."""
-    del mode, target  # Unused.
+    del mode, target, allow_data_dependent_fake_outputs  # Unused.
     return contextlib.nullcontext()
 
   def after_measure(
@@ -869,9 +872,10 @@ class BaseBenchmarkTest(
       target: target_lib.Target,
       case_name: str,
       metrics: metrics_lib.PerformanceMetrics,
-  ) -> None:
-    """Adds to the metrics of a measured case, outside `run_context`."""
-    del spec, ctx, target, case_name, metrics  # Unused.
+  ) -> metrics_lib.PerformanceMetrics:
+    """Returns updated metrics for a measured case, outside `run_context`."""
+    del spec, ctx, target, case_name  # Unused.
+    return metrics
 
   def run_case(
       self,
@@ -910,7 +914,9 @@ class BaseBenchmarkTest(
     # Batch sizes that the sweep of the benchmark in the run mode stopped
     # before; the parent skips them before starting a child, so this only
     # applies to in-process runs.
-    stop_reason = get_stop_reason(spec.name, mode, batch_size)
+    stop_reason = self.sweep_controller.get_stop_reason(
+        spec.name, mode, batch_size
+    )
     if batch_size is not None and stop_reason is not None:
       self.report_batch_sweep_skip(spec, mode, batch_size)
       self.skipTest(stop_reason)
@@ -959,7 +965,7 @@ class BaseBenchmarkTest(
 
   def _set_up_case(
       self, spec, mode, batch_size
-  ) -> tuple[target_lib.Target, device_ops_lib.DeviceOps, context_lib.Context]:
+  ) -> tuple[target_lib.Target, Any, context_lib.Context]:
     """Returns the target, device ops, and context of a case, set up to run."""
     try:
       target = target_lib.make_target(self.platform, dtype=spec.dtype)
@@ -967,7 +973,9 @@ class BaseBenchmarkTest(
       ctx = registry_lib.resolve_context(
           spec,
           context_lib.Context(
-              target=target, run_scope=context_lib.RUN_SCOPE.value
+              target=target,
+              run_scope=flags_lib.RUN_SCOPE.value,
+              fake_tensor_smoke=mode_lib.fake_tensor_smoke_enabled(),
           ),
           batch_size,
       )
@@ -985,21 +993,29 @@ class BaseBenchmarkTest(
         else cases.batch_sweep_case_name(spec.name, batch_size, mode)
     )
     try:
-      with self.run_context(mode, target):
+      with self.run_context(
+          mode,
+          target,
+          allow_data_dependent_fake_outputs=(
+              spec.allow_data_dependent_fake_outputs
+          ),
+      ):
         run_step, step_work = self.make_run_step(spec, ctx, mode)
         metrics = measure_lib.measure(
             run_step,
-            device_ops,
+            self.make_backend(device_ops),
+            flags_lib.measure_config_from_flags(
+                uses_xprof_device_time=self.uses_xprof_device_time(device_ops)
+            ),
             name=case_name,
-            enable_xprof=flags_lib.ENABLE_XPROF.value,
         )
     except target_lib.UnsupportedBenchmark as e:
       self.skipTest(f"{spec.name}: {e}")
-    metrics.step_work = step_work
+    metrics = dataclasses.replace(metrics, step_work=step_work)
 
     # After measuring and outside the run context, so that it changes neither
     # the measured times nor the state of the measured device.
-    self.after_measure(spec, ctx, target, case_name, metrics)
+    metrics = self.after_measure(spec, ctx, target, case_name, metrics)
 
     logging.info("Metrics for %s:\n%s", case_name, metrics)
     self._assert_measured(metrics)
@@ -1008,5 +1024,5 @@ class BaseBenchmarkTest(
   def _assert_measured(self, metrics: metrics_lib.PerformanceMetrics) -> None:
     self.assertGreater(metrics.e2e_wall_time_seconds, 0.0)
     self.assertGreater(metrics.first_step_time_seconds, 0.0)
-    if measure_lib.POST_WARMUP_STEPS.value > 0:
+    if flags_lib.POST_WARMUP_STEPS.value > 0:
       self.assertGreater(metrics.post_warmup_step_time_seconds, 0.0)

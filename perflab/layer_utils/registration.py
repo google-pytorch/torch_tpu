@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Registers layer benchmarks: one spec per layer config and train/eval step.
+"""Builds layer benchmark specs: one spec per layer config and train/eval step.
 
-`add_layer_sweep` registers a benchmark for every config of a layer sweep and
-every requested step (train or eval). Each spec is named
+`layer_sweep_specs` returns a tuple of `BenchmarkSpec` objects for every config
+of a layer sweep and every requested step (train or eval). Each spec is named
 `layer_<benchmark>_<train|eval>_<microbenchmark name>`, where the
 microbenchmark name (`configs.microbenchmark_name`) identifies the layer shape
 and is also exported with the results.
@@ -28,13 +28,11 @@ from typing import Any, TypeVar
 
 import torch
 from torch.nn import attention
-from perflab import common
 from perflab import compile as compile_lib
 from perflab import context as context_lib
-from perflab import flags as flags_lib
-from perflab import mode as mode_lib
+from perflab import descriptors
 from perflab import registry as registry_lib
-from perflab import step_lib
+from perflab import run_mode as run_mode_lib
 from perflab import target as target_lib
 from perflab import torch_device_ops
 from perflab.layer_utils import builders
@@ -57,10 +55,10 @@ ALL_STEPS: frozenset[Step] = frozenset(Step)
 # The run modes a layer benchmark runs in unless it opts out of some. The debug
 # mode `eager_defer_never_and_launch_blocking` is never skipped, so it can
 # still be requested explicitly.
-ALL_RUN_MODES: frozenset[common.RunMode] = frozenset({
-    common.RunMode.EAGER_DEFAULT,
-    common.RunMode.EAGER_OPTIMIZED,
-    common.RunMode.COMPILED,
+ALL_RUN_MODES: frozenset[run_mode_lib.RunMode] = frozenset({
+    run_mode_lib.RunMode.EAGER_DEFAULT,
+    run_mode_lib.RunMode.EAGER_OPTIMIZED,
+    run_mode_lib.RunMode.COMPILED,
 })
 
 # The accelerator kinds a layer benchmark can run on, and runs on by default.
@@ -114,12 +112,11 @@ def _make_factory(
     layer_args: builders.LayerArgs,
     step: Step,
     device_kinds: frozenset[target_lib.DeviceKind],
-    data_dependent: bool,
 ) -> registry_lib.Factory:
   """Returns a benchmark factory that builds the layer for `layer_args`."""
   is_training = step is Step.TRAIN
 
-  def factory(ctx: context_lib.Context) -> tuple[Any, ...]:
+  def factory(ctx: context_lib.Context) -> descriptors.ModelInputs:
     # The CPU always builds the layer, for the FakeTensorMode CPU smoke test.
     if (
         ctx.device_kind != target_lib.DeviceKind.CPU
@@ -129,8 +126,6 @@ def _make_factory(
           f"the layer runs only on {sorted(k.value for k in device_kinds)},"
           f" not {ctx.device_kind.value}"
       )
-    if data_dependent:
-      mode_lib.allow_data_dependent_fake_outputs()
     model_and_input = builders.ml_layer_model_builder(
         layer_args,
         # A device string, as in the other perflab factories:
@@ -145,38 +140,35 @@ def _make_factory(
     model.train(is_training)
     inputs = model_and_input.example_inputs
     args = inputs if isinstance(inputs, tuple) else (inputs,)
-    if is_training:
-      # No optimizer: the training step only computes the gradients.
-      return model, args, {}, None
-    return model, args, {}
+    return descriptors.ModelInputs(model=model, args=args)
 
   return factory
 
 
-def add_layer_sweep(
+def layer_sweep_specs(
     benchmark: str,
     configs: Sequence[_ConfigT],
     to_layer_args: Callable[[_ConfigT], builders.LayerArgs],
     *,
     steps: frozenset[Step] = ALL_STEPS,
-    run_modes: frozenset[common.RunMode] = ALL_RUN_MODES,
+    run_modes: frozenset[run_mode_lib.RunMode] = ALL_RUN_MODES,
     device_kinds: frozenset[target_lib.DeviceKind] = ACCELERATOR_KINDS,
     data_dependent: bool = False,
     presubmit_skip_reason: str | None = None,
-) -> None:
-  """Registers a benchmark for each config and step of a layer.
+) -> tuple[registry_lib.BenchmarkSpec, ...]:
+  """Builds a `BenchmarkSpec` tuple for each config and step of a layer.
 
   Every spec has `PresubmitPolicy.CPU_SMOKE_ONLY`, unless
-  `presubmit_skip_reason` is set. Under `--fake_tensor_mode`,
-  a layer that runs in an accelerator-only mode also runs `eager_default`, so
-  that the FakeTensorMode CPU smoke test builds and steps it.
+  `presubmit_skip_reason` is set, and stores its raw, unadjusted
+  `skipped_run_modes` (planning applies `mode.smoke_skipped_run_modes` under
+  `--fake_tensor_mode`).
 
   Args:
     benchmark: The layer benchmark, e.g. `"linear"`. Benchmark names start with
       `layer_<benchmark>_`.
-    configs: The layer config dataclasses to register, one spec each per step.
+    configs: The layer config dataclasses to build, one spec each per step.
     to_layer_args: Returns the builder args for a config.
-    steps: The steps to register, a non-empty subset of `ALL_STEPS`.
+    steps: The steps to include, a non-empty subset of `ALL_STEPS`.
     run_modes: The run modes the layer runs in, a non-empty subset of
       `ALL_RUN_MODES`.
     device_kinds: The accelerator kinds the layer runs on, a non-empty subset of
@@ -193,7 +185,7 @@ def add_layer_sweep(
   Raises:
     ValueError: If `steps`, `run_modes` or `device_kinds` is empty or has
       values outside `ALL_STEPS`, `ALL_RUN_MODES` or `ACCELERATOR_KINDS`, or if
-      a benchmark name is already registered.
+      two configs in the sweep produce the same benchmark name.
   """
   for arg_name, values, allowed in (
       ("steps", steps, ALL_STEPS),
@@ -206,43 +198,52 @@ def add_layer_sweep(
           f" {sorted(v.value for v in allowed)}, got"
           f" {sorted(str(getattr(v, 'value', v)) for v in values)}"
       )
-  _, fake_tensor_mode = flags_lib.collection_flag_values()
-  skipped_run_modes = mode_lib.smoke_skipped_run_modes(
-      frozenset(m.value for m in ALL_RUN_MODES - run_modes),
-      fake_tensor_mode=fake_tensor_mode,
-  )
+  skipped_run_modes = frozenset(m.value for m in ALL_RUN_MODES - run_modes)
   if presubmit_skip_reason is None:
     presubmit = registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY
     presubmit_reason = _PRESUBMIT_REASON
   else:
     presubmit = registry_lib.PresubmitPolicy.SKIP
     presubmit_reason = presubmit_skip_reason
+  specs: list[registry_lib.BenchmarkSpec] = []
+  seen_names: set[str] = set()
   for config in configs:
     microbenchmark_name = configs_lib.microbenchmark_name(config)
     layer_args = to_layer_args(config)
-    # In `Step` order, so that registration order does not depend on set order.
+    # In `Step` order, so that spec order does not depend on set order.
     for step in (s for s in Step if s in steps):
-      registry_lib.add_benchmark(
-          factory=_make_factory(layer_args, step, device_kinds, data_dependent),
-          stepper=(
-              step_lib.StepperType.TRAINING
-              if step is Step.TRAIN
-              else step_lib.StepperType.FORWARD
-          ),
-          # Only the `compiled` run mode reads the compile config. A training
-          # step takes the default (`Scope.STEP`), which compiles the whole
-          # step, forward and backward. A forward step compiles the model.
-          compile_config=(
-              None
-              if step is Step.TRAIN
-              else compile_lib.CompileConfig(scope=compile_lib.Scope.MODEL)
-          ),
-          name=spec_name(benchmark, step, microbenchmark_name),
-          skipped_run_modes=skipped_run_modes,
-          presubmit=presubmit,
-          presubmit_reason=presubmit_reason,
-          # Layer inputs come from the config shapes, not from a batch
-          # workload, so layer benchmarks export no throughput.
-          workload=None,
-          microbenchmark_name=microbenchmark_name,
+      name = spec_name(benchmark, step, microbenchmark_name)
+      if name in seen_names:
+        raise ValueError(  # RAW_RAISE_OK=benchmark
+            f"duplicate benchmark name {name!r}"
+        )
+      seen_names.add(name)
+      specs.append(
+          registry_lib.make_spec(
+              factory=_make_factory(layer_args, step, device_kinds),
+              step=(
+                  descriptors.Training(optimizer=None)
+                  if step is Step.TRAIN
+                  else descriptors.Forward()
+              ),
+              # Only the `compiled` run mode reads the compile config. A
+              # training step takes the default (`Scope.STEP`), which compiles
+              # the whole step, forward and backward. A forward step compiles
+              # the model.
+              compile_config=(
+                  None
+                  if step is Step.TRAIN
+                  else compile_lib.CompileConfig(scope=compile_lib.Scope.MODEL)
+              ),
+              name=name,
+              skipped_run_modes=skipped_run_modes,
+              presubmit=presubmit,
+              presubmit_reason=presubmit_reason,
+              # Layer inputs come from the config shapes, not from a batch
+              # workload, so layer benchmarks export no throughput.
+              workload=None,
+              microbenchmark_name=microbenchmark_name,
+              allow_data_dependent_fake_outputs=data_dependent,
+          )
       )
+  return tuple(specs)

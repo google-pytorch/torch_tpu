@@ -25,43 +25,38 @@ import torch
 from torch import nn
 from perflab import common
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import discovery as discovery_lib
 from perflab import export as export_lib
 from perflab import flags as flags_lib
-from perflab import measure as measure_lib
 from perflab import mode as mode_lib
 from perflab import registry as registry_lib
-from perflab import step_lib
-from perflab import steps
 from perflab import target as target_lib
 from perflab import torch_base_test
 from tests import seed_test_utils
-
-# Registers the steppers that `make_run_step` resolves.
-discovery_lib.import_submodules(steps)
 
 _IN_FEATURES = 4
 _OUT_FEATURES = 3
 _BATCH_SIZE = 2
 
 
-def _forward_factory(ctx: context_lib.Context):
+def _forward_factory(ctx: context_lib.Context) -> descriptors.ModelInputs:
   del ctx  # Unused.
-  return (
-      nn.Linear(_IN_FEATURES, _OUT_FEATURES),
-      (torch.randn(_BATCH_SIZE, _IN_FEATURES),),
-      {},
+  return descriptors.ModelInputs(
+      model=nn.Linear(_IN_FEATURES, _OUT_FEATURES),
+      args=(torch.randn(_BATCH_SIZE, _IN_FEATURES),),
   )
 
 
-def _training_factory(ctx: context_lib.Context):
+def _training_factory(ctx: context_lib.Context) -> descriptors.ModelInputs:
   del ctx  # Unused.
   model = nn.Linear(_IN_FEATURES, _OUT_FEATURES)
-  optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
-  return model, (torch.randn(_BATCH_SIZE, _IN_FEATURES),), {}, optimizer
+  return descriptors.ModelInputs(
+      model=model, args=(torch.randn(_BATCH_SIZE, _IN_FEATURES),)
+  )
 
 
-def _failing_factory(ctx: context_lib.Context):
+def _failing_factory(ctx: context_lib.Context) -> descriptors.ModelInputs:
   del ctx  # Unused.
   raise RuntimeError("simulated factory failure")
 
@@ -69,32 +64,30 @@ def _failing_factory(ctx: context_lib.Context):
 def _spec(
     name: str,
     factory: registry_lib.Factory,
-    stepper: step_lib.StepperType,
+    step: descriptors.StepKind,
     skipped_run_modes: frozenset[str] = frozenset(),
 ) -> registry_lib.BenchmarkSpec:
   return registry_lib.BenchmarkSpec(
       name=name,
       factory=factory,
-      stepper=stepper,
+      step=step,
       presubmit=registry_lib.PresubmitPolicy.RUN,
       dtype=target_lib.DType.FP32,
       skipped_run_modes=skipped_run_modes,
   )
 
 
-_FORWARD_SPEC = _spec(
-    "toy_forward", _forward_factory, step_lib.StepperType.FORWARD
-)
+_FORWARD_SPEC = _spec("toy_forward", _forward_factory, descriptors.Forward())
 _TRAINING_SPEC = _spec(
-    "toy_training", _training_factory, step_lib.StepperType.TRAINING
+    "toy_training",
+    _training_factory,
+    descriptors.Training(optimizer=descriptors.AdamW(lr=0.1)),
 )
-_FAILING_SPEC = _spec(
-    "toy_failing", _failing_factory, step_lib.StepperType.FORWARD
-)
+_FAILING_SPEC = _spec("toy_failing", _failing_factory, descriptors.Forward())
 _SKIPPED_SPEC = _spec(
     "toy_skipped",
     _forward_factory,
-    step_lib.StepperType.FORWARD,
+    descriptors.Forward(),
     skipped_run_modes=frozenset({common.RunMode.EAGER_DEFAULT.value}),
 )
 
@@ -115,7 +108,7 @@ class MakeRunStepTest(seed_test_utils.RepeatableTest):
         _FORWARD_SPEC, _cpu_context(), common.RunMode.EAGER_DEFAULT
     )
 
-    out = stepper.get_step_fn()()
+    out = stepper.run()
 
     self.assertEqual(out.shape, (_BATCH_SIZE, _OUT_FEATURES))
     self.assertFalse(out.requires_grad)
@@ -127,7 +120,7 @@ class MakeRunStepTest(seed_test_utils.RepeatableTest):
     params = stepper.get_params()
     before = {name: p.detach().clone() for name, p in params.items()}
 
-    loss = stepper.get_step_fn()()
+    loss = stepper.run()
 
     self.assertEqual(loss.ndim, 0)
     for name, p in params.items():
@@ -145,6 +138,22 @@ class MakeRunStepTest(seed_test_utils.RepeatableTest):
     second = build_weight()
 
     self.assertTrue(torch.equal(first, second))
+
+  def test_run_context_forwards_allow_data_dependent_fake_outputs(self):
+    test_instance = _fake_test_class()("forward_case")
+    target = target_lib.make_target(target_lib.Platform.CPU)
+    with (
+        mock.patch.dict(os.environ, {target_lib.PLATFORM_ENV_VAR: "cpu"}),
+        flagsaver.flagsaver(fake_tensor_mode=True),
+        test_instance.run_context(
+            common.RunMode.EAGER_DEFAULT,
+            target,
+            allow_data_dependent_fake_outputs=True,
+        ),
+    ):
+      fake_mode = torch._guards.detect_fake_mode()  # pylint: disable=protected-access
+      self.assertIsNotNone(fake_mode)
+      self.assertTrue(fake_mode.allow_data_dependent_outputs)
 
 
 def _fake_test_class(
@@ -186,9 +195,9 @@ class RunCaseTest(seed_test_utils.RepeatableTest):
             (flags_lib.SKIP_BEHAVIOR, "skip"),
             (flags_lib.DRY_RUN, False),
             (flags_lib.COUNT_FLOPS, False),
-            (measure_lib.MIN_WARMUP_STEPS, 1),
-            (measure_lib.MAX_WARMUP_STEPS, 1),
-            (measure_lib.POST_WARMUP_STEPS, 0),
+            (flags_lib.MIN_WARMUP_STEPS, 1),
+            (flags_lib.MAX_WARMUP_STEPS, 1),
+            (flags_lib.POST_WARMUP_STEPS, 0),
         )
     )
     self.exported = []

@@ -445,10 +445,8 @@ class FakeTensorContextTest(seed_test_utils.RepeatableTest):
   def test_allow_data_dependent_fake_outputs_handles_scalars_nonzero_and_masks(
       self,
   ):
-    # Outside `fake_tensor_context`, enabling placeholders is a no-op.
-    mode_lib.allow_data_dependent_fake_outputs()
-    with mode_lib.fake_tensor_context():
-      mode_lib.allow_data_dependent_fake_outputs()
+    self.assertFalse(hasattr(mode_lib, "allow_data_dependent_fake_outputs"))
+    with mode_lib.fake_tensor_context(allow_data_dependent_outputs=True):
       scores = torch.randn(2, 4096)
       complex_scores = torch.zeros(2, dtype=torch.complex64)
 

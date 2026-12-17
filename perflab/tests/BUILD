@@ -37,6 +37,7 @@ torch_tpu_py_test(
     deps = [
         "//perflab:base_test",
         "//perflab:common",
+        "//perflab:descriptors",
         "//perflab:device_ops",
         "//perflab:discovery",
         "//perflab:export",
@@ -63,6 +64,8 @@ torch_tpu_py_test(
     data = ["//perflab:benchmark_registry.pbtxt"],
     deps = [
         "//perflab:batch_sweep_benchmarks",
+        "//perflab:config",
+        "//perflab:device_ops",
         "//perflab:export",
         "//perflab:flags",
         "//perflab:measure",
@@ -70,7 +73,6 @@ torch_tpu_py_test(
         "//perflab:target",
         "//perflab:workload",
         "//shims/absl_py/testing:absltest",
-        "//shims/absl_py/testing:flagsaver",
         "//src/torch_tpu",
         "//tests:repo_paths",
         "//tests:seed_test_utils",
@@ -88,7 +90,7 @@ torch_tpu_py_test(
     deps = [
         "//perflab:common",
         "//perflab:context",
-        "//perflab:discovery",
+        "//perflab:loader",
         "//perflab:mode",
         "//perflab:registry",
         "//perflab:target",
@@ -115,12 +117,12 @@ torch_tpu_py_test(
         "//perflab:cases",
         "//perflab:common",
         "//perflab:context",
-        "//perflab:discovery",
+        "//perflab:descriptors",
         "//perflab:flags",
         "//perflab:known_failures",
+        "//perflab:loader",
         "//perflab:mode",
         "//perflab:registry",
-        "//perflab:step_lib",
         "//perflab:target",
         "//perflab/models",
         "//shims/absl_py/logging",
@@ -206,9 +208,10 @@ torch_tpu_py_library(
     testonly = True,
     srcs = ["fakes.py"],
     deps = [
+        "//perflab:descriptors",
+        "//perflab:device_ops",
         "//perflab:export",
         "//perflab:registry",
-        "//perflab:step_lib",
         "//perflab:target",
         "//shims/torch:pytorch",
         "@tsl//tsl/profiler/protobuf:xplane_proto_py_proto",
@@ -256,16 +259,16 @@ torch_tpu_py_test(
     ],
     deps = [
         "//perflab:context",
-        "//perflab:discovery",
+        "//perflab:descriptors",
         "//perflab:flops",
         "//perflab:metrics",
+        "//perflab:model_helpers",
         "//perflab:registry",
-        "//perflab:step_lib",
         "//perflab:target",
         "//perflab:torch_device_ops",
         "//perflab:workload",
-        "//perflab/steps",
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:flagsaver",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//tests:seed_test_utils",
@@ -285,14 +288,13 @@ torch_tpu_py_test(
     ],
     deps = [
         "//perflab:context",
-        "//perflab:discovery",
         "//perflab:flops",
+        "//perflab:loader",
+        "//perflab:model_helpers",
         "//perflab:registry",
         "//perflab:target",
         "//perflab/models",
-        "//perflab/steps",
         "//shims/absl_py/testing:absltest",
-        "//shims/absl_py/testing:flagsaver",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//tests:seed_test_utils",
@@ -304,14 +306,18 @@ torch_tpu_py_test(
     srcs = ["measure_test.py"],
     deps = [
         ":fakes",
+        "//perflab:config",
+        "//perflab:device_ops",
         "//perflab:device_utils",
         "//perflab:measure",
         "//perflab:metrics",
+        "//perflab:probes",
+        "//perflab:result",
+        "//perflab:step_lib",
         "//perflab:workload",
-        "//shims/absl_py/flags",
         "//shims/absl_py/testing:absltest",
-        "//shims/absl_py/testing:flagsaver",
         "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//tests:seed_test_utils",
     ],
@@ -325,7 +331,6 @@ torch_tpu_py_test(
         "//perflab:model_helpers",
         "//perflab:target",
         "//shims/absl_py/testing:absltest",
-        "//shims/absl_py/testing:flagsaver",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//tests:seed_test_utils",
@@ -355,6 +360,7 @@ torch_tpu_py_test(
     srcs = ["models_presubmit_scope_test.py"],
     deps = [
         "//perflab:context",
+        "//perflab:flags",
         "//perflab:registry",
         "//perflab:target",
         "//perflab/models",
@@ -373,12 +379,34 @@ torch_tpu_py_test(
     deps = [
         "//perflab:compile",
         "//perflab:context",
+        "//perflab:descriptors",
         "//perflab:registry",
-        "//perflab:step_lib",
         "//perflab:target",
         "//perflab:workload",
         "//shims/absl_py/testing:absltest",
         "//src/torch_tpu",
+        "//tests:seed_test_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "result_test",
+    srcs = ["result_test.py"],
+    deps = [
+        "//perflab:common",
+        "//perflab:config",
+        "//perflab:context",
+        "//perflab:export",
+        "//perflab:metrics",
+        "//perflab:mode",
+        "//perflab:result",
+        "//perflab:run_mode",
+        "//perflab:target",
+        "//perflab:workload",
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/benchmarks:export_adapter",
         "//tests:seed_test_utils",
     ],
 )
@@ -393,6 +421,7 @@ torch_tpu_py_test(
     notest_oss = True,  # NOTEST_OSS_OK=checks the internal in-tree model configs, which OSS does not export
     deps = [
         "//perflab:cases",
+        "//perflab:common",
         "//perflab:context",
         "//perflab:flags",
         "//perflab:mode",
@@ -403,7 +432,6 @@ torch_tpu_py_test(
         "//shims/absl_py/testing:absltest",
         "//shims/absl_py/testing:flagsaver",
         "//shims/absl_py/testing:parameterized",
-        "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//tests:seed_test_utils",
     ],
@@ -415,18 +443,20 @@ torch_tpu_py_test(
     tags = ["requires-tpu-v5lite"],
     deps = [
         "//perflab:compile",
-        "//perflab:discovery",
+        "//perflab:config",
+        "//perflab:descriptors",
+        "//perflab:device_ops",
         "//perflab:measure",
+        "//perflab:single_trace_trainer_adapter",
         "//perflab:step_lib",
         "//perflab:target",
+        "//perflab:torch_compile",
         "//perflab:torch_device_ops",
         "//perflab/steps",
         "//perflab/steps:decode",
         "//shims/absl_py/testing:absltest",
-        "//shims/absl_py/testing:flagsaver",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
-        "//src/torch_tpu/_internal/optimizers:sgd",
         "//src/torch_tpu/_internal/utils:test_utils",
         "//tests:seed_test_utils",
         "@pypi//transformers",
@@ -445,6 +475,7 @@ torch_tpu_py_test(
         "requires-tpu-v5lite",
     ],
     deps = [
+        "//perflab:descriptors",
         "//perflab:target",
         "//perflab:torch_device_ops",
         "//perflab/steps:decode",
@@ -475,8 +506,10 @@ torch_tpu_py_test(
     srcs = ["torch_device_ops_test.py"],
     tags = ["requires-tpu-v5lite"],
     deps = [
+        "//perflab:device_ops",
         "//perflab:device_utils",
         "//perflab:mode",
+        "//perflab:probes",
         "//perflab:target",
         "//perflab:torch_device_ops",
         "//shims/absl_py/testing:absltest",
@@ -499,16 +532,14 @@ torch_tpu_py_test(
     deps = [
         "//perflab:common",
         "//perflab:context",
+        "//perflab:descriptors",
         "//perflab:discovery",
         "//perflab:export",
         "//perflab:flags",
-        "//perflab:measure",
         "//perflab:mode",
         "//perflab:registry",
-        "//perflab:step_lib",
         "//perflab:target",
         "//perflab:torch_base_test",
-        "//perflab/steps",
         "//shims/absl_py/testing:absltest",
         "//shims/absl_py/testing:flagsaver",
         "//shims/torch:pytorch",
@@ -522,11 +553,10 @@ torch_tpu_py_test(
     srcs = ["compile_test.py"],
     deps = [
         "//perflab:compile",
-        "//perflab:context",
-        "//perflab:flags",
+        "//perflab:descriptors",
         "//perflab:target",
+        "//perflab:torch_compile",
         "//shims/absl_py/testing:absltest",
-        "//shims/absl_py/testing:flagsaver",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile",
@@ -553,11 +583,59 @@ torch_tpu_py_test(
     name = "discovery_test",
     srcs = ["discovery_test.py"],
     deps = [
+        "//perflab:descriptors",  # build_cleaner: keep
         "//perflab:discovery",
+        "//perflab:loader",
         "//perflab:registry",
         "//shims/absl_py/testing:absltest",
         "//src/torch_tpu",
         "//tests:seed_test_utils",
+    ],
+)
+
+internal_target(
+    torch_tpu_py_test,
+    name = "import_purity_test",
+    srcs = ["import_purity_test.py"],
+    autoload = False,
+    data = [
+        "//perflab/huggingface_transformers:model_configs_data",
+        "//shims/model_configs:google_model_configs_data",
+    ],
+    tags = [
+        # perflab/base_test.py matches *_test.py, so wheel tests omit it.
+        "wheel_test_excluded",
+    ],
+    # Avoids TOO_MANY_INPUT_FILES from torchtitan's sources.
+    use_precompile = False,
+    deps = [
+        "//perflab:base_test",  # build_cleaner: keep
+        "//perflab:compile",  # build_cleaner: keep
+        "//perflab:config",  # build_cleaner: keep
+        "//perflab:context",  # build_cleaner: keep
+        "//perflab:descriptors",  # build_cleaner: keep
+        "//perflab:device_ops",  # build_cleaner: keep
+        "//perflab:loader",  # build_cleaner: keep
+        "//perflab:metrics",  # build_cleaner: keep
+        "//perflab:mode",  # build_cleaner: keep
+        "//perflab:registry",  # build_cleaner: keep
+        "//perflab:result",  # build_cleaner: keep
+        "//perflab:run_mode",  # build_cleaner: keep
+        "//perflab:step_lib",  # build_cleaner: keep
+        "//perflab:target",  # build_cleaner: keep
+        "//perflab:workload",  # build_cleaner: keep
+        "//perflab/distributed_models",  # build_cleaner: keep
+        "//perflab/distributed_models:muse_glimmer",  # build_cleaner: keep
+        "//perflab/distributed_models:qwen3_8",  # build_cleaner: keep
+        "//perflab/distributed_models:synthetic",  # build_cleaner: keep
+        "//perflab/layers",  # build_cleaner: keep
+        "//perflab/models",  # build_cleaner: keep
+        "//perflab/models:muse_glimmer",  # build_cleaner: keep
+        "//perflab/models:qwen3_8",  # build_cleaner: keep
+        "//perflab/steps",  # build_cleaner: keep
+        "//shims/absl_py/flags",
+        "//shims/absl_py/testing:absltest",
+        "//src/torch_tpu",  # build_cleaner: keep
     ],
 )
 
@@ -569,11 +647,11 @@ torch_tpu_py_test(
         "//perflab:cases",
         "//perflab:common",
         "//perflab:context",
+        "//perflab:descriptors",
         "//perflab:flags",
         "//perflab:known_failures",
         "//perflab:mode",
         "//perflab:registry",
-        "//perflab:step_lib",
         "//perflab:target",
         "//perflab:workload",
         "//shims/absl_py/flags",
@@ -588,8 +666,8 @@ torch_tpu_py_test(
     name = "workload_test",
     srcs = ["workload_test.py"],
     deps = [
+        "//perflab:descriptors",
         "//perflab:metrics",
-        "//perflab:step_lib",
         "//perflab:workload",
         "//shims/absl_py/testing:absltest",
         "//shims/absl_py/testing:parameterized",
@@ -646,10 +724,8 @@ torch_tpu_py_test(
         "//perflab:common",
         "//perflab:compile",
         "//perflab:context",
-        "//perflab:flags",
-        "//perflab:mode",
+        "//perflab:descriptors",
         "//perflab:registry",
-        "//perflab:step_lib",
         "//perflab:target",
         "//perflab/layer_utils:builders",
         "//perflab/layer_utils:configs",
@@ -666,10 +742,10 @@ torch_tpu_py_test(
     srcs = ["layers_contract_test.py"],
     deps = [
         "//perflab:context",
-        "//perflab:discovery",
+        "//perflab:descriptors",
+        "//perflab:loader",
         "//perflab:mode",
         "//perflab:registry",
-        "//perflab:step_lib",
         "//perflab:target",
         "//perflab/layer_utils:builders",
         "//perflab/layer_utils:configs",
@@ -698,6 +774,7 @@ torch_tpu_py_test(
     deps = [
         ":fakes",
         "//perflab:common",
+        "//perflab:descriptors",
         "//perflab:discovery",
         "//perflab:distributed_runner_lib",
         "//perflab:export",
@@ -705,10 +782,9 @@ torch_tpu_py_test(
         "//perflab:measure",
         "//perflab:metrics",
         "//perflab:mode",
-        "//perflab:registry",
+        "//perflab:probes",
         "//perflab:target",
         "//perflab:workload",
-        "//perflab/steps",
         "//shims/absl_py/testing:absltest",
         "//shims/absl_py/testing:flagsaver",
         "//shims/absl_py/testing:parameterized",
@@ -822,6 +898,50 @@ internal_target(
         "//src/torch_tpu/_internal/utils:test_utils",
         "//tests:seed_test_utils",
         "//tests/distributed:distributed_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "runner_test",
+    srcs = ["runner_test.py"],
+    autoload = False,
+    deps = [
+        ":fakes",
+        "//perflab:batch_sweep_benchmarks",
+        "//perflab:cases",
+        "//perflab:config",
+        "//perflab:context",
+        "//perflab:descriptors",
+        "//perflab:device_ops",
+        "//perflab:discovery",
+        "//perflab:export",
+        "//perflab:loader",
+        "//perflab:metrics",
+        "//perflab:registry",
+        "//perflab:result",
+        "//perflab:run",
+        "//perflab:run_mode",
+        "//perflab:target",
+        "//perflab:torch_framework",
+        "//perflab:workload",
+        "//perflab/runner:cli",
+        "//perflab/runner:executor_distributed",
+        "//perflab/runner:executor_forkserver",
+        "//perflab/runner:executor_inproc",
+        "//perflab/runner:planner",
+        "//perflab/runner:reporter",
+        "//perflab/runner:run_case",
+        "//perflab/runner:sharding",
+        "//perflab/runner:sweep",
+        "//shims/absl_py/flags",
+        "//shims/absl_py/logging",
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:flagsaver",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/distributed:multiprocessing",
+        "//tests/distributed:worker_supervisor",
     ],
 )
 

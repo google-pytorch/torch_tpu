@@ -24,11 +24,11 @@ from typing import Any
 
 from absl import logging
 from torch_tpu._internal.benchmarks import export_adapter
-from perflab import common
 from perflab import known_failures
 from perflab import metrics as metrics_lib
-from perflab import mode as mode_lib
 from perflab import registry as registry_lib
+from perflab import result as result_lib
+from perflab import run_mode as run_mode_lib
 from perflab import target as target_lib
 
 # The metric that a batch sweep case that ran out of device memory exports, with
@@ -91,10 +91,10 @@ class BenchmarkData:
 
   spec_name: str
   platform: target_lib.Platform
-  framework: mode_lib.Framework
-  run_mode: common.RunMode
+  framework: run_mode_lib.Framework
+  run_mode: run_mode_lib.RunMode
   succeeded: bool
-  metrics: metrics_lib.MetricsInterface | None
+  metrics: metrics_lib.MetricsInterface | metrics_lib.PerformanceMetrics | None
   microbenchmark_name: str | None = None
   batch_size: int | None = None
   out_of_memory: bool = False
@@ -154,14 +154,23 @@ def _microbenchmark_name(
   )
 
 
+def microbenchmark_name(
+    spec: registry_lib.BenchmarkSpec, batch_size: int | None
+) -> str | None:
+  """Returns the key that a case exports its results under, if any."""
+  return _microbenchmark_name(spec, batch_size)
+
+
 def make_benchmark_data(
     spec: registry_lib.BenchmarkSpec,
     *,
     platform: target_lib.Platform,
-    framework: mode_lib.Framework,
-    run_mode: common.RunMode,
+    framework: run_mode_lib.Framework,
+    run_mode: run_mode_lib.RunMode,
     succeeded: bool,
-    metrics: metrics_lib.MetricsInterface | None = None,
+    metrics: (
+        metrics_lib.MetricsInterface | metrics_lib.PerformanceMetrics | None
+    ) = None,
     batch_size: int | None = None,
     out_of_memory: bool = False,
     skipped: bool = False,
@@ -208,8 +217,8 @@ def _test_name(
     *,
     spec_name: str,
     platform: target_lib.Platform,
-    framework: mode_lib.Framework,
-    run_mode: common.RunMode,
+    framework: run_mode_lib.Framework,
+    run_mode: run_mode_lib.RunMode,
 ) -> str:
   """Returns the test name that the export adapter exports a case under.
 
@@ -288,6 +297,7 @@ def _log_result(
         logging.exception("Failed to serialize diagnostics for %s", spec_name)
     line = json.dumps(record, sort_keys=True, allow_nan=False)
     logging.info("%s %s", RESULT_LOG_PREFIX, line)
+    logging.flush()
   except Exception:  # pylint: disable=broad-exception-caught
     logging.exception("Failed to log the result of %s", spec_name)
 
@@ -369,8 +379,8 @@ def export_skip(
     *,
     spec_name: str,
     platform: target_lib.Platform,
-    framework: mode_lib.Framework,
-    run_mode: common.RunMode,
+    framework: run_mode_lib.Framework,
+    run_mode: run_mode_lib.RunMode,
 ) -> None:
   """Exports that a benchmark case was skipped as a known failure.
 
@@ -410,8 +420,8 @@ def export_known_failure_skip(
     *,
     spec_name: str,
     platform: target_lib.Platform,
-    framework: mode_lib.Framework,
-    run_mode: common.RunMode,
+    framework: run_mode_lib.Framework,
+    run_mode: run_mode_lib.RunMode,
 ) -> None:
   """Exports a skip record for a skipped case if it is a known failure.
 
@@ -439,3 +449,98 @@ def export_known_failure_skip(
       framework=framework,
       run_mode=run_mode,
   )
+
+
+def export_result(
+    result: result_lib.CaseResult,
+    *,
+    spec_name: str,
+    platform: target_lib.Platform,
+    framework: run_mode_lib.Framework,
+    run_mode: run_mode_lib.RunMode,
+    microbenchmark_name: str | None = None,
+    batch_size: int | None = None,
+) -> None:
+  """Exports a `CaseResult` via the JSON-log-first export contract.
+
+  Args:
+    result: Domain outcome for the benchmark case.
+    spec_name: Name of the benchmark spec.
+    platform: Hardware platform the case ran on.
+    framework: Execution framework.
+    run_mode: Execution run mode.
+    microbenchmark_name: Optional microbenchmark key (e.g. `bs16`).
+    batch_size: Batch size for batch-sweep cases, or None.
+  """
+  match result:
+    case result_lib.Measured(metrics=metrics):
+      # Teardown errors still export the completed measurement as succeeded.
+      export(
+          BenchmarkData(
+              spec_name=spec_name,
+              platform=platform,
+              framework=framework,
+              run_mode=run_mode,
+              succeeded=True,
+              metrics=metrics,
+              microbenchmark_name=microbenchmark_name,
+              batch_size=batch_size,
+          )
+      )
+    case result_lib.CompletedRemotely():
+      return
+    case result_lib.Failed(reason=reason):
+      export(
+          BenchmarkData(
+              spec_name=spec_name,
+              platform=platform,
+              framework=framework,
+              run_mode=run_mode,
+              succeeded=False,
+              metrics=None,
+              microbenchmark_name=microbenchmark_name,
+              batch_size=batch_size,
+              failure_reason=reason,
+          )
+      )
+    case result_lib.OutOfMemory():
+      export(
+          BenchmarkData(
+              spec_name=spec_name,
+              platform=platform,
+              framework=framework,
+              run_mode=run_mode,
+              succeeded=True,
+              metrics=None,
+              microbenchmark_name=microbenchmark_name,
+              batch_size=batch_size,
+              out_of_memory=True,
+          )
+      )
+    case result_lib.Skipped(export_mode="none"):
+      return
+    case result_lib.Skipped(export_mode="known_failure"):
+      export_skip(
+          spec_name=spec_name,
+          platform=platform,
+          framework=framework,
+          run_mode=run_mode,
+      )
+    case result_lib.Skipped(export_mode="batch_sweep"):
+      export(
+          BenchmarkData(
+              spec_name=spec_name,
+              platform=platform,
+              framework=framework,
+              run_mode=run_mode,
+              succeeded=True,
+              metrics=None,
+              microbenchmark_name=microbenchmark_name,
+              batch_size=batch_size,
+              skipped=True,
+          )
+      )
+    case _:
+      raise ValueError(  # RAW_RAISE_OK=benchmark
+          f"Unsupported case result: {result!r}"
+      )

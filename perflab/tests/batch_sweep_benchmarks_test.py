@@ -30,19 +30,19 @@ from perflab import batch_sweep_benchmarks
 from perflab import cases
 from perflab import common
 from perflab import context as context_lib
-from perflab import discovery as discovery_lib
+from perflab import descriptors
 from perflab import flags as flags_lib
 from perflab import known_failures
+from perflab import loader as loader_lib
 from perflab import mode as mode_lib
 from perflab import models
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import target as target_lib
 from tests import seed_test_utils
 
-# Registers the benchmarks of the full run scope, including the generated ones,
+# Loads the benchmarks of the full run scope, including the generated ones,
 # as torch_benchmark_test does.
-_IMPORT_FAILURES = discovery_lib.import_submodules(models)
+_REGISTRY, _IMPORT_FAILURES = loader_lib.load_registry(models)
 
 _NAMES = sorted(batch_sweep_benchmarks.BATCH_SWEEP_BENCHMARKS)
 
@@ -82,8 +82,8 @@ class BatchSweepBenchmarksTest(seed_test_utils.RepeatableTest):
 
   @parameterized.parameters(*_NAMES)
   def test_can_be_swept(self, name: str):
-    self.assertIn(name, registry_lib.REGISTRY)
-    spec = registry_lib.REGISTRY[name]
+    self.assertIn(name, _REGISTRY)
+    spec = _REGISTRY[name]
     self.assertIsNotNone(spec.workload)
     self.assertTrue(spec.batch_sweep.enabled, spec.batch_sweep.reason)
     self.assertIsNone(cases.get_batch_sweep_skip_reason(spec))
@@ -92,15 +92,13 @@ class BatchSweepBenchmarksTest(seed_test_utils.RepeatableTest):
   def test_is_a_forward_benchmark(self, name: str):
     # The batch sweep trial measures prefill (forward) only. Remove this check
     # when training benchmarks join the sweep.
-    self.assertIs(
-        registry_lib.REGISTRY[name].stepper, step_lib.StepperType.FORWARD
-    )
+    self.assertEqual(_REGISTRY[name].step, descriptors.Forward())
 
   @parameterized.parameters(*_NAMES)
   def test_runs_in_every_swept_run_mode(self, name: str):
     # The batch sweep runs in --batch_sweep_run_modes, which the sweep runs set
     # to _SWEPT_RUN_MODES.
-    spec = registry_lib.REGISTRY[name]
+    spec = _REGISTRY[name]
     for platform in _PLATFORMS:
       device_kind = target_lib.make_target(platform).device_kind
       for run_mode in _swept_run_modes(platform):
@@ -127,13 +125,17 @@ class BatchSweepBenchmarksTest(seed_test_utils.RepeatableTest):
         batch_sweep_only=True,
         batch_sweep_run_modes=[mode.value for mode in run_modes],
     ):
-      default_cases = list(cases.get_cases(platform, _TORCH))
-      sweep_cases = list(cases.get_batch_sweep_cases(platform, _TORCH))
+      default_cases = list(
+          cases.get_cases(platform, _TORCH, registry=_REGISTRY)
+      )
+      sweep_cases = list(
+          cases.get_batch_sweep_cases(platform, _TORCH, registry=_REGISTRY)
+      )
       batch_sizes = flags_lib.batch_sweep_flag_values().batch_sizes
     self.assertEmpty(default_cases)
     expected = []
     for name in _NAMES:
-      spec = registry_lib.REGISTRY[name]
+      spec = _REGISTRY[name]
       default_workload = registry_lib.resolve_workload(
           spec,
           context_lib.Context(
