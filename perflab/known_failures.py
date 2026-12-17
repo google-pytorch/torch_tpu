@@ -430,6 +430,16 @@ KNOWN_FAILURES: tuple[KnownFailure, ...] = (
             " subprocess timeout on b200_1"
         ),
     ),
+    KnownFailure(
+        benchmark="vietai_nlp_itn_forward_gen",
+        framework=mode_lib.Framework.TORCH,
+        run_modes=frozenset({common.RunMode.COMPILED}),
+        reason=(
+            "TorchDynamo raises KeyError('input_ids') in transformers"
+            " output_capturing.py when EncoderDecoderModel calls"
+            " RobertaModel.forward with keyword then positional input_ids"
+        ),
+    ),
     # TODO(b/563472806): Remove once verified on b200. Internal builds have
     # picked up https://github.com/llvm/llvm-project/pull/225808, but the
     # distributed b200 run of this benchmark has not completed since.

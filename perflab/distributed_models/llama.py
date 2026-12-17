@@ -46,6 +46,22 @@ def _init_model_weights(model: torch.nn.Module) -> None:
       tensor.fill_(0.0)
 
 
+class _NoInferenceModeTransformer(llama_model.Transformer):
+  """Transformer subclass whose `forward` skips `@torch.inference_mode()`.
+
+  Entering `torch.inference_mode()` inside `torch.compile` raises
+  `RuntimeError: Cannot set version_counter for inference tensor` when slicing
+  `self.freqs_cis` (https://github.com/pytorch/pytorch/issues/169477).
+  `ForwardStepper` already runs forward steps under `torch.no_grad()`.
+  """
+
+  forward = getattr(
+      llama_model.Transformer.forward,
+      "__wrapped__",
+      llama_model.Transformer.forward,
+  )
+
+
 def _model_args(
     model_name: str, max_batch_size: int = 1
 ) -> llama_model.ModelArgs:
@@ -143,8 +159,11 @@ def _load_meta_llama(
     # `master_weight` via `torch.empty(...)` (which DeviceContext places on
     # `device`), causing `torch.cat(my_weight_list, out=self.weight)` to fail
     # with a cross-device `out=` tensor if constructed inside `with device:`.
-    with torch.inference_mode():
-      model = llama_model.Transformer(args)
+    # Use `torch.no_grad()` rather than `torch.inference_mode()` so parameters
+    # and `freqs_cis` are not inference tensors (see
+    # `_NoInferenceModeTransformer`).
+    with torch.no_grad():
+      model = _NoInferenceModeTransformer(args)
       model = model.to(device=device)
       model.freqs_cis = model.freqs_cis.to(device=device)
       for submodule in model.modules():
