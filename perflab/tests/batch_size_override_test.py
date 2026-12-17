@@ -31,15 +31,16 @@ from absl.testing import flagsaver
 from absl.testing import parameterized
 from perflab import common
 from perflab import context as context_lib
-from perflab import discovery as discovery_lib
-from perflab import mode as mode_lib
+from perflab import flags as flags_lib
+from perflab import loader as loader_lib
 from perflab import models
 from perflab import registry as registry_lib
 from perflab import target as target_lib
 from perflab import workload as workload_lib
+from perflab.symbolic import fake_mode
 from tests import seed_test_utils
 
-_IMPORT_FAILURES = discovery_lib.import_submodules(models)
+_REGISTRY, _IMPORT_FAILURES = loader_lib.load_registry(models)
 
 # A batch size that no benchmark uses by default.
 _BATCH_SIZE = 3
@@ -67,14 +68,14 @@ class BatchSizeOverrideTest(seed_test_utils.RepeatableTest):
     self.enter_context(
         mock.patch.dict(os.environ, {target_lib.PLATFORM_ENV_VAR: "cpu"})
     )
-    self.enter_context(flagsaver.flagsaver(fake_tensor_mode=True))
+    self.enter_context(flagsaver.flagsaver((flags_lib.FAKE_TENSOR_MODE, True)))
 
   def test_models_import(self):
     self.assertEmpty(_IMPORT_FAILURES)
 
   @parameterized.parameters(*_CASES)
   def test_builds_at_another_batch_size(self, name: str):
-    spec = registry_lib.REGISTRY[name]
+    spec = _REGISTRY[name]
     ctx = registry_lib.resolve_context(
         spec,
         context_lib.Context(
@@ -82,12 +83,13 @@ class BatchSizeOverrideTest(seed_test_utils.RepeatableTest):
                 target_lib.Platform.CPU, dtype=spec.dtype
             ),
             run_scope=context_lib.RunScope.FULL,
+            fake_tensor_smoke=True,
         ),
         batch_size=_BATCH_SIZE,
     )
     self.assertEqual(ctx.require_workload().batch_size, _BATCH_SIZE)
     common.seed_rngs()
-    with mode_lib.fake_tensor_context():
+    with fake_mode.fake_tensor_context():
       benchmark_args = spec.factory(ctx)
     self.assertIsNone(
         workload_lib.check_built_inputs(ctx.require_workload(), benchmark_args)

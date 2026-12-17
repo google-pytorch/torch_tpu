@@ -23,7 +23,7 @@ that otherwise only show up in the nightly benchmark runs.
 from collections.abc import Set
 from absl.testing import absltest
 from perflab import common
-from perflab import mode as mode_lib
+from perflab import run_mode as mode_lib
 from perflab import target as target_lib
 from perflab.gen_utils import gen_utils
 from perflab.models import gen_benchmarks

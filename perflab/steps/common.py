@@ -13,26 +13,20 @@
 # limitations under the License.
 
 import abc
-import enum
+from collections.abc import Callable
 import typing
-from typing import Any
+from typing import Any, TypeAlias
+from perflab import compile as compile_lib
+from perflab import descriptors
 from perflab import target as target_lib
 
-
-class Scope(enum.Enum):
-  """Compilation scope for a compiled mode benchmark."""
-
-  MODEL = "model"
-  STEP = "step"
+CompileFn: TypeAlias = Callable[[Any], Any]
 
 
 class CompileConfig(typing.Protocol):
   """Protocol representing the compile configuration interface."""
 
-  scope: Scope
-
-  def apply(self, obj: Any, target: target_lib.Target) -> Any:
-    ...
+  scope: compile_lib.Scope
 
 
 class BaseStepper(abc.ABC):
@@ -40,36 +34,44 @@ class BaseStepper(abc.ABC):
 
   # Whether steps can be dispatched back to back without waiting for each
   # step's result (see measure's pipelined steps).
-  supports_pipelined_steps = True
+  supports_pipelining = True
 
   def __init__(self):
     self._model = None
     self._inner_stepper = self._step_function
 
-  def init_with_benchmark_args(
-      self, model: Any, *args: Any, **kwargs: Any
-  ) -> None:
-    # args and kwargs are required to satisfy the Stepper protocol
-    # but unused in the base class.
-    del args, kwargs
-    self._model = model
+  def init_with_benchmark_args(self, inputs: descriptors.ModelInputs) -> None:
+    self._model = inputs.model
 
   @staticmethod
   @abc.abstractmethod
   def _step_function(*args: Any, **kwargs: Any) -> Any:
     """The actual step function to be executed."""
 
-  def compile(self, compile_config: CompileConfig, target: target_lib.Target):
-    """Default trivial compile application"""
-    if compile_config.scope == Scope.MODEL:
-      self._model = compile_config.apply(self._model, target)
-    elif compile_config.scope == Scope.STEP:
-      self._inner_stepper = compile_config.apply(self._inner_stepper, target)
+  def compile(
+      self,
+      compile_config: CompileConfig,
+      target: target_lib.Target,
+      compile_fn: CompileFn,
+  ) -> None:
+    """Default trivial compile application."""
+    del target
+    if compile_config.scope == compile_lib.Scope.MODEL:
+      self._model = compile_fn(self._model)
+    elif compile_config.scope == compile_lib.Scope.STEP:
+      self._inner_stepper = compile_fn(self._inner_stepper)
     else:
       raise ValueError(f"Unsupported compile scope: {compile_config.scope}")
 
-  def pre_warmup_init(self) -> None:
+  def prepare(self) -> None:
     pass
 
-  def post_warmup_hook(self) -> None:
+  def materialize(self) -> None:
+    pass
+
+  @abc.abstractmethod
+  def run(self) -> Any:
+    """Executes one benchmark step."""
+
+  def reset(self) -> None:
     pass

@@ -65,6 +65,7 @@ class TensorMemoryTracker(_python_dispatch.TorchDispatchMode):
   """
 
   def __init__(self):
+    """Initializes the instance."""
     super().__init__()
     self._storages: weak.WeakIdKeyDictionary = weak.WeakIdKeyDictionary()
     self.live_bytes = 0
@@ -117,7 +118,7 @@ def check_construction_peak(
       tracker.live_bytes / _GIB,
   )
   if tracker.peak_bytes > max_peak_bytes:
-    raise AssertionError(
+    raise AssertionError(  # RAW_RAISE_OK=benchmark
         f"building {name} peaked at {tracker.peak_bytes / _GIB:.2f} GiB of"
         f" tensors, more than the {max_peak_bytes / _GIB:.2f} GiB that fit on"
         f" the device, and keeps {tracker.live_bytes / _GIB:.2f} GiB (e.g. the"

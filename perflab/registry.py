@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The benchmark registry containing a spec for each benchmark.
+"""Benchmark specifications and immutable `Registry` containers.
 
-A benchmark wrapped in a @register_benchmark decorator is added to a global
-dictionary. The spec holds only properties of a benchmark:
+A benchmark factory wrapped in `@benchmark(...)` evaluates directly to a
+`BenchmarkSpec` (no global mutation). Procedural modules export plain tuples
+or lists of `BenchmarkSpec` built with `make_spec(...)`. `loader.load_registry`
+collects those specs into a `Registry`. The spec holds only properties of a
+benchmark:
 
-    factory, step (+ kwargs), topology, requires_kind
+    factory, step, topology, workload, presubmit policy
 
 Things that are properties of the run like target/platform, run scope, eager
 mode vs compiled, profiling are chosen per invocation. This lets one
@@ -33,19 +36,18 @@ Every benchmark must also declare how it runs in presubmit scope
 decision. The run scope itself is still chosen per invocation.
 """
 
-from collections.abc import Callable, Mapping, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, Set
 import dataclasses
 import enum
-from typing import Any
+import types
 
 from perflab import compile as compile_lib
 from perflab import context as context_lib
-from perflab import step_lib
+from perflab import descriptors
 from perflab import target as target_lib
 from perflab import workload as workload_lib
 
-# factory returns variable number of outputs (e.g., model, input_args, ...)
-Factory = Callable[..., tuple[Any, ...]]
+Factory = Callable[..., descriptors.ModelInputs]
 
 # Returns the workload that a benchmark runs at by default in a context (its
 # target and run scope). See `BenchmarkSpec.workload`.
@@ -176,13 +178,20 @@ class BenchmarkSpec:
       factory splits the model across. The processes of a replica all process
       the same `workload`, so each exports its share of the replica's
       throughput. Defaults to 1 process per replica, e.g. for data parallelism.
+    microbenchmark_name: Optional microbenchmark key exported with every result
+      of this benchmark.
+    fake_tensor_smoke_skip_reason: Optional zero-arg callable evaluated lazily
+      at plan time under `--fake_tensor_mode`, returning a skip reason or
+      `None`.
+    allow_data_dependent_fake_outputs: Whether FakeTensor runs (smoke tests and
+      FLOPs counting) should enable `allow_data_dependent_outputs` on the active
+      `FakeTensorMode` for this benchmark.
   """
 
   name: str
   factory: Factory
-  stepper: step_lib.StepperType
+  step: descriptors.StepKind
   presubmit: PresubmitPolicy
-  stepper_kwargs: Mapping[str, Any] = dataclasses.field(default_factory=dict)
   dtype: target_lib.DType = target_lib.DType.BF16
   compile_config: compile_lib.CompileConfig | None = None
   skipped_run_modes: frozenset[str] = dataclasses.field(
@@ -194,6 +203,12 @@ class BenchmarkSpec:
   devices_per_replica: DevicesPerReplicaFn = _one_device_per_replica
   microbenchmark_name: str | None = dataclasses.field(
       default=None, kw_only=True
+  )
+  fake_tensor_smoke_skip_reason: Callable[[], str | None] | None = (
+      dataclasses.field(default=None, kw_only=True)
+  )
+  allow_data_dependent_fake_outputs: bool = dataclasses.field(
+      default=False, kw_only=True
   )
 
   def __post_init__(self):
@@ -216,13 +231,56 @@ class BenchmarkSpec:
       )
 
 
-REGISTRY: dict[str, BenchmarkSpec] = {}
+class Registry(Mapping[str, BenchmarkSpec]):
+  """Immutable mapping from benchmark name to `BenchmarkSpec`."""
+
+  def __init__(self, specs: Mapping[str, BenchmarkSpec] | None = None):
+    """Initializes an immutable registry from an optional name-to-spec mapping.
+
+    Args:
+      specs: Optional mapping from benchmark name to `BenchmarkSpec`. Copies
+        entries into a read-only mapping proxy; defaults to an empty registry.
+    """
+    self._specs: Mapping[str, BenchmarkSpec] = types.MappingProxyType(
+        dict(specs) if specs is not None else {}
+    )
+
+  @classmethod
+  def from_specs(cls, specs: Iterable[BenchmarkSpec]) -> "Registry":
+    """Builds a `Registry` from `specs`, rejecting duplicate benchmark names."""
+    by_name: dict[str, BenchmarkSpec] = {}
+    for spec in specs:
+      if spec.name in by_name:
+        raise ValueError(  # RAW_RAISE_OK=benchmark
+            f"duplicate benchmark name {spec.name!r} (already registered from "
+            f"{by_name[spec.name].factory.__module__})"
+        )
+      by_name[spec.name] = spec
+    return cls(by_name)
+
+  @classmethod
+  def merge(cls, *registries: Mapping[str, BenchmarkSpec]) -> "Registry":
+    """Combines multiple registries, rejecting duplicate benchmark names."""
+    return cls.from_specs(
+        spec for registry in registries for spec in registry.values()
+    )
+
+  def __getitem__(self, key: str) -> BenchmarkSpec:
+    return self._specs[key]
+
+  def __iter__(self) -> Iterator[str]:
+    return iter(self._specs)
+
+  def __len__(self) -> int:
+    return len(self._specs)
+
+  def __repr__(self) -> str:
+    return f"Registry({dict(self._specs)!r})"
 
 
-def add_benchmark(
+def make_spec(
     factory: Factory,
-    stepper: step_lib.StepperType,
-    stepper_kwargs: Mapping[str, Any] | None = None,
+    step: descriptors.StepKind,
     dtype: target_lib.DType = target_lib.DType.BF16,
     compile_config: compile_lib.CompileConfig | None = None,
     name: str | None = None,
@@ -234,13 +292,14 @@ def add_benchmark(
     batch_sweep: BatchSweep | None = None,
     devices_per_replica: DevicesPerReplicaFn = _one_device_per_replica,
     microbenchmark_name: str | None = None,
-) -> None:
-  """Adds a benchmark spec to REGISTRY.
+    fake_tensor_smoke_skip_reason: Callable[[], str | None] | None = None,
+    allow_data_dependent_fake_outputs: bool = False,
+) -> BenchmarkSpec:
+  """Constructs a `BenchmarkSpec` without mutating any global registry.
 
   Args:
     factory: The factory function for the benchmark.
-    stepper: The step function type to use for this benchmark.
-    stepper_kwargs: Optional keyword arguments to pass when resolving step.
+    step: The typed step descriptor for this benchmark.
     dtype: The data type for running the benchmark (defaults to BF16).
     compile_config: Optional compile configuration (defaults to None).
     name: Optional explicit name for the benchmark. If not provided, the
@@ -261,9 +320,15 @@ def add_benchmark(
     microbenchmark_name: Optional microbenchmark key exported with every result
       of this benchmark (defaults to None). See
       `BenchmarkSpec.microbenchmark_name`.
+    fake_tensor_smoke_skip_reason: Optional zero-arg callable evaluated lazily
+      at plan time under `--fake_tensor_mode`, returning a skip reason or None.
+    allow_data_dependent_fake_outputs: Whether FakeTensor runs (smoke tests and
+      FLOPs counting) should enable `allow_data_dependent_outputs` on the active
+      `FakeTensorMode` for this benchmark.
+
+  Returns:
+    The constructed immutable `BenchmarkSpec`.
   """
-  if stepper_kwargs is None:
-    stepper_kwargs = {}
   if batch_sweep is None:
     batch_sweep = BatchSweep()
 
@@ -273,16 +338,10 @@ def add_benchmark(
     skipped_run_modes = frozenset(skipped_run_modes)
 
   key = name if name is not None else getattr(factory, "__name__", str(factory))
-  if key in REGISTRY:
-    raise ValueError(
-        f"duplicate benchmark name {key!r} (already registered from "
-        f"{REGISTRY[key].factory.__module__})"
-    )
-  REGISTRY[key] = BenchmarkSpec(
+  return BenchmarkSpec(
       name=key,
       factory=factory,
-      stepper=stepper,
-      stepper_kwargs=dict(stepper_kwargs),
+      step=step,
       dtype=dtype,
       compile_config=compile_config,
       skipped_run_modes=skipped_run_modes,
@@ -292,14 +351,16 @@ def add_benchmark(
       batch_sweep=batch_sweep,
       devices_per_replica=devices_per_replica,
       microbenchmark_name=microbenchmark_name,
+      fake_tensor_smoke_skip_reason=fake_tensor_smoke_skip_reason,
+      allow_data_dependent_fake_outputs=allow_data_dependent_fake_outputs,
   )
 
 
-def register_benchmark(
-    stepper: step_lib.StepperType,
-    stepper_kwargs: Mapping[str, Any] | None = None,
+def benchmark(
+    step: descriptors.StepKind,
     dtype: target_lib.DType = target_lib.DType.BF16,
     compile_config: compile_lib.CompileConfig | None = None,
+    name: str | None = None,
     skipped_run_modes: Set[str] | None = None,
     *,
     presubmit: PresubmitPolicy,
@@ -308,14 +369,17 @@ def register_benchmark(
     batch_sweep: BatchSweep | None = None,
     devices_per_replica: DevicesPerReplicaFn = _one_device_per_replica,
     microbenchmark_name: str | None = None,
-) -> Callable[[Factory], Factory]:
-  """Decorator to wrap a benchmark factory and add its spec to REGISTRY.
+    fake_tensor_smoke_skip_reason: Callable[[], str | None] | None = None,
+    allow_data_dependent_fake_outputs: bool = False,
+) -> Callable[[Factory], BenchmarkSpec]:
+  """Decorator returning a `BenchmarkSpec` directly without global mutation.
 
   Args:
-    stepper: The stepper type to use for this benchmark.
-    stepper_kwargs: Optional keyword arguments to pass when resolving stepper.
+    step: The typed step descriptor for this benchmark.
     dtype: The data type for running the benchmark (defaults to BF16).
     compile_config: Optional compile configuration (defaults to None).
+    name: Optional explicit name for the benchmark. Defaults to the decorated
+      function's `__name__`.
     skipped_run_modes: Optional set of run modes to skip for this benchmark.
     presubmit: How the benchmark runs in presubmit scope. Required.
     presubmit_reason: Why the benchmark does not run (everywhere) in presubmit
@@ -332,20 +396,23 @@ def register_benchmark(
     microbenchmark_name: Optional microbenchmark key exported with every result
       of this benchmark (defaults to None). See
       `BenchmarkSpec.microbenchmark_name`.
+    fake_tensor_smoke_skip_reason: Optional zero-arg callable evaluated lazily
+      at plan time under `--fake_tensor_mode`, returning a skip reason or None.
+    allow_data_dependent_fake_outputs: Whether FakeTensor runs (smoke tests and
+      FLOPs counting) should enable `allow_data_dependent_outputs` on the active
+      `FakeTensorMode` for this benchmark.
 
   Returns:
-    A decorator that registers the factory function and returns it unchanged.
+    A decorator that converts the factory function into a `BenchmarkSpec`.
   """
-  if stepper_kwargs is None:
-    stepper_kwargs = {}
 
-  def deco(factory: Factory) -> Factory:
-    add_benchmark(
+  def deco(factory: Factory) -> BenchmarkSpec:
+    return make_spec(
         factory=factory,
-        stepper=stepper,
-        stepper_kwargs=dict(stepper_kwargs),
+        step=step,
         dtype=dtype,
         compile_config=compile_config,
+        name=name,
         skipped_run_modes=skipped_run_modes,
         presubmit=presubmit,
         presubmit_reason=presubmit_reason,
@@ -353,8 +420,9 @@ def register_benchmark(
         batch_sweep=batch_sweep,
         devices_per_replica=devices_per_replica,
         microbenchmark_name=microbenchmark_name,
+        fake_tensor_smoke_skip_reason=fake_tensor_smoke_skip_reason,
+        allow_data_dependent_fake_outputs=allow_data_dependent_fake_outputs,
     )
-    return factory
 
   return deco
 

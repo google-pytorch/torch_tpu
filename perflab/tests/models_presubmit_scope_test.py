@@ -28,6 +28,7 @@ from absl.testing import flagsaver
 from absl.testing import parameterized
 import torch
 from perflab import context as context_lib
+from perflab import flags as flags_lib
 from perflab import registry as registry_lib
 from perflab import target as target_lib
 from perflab.models import gemma
@@ -107,10 +108,13 @@ _LARGE_MODEL_CASES = (
 )
 
 
-def _cpu_presubmit_context() -> context_lib.Context:
+def _cpu_presubmit_context(
+    *, fake_tensor_smoke: bool = False
+) -> context_lib.Context:
   return context_lib.Context(
       target=target_lib.make_target(target_lib.Platform.CPU),
       run_scope=context_lib.RunScope.PRESUBMIT,
+      fake_tensor_smoke=fake_tensor_smoke,
   )
 
 
@@ -122,7 +126,9 @@ class LargeModelPresubmitScopeTest(seed_test_utils.RepeatableTest):
         mock.patch.dict(os.environ, {target_lib.PLATFORM_ENV_VAR: "cpu"})
     )
     self.enter_context(
-        flagsaver.flagsaver(run_scope=context_lib.RunScope.PRESUBMIT)
+        flagsaver.flagsaver(
+            (flags_lib.RUN_SCOPE, context_lib.RunScope.PRESUBMIT)
+        )
     )
 
   @parameterized.named_parameters(*_LARGE_MODEL_CASES)
@@ -130,21 +136,21 @@ class LargeModelPresubmitScopeTest(seed_test_utils.RepeatableTest):
       self, factory, module, loader_name
   ):
     del module, loader_name  # Unused.
-    spec = registry_lib.REGISTRY[factory.__name__]
+    spec = factory
     self.assertIs(spec.presubmit, registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY)
     self.assertIn("uses too much memory", spec.presubmit_reason)
 
   @parameterized.named_parameters(*_LARGE_MODEL_CASES)
-  @flagsaver.flagsaver(fake_tensor_mode=True)
   def test_cpu_presubmit_with_fake_tensor_mode_builds_model(
       self, factory, module, loader_name
   ):
+    spec = factory
     with mock.patch.object(
         module, loader_name, return_value=(torch.nn.Linear(1, 1), {})
     ) as load:
-      factory(
+      spec.factory(
           registry_lib.resolve_context(
-              registry_lib.REGISTRY[factory.__name__], _cpu_presubmit_context()
+              spec, _cpu_presubmit_context(fake_tensor_smoke=True)
           )
       )
     load.assert_called_once()

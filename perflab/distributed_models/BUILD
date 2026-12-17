@@ -30,8 +30,8 @@ torch_tpu_py_library(
     deps = [
         "//perflab:compile",
         "//perflab:context",
+        "//perflab:descriptors",
         "//perflab:registry",
-        "//perflab:step_lib",
         "//perflab:target",
         "//perflab:torch_device_ops",
         "//perflab:workload",
@@ -54,8 +54,8 @@ internal_target(
     deps = [
         "//perflab:compile",
         "//perflab:context",
+        "//perflab:descriptors",
         "//perflab:registry",
-        "//perflab:step_lib",
         "//perflab:target",
         "//perflab:torch_device_ops",
         "//perflab:workload",
@@ -73,8 +73,8 @@ torch_tpu_py_library(
     srcs = ["llama.py"],
     deps = [
         "//perflab:context",
+        "//perflab:descriptors",
         "//perflab:registry",
-        "//perflab:step_lib",
         "//perflab:target",
         "//perflab:torch_device_ops",
         "//perflab:workload",
@@ -93,8 +93,8 @@ internal_target(
     deps = [
         "//perflab:compile",
         "//perflab:context",
+        "//perflab:descriptors",
         "//perflab:registry",
-        "//perflab:step_lib",
         "//perflab:target",
         "//perflab:torch_device_ops",
         "//shims/torch:pytorch",
@@ -119,8 +119,8 @@ internal_target(
     deps = [
         "//perflab:compile",
         "//perflab:context",
+        "//perflab:descriptors",
         "//perflab:registry",
-        "//perflab:step_lib",
         "//perflab:target",
         "//perflab:torch_device_ops",
         "//perflab:workload",

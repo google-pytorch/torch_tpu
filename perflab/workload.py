@@ -32,11 +32,11 @@ This module deliberately does not import torch, so that metrics can depend on it
 without depending on torch.
 """
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping
 import dataclasses
 from typing import Any
 
-from perflab import step_lib
+from perflab import descriptors
 
 # The input keyword arguments that hold the token ids or embeddings of a token
 # based model. Their first two dimensions are the batch and sequence dimensions.
@@ -105,44 +105,42 @@ class StepWork:
 
 def step_work(
     workload: Workload,
-    stepper: step_lib.StepperType,
-    stepper_kwargs: Mapping[str, Any],
+    step: descriptors.StepKind,
     devices_per_replica: int = 1,
 ) -> StepWork:
   """Returns the work that one step of a benchmark does.
 
   Args:
     workload: The inputs of one forward pass of the benchmark.
-    stepper: The benchmark's stepper type.
-    stepper_kwargs: The benchmark's stepper keyword arguments.
+    step: The benchmark's typed step descriptor.
     devices_per_replica: The number of processes that a model replica spans,
       e.g. the tensor-parallel degree. They all process the same `workload`, so
       each does `1 / devices_per_replica` of its work.
 
   Raises:
     ValueError: If `devices_per_replica` is less than 1.
+    TypeError: If `step` is not a supported `StepKind`.
   """
   if devices_per_replica < 1:
     raise ValueError(
         f"devices_per_replica must be >= 1, got {devices_per_replica}"
     )
-  if stepper is step_lib.StepperType.DECODER_ONLY_DECODE:
-    # A decode step generates `output_tokens` tokens for every sequence of the
-    # batch; `seq_len` is the length of the unmeasured prefill.
-    output_tokens = stepper_kwargs.get(
-        "output_tokens", step_lib.DEFAULT_DECODE_OUTPUT_TOKENS
-    )
-    samples = None
-    tokens = workload.batch_size * output_tokens
-  else:
-    passes = 1
-    if stepper in (
-        step_lib.StepperType.TRAINING,
-        step_lib.StepperType.SINGLE_TRACE_TRAINING,
-    ):
-      passes = stepper_kwargs.get("accum_steps", step_lib.DEFAULT_ACCUM_STEPS)
-    samples = workload.batch_size * passes
-    tokens = None if workload.seq_len is None else samples * workload.seq_len
+  match step:
+    case descriptors.Decode():
+      # A decode step generates `output_tokens` tokens for every sequence of the
+      # batch; `seq_len` is the length of the unmeasured prefill.
+      samples = None
+      tokens = workload.batch_size * step.output_tokens
+    case descriptors.Training():
+      samples = workload.batch_size * step.accum_steps
+      tokens = None if workload.seq_len is None else samples * workload.seq_len
+    case descriptors.Forward():
+      samples = workload.batch_size
+      tokens = None if workload.seq_len is None else samples * workload.seq_len
+    case _:
+      raise TypeError(  # RAW_RAISE_OK=benchmark
+          f"Unsupported step descriptor: {type(step).__name__}"
+      )
   # The replica's work, divided among its processes.
   return StepWork(
       workload=workload,
@@ -177,7 +175,7 @@ def _shape(value: Any) -> tuple[int, ...] | None:
 
 
 def check_built_inputs(
-    workload: Workload, benchmark_args: Sequence[Any]
+    workload: Workload, inputs: descriptors.ModelInputs
 ) -> str | None:
   """Checks that a benchmark built its inputs at its workload.
 
@@ -190,14 +188,13 @@ def check_built_inputs(
 
   Args:
     workload: The workload that the benchmark was built at.
-    benchmark_args: The output of the benchmark factory, `(model, input_args,
-      input_kwargs, ...)`.
+    inputs: The `ModelInputs` returned by the benchmark factory.
 
   Returns:
     Why the inputs do not match the workload, or None if they do.
   """
-  input_args = benchmark_args[1] if len(benchmark_args) > 1 else ()
-  input_kwargs = benchmark_args[2] if len(benchmark_args) > 2 else {}
+  input_args = inputs.args
+  input_kwargs = inputs.kwargs
   shapes = [
       shape
       for shape in map(_shape, _iter_leaves((input_args, input_kwargs)))
