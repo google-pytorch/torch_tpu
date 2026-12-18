@@ -342,6 +342,9 @@ GraphKey Traversal::BuildGraphKey() const {
   GraphSignature graph;
 
   graph.SetCorePinningMode(core_pinning_mode_);
+  if (core_pinning_mode_ == CorePinningMode::kSparseCore) {
+    graph.SetSparseCoreIds(sparse_core_ids_);
+  }
 
   absl::flat_hash_map<DeviceBufferRef, int> tensor_index_map;
 
@@ -838,13 +841,21 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> Traversal::BuildMlirModule(
   if (core_pinning_mode_ != CorePinningMode::kUnpinned) {
     auto op_builder = mlir::OpBuilder(module.get());
     std::vector<mlir::NamedAttribute> frontend_attrs;
-    frontend_attrs.reserve(1);
-    auto string_attr = op_builder.getStringAttr(
+    frontend_attrs.reserve(2);
+    const auto string_attr = op_builder.getStringAttr(
         core_pinning_mode_ == CorePinningMode::kSparseCore
             ? xla::kXlaComputeTypeSparseOffload
             : xla::kXlaComputeTypeDense);
     frontend_attrs.push_back(
         op_builder.getNamedAttr(xla::kXlaComputeTypeAttr, string_attr));
+    if (core_pinning_mode_ == CorePinningMode::kSparseCore &&
+        !sparse_core_ids_.empty()) {
+      const std::string backend_config =
+          absl::StrCat(R"({"sparse_core_config":{"core_ids":[)",
+                       absl::StrJoin(sparse_core_ids_, ","), "]}}");
+      frontend_attrs.push_back(op_builder.getNamedAttr(
+          "backend_config", op_builder.getStringAttr(backend_config)));
+    }
 
     module.get()->setAttr("mhlo.frontend_attributes",
                           op_builder.getDictionaryAttr(frontend_attrs));

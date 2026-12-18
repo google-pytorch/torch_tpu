@@ -48,6 +48,10 @@ struct PrepareTraversalsOptions {
   // If kUnpinned, the traversals may still be pinned depending on the value of
   // skinny_sparse_core_offload_mode.
   CorePinningMode core_pinning_mode = CorePinningMode::kUnpinned;
+  // Optional device-local SparseCore IDs when
+  // `core_pinning_mode == kSparseCore`.
+  // Empty means all available SparseCores on the device.
+  SparseCoreIds sparse_core_ids;
   // Whether to automatically pin traversals that are singular collective ops
   // ("skinny collectives") to the SparseCore. Ignored if CorePinningMode has
   // an explicit pinning.

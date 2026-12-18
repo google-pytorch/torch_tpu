@@ -17,6 +17,7 @@
 from typing import Self, TypeAlias
 
 import torch
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.utils import annotations
 
@@ -56,28 +57,75 @@ def _get_device_index(device=None) -> int:
 CorePinningMode: TypeAlias = _device_ops_backend.CorePinningMode
 
 
-def _parse_pinned(pinned: CorePinningMode | str | None) -> CorePinningMode:
-  """Parses the "pinned" keyword argument using common strings."""
+def _parse_core_ids(ids_str: str, pinned: str) -> tuple[int, ...]:
+  """Validates and normalizes comma-separated SparseCore IDs."""
+  if not ids_str.strip():
+    raise tt_errors.tt_error(
+        ValueError, f'expected non-empty core IDs, got pinned={pinned!r}'
+    )
+  seen: set[int] = set()
+  normalized: list[int] = []
+  for raw_part in ids_str.split(','):
+    part = raw_part.strip()
+    if not part:
+      raise tt_errors.tt_error(
+          ValueError, f'empty core ID in pinned={pinned!r}'
+      )
+    try:
+      core_id = int(part)
+    except ValueError as err:
+      raise tt_errors.tt_error(
+          ValueError, f'invalid core ID {part!r} in pinned={pinned!r}'
+      ) from err
+    if core_id < 0:
+      raise tt_errors.tt_error(
+          ValueError,
+          f'expected core IDs >= 0 in pinned={pinned!r}, got {core_id}',
+      )
+    if core_id in seen:
+      raise tt_errors.tt_error(
+          ValueError, f'duplicate SparseCore ID {core_id} in pinned={pinned!r}'
+      )
+    seen.add(core_id)
+    normalized.append(core_id)
+  return tuple(sorted(normalized))
+
+
+def _parse_pinned(
+    pinned: CorePinningMode | str | None,
+) -> tuple[CorePinningMode, tuple[int, ...] | None]:
+  """Parses the "pinned" keyword argument into (mode, sorted core IDs)."""
   if pinned is None:
-    return CorePinningMode.UNPINNED
+    return CorePinningMode.UNPINNED, None
   if isinstance(pinned, CorePinningMode):
-    return pinned
+    return pinned, None
 
   if isinstance(pinned, str):
-    lowercase = pinned.lower()
-    if lowercase == 'none' or lowercase == 'unpinned':
-      return CorePinningMode.UNPINNED
-    if lowercase in ('tensorcore', 'tensor_core', 'tc', 'tensor', 'dense'):
-      return CorePinningMode.TENSOR_CORE
-    if lowercase in (
+    mode_str, sep, ids_str = pinned.lower().partition(':')
+    if mode_str == 'none' or mode_str == 'unpinned':
+      mode = CorePinningMode.UNPINNED
+    elif mode_str in ('tensorcore', 'tensor_core', 'tc', 'tensor', 'dense'):
+      mode = CorePinningMode.TENSOR_CORE
+    elif mode_str in (
         'sparse',
         'sparse_core',
         'sparsecore',
         'sc',
         'sparseoffload',
     ):
-      return CorePinningMode.SPARSE_CORE
-    raise ValueError(f'Unknown device pinning mode: {pinned}')
+      mode = CorePinningMode.SPARSE_CORE
+    else:
+      raise tt_errors.tt_error(
+          ValueError, f'unknown device pinning mode: {pinned!r}'
+      )
+    if not sep:
+      return mode, None
+    if mode != CorePinningMode.SPARSE_CORE:
+      raise tt_errors.tt_error(
+          ValueError,
+          f'expected sparse pinning when specifying core IDs, got {pinned!r}',
+      )
+    return mode, _parse_core_ids(ids_str, pinned)
   raise ValueError(
       f'pinned must be a CorePinningMode or a string, got {type(pinned)}'
   )
@@ -119,6 +167,8 @@ class TpuStream(torch.Stream):
       **kwargs,
   ):
     # pylint: disable=unused-argument
+    # Validate pinning arguments before allocating a stream_id.
+    _parse_pinned(pinned)
     # stream_id, device_index and device_type are read-only members of
     # torch.Stream, so they must be set here rather than in __init__.
     device_index = _get_device_index(device)
@@ -143,13 +193,31 @@ class TpuStream(torch.Stream):
       pinned: CorePinningMode | str | None = None,
       **kwargs,
   ):
+    """Initializes a TPU stream.
+
+    Args:
+      device: Target TPU device or device index. Defaults to the current device.
+      priority: Stream priority (accepted for torch.Stream compatibility).
+      stream_id: Optional explicit stream ID. If `None`, allocates a new stream
+        ID.
+      pinned: Optional core pinning mode (`CorePinningMode` or string such as
+        `'dense'`, `'sparse'`, or `'sparse:<id>,...'` to pin to a comma-
+        separated subset of device-local SparseCore IDs, e.g. `'sparse:0,1'`).
+        If `None`, leaves the stream unpinned.
+      **kwargs: Additional keyword arguments accepted for compatibility.
+    """
     # pylint: disable=unused-argument
-    self._pinned: CorePinningMode = _parse_pinned(pinned)
+    self._pinned: CorePinningMode
+    self._core_ids: tuple[int, ...] | None
+    self._pinned, self._core_ids = _parse_pinned(pinned)
 
     if self._pinned != CorePinningMode.UNPINNED:
       # pylint: disable=protected-access
       _device_ops_backend._set_core_pinning_mode(
-          self.device_index, self.stream_id, self._pinned
+          self.device_index,
+          self.stream_id,
+          self._pinned,
+          list(self._core_ids) if self._core_ids is not None else [],
       )
 
   @experimental(

@@ -64,6 +64,7 @@ pybind_extension(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
         "//shims/torch",
         "//shims/torch:aten",
         "//shims/torch:aten_headers",

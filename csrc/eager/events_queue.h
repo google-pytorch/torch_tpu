@@ -29,6 +29,7 @@
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "c10/core/Device.h"
 #include "c10/core/Stream.h"
 #include "csrc/common/cache_key.h"
@@ -318,6 +319,9 @@ struct EagerExecution {
   std::vector<SharedDeviceBufferList> must_materialize;
   // The core that the must_execute nodes should be executed on.
   CorePinningMode core_pinning_mode = CorePinningMode::kUnpinned;
+  // Physical SparseCore IDs when pinned to a SparseCore subset; empty means all
+  // available SparseCores on the device.
+  SparseCoreIds sparse_core_ids;
   // Settings for the materialization.
   MaterializationSettings settings;
   // Optional XProf TraceMe context ID linking materialization back to the
@@ -359,6 +363,7 @@ struct ReadyWork {
 struct StreamWork {
   c10::StreamId stream_id = 0;
   CorePinningMode core_pinning_mode = CorePinningMode::kUnpinned;
+  SparseCoreIds sparse_core_ids;
   std::vector<CapturedWorkItem> work_items;
 };
 
@@ -374,14 +379,30 @@ ReadyWork GetReadyWork(c10::DeviceIndex device_index, c10::StreamId stream_id);
 // tracking on those streams. Returns empty for an invalid device index.
 std::vector<StreamWork> DrainCapturedDeviceWork(c10::DeviceIndex device_index);
 
-// Sets the core pinning mode for the given stream.
+// Sets the core pinning mode (and optional SparseCore subset) for the given
+// stream.
 void SetCorePinningMode(c10::DeviceIndex device_index, c10::StreamId stream_id,
-                        CorePinningMode pinned);
+                        CorePinningMode pinned,
+                        absl::Span<const int64_t> sparse_core_ids = {});
+
+// Core pinning configuration for a stream.
+struct CorePinningConfig {
+  CorePinningMode mode = CorePinningMode::kUnpinned;
+  // Device-local SparseCore IDs when `mode == CorePinningMode::kSparseCore`;
+  // empty when unpinned, pinned to TensorCore, or pinned to all SparseCores.
+  SparseCoreIds sparse_core_ids;
+};
 
 // Returns the core pinning mode configured on the given stream, or
 // `CorePinningMode::kUnpinned` if the stream has no state.
 [[nodiscard]] CorePinningMode GetCorePinningMode(c10::DeviceIndex device_index,
                                                  c10::StreamId stream_id);
+
+// Returns a consistent snapshot of the core pinning mode and device-local
+// SparseCore subset configured on the given stream, or default unpinned config
+// if the stream has no state.
+[[nodiscard]] CorePinningConfig GetCorePinningConfig(
+    c10::DeviceIndex device_index, c10::StreamId stream_id);
 
 // Indicates that the current stream of unexecuted DeferredOps should be split
 // here and queued for async eager background materialization.

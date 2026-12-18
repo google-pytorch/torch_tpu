@@ -2170,6 +2170,41 @@ TEST_F(EventsQueueTest, DrainCapturedDeviceWorkDrainsAndEndsAllStreams) {
   EXPECT_TRUE(DrainCapturedDeviceWork(/*device_index=*/99).empty());
 }
 
+TEST_F(EventsQueueTest, SparseCoreIdsPropagateToGetAndDrainCapturedDeviceWork) {
+  ClearAllStreams();
+  constexpr c10::DeviceIndex kDeviceIndex = 0;
+  const c10::StreamId stream_id = NextStreamId(kDeviceIndex);
+
+  const CorePinningConfig missing =
+      GetCorePinningConfig(kDeviceIndex, /*stream_id=*/1'000'000'000);
+  EXPECT_EQ(missing.mode, CorePinningMode::kUnpinned);
+  EXPECT_TRUE(missing.sparse_core_ids.empty());
+
+  SetCorePinningMode(kDeviceIndex, stream_id, CorePinningMode::kSparseCore,
+                     /*sparse_core_ids=*/{1, 3});
+  const CorePinningConfig sc_pinning =
+      GetCorePinningConfig(kDeviceIndex, stream_id);
+  EXPECT_EQ(sc_pinning.mode, CorePinningMode::kSparseCore);
+  EXPECT_THAT(sc_pinning.sparse_core_ids, testing::ElementsAre(1, 3));
+
+  ASSERT_TRUE(TryBeginStreamGraphCapture(kDeviceIndex, stream_id));
+  const absl::Cleanup end_capture = [stream_id] {
+    EndStreamGraphCapture(kDeviceIndex, stream_id);
+  };
+  std::vector<StreamWork> drained = DrainCapturedDeviceWork(kDeviceIndex);
+  ASSERT_EQ(drained.size(), 1);
+  EXPECT_EQ(drained[0].stream_id, stream_id);
+  EXPECT_EQ(drained[0].core_pinning_mode, CorePinningMode::kSparseCore);
+  EXPECT_THAT(drained[0].sparse_core_ids, testing::ElementsAre(1, 3));
+
+  SetCorePinningMode(kDeviceIndex, stream_id, CorePinningMode::kTensorCore,
+                     /*sparse_core_ids=*/{0});
+  const CorePinningConfig tc_pinning =
+      GetCorePinningConfig(kDeviceIndex, stream_id);
+  EXPECT_EQ(tc_pinning.mode, CorePinningMode::kTensorCore);
+  EXPECT_TRUE(tc_pinning.sparse_core_ids.empty());
+}
+
 TEST_F(EventsQueueTest, CaptureSuppressesRepeatedOpsGraphBreaks) {
   ClearAllStreams();
   ResetRepeatedOpsHeuristicState();

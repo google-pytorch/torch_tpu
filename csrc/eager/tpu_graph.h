@@ -234,10 +234,11 @@ class TpuGraphImpl final : public at::GraphImplInterface {
       const CapturedGraphStorages& captured, SourceMap& sources)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   // Builds `stages_` from the work drained from the capture stream, compiling
-  // eager segments for `core_pinning_mode`, and adds the inputs that the stages
-  // read to `inputs_`.
+  // eager segments for `core_pinning_mode` (and optional `sparse_core_ids`),
+  // and adds the inputs that the stages read to `inputs_`.
   void BuildCapturedStagesLocked(std::vector<StreamWork> drained_streams,
                                  CorePinningMode core_pinning_mode,
+                                 SparseCoreIds sparse_core_ids,
                                  const CapturedGraphStorages& captured,
                                  SourceMap& sources)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);

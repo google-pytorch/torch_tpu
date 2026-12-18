@@ -18,6 +18,7 @@
 #define TORCH_TPU_CSRC_EAGER_TRAVERSAL_H_
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -284,6 +285,26 @@ class Traversal {
     // mode.
     graph_key_ = std::nullopt;
     core_pinning_mode_ = core_pinning_mode;
+    if (core_pinning_mode_ != CorePinningMode::kSparseCore) {
+      sparse_core_ids_.clear();
+    }
+  }
+
+  [[nodiscard]] absl::Span<const int64_t> sparse_core_ids() const {
+    return sparse_core_ids_;
+  }
+
+  // Sets the device-local SparseCore subset for the Traversal when pinned to
+  // SparseCore. Empty means all available SparseCores on the device. Ignored
+  // (clears any existing IDs) when not pinned to SparseCore.
+  void SetSparseCoreIds(absl::Span<const int64_t> sparse_core_ids) {
+    graph_key_ = std::nullopt;
+    if (core_pinning_mode_ != CorePinningMode::kSparseCore) {
+      sparse_core_ids_.clear();
+      return;
+    }
+    sparse_core_ids_.assign(sparse_core_ids.begin(), sparse_core_ids.end());
+    std::sort(sparse_core_ids_.begin(), sparse_core_ids_.end());
   }
 
  private:
@@ -364,6 +385,7 @@ class Traversal {
   mutable std::optional<ShapeDynamismMetadata> shape_dynamism_metadata_;
 
   CorePinningMode core_pinning_mode_ = CorePinningMode::kUnpinned;
+  SparseCoreIds sparse_core_ids_;
 };
 
 // A simple node traversal is one where the graph outputs are all the outputs of

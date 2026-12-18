@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <memory>
 #include <utility>
@@ -441,10 +442,15 @@ void ApplyGraphSplitMode(
 void ApplyCorePinning(
     std::vector<absl_nonnull std::unique_ptr<Traversal>>& traversals,
     const CorePinningMode core_pinning_mode,
+    const absl::Span<const int64_t> sparse_core_ids,
     const SkinnySparseCoreOffload skinny_sparse_core_offload_mode) {
   if (core_pinning_mode != CorePinningMode::kUnpinned) {
     for (auto& traversal : traversals) {
       traversal->SetCorePinningMode(core_pinning_mode);
+      if (core_pinning_mode == CorePinningMode::kSparseCore &&
+          !sparse_core_ids.empty()) {
+        traversal->SetSparseCoreIds(sparse_core_ids);
+      }
     }
     return;
   }
@@ -474,6 +480,7 @@ std::vector<absl_nonnull std::unique_ptr<Traversal>> PrepareTraversals(
       PrepareInitialTraversals(std::move(must_execute), nodes_to_materialize);
   ApplyGraphSplitMode(traversals, options.graph_split_mode);
   ApplyCorePinning(traversals, options.core_pinning_mode,
+                   options.sparse_core_ids,
                    options.skinny_sparse_core_offload_mode);
   return traversals;
 }
