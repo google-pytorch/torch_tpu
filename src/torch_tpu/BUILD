@@ -69,6 +69,7 @@ torch_tpu_py_library(
         "//src/torch_tpu/_internal/compile",
         "//src/torch_tpu/_internal/compile:tpu_backend",
         "//src/torch_tpu/_internal/device:_device_module",
+        "//src/torch_tpu/_internal/distributed:collective_ops",
         "//src/torch_tpu/_internal/distributed:from_local",
         "//src/torch_tpu/_internal/distributed:tpu_distributed",
         "//src/torch_tpu/_internal/pooling:patch",

@@ -19,10 +19,14 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
 #include "absl/base/nullability.h"
+#include "absl/base/thread_annotations.h"
+#include "absl/functional/any_invocable.h"
+#include "absl/synchronization/mutex.h"
 #include "csrc/common/compile_options_key.h"
 #include "xla/pjrt/pjrt_executable.h"
 
@@ -94,21 +98,41 @@ class CompilationContext {
       : compilation_specs_(std::move(specs)),
         compiler_option_overrides_(std::move(overrides)) {}
 
-  // Movable but not copyable.
+  // Creates a context whose live `CompilationSpecsByMode` is built lazily on
+  // first call to `compilation_specs()`, allowing offline/deviceless callers
+  // to push and read `compiler_option_overrides()` without initializing PJRT.
+  CompilationContext(
+      CompilerOptionOverrides overrides,
+      absl::AnyInvocable<CompilationSpecsByMode(const CompilerOptionOverrides&)>
+          specs_builder)
+      : specs_builder_(std::move(specs_builder)),
+        compiler_option_overrides_(std::move(overrides)) {}
+
+  // Neither copyable nor movable (owns an internal mutex for lazy spec init).
   CompilationContext(const CompilationContext&) = delete;
   CompilationContext& operator=(const CompilationContext&) = delete;
-  CompilationContext(CompilationContext&&) = default;
-  CompilationContext& operator=(CompilationContext&&) = default;
+  CompilationContext(CompilationContext&&) = delete;
+  CompilationContext& operator=(CompilationContext&&) = delete;
 
   const CompilationSpecsByMode& compilation_specs() const {
-    return compilation_specs_;
+    absl::MutexLock lock(specs_mutex_);
+    if (!compilation_specs_.has_value()) {
+      compilation_specs_.emplace(specs_builder_(compiler_option_overrides_));
+      specs_builder_ = nullptr;
+    }
+    return *compilation_specs_;
   }
   const CompilerOptionOverrides& compiler_option_overrides() const {
     return compiler_option_overrides_;
   }
 
  private:
-  CompilationSpecsByMode compilation_specs_;
+  mutable absl::Mutex specs_mutex_;
+  mutable std::optional<CompilationSpecsByMode> compilation_specs_
+      ABSL_GUARDED_BY(specs_mutex_);
+  mutable absl::AnyInvocable<
+      CompilationSpecsByMode(const CompilerOptionOverrides&)>
+      specs_builder_ ABSL_GUARDED_BY(specs_mutex_);
   CompilerOptionOverrides compiler_option_overrides_;
 };
 

@@ -300,7 +300,7 @@ def check_header_guard(file: CppFile) -> Sequence[str]:
   return errors
 
 
-_APPROVED_NESTED_NAMESPACES = frozenset({"error", "internal", "kiln"})
+_APPROVED_NESTED_NAMESPACES = frozenset({"aot", "error", "internal", "kiln"})
 
 # Exempts one namespace opening from `check_namespace_root`, and from the
 # "torch_tpu must be outermost" part of `check_unapproved_namespace`, when placed

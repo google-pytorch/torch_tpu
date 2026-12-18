@@ -40,8 +40,11 @@ import collections
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import inspect
+import json
 import os
+import pathlib
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -73,6 +76,7 @@ from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.compiler import StaticCompiler
 from torch_tpu._internal.device import _device_ops_backend
+from torch_tpu._internal.distributed import collective_ops
 from torch_tpu._internal.distributed import distributed as internal_distributed
 from torch_tpu._internal.distributed import spmd_util
 from torch_tpu._internal.export import export as torch_tpu_export
@@ -3286,7 +3290,7 @@ Please use clone() or contiguous() to copy the tensor before writing""",
     xs = torch.ones((4, 10), device="cpu").to(device=device)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""traverse_and_compile(): failed to validate and reorder traversal inputs: identified an argument that was not provided: 10xfloat32""",
+        tpu="""build_mlir(): failed to validate and reorder inputs: identified an argument that was not provided: 10xfloat32""",
     ):
       with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
         torch.ops.higher_order.scan(gm, [init], [xs], [])
@@ -8761,6 +8765,69 @@ class SpmdSafeCompileErrorsTest(et.TpuOnlyErrorTestBase):
     ):
       compiled_fn(x)
 
+  @et.why_tpu_only("`_BroadcastRemapMode` is part of TPU `spmd_safe` tracing.")
+  def test_spmd_safe_broadcast_remap_errors(self):
+    """Tests unsupported `dist.broadcast` kwargs during `spmd_safe` tracing."""
+
+    class AsyncBroadcastModel(torch.nn.Module):
+
+      @distributed.spmd_safe
+      def forward(self, t: torch.Tensor) -> torch.Tensor:
+        dist.broadcast(t, src=0, async_op=True)
+        return t
+
+    class ConfigBroadcastModel(torch.nn.Module):
+
+      @distributed.spmd_safe
+      def forward(self, t: torch.Tensor) -> torch.Tensor:
+        dist.broadcast(t, src=0, config=object())
+        return t
+
+    x = torch.ones((2, 2), device=et.device())
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""spmd_safe(): tracing dist.broadcast(..., async_op=True) is not supported""",
+    ):
+      torch.export.export(AsyncBroadcastModel(), (x,), strict=False)
+
+    if "config" in inspect.signature(dist.broadcast).parameters:
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""spmd_safe(): tracing dist.broadcast(..., config=...) is not supported""",
+      ):
+        torch.export.export(ConfigBroadcastModel(), (x,), strict=False)
+
+
+class DevicelessTracingErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests deviceless FX tracing placeholder error messages on TPU."""
+
+  @et.why_tpu_only("Tests TPU deviceless placeholder generator bounds check.")
+  def test_deviceless_placeholder_generator_negative_device_index(self):
+    with (
+        execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH),
+        torch_tpu_export.deviceless_tracing(),
+    ):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""make_export_mode_placeholder_generator(): expected device_index >= 0, got -2""",
+      ):
+        tpu_torch_compile.make_export_mode_placeholder_generator(-2)
+
+  @et.why_tpu_only(
+      "Tests TPU deviceless placeholder generator device index mismatch."
+  )
+  def test_deviceless_placeholder_generator_device_index_mismatch(self):
+    with (
+        execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH),
+        torch_tpu_export.deviceless_tracing(),
+    ):
+      gen = tpu_torch_compile.make_export_mode_placeholder_generator(0)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""set_export_mode_default_device_generator(): generator device index (0) does not match target device index (1)""",
+      ):
+        tpu_torch_compile.set_export_mode_default_device_generator(gen, 1)
+
 
 class DimensionalCollectivesErrorTest(et.TpuOnlyErrorTestBase):
   """Tests dimensional collective error handling on TPU."""
@@ -8895,6 +8962,29 @@ class DimensionalCollectivesErrorTest(et.TpuOnlyErrorTestBase):
         tpu="""reduce_scatter_dim(): expected the TPU backend of process group 0 to be an unwrapped ProcessGroupTpu, got a wrapped or non-TPU backend""",
     ):
       torch.ops.tpu._reduce_scatter_dim(x, "sum", 0, 2, "0")
+
+  @et.why_tpu_only("collective_ops P2P FX classifier is TPU-specific.")
+  def test_mixed_p2p_and_collective_wait_tensors_error(self):
+    # pylint: disable=protected-access
+    isend_op = getattr(torch.ops._c10d_functional, "isend", None)
+    wait_tensors_op = getattr(torch.ops._c10d_functional, "wait_tensors", None)
+    if isend_op is None or wait_tensors_op is None:
+      self.skipTest(
+          "torch.ops._c10d_functional.isend and wait_tensors are required"
+      )
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    send_node = graph.call_function(isend_op, (x, 1, 0, "0"))
+    ar_node = graph.call_function(
+        torch.ops._c10d_functional.all_reduce, (x, "sum", "0")
+    )
+    mixed_wait = graph.call_function(wait_tensors_op, ([send_node, ar_node],))
+    # pylint: enable=protected-access
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""is_p2p_wait_node(): mixed P2P and non-P2P wait_tensors is not supported""",
+    ):
+      collective_ops.is_p2p_wait_node(mixed_wait)
 
 
 class MaxPoolErrorsTest(et.TpuOnlyErrorTestBase):
@@ -9180,6 +9270,44 @@ class InternalApiTpuErrorsTest(et.TpuOnlyErrorTestBase):
         tpu="""force_strides(): expected target_storage_offset to be >= 0, got -1""",
     ):
       tpu_torch_compile.force_strides(x, [3, 1], -1)
+
+  @et.why_tpu_only("tpu_torch_compile.force_strides is a TPU-only API.")
+  def test_force_strides_negative_stride(self):
+    x = torch.empty((1, 2), device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""force_strides(): expected target_strides to be >= 0, got [-1, 1]""",
+    ):
+      tpu_torch_compile.force_strides(x, [-1, 1], 0)
+
+  @et.why_tpu_only("tpu_torch_compile.force_strides is a TPU-only API.")
+  def test_force_strides_float4_non_contiguous(self):
+    fp4_tpu = torch.empty(
+        (4, 2), dtype=torch.float4_e2m1fn_x2, device=et.device()
+    )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""force_strides(): non-contiguous or offset strided view reconstruction is not supported for float4_e2m1fn_x2""",
+    ):
+      tpu_torch_compile.force_strides(fp4_tpu, [2, 1], 1)
+
+  @parameterized.named_parameters(
+      ("no_stride_1_dim", (1, 1), [2, 2]),
+      ("empty_no_stride_1_dim", (0, 4), [4, 2]),
+      ("changes_packed_dim", (1, 4), [1, 1]),
+  )
+  @et.why_tpu_only("tpu_torch_compile.force_strides is a TPU-only API.")
+  def test_force_strides_float4_invalid_alias_packed_dim(
+      self, shape: tuple[int, ...], target_strides: list[int]
+  ):
+    fp4_tpu = torch.empty(
+        shape, dtype=torch.float4_e2m1fn_x2, device=et.device()
+    )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""force_strides(): non-contiguous or offset strided view reconstruction is not supported for float4_e2m1fn_x2""",
+    ):
+      tpu_torch_compile.force_strides(fp4_tpu, target_strides, 0)
 
   @parameterized.named_parameters(
       dict(
@@ -11205,6 +11333,1143 @@ class LinearCrossEntropyTpuErrorsTest(et.TpuOnlyErrorTestBase):
     )
     with et.assert_raises_message(RuntimeError, tpu=expected_tpu):
       torch.nn.functional.linear_cross_entropy(x, w, t, options=options)
+
+
+class AotCompileAndPackageErrorsTest(et.TpuOnlyErrorTestBase):
+
+  _shared_tmpdir: tempfile.TemporaryDirectory[str] | None = None
+  _simple_ep: torch.export.ExportedProgram | None = None
+  _simple_x: torch.Tensor | None = None
+  _simple_pkg_dir: pathlib.Path | None = None
+  _recompile_pkg_dir: pathlib.Path | None = None
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    device = torch.device("tpu:0")
+
+    class _SimpleModel(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.register_buffer("buf", torch.ones(4, dtype=torch.float32))
+        self.weight = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+        self.weight2 = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.weight + self.weight2 + self.buf
+
+    model = _SimpleModel().to(device).eval()
+    x = torch.ones(4, dtype=torch.float32, device=device)
+    cls._simple_x = x
+    cls._simple_ep = torch.export.export(model, (x,))
+    cls._shared_tmpdir = tempfile.TemporaryDirectory()
+    cls._simple_pkg_dir = (
+        pathlib.Path(cls._shared_tmpdir.name) / "simple_unpacked"
+    )
+    torch.tpu.compiler.aot_compile_and_package(
+        cls._simple_ep,
+        package_path=cls._simple_pkg_dir,
+        options={"unpacked": True},
+    )
+    cls._recompile_pkg_dir = (
+        pathlib.Path(cls._shared_tmpdir.name) / "recompile_unpacked"
+    )
+    torch.tpu.compiler.aot_compile_and_package(
+        cls._simple_ep,
+        package_path=cls._recompile_pkg_dir,
+        options={"compat_policy": "recompile_from_stablehlo", "unpacked": True},
+    )
+
+  @classmethod
+  def tearDownClass(cls):
+    if cls._shared_tmpdir is not None:
+      cls._shared_tmpdir.cleanup()
+      cls._shared_tmpdir = None
+    super().tearDownClass()
+
+  def _copy_pkg(self, src_dir: pathlib.Path, name: str) -> pathlib.Path:
+    dst = pathlib.Path(self.create_tempdir().full_path) / name
+    shutil.copytree(src_dir, dst)
+    return dst
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="bad_exported_program",
+          use_bad_ep=True,
+          model_name="model",
+          package_path="bad.pt2",
+          options=None,
+          exc_type=TypeError,
+          expected=(
+              "aot_compile_and_package(): expected exported_program to be a"
+              " torch.export.ExportedProgram, got int"
+          ),
+      ),
+      dict(
+          testcase_name="bad_model_name",
+          use_bad_ep=False,
+          model_name="bad/name",
+          package_path="bad.pt2",
+          options=None,
+          exc_type=ValueError,
+          expected=(
+              "aot_compile_and_package(): expected model_name to be a non-empty"
+              " identifier without path separators, got 'bad/name'"
+          ),
+      ),
+      dict(
+          testcase_name="non_mapping_options",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="bad.pt2",
+          options=[1, 2],
+          exc_type=TypeError,
+          expected=(
+              "aot_compile_and_package(): expected options to be a mapping or"
+              " None, got list"
+          ),
+      ),
+      dict(
+          testcase_name="unknown_option_key",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="bad.pt2",
+          options={"unknown_flag": True},
+          exc_type=ValueError,
+          expected=(
+              "aot_compile_and_package(): unsupported AOT packaging options:"
+              " unknown_flag"
+          ),
+      ),
+      dict(
+          testcase_name="invalid_compat_policy",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="bad.pt2",
+          options={"compat_policy": "invalid"},
+          exc_type=ValueError,
+          expected=(
+              "aot_compile_and_package(): expected compat_policy to be"
+              " 'fail_closed' or 'recompile_from_stablehlo', got 'invalid'"
+          ),
+      ),
+      dict(
+          testcase_name="non_bool_embed_stablehlo",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="bad.pt2",
+          options={"embed_stablehlo": "false"},
+          exc_type=TypeError,
+          expected=(
+              "aot_compile_and_package(): expected embed_stablehlo to be a"
+              " bool, got str"
+          ),
+      ),
+      dict(
+          testcase_name="recompile_requires_embed_stablehlo",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="bad.pt2",
+          options={
+              "compat_policy": "recompile_from_stablehlo",
+              "embed_stablehlo": False,
+          },
+          exc_type=ValueError,
+          expected=(
+              "aot_compile_and_package(): compat_policy"
+              " 'recompile_from_stablehlo' requires embed_stablehlo to be True"
+          ),
+      ),
+      dict(
+          testcase_name="non_bool_unpacked",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="bad.pt2",
+          options={"unpacked": "false"},
+          exc_type=TypeError,
+          expected=(
+              "aot_compile_and_package(): expected unpacked to be a bool, got"
+              " str"
+          ),
+      ),
+      dict(
+          testcase_name="non_string_metadata_value",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="bad.pt2",
+          options={"metadata": {"num": 1}},
+          exc_type=TypeError,
+          expected=(
+              "aot_compile_and_package(): expected metadata to be a mapping of"
+              " string keys and string values, got dict"
+          ),
+      ),
+      dict(
+          testcase_name="non_path_package_path",
+          use_bad_ep=False,
+          model_name="model",
+          package_path=42,
+          options=None,
+          exc_type=TypeError,
+          expected=(
+              "aot_compile_and_package(): expected package_path to be a str or"
+              " os.PathLike, got int"
+          ),
+      ),
+      dict(
+          testcase_name="empty_package_path",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="",
+          options=None,
+          exc_type=ValueError,
+          expected=(
+              "aot_compile_and_package(): expected package_path to be"
+              " non-empty, got ''"
+          ),
+      ),
+      dict(
+          testcase_name="missing_pt2_extension",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="missing_ext",
+          options=None,
+          exc_type=ValueError,
+          expected=(
+              "aot_compile_and_package(): expected package_path to end with"
+              " '.pt2' when unpacked is False, got 'missing_ext'"
+          ),
+      ),
+      dict(
+          testcase_name="dot_model_name",
+          use_bad_ep=False,
+          model_name=".",
+          package_path="out.pt2",
+          options=None,
+          exc_type=ValueError,
+          expected=(
+              "aot_compile_and_package(): expected model_name to be a non-empty"
+              " identifier without path separators, got '.'"
+          ),
+      ),
+      dict(
+          testcase_name="nul_model_name",
+          use_bad_ep=False,
+          model_name="a\0b",
+          package_path="out.pt2",
+          options=None,
+          exc_type=ValueError,
+          expected=(
+              "aot_compile_and_package(): expected model_name to be a non-empty"
+              " identifier without path separators, got 'a\\x00b'"
+          ),
+      ),
+      dict(
+          testcase_name="invalid_weights_mode",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="bad.pt2",
+          options={"weights_mode": "bogus"},
+          exc_type=ValueError,
+          expected=(
+              "aot_compile_and_package(): expected weights_mode to be"
+              " 'embedded', 'external', or 'sharded', got 'bogus'"
+          ),
+      ),
+      dict(
+          testcase_name="invalid_weights_mode_dtype_token",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="bad.pt2",
+          options={"weights_mode": "bf16"},
+          exc_type=ValueError,
+          expected=(
+              "aot_compile_and_package(): expected weights_mode to be"
+              " 'embedded', 'external', or 'sharded', got 'bf16'"
+          ),
+      ),
+      dict(
+          testcase_name="sharded_requires_unpacked",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="bad.pt2",
+          options={"weights_mode": "sharded"},
+          exc_type=ValueError,
+          expected=(
+              "aot_compile_and_package(): weights_mode 'sharded' requires"
+              " unpacked to be True"
+          ),
+      ),
+      dict(
+          testcase_name="weights_path_requires_external",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="bad.pt2",
+          options={"weights_path": "w.bin"},
+          exc_type=ValueError,
+          expected=(
+              "aot_compile_and_package(): expected weights_path only when"
+              " weights_mode is 'external', got 'embedded'"
+          ),
+      ),
+      dict(
+          testcase_name="non_path_weights_path",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="bad.pt2",
+          options={"weights_mode": "external", "weights_path": 99},
+          exc_type=TypeError,
+          expected=(
+              "aot_compile_and_package(): expected weights_path to be a str or"
+              " os.PathLike, got int"
+          ),
+      ),
+      dict(
+          testcase_name="empty_weights_path",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="bad.pt2",
+          options={"weights_mode": "external", "weights_path": ""},
+          exc_type=ValueError,
+          expected=(
+              "aot_compile_and_package(): expected weights_path to be"
+              " non-empty, got ''"
+          ),
+      ),
+      dict(
+          testcase_name="sharded_requires_multi_rank_dist",
+          use_bad_ep=False,
+          model_name="model",
+          package_path="sharded_dir",
+          options={"unpacked": True, "weights_mode": "sharded"},
+          exc_type=ValueError,
+          expected=(
+              "aot_compile_and_package(): expected an initialized distributed"
+              " process group with world_size > 1 matching runtime num_devices"
+              " (1) for weights_mode 'sharded', got dist_initialized=False,"
+              " dist_world_size=0"
+          ),
+      ),
+  )
+  @et.why_tpu_only("torch.tpu.compiler.aot_compile_and_package is TPU-only.")
+  def test_aot_compile_and_package_option_errors(
+      self,
+      use_bad_ep: bool,
+      model_name: str,
+      package_path: Any,
+      options: Any,
+      exc_type: type[Exception],
+      expected: str,
+  ):
+    ep: Any = 123 if use_bad_ep else self._simple_ep
+    if isinstance(package_path, str) and (
+        package_path.endswith(".pt2") or package_path == "sharded_dir"
+    ):
+      package_path = str(
+          pathlib.Path(self.create_tempdir().full_path) / package_path
+      )
+    with et.assert_raises_message(exc_type, tpu=expected):
+      torch.tpu.compiler.aot_compile_and_package(
+          ep,
+          package_path=package_path,
+          model_name=model_name,
+          options=options,
+      )
+
+  @et.why_tpu_only("torch.tpu.compiler.aot_compile_and_package is TPU-only.")
+  def test_aot_compile_and_package_graph_errors(self):
+    device = torch.device("tpu:0")
+    x = torch.ones(2, 4, dtype=torch.float32, device=device)
+    tmpdir = pathlib.Path(self.create_tempdir().full_path)
+
+    class _DynamicInputModel(torch.nn.Module):
+
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        return inp + 1.0
+
+    batch = torch.export.Dim("batch", min=1, max=4)
+    dyn_ep = torch.export.export(
+        _DynamicInputModel(), (x,), dynamic_shapes={"inp": {0: batch}}
+    )
+    with et.assert_raises_message(
+        ValueError,
+        tpu=re.compile(
+            r"aot_compile_and_package\(\): expected static integer"
+            r" dimensions for"
+            r" 'inp', got \[.*\]"
+        ),
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          dyn_ep, package_path=tmpdir / "dyn.pt2"
+      )
+
+    class _UnsupportedDtypeModel(torch.nn.Module):
+
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        return inp
+
+    c32 = torch.zeros(2, dtype=torch.complex32)
+    c32_ep = torch.export.export(_UnsupportedDtypeModel(), (c32,))
+    with et.assert_raises_message(
+        TypeError,
+        tpu="""aot_compile_and_package(): unsupported tensor dtype complex32 for AOT packaging""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          c32_ep, package_path=tmpdir / "c32.pt2"
+      )
+
+    class _ScalarInputModel(torch.nn.Module):
+
+      def forward(self, inp: torch.Tensor, scale: int) -> torch.Tensor:
+        return inp * scale
+
+    scalar_ep = torch.export.export(_ScalarInputModel(), (x, 2))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""aot_compile_and_package(): unsupported non-tensor user input 'scale' for AOT packaging""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          scalar_ep, package_path=tmpdir / "scalar.pt2"
+      )
+
+    class _NoOpModel(torch.nn.Module):
+
+      def forward(self, inp: torch.Tensor):
+        return ()
+
+    noop_ep = torch.export.export(_NoOpModel(), (x,))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""aot_compile_and_package(): cannot AOT-package a no-op exported program with zero tensor outputs""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          noop_ep, package_path=tmpdir / "noop.pt2"
+      )
+
+    class _TupleWithNoneModel(torch.nn.Module):
+
+      def forward(self, inp: torch.Tensor):
+        return inp + 1.0, None
+
+    none_out_ep = torch.export.export(_TupleWithNoneModel(), (x,))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""aot_compile_and_package(): unsupported non-tensor output spec USER_OUTPUT for AOT packaging""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          none_out_ep, package_path=tmpdir / "none_out.pt2"
+      )
+
+    class _TokenInputModel(torch.nn.Module):
+
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        torch._higher_order_ops.print("x={}", inp)
+        return inp + 1.0
+
+    token_ep = torch.export.export(_TokenInputModel(), (x,))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""aot_compile_and_package(): unsupported input spec TOKEN for AOT packaging""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          token_ep, package_path=tmpdir / "token.pt2"
+      )
+
+    # In-place mutation of an nn.Parameter lowers to OutputKind.PARAMETER_MUTATION.
+    class _MutateParamModel(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.w = torch.nn.Parameter(
+            torch.ones(4, device=device), requires_grad=False
+        )
+
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        self.w.add_(1.0)
+        return inp + self.w
+
+    param_mut_ep = torch.export.export(_MutateParamModel(), (x,))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""aot_compile_and_package(): unsupported output spec PARAMETER_MUTATION for AOT packaging""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          param_mut_ep, package_path=tmpdir / "param_mut.pt2"
+      )
+
+    # User-authored paths containing StableHLO-like tokens (e.g. /bf16/) must
+    # not trip ErrorFormatChecker.
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""aot_compile_and_package(): expected package_path to end with '.pt2' when unpacked is False, got '/tmp/bf16/pred.bin'""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          param_mut_ep, package_path="/tmp/bf16/pred.bin"
+      )
+
+    # Non-tensor user input with an ErrorFormatChecker-sensitive parameter name
+    # must still raise ValueError cleanly (is_user_message=True).
+    class _NonTensorNamedInputModel(torch.nn.Module):
+
+      def forward(self, inp: torch.Tensor, bf16: int) -> torch.Tensor:
+        return inp + bf16
+
+    non_tensor_named_ep = torch.export.export(
+        _NonTensorNamedInputModel(), (x, 2)
+    )
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""aot_compile_and_package(): unsupported non-tensor user input 'bf16' for AOT packaging""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          non_tensor_named_ep, package_path=tmpdir / "non_tensor_bf16.pt2"
+      )
+
+    # Non-contiguous/offset float4_e2m1fn_x2 output fails cleanly both in
+    # ForceStrides and during AOT packaging.
+    fp4_tpu = torch.empty((4, 2), dtype=torch.float4_e2m1fn_x2, device=device)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""force_strides(): non-contiguous or offset strided view reconstruction is not supported for float4_e2m1fn_x2""",
+    ):
+      tpu_torch_compile.force_strides(fp4_tpu, [2, 1], 1)
+
+    bad_strides_tpu = torch.empty((1, 2), device=device)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""force_strides(): expected target_strides to be >= 0, got [-1, 1]""",
+    ):
+      tpu_torch_compile.force_strides(bad_strides_tpu, [-1, 1], 0)
+
+    class _OffsetFp4Model(torch.nn.Module):
+
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        return inp[1:, :]
+
+    offset_fp4_ep = torch.export.export(_OffsetFp4Model(), (fp4_tpu,))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""aot_compile_and_package(): non-contiguous or offset float4_e2m1fn_x2 user output layout is not supported for AOT packaging""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          offset_fp4_ep, package_path=tmpdir / "offset_fp4.pt2"
+      )
+
+  @utils.skip_if_torch_lt((2, 13))
+  @et.why_tpu_only("torch.tpu.compiler.aot_compile_and_package is TPU-only.")
+  def test_aot_runner_runtime_input_and_constant_errors(self):
+    device = torch.device("tpu:0")
+    x = self._simple_x
+    simple_pkg_dir = self._simple_pkg_dir
+    self.assertIsNotNone(x)
+    self.assertIsNotNone(simple_pkg_dir)
+    compiled = torch._inductor.aoti_load_package(str(simple_pkg_dir))
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""expected 1 user input tensors, got 2""",
+    ):
+      compiled(x, x)
+
+    wrong_dtype = torch.ones(4, dtype=torch.int32, device=device)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""expected dtype float32 for x, got int32""",
+    ):
+      compiled(wrong_dtype)
+
+    wrong_shape = torch.ones(2, 2, dtype=torch.float32, device=device)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""expected shape [4] for x, got [2, 2]""",
+    ):
+      compiled(wrong_shape)
+
+    cpu_x = torch.ones(4, dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""expected user input 0 on TPU device tpu:0, got cpu""",
+    ):
+      compiled(cpu_x)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""expected TPU device index 0, got 1""",
+    ):
+      torch._inductor.aoti_load_package(str(simple_pkg_dir), device_index=1)
+
+  @et.why_tpu_only("torch.tpu.compiler.aot_compile_and_package is TPU-only.")
+  def test_aot_compile_and_package_collective_and_path_errors(self):
+    # Collective validation and output-path ownership errors (producer-only,
+    # runs on all PyTorch versions including 2.11/2.12).
+    device = torch.device("tpu:0")
+    x = torch.ones(4, dtype=torch.float32, device=device)
+    tmpdir = pathlib.Path(self.create_tempdir().full_path)
+
+    # Colliding external weights_path and package_path rejected before writing.
+    colliding_pt2 = tmpdir / "same_dest.pt2"
+    with et.assert_raises_message(
+        ValueError,
+        tpu=re.compile(
+            r"aot_compile_and_package\(\): external weights_path '.*same_dest"
+            r"\.pt2' collides with package_path '.*same_dest\.pt2'; choose"
+            r" separate destinations"
+        ),
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          self._simple_ep,
+          package_path=colliding_pt2,
+          options={
+              "weights_mode": "external",
+              "weights_path": colliding_pt2,
+          },
+      )
+    self.assertFalse(colliding_pt2.exists())
+
+    unpacked_dir = tmpdir / "unpacked_dest"
+    nested_weights = unpacked_dir / "data" / "aotinductor" / "model" / "w.bin"
+    with et.assert_raises_message(
+        ValueError,
+        tpu=re.compile(
+            r"aot_compile_and_package\(\): external weights_path '.*w\.bin'"
+            r" collides with package_path '.*unpacked_dest'; choose separate"
+            r" destinations"
+        ),
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          self._simple_ep,
+          package_path=unpacked_dir,
+          options={
+              "unpacked": True,
+              "weights_mode": "external",
+              "weights_path": nested_weights,
+          },
+      )
+    self.assertFalse(nested_weights.exists())
+
+    class _UnannotatedCollectiveModel(torch.nn.Module):
+
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        y = inp + 1.0
+        dist.all_reduce(y)
+        return y
+
+    class _PartialSpmdModel(torch.nn.Module):
+
+      @distributed.spmd_safe
+      def part(self, inp: torch.Tensor) -> torch.Tensor:
+        return inp + 1.0
+
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        return self.part(inp) * 2.0
+
+    partial_ep = torch.export.export(_PartialSpmdModel().eval(), (x,))
+    with et.assert_raises_message(
+        ValueError,
+        tpu=re.compile(
+            r"aot_compile_and_package\(\): graph is partially annotated with"
+            r" spmd_safe: 1 of 2 ops are not spmd_safe.*"
+        ),
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          partial_ep, package_path=tmpdir / "partial_spmd.pt2"
+      )
+
+    dist.init_process_group(
+        backend="tpu_dist", store=dist.HashStore(), rank=0, world_size=1
+    )
+    try:
+      unann_ep = torch.export.export(_UnannotatedCollectiveModel().eval(), (x,))
+    finally:
+      dist.destroy_process_group()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""aot_compile_and_package(): distributed process group must be initialized before AOT packaging a graph containing collectives""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          unann_ep, package_path=tmpdir / "uninit_pg.pt2"
+      )
+
+    dist.init_process_group(
+        backend="tpu_dist", store=dist.HashStore(), rank=0, world_size=1
+    )
+    try:
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""aot_compile_and_package(): cannot AOT-package graph containing collectives without full @torch.tpu.distributed.spmd_safe coverage; decorate the exported function or forward method with @torch.tpu.distributed.spmd_safe""",
+      ):
+        torch.tpu.compiler.aot_compile_and_package(
+            unann_ep, package_path=tmpdir / "unann_pg.pt2"
+        )
+    finally:
+      dist.destroy_process_group()
+
+  @utils.skip_if_torch_lt((2, 13))
+  @et.why_tpu_only("torch.tpu.compiler.aot_compile_and_package is TPU-only.")
+  def test_aot_runner_constant_update_errors(self):
+    device = torch.device("tpu:0")
+    simple_pkg_dir = self._simple_pkg_dir
+    self.assertIsNotNone(simple_pkg_dir)
+    compiled = torch._inductor.aoti_load_package(str(simple_pkg_dir))
+
+    tpu_ones = torch.ones(4, device=device)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""constant not found in model manifest: 'pred.bf16_key'""",
+    ):
+      compiled.loader.update_constant_buffer(
+          {"pred.bf16_key": tpu_ones},
+          use_inactive=False,
+          validate_full_updates=False,
+          user_managed=False,
+      )
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""missing required constant in full update: 'weight2'""",
+    ):
+      compiled.load_constants({"weight": tpu_ones}, check_full_update=True)
+
+    cpu_ones = torch.ones(4, dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""expected TPU tensor for constant 'weight' when allow_h2d_copy is false, got cpu""",
+    ):
+      compiled.load_constants(
+          {"weight": cpu_ones},
+          check_full_update=False,
+      )
+
+    meta_empty = torch.empty(4, dtype=torch.float32, device="meta")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""expected constant 'weight' on tpu:0, got meta""",
+    ):
+      compiled.load_constants(
+          {"weight": meta_empty},
+          check_full_update=False,
+      )
+
+    non_contig = torch.ones(8, dtype=torch.float32, device=device)[::2]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""user_managed constant 'weight' must be contiguous with storage_offset 0""",
+    ):
+      compiled.load_constants(
+          {"weight": non_contig},
+          check_full_update=False,
+          user_managed=True,
+      )
+
+  @utils.skip_if_torch_lt((2, 13))
+  @et.why_tpu_only("torch.tpu.compiler.aot_compile_and_package is TPU-only.")
+  def test_aot_runner_package_corruption_errors(self):
+    simple_pkg_dir = self._simple_pkg_dir
+    recompile_pkg_dir = self._recompile_pkg_dir
+    simple_x = self._simple_x
+    self.assertIsNotNone(simple_pkg_dir)
+    self.assertIsNotNone(recompile_pkg_dir)
+    self.assertIsNotNone(simple_x)
+
+    # 1. Missing tpu_manifest.json.
+    missing_manifest_pkg = self._copy_pkg(simple_pkg_dir, "missing_manifest")
+    (
+        missing_manifest_pkg
+        / "data"
+        / "aotinductor"
+        / "model"
+        / "tpu_manifest.json"
+    ).unlink()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(r"failed to open tpu_manifest\.json at '.*'"),
+    ):
+      torch._inductor.aoti_load_package(str(missing_manifest_pkg))
+
+    # 2. Invalid JSON in tpu_manifest.json.
+    bad_json_pkg = self._copy_pkg(simple_pkg_dir, "bad_json")
+    (
+        bad_json_pkg / "data" / "aotinductor" / "model" / "tpu_manifest.json"
+    ).write_text("{not valid json")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""invalid JSON syntax in tpu_manifest.json""",
+    ):
+      torch._inductor.aoti_load_package(str(bad_json_pkg))
+
+    # 3. Escaping executable_file path.
+    escape_pkg = self._copy_pkg(simple_pkg_dir, "escape_path")
+    escape_manifest_path = (
+        escape_pkg / "data" / "aotinductor" / "model" / "tpu_manifest.json"
+    )
+    escape_manifest = json.loads(escape_manifest_path.read_text())
+    escape_manifest["executable_file"] = "../escape.pjrt"
+    escape_manifest_path.write_text(json.dumps(escape_manifest))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""artifact path escapes package directory: '../escape.pjrt'""",
+    ):
+      torch._inductor.aoti_load_package(str(escape_pkg))
+
+    # 4. Missing .pjrt executable file.
+    missing_pjrt_pkg = self._copy_pkg(simple_pkg_dir, "missing_pjrt")
+    (
+        missing_pjrt_pkg / "data" / "aotinductor" / "model" / "model.pjrt"
+    ).unlink()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(r"failed to open artifact file '.*model\.pjrt'"),
+    ):
+      torch._inductor.aoti_load_package(str(missing_pjrt_pkg))
+
+    # 5. Missing weights blob file.
+    missing_blob_pkg = self._copy_pkg(simple_pkg_dir, "missing_blob")
+    (
+        missing_blob_pkg
+        / "data"
+        / "aotinductor"
+        / "model"
+        / "model_weights.blob"
+    ).unlink()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r"weights blob file '.*model_weights\.blob' not found or unreadable"
+        ),
+    ):
+      torch._inductor.aoti_load_package(str(missing_blob_pkg))
+
+    # 6. Truncated weights blob file.
+    trunc_blob_pkg = self._copy_pkg(simple_pkg_dir, "trunc_blob")
+    (
+        trunc_blob_pkg / "data" / "aotinductor" / "model" / "model_weights.blob"
+    ).write_bytes(b"\x00" * 4)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r"expected weights blob file 'model_weights\.blob' to have at least"
+            r" \d+ bytes, got 4"
+        ),
+    ):
+      torch._inductor.aoti_load_package(str(trunc_blob_pkg))
+
+    # 7. Shadowing second .blob file.
+    shadow_blob_pkg = self._copy_pkg(simple_pkg_dir, "shadow_blob")
+    (
+        shadow_blob_pkg / "data" / "aotinductor" / "model" / "zzz_extra.blob"
+    ).write_bytes(b"\x00" * 4)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""expected at most 1 weights blob file in package, got 2""",
+    ):
+      torch._inductor.aoti_load_package(str(shadow_blob_pkg))
+
+    # 8. Unexpected .blob file when manifest weights_blob_file is empty
+    #    (both when weights_blob_size > 0 and when weights_blob_size == 0).
+    stray_blob_pkg = self._copy_pkg(simple_pkg_dir, "stray_blob")
+    stray_manifest_path = (
+        stray_blob_pkg / "data" / "aotinductor" / "model" / "tpu_manifest.json"
+    )
+    stray_manifest = json.loads(stray_manifest_path.read_text())
+    stray_manifest["weights_blob_file"] = ""
+    stray_manifest_path.write_text(json.dumps(stray_manifest))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""unexpected weights blob file in package when manifest weights_blob_file is empty""",
+    ):
+      torch._inductor.aoti_load_package(str(stray_blob_pkg))
+
+    zero_blob_stray_pkg = self._copy_pkg(simple_pkg_dir, "zero_blob_stray")
+    zero_manifest_path = (
+        zero_blob_stray_pkg
+        / "data"
+        / "aotinductor"
+        / "model"
+        / "tpu_manifest.json"
+    )
+    zero_manifest = json.loads(zero_manifest_path.read_text())
+    zero_manifest["weights_blob_file"] = ""
+    zero_manifest["weights_blob_size"] = 0
+    zero_manifest["constants"] = []
+    zero_manifest["pjrt_inputs"] = [{"kind": "user_input", "index": 0}]
+    zero_manifest_path.write_text(json.dumps(zero_manifest))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""unexpected weights blob file in package when manifest weights_blob_file is empty""",
+    ):
+      torch._inductor.aoti_load_package(str(zero_blob_stray_pkg))
+
+    # 9. External weights package run before load_constants.
+    unloaded_pkg = self._copy_pkg(simple_pkg_dir, "unloaded_constants")
+    unloaded_model_dir = unloaded_pkg / "data" / "aotinductor" / "model"
+    (unloaded_model_dir / "model_weights.blob").unlink()
+    unloaded_manifest = json.loads(
+        (unloaded_model_dir / "tpu_manifest.json").read_text()
+    )
+    unloaded_manifest["weights_blob_file"] = ""
+    (unloaded_model_dir / "tpu_manifest.json").write_text(
+        json.dumps(unloaded_manifest)
+    )
+    unloaded_compiled = torch._inductor.aoti_load_package(str(unloaded_pkg))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""constant 'weight' is not loaded""",
+    ):
+      unloaded_compiled(simple_x)
+
+    # 10. Tampered executable signature checks (output count, input count,
+    # output dtype, output shape).
+    bad_out_cnt_pkg = self._copy_pkg(simple_pkg_dir, "bad_out_cnt")
+    m_path = (
+        bad_out_cnt_pkg / "data" / "aotinductor" / "model" / "tpu_manifest.json"
+    )
+    m = json.loads(m_path.read_text())
+    m["mlir_output_count"] = 2
+    m_path.write_text(json.dumps(m))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""expected 2 executable outputs, got 1""",
+    ):
+      torch._inductor.aoti_load_package(str(bad_out_cnt_pkg))
+
+    bad_in_cnt_pkg = self._copy_pkg(simple_pkg_dir, "bad_in_cnt")
+    m_path = (
+        bad_in_cnt_pkg / "data" / "aotinductor" / "model" / "tpu_manifest.json"
+    )
+    m = json.loads(m_path.read_text())
+    m["pjrt_inputs"].pop()
+    m_path.write_text(json.dumps(m))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""expected 3 executable inputs, got 4""",
+    ):
+      torch._inductor.aoti_load_package(str(bad_in_cnt_pkg))
+
+    bad_out_dtype_pkg = self._copy_pkg(simple_pkg_dir, "bad_out_dtype")
+    m_path = (
+        bad_out_dtype_pkg
+        / "data"
+        / "aotinductor"
+        / "model"
+        / "tpu_manifest.json"
+    )
+    m = json.loads(m_path.read_text())
+    m["user_outputs"][0]["dtype"] = "int32"
+    m_path.write_text(json.dumps(m))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""expected executable dtype int32 for output 0, got float32""",
+    ):
+      torch._inductor.aoti_load_package(str(bad_out_dtype_pkg))
+
+    bad_out_shape_pkg = self._copy_pkg(simple_pkg_dir, "bad_out_shape")
+    m_path = (
+        bad_out_shape_pkg
+        / "data"
+        / "aotinductor"
+        / "model"
+        / "tpu_manifest.json"
+    )
+    m = json.loads(m_path.read_text())
+    m["user_outputs"][0]["shape"] = [2, 2]
+    m["user_outputs"][0]["stride"] = [2, 1]
+    m_path.write_text(json.dumps(m))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""expected executable shape [2, 2] for output 0, got [4]""",
+    ):
+      torch._inductor.aoti_load_package(str(bad_out_shape_pkg))
+
+    # 11. Tampered compatibility fail_closed error.
+    compat_pkg = self._copy_pkg(simple_pkg_dir, "compat_mismatch")
+    m_path = compat_pkg / "data" / "aotinductor" / "model" / "tpu_manifest.json"
+    m = json.loads(m_path.read_text())
+    m["compatibility"]["pjrt_version"] = "TAMPERED_PJRT_VERSION"
+    m_path.write_text(json.dumps(m))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r"cannot load AOT package due to runtime compatibility mismatch:"
+            r" pjrt_version compiled='TAMPERED_PJRT_VERSION' runtime=.*",
+            re.DOTALL,
+        ),
+    ):
+      torch._inductor.aoti_load_package(str(compat_pkg))
+
+    # 12. Corrupt StableHLO bytecode on recompile_from_stablehlo fallback.
+    corrupt_shlo_pkg = self._copy_pkg(recompile_pkg_dir, "corrupt_stablehlo")
+    model_dir = corrupt_shlo_pkg / "data" / "aotinductor" / "model"
+    m_path = model_dir / "tpu_manifest.json"
+    m = json.loads(m_path.read_text())
+    m["compatibility"]["pjrt_version"] = "TAMPERED_PJRT_VERSION"
+    m_path.write_text(json.dumps(m))
+    (model_dir / "model.stablehlo.mlirbc").write_bytes(b"NOT_VALID_MLIRBC")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(r"failed to deserialize StableHLO module.*", re.DOTALL),
+    ):
+      torch._inductor.aoti_load_package(str(corrupt_shlo_pkg))
+
+  @utils.skip_if_torch_lt((2, 13))
+  @et.why_tpu_only("torch.tpu.compiler.aot_compile_and_package is TPU-only.")
+  def test_aot_runner_spmd_errors(self):
+    self.assertIsNotNone(self._simple_ep)
+    self.assertIsNotNone(self._simple_x)
+    tmpdir = pathlib.Path(self.create_tempdir().full_path)
+    ext_dir = tmpdir / "pkg_ext"
+    torch.tpu.compiler.aot_compile_and_package(
+        self._simple_ep,
+        package_path=ext_dir,
+        options={"unpacked": True, "weights_mode": "external"},
+    )
+    ext_compiled = torch._inductor.aoti_load_package(str(ext_dir))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""constant 'weight' is not loaded""",
+    ):
+      ext_compiled(self._simple_x)
+
+    ext_model_dir = ext_dir / "data" / "aotinductor" / "model"
+    ext_manifest_path = ext_model_dir / "tpu_manifest.json"
+    base_manifest = json.loads(ext_manifest_path.read_text())
+
+    def _write_spmd(spmd_obj, *, num_devices: int = 1):
+      m = json.loads(json.dumps(base_manifest))
+      m["compatibility"]["num_devices"] = num_devices
+      m["spmd"] = spmd_obj
+      ext_manifest_path.write_text(json.dumps(m))
+
+    # Missing world rank when loading sharded weights without a live TPU PG.
+    _write_spmd({
+        "world_size": 1,
+        "num_partitions": 1,
+        "rank_weights_file_template": "model_weights_rank_{rank}.bin",
+        "process_groups": [],
+    })
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""expected world rank in [0, 1) for sharded weights, got -1""",
+    ):
+      torch._inductor.aoti_load_package(str(ext_dir))
+
+    # Missing live world rank-to-device mapping when partition_world_ranks is set.
+    _write_spmd(
+        {
+            "world_size": 2,
+            "num_partitions": 2,
+            "is_subslice": False,
+            "partition_world_ranks": [0, 1],
+            "process_groups": [],
+        },
+        num_devices=2,
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""expected live world rank-to-device mapping of size 2, got 0""",
+    ):
+      torch._inductor.aoti_load_package(str(ext_dir))
+
+    _write_spmd({
+        "world_size": 1,
+        "num_partitions": 1,
+        "process_groups": [{"group_name": "missing_pg", "group_size": 1}],
+    })
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""required SPMD process group 'missing_pg' is not registered in c10d; initialize distributed process groups before loading this AOT package""",
+    ):
+      torch._inductor.aoti_load_package(str(ext_dir))
+
+    dist.init_process_group(
+        backend="gloo", store=dist.HashStore(), rank=0, world_size=1
+    )
+    try:
+      _write_spmd({
+          "world_size": 1,
+          "num_partitions": 1,
+          "process_groups": [{"group_name": "0", "group_size": 1}],
+      })
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""process group '0' does not have a TPU backend registered""",
+      ):
+        torch._inductor.aoti_load_package(str(ext_dir))
+    finally:
+      dist.destroy_process_group()
+
+    dist.init_process_group(
+        backend="tpu_dist", store=dist.HashStore(), rank=0, world_size=1
+    )
+    try:
+      _write_spmd(
+          {
+              "world_size": 8,
+              "num_partitions": 8,
+              "process_groups": [{"group_name": "0", "group_size": 8}],
+          },
+          num_devices=8,
+      )
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""expected process group '0' to have size 8, got 1""",
+      ):
+        torch._inductor.aoti_load_package(str(ext_dir))
+
+      _write_spmd(
+          {
+              "world_size": 2,
+              "num_partitions": 2,
+              "process_groups": [{"group_name": "0", "group_size": 1}],
+          },
+          num_devices=2,
+      )
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""expected resolved process group device assignment to have 2 partitions, got 1""",
+      ):
+        torch._inductor.aoti_load_package(str(ext_dir))
+
+      _write_spmd({
+          "world_size": 1,
+          "num_partitions": 1,
+          "device_assignment": [99],
+          "process_groups": [{"group_name": "0", "group_size": 1}],
+      })
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=re.compile(
+              r"cannot load SPMD AOT package due to device_assignment"
+              r" mismatch: compiled=\[99\] runtime=\[.*\]"
+          ),
+      ):
+        torch._inductor.aoti_load_package(str(ext_dir))
+
+      # Missing shard file and truncated shard file errors.
+      _write_spmd({
+          "world_size": 1,
+          "num_partitions": 1,
+          "rank_weights_file_template": "model_weights_rank_{rank}.bin",
+          "process_groups": [{"group_name": "0", "group_size": 1}],
+      })
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=re.compile(
+              r"cannot read rank weight shard file"
+              r" '.*model_weights_rank_0\.bin'"
+          ),
+      ):
+        torch._inductor.aoti_load_package(str(ext_dir))
+
+      (ext_model_dir / "model_weights_rank_0.bin").write_bytes(b"short")
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=re.compile(r"expected rank weight shard size \d+, got 5"),
+      ):
+        torch._inductor.aoti_load_package(str(ext_dir))
+    finally:
+      dist.destroy_process_group()
 
 
 if __name__ == "__main__":

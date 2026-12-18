@@ -17,9 +17,17 @@
 #include "csrc/common/excess_precision.h"
 
 #include <atomic>
+#include <cstddef>
+#include <fstream>
+#include <ios>
+#include <iterator>
+#include <optional>
 #include <string>
+#include <string_view>
 
 #include "absl/base/no_destructor.h"
+#include "absl/strings/match.h"
+#include "absl/strings/strip.h"
 #include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
 #include "xla/client/executable_build_options.h"
@@ -48,7 +56,56 @@ bool IsLocked(ExcessPrecisionState state) {
          state == ExcessPrecisionState::kLockedDisallow;
 }
 
+std::optional<bool> ParseAllowExcessPrecisionFromXlaFlagTokens(
+    const std::string_view flags) {
+  std::optional<bool> result;
+  size_t pos = 0;
+  while (const std::optional<std::string> token =
+             NextXlaFlagToken(flags, pos)) {
+    std::string_view decoded = *token;
+    if (decoded == "--xla_allow_excess_precision") {
+      result = true;
+    } else if (absl::ConsumePrefix(&decoded, "--xla_allow_excess_precision=")) {
+      if (absl::EqualsIgnoreCase(decoded, "true") || decoded == "1") {
+        result = true;
+      } else if (absl::EqualsIgnoreCase(decoded, "false") || decoded == "0") {
+        result = false;
+      }
+    }
+  }
+  return result;
+}
+
+std::optional<bool> ParseAllowExcessPrecisionFromRawXlaFlagsOptional(
+    const std::optional<std::string_view> raw_xla_flags) {
+  if (!raw_xla_flags.has_value()) {
+    return std::nullopt;
+  }
+  const size_t first_non_ws = raw_xla_flags->find_first_not_of(" \t\r\n");
+  if (first_non_ws == std::string_view::npos) {
+    return std::nullopt;
+  }
+  if ((*raw_xla_flags)[first_non_ws] != '-') {
+    // Match XLA's `SetArgvFromEnv`: when non-empty `XLA_FLAGS` does not start
+    // with '-' after whitespace, treat the value as a flag-file path.
+    std::ifstream flag_file{std::string(*raw_xla_flags), std::ios::binary};
+    if (!flag_file.is_open()) {
+      return std::nullopt;
+    }
+    const std::string contents((std::istreambuf_iterator<char>(flag_file)),
+                               std::istreambuf_iterator<char>());
+    return ParseAllowExcessPrecisionFromXlaFlagTokens(contents);
+  }
+  return ParseAllowExcessPrecisionFromXlaFlagTokens(*raw_xla_flags);
+}
+
 }  // namespace
+
+bool ParseAllowExcessPrecisionFromRawXlaFlags(
+    const std::optional<std::string_view> raw_xla_flags) {
+  return ParseAllowExcessPrecisionFromRawXlaFlagsOptional(raw_xla_flags)
+      .value_or(false);
+}
 
 const xla::ExecutableBuildOptions& GetDefaultExecutableBuildOptions() {
   static const absl::NoDestructor<xla::ExecutableBuildOptions>
@@ -160,14 +217,12 @@ bool GetAllowExcessPrecision() {
       // Use static to memoize the value to avoid reading the debug options
       // multiple times.
       static const bool allow_excess_precision = [] {
-        // We manually check if the flag is present in XLA_FLAGS string because
-        // xla::DebugOptions always provides a value for
-        // xla_allow_excess_precision (defaulting to true), making it impossible
-        // to distinguish between a user-set value and XLA's internal default.
+        // Check `XLA_FLAGS` explicitly so unset `xla_allow_excess_precision`
+        // defaults to `false` instead of XLA's `DebugOptions` default (`true`).
         const auto& xla_flags = ExpandAndGetXlaFlagsEnvVarOnce();
         if (xla_flags.has_value() &&
-            xla_flags->find("xla_allow_excess_precision") !=
-                std::string::npos) {
+            ParseAllowExcessPrecisionFromRawXlaFlagsOptional(*xla_flags)
+                .has_value()) {
           const xla::DebugOptions& debug_options =
               GetDefaultExecutableBuildOptions().debug_options();
           return debug_options.xla_allow_excess_precision();
@@ -175,6 +230,29 @@ bool GetAllowExcessPrecision() {
         return false;
       }();
       return allow_excess_precision;
+  }
+}
+
+bool GetAllowExcessPrecisionUnmemoized() {
+  switch (g_allow_excess_precision.load(std::memory_order_acquire)) {
+    case ExcessPrecisionState::kAllow:
+    case ExcessPrecisionState::kLockedAllow:
+      return true;
+    case ExcessPrecisionState::kDisallow:
+    case ExcessPrecisionState::kLockedDisallow:
+      return false;
+    case ExcessPrecisionState::kUnset: {
+      // Read `XLA_FLAGS` directly without calling
+      // `ExpandAndGetXlaFlagsEnvVarOnce()` or
+      // `GetDefaultExecutableBuildOptions()` so deviceless compilation does not
+      // memoize or expand `${RANK}` in process environment variables.
+      const std::optional<std::string> raw_xla_flags =
+          ReadXlaFlagsWithoutMemoizing();
+      if (!raw_xla_flags.has_value()) {
+        return false;
+      }
+      return ParseAllowExcessPrecisionFromRawXlaFlags(*raw_xla_flags);
+    }
   }
 }
 

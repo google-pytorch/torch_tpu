@@ -181,6 +181,9 @@ _PUBLIC_MODULES: Mapping[str, ModuleSpec] = {
     "torch.tpu.compiler": ModuleSpec(
         exports={
             # go/keep-sorted start
+            "aot_compile_and_package": (
+                "torch_tpu._internal.aot.package:aot_compile_and_package"
+            ),
             "custom_compiler_options": (
                 "torch_tpu._internal.compiler_options:custom_compiler_options"
             ),
