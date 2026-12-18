@@ -206,6 +206,62 @@ def _get_collective_op(node: torch.fx.Node) -> Any | None:
   return None
 
 
+def find_collective_group_arg(
+    node: torch.fx.Node, collective_op: Any = None
+) -> tuple[str | int, Any] | None:
+  """Finds the kwarg key or positional index and raw group arg of a collective.
+
+  Args:
+    node: An FX Node to inspect.
+    collective_op: Optional collective OpOverloadPacket. When omitted (`None`),
+      resolved via `_get_collective_op(node)`.
+
+  Returns:
+    A `(key_or_index, raw_group)` pair where `key_or_index` is the
+    `"group_name"`
+    or `"group"` keyword name or positional argument index, or `None` if `node`
+    is not a collective operation or carries neither argument.
+  """
+  if collective_op is None:
+    collective_op = _get_collective_op(node)
+    if collective_op is None:
+      return None
+  for key in ("group_name", "group"):
+    if key in node.kwargs:
+      return key, node.kwargs[key]
+  # When arguments are passed positionally in node.args, their position
+  # differs per collective op (e.g. index 2 for all_reduce, index 3 for
+  # reduce_scatter_tensor). Inspecting schema.arguments allows dynamically
+  # locating the 'group_name' or 'group' parameter for any collective op
+  # overload.
+  schema = getattr(node.target, "_schema", None)
+  if schema is None and hasattr(collective_op, "default"):
+    schema = getattr(collective_op.default, "_schema", None)
+
+  if schema is not None:
+    for idx, arg in enumerate(schema.arguments):
+      if arg.name in ("group_name", "group") and idx < len(node.args):
+        return idx, node.args[idx]
+  return None
+
+
+def extract_collective_group_arg(
+    node: torch.fx.Node, collective_op: Any
+) -> Any:
+  """Extracts the raw process group argument from a collective FX node."""
+  located = find_collective_group_arg(node, collective_op)
+  return None if located is None else located[1]
+
+
+def resolve_process_group(group: str | int) -> dist.ProcessGroup:
+  """Resolves a c10d ProcessGroup from its string or integer group name."""
+  # pylint: disable=protected-access
+  return dist.distributed_c10d._resolve_process_group(
+      dist.distributed_c10d.GroupName(str(group))
+  )
+  # pylint: enable=protected-access
+
+
 def _extract_process_group_id_from_node(
     node: torch.fx.Node,
 ) -> ProcessGroupId:
@@ -230,27 +286,7 @@ def _extract_process_group_id_from_node(
         " This is a torch_tpu bug."
     )
 
-  group: Any = None
-  if "group_name" in node.kwargs:
-    group = node.kwargs["group_name"]
-  elif "group" in node.kwargs:
-    group = node.kwargs["group"]
-  else:
-    # When arguments are passed positionally in node.args, their position
-    # differs per collective op (e.g. index 2 for all_reduce, index 3 for
-    # reduce_scatter_tensor). Inspecting schema.arguments allows dynamically
-    # locating the 'group_name' or 'group' parameter for any collective op
-    # overload.
-    schema = getattr(node.target, "_schema", None)
-    if schema is None and hasattr(collective_op, "default"):
-      schema = getattr(collective_op.default, "_schema", None)
-
-    if schema is not None:
-      for idx, arg in enumerate(schema.arguments):
-        if arg.name in ("group_name", "group") and idx < len(node.args):
-          group = node.args[idx]
-          break
-
+  group = extract_collective_group_arg(node, collective_op)
   if group is None:
     raise ValueError(
         f"Could not infer process group argument from collective node {node}."
@@ -259,11 +295,7 @@ def _extract_process_group_id_from_node(
   if isinstance(group, (list, tuple, range)):
     ranks = [int(r) for r in group]
   elif isinstance(group, (str, int)):
-    # pylint: disable=protected-access
-    pg = dist.distributed_c10d._resolve_process_group(
-        dist.distributed_c10d.GroupName(str(group))
-    )
-    # pylint: enable=protected-access
+    pg = resolve_process_group(group)
     ranks = dist.get_process_group_ranks(pg)
   elif isinstance(group, dist.ProcessGroup):
     ranks = dist.get_process_group_ranks(group)

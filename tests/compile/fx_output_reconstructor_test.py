@@ -17,6 +17,7 @@
 import collections
 from collections.abc import Callable, Sequence
 import pickle
+import textwrap
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -354,6 +355,156 @@ module {
     self.assertIsNot(out0, out1)
     out1.add_(10.0)
     self.assertTrue(torch.equal(out0.cpu(), expected))
+
+  def test_compiled_runner_fp4_packed_axis_restride_rules(self):
+    # Compile a fresh PJRT identity executable for packed FP4 shape (1, 4)
+    # (unpacked tensor<1x8xf4E2M1FN>).
+    module = tpu_torch_compile.parse_mlir_text(textwrap.dedent("""\
+        module {
+          func.func @main(%arg0: tensor<1x8xf4E2M1FN>) -> tensor<1x8xf4E2M1FN> {
+            return %arg0 : tensor<1x8xf4E2M1FN>
+          }
+        }
+    """))
+    executable = tpu_torch_compile.compile_mlir(module)
+    x_cpu = torch.tensor([[0x12, 0x34, 0x56, 0x78]], dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    x = x_cpu.to("tpu")
+
+    # Positive control: size-1 stride (8, 1) preserves packed dim 1 on both
+    # fresh single-output and duplicate-output paths.
+    _, single_spec = pytree.tree_flatten(x)
+    valid_layout = self._make_layout(
+        dtype=torch.float4_e2m1fn_x2, shape=(1, 4), stride=(8, 1)
+    )
+    valid_single_runner = tpu_torch_compile.make_compiled_runner(
+        executable,
+        reconstruct_fn=tpu_torch_compile.FxOutputReconstructor(
+            [torch_tpu_export._DedupedTensorOutput(tensor_idx=0)],  # pylint: disable=protected-access
+            [valid_layout],
+            single_spec,
+        ),
+    )
+    valid_out = valid_single_runner([x])
+    self.assertEqual(valid_out.shape, torch.Size((1, 4)))
+    self.assertEqual(valid_out.stride(), (8, 1))
+    self.assertTrue(
+        torch.equal(valid_out.cpu().view(torch.uint8), x_cpu.view(torch.uint8))
+    )
+
+    _, dup_spec = pytree.tree_flatten((x, x))
+    valid_dup_runner = tpu_torch_compile.make_compiled_runner(
+        executable,
+        reconstruct_fn=tpu_torch_compile.FxOutputReconstructor(
+            [
+                torch_tpu_export._DedupedTensorOutput(tensor_idx=0),  # pylint: disable=protected-access
+                torch_tpu_export._DedupedTensorOutput(tensor_idx=0),  # pylint: disable=protected-access
+            ],
+            [valid_layout],
+            dup_spec,
+        ),
+    )
+    dup0, dup1 = valid_dup_runner([x])
+    for out in (dup0, dup1):
+      self.assertEqual(out.shape, torch.Size((1, 4)))
+      self.assertEqual(out.stride(), (8, 1))
+      self.assertTrue(
+          torch.equal(out.cpu().view(torch.uint8), x_cpu.view(torch.uint8))
+      )
+
+    # Negative case: stride (1, 1) changes packed dim from 1 to 0, so both
+    # fresh single-output (movable fast path) and duplicate-output paths must
+    # reject it instead of mutating TensorImpl strides in place.
+    invalid_layout = self._make_layout(
+        dtype=torch.float4_e2m1fn_x2, shape=(1, 4), stride=(1, 1)
+    )
+    invalid_single_runner = tpu_torch_compile.make_compiled_runner(
+        executable,
+        reconstruct_fn=tpu_torch_compile.FxOutputReconstructor(
+            [torch_tpu_export._DedupedTensorOutput(tensor_idx=0)],  # pylint: disable=protected-access
+            [invalid_layout],
+            single_spec,
+        ),
+    )
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify FP4 packed-axis rejection
+        NotImplementedError,
+        r"non-contiguous or offset strided view reconstruction is not "
+        r"supported for float4_e2m1fn_x2",
+    ):
+      invalid_single_runner([x])
+
+    invalid_dup_runner = tpu_torch_compile.make_compiled_runner(
+        executable,
+        reconstruct_fn=tpu_torch_compile.FxOutputReconstructor(
+            [
+                torch_tpu_export._DedupedTensorOutput(tensor_idx=0),  # pylint: disable=protected-access
+                torch_tpu_export._DedupedTensorOutput(tensor_idx=0),  # pylint: disable=protected-access
+            ],
+            [invalid_layout],
+            dup_spec,
+        ),
+    )
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify FP4 packed-axis rejection
+        NotImplementedError,
+        r"non-contiguous or offset strided view reconstruction is not "
+        r"supported for float4_e2m1fn_x2",
+    ):
+      invalid_dup_runner([x])
+
+    # Safety regression: when ExpectedTensorLayout disagrees on dtype (e.g.
+    # non-FP4 dtype on an FP4 output) or shape, the metadata-only fast path
+    # must NOT call set_sizes_and_strides and must fall back to ForceStrides.
+    mismatched_dtype_layout = self._make_layout(
+        dtype=torch.float32, shape=(1, 4), stride=(1, 1)
+    )
+    mismatched_dtype_runner = tpu_torch_compile.make_compiled_runner(
+        executable,
+        reconstruct_fn=tpu_torch_compile.FxOutputReconstructor(
+            [torch_tpu_export._DedupedTensorOutput(tensor_idx=0)],  # pylint: disable=protected-access
+            [mismatched_dtype_layout],
+            single_spec,
+        ),
+    )
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify dtype mismatch skips fast path
+        NotImplementedError,
+        r"non-contiguous or offset strided view reconstruction is not "
+        r"supported for float4_e2m1fn_x2",
+    ):
+      mismatched_dtype_runner([x])
+
+    mismatched_shape_layout = self._make_layout(
+        dtype=torch.float4_e2m1fn_x2, shape=(1, 1000), stride=(2000, 1)
+    )
+    mismatched_shape_runner = tpu_torch_compile.make_compiled_runner(
+        executable,
+        reconstruct_fn=tpu_torch_compile.FxOutputReconstructor(
+            [torch_tpu_export._DedupedTensorOutput(tensor_idx=0)],  # pylint: disable=protected-access
+            [mismatched_shape_layout],
+            single_spec,
+        ),
+    )
+    mismatched_shape_out = mismatched_shape_runner([x])
+    self.assertEqual(mismatched_shape_out.shape, torch.Size((1, 4)))
+    self.assertEqual(mismatched_shape_out.stride(), (2000, 1))
+
+    mismatched_rank_layout = self._make_layout(
+        dtype=torch.float4_e2m1fn_x2, shape=(1, 1, 4), stride=(8, 8, 1)
+    )
+    mismatched_rank_runner = tpu_torch_compile.make_compiled_runner(
+        executable,
+        reconstruct_fn=tpu_torch_compile.FxOutputReconstructor(
+            [torch_tpu_export._DedupedTensorOutput(tensor_idx=0)],  # pylint: disable=protected-access
+            [mismatched_rank_layout],
+            single_spec,
+        ),
+    )
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify shape mismatch skips set_sizes_and_strides
+        RuntimeError,
+        r"expected target strides to have the same number of dimensions as the"
+        r" tensor, got 3 vs 2",
+    ):
+      mismatched_rank_runner([x])
 
   def test_write_back_inputs_validation_errors(self):
     t0 = torch.randn(2, 3, device="tpu")

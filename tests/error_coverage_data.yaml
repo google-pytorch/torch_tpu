@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+_internal/aot/package.py: {total: 101, infeasible: 27}
 _internal/compile/_backend.py: {not_covered: 6, total: 6, infeasible: 0}
 _internal/compile/compiler.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/compile/dynamic/dynamic_executable.py: {not_covered: 6, total: 6, infeasible: 0}
@@ -31,12 +32,13 @@ _internal/compile/fx_passes/sink_get_attr_constants.py: {not_covered: 1, total: 
 _internal/compile/meta_registration_overrides.py: {not_covered: 1, total: 2, infeasible: 1}
 _internal/compile/nested_compile_region.py: {not_covered: 2, total: 2, infeasible: 0}
 _internal/compile/scan.py: {not_covered: 4, total: 4, infeasible: 0}
-_internal/compile/split_compiler.py: {not_covered: 13, total: 14, infeasible: 0}
+_internal/compile/split_compiler.py: {not_covered: 13, total: 15, infeasible: 1}
 _internal/compile/torch_tpu_compiled_executable.py: {not_covered: 2, total: 2, infeasible: 0}
 _internal/compile/while_loop.py: {total: 22, infeasible: 1}
 _internal/device/_device_module.py: {not_covered: 21, total: 24, infeasible: 0}
 _internal/device_utils/annotations.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/distributed/_distributed_module.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/distributed/collective_ops.py: {total: 1, infeasible: 0}
 _internal/distributed/device_mesh.py: {not_covered: 11, total: 11, infeasible: 0}
 _internal/distributed/device_utils.py: {not_covered: 12, total: 12, infeasible: 0}
 _internal/distributed/distributed.py: {total: 6, infeasible: 0}
@@ -46,6 +48,7 @@ _internal/distributed/handshake_consensus.py: {not_covered: 4, total: 4, infeasi
 _internal/distributed/handshake_messages.py: {not_covered: 7, total: 7, infeasible: 0}
 _internal/distributed/largest_common_spanning_subgraph.py: {not_covered: 7, total: 7, infeasible: 0}
 _internal/distributed/process_group_utils.py: {not_covered: 10, total: 10, infeasible: 0}
+_internal/distributed/spmd_util.py: {total: 1, infeasible: 0}
 _internal/errors.py: {total: 1, infeasible: 1}
 _internal/export/export.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/ops/collectives.py: {not_covered: 1, total: 1, infeasible: 0}
@@ -79,11 +82,19 @@ _internal/utils/tracer_utils.py: {not_covered: 4, total: 4, infeasible: 0}
 _internal/utils/utils.py: {not_covered: 1, total: 1, infeasible: 0}
 _loader.py: {not_covered: 4, total: 4, infeasible: 0}
 _versioned_so_loader.py: {not_covered: 5, total: 5, infeasible: 0}
+csrc/aot/aot_test_utils.cc: {total: 4, infeasible: 4}
+csrc/aot/compatibility.cc: {total: 2, infeasible: 1}
+csrc/aot/deviceless_compiler.cc: {total: 5, infeasible: 5}
+csrc/aot/manifest.cc: {total: 2, infeasible: 0}
+csrc/aot/output_reconstructor.cc: {total: 3, infeasible: 3}
+csrc/aot/runner.cc: {total: 52, infeasible: 15}
+csrc/api/distributed.cc: {total: 16, infeasible: 16}
+csrc/api/runtime.cc: {total: 5, infeasible: 5}
 csrc/api/tensor_buffer.cc: {total: 3, infeasible: 3}
 csrc/common/aten_utils.cc: {total: 4, infeasible: 0}
 csrc/common/aten_utils.h: {total: 6, infeasible: 1}
 csrc/common/cache_key.cc: {total: 3, infeasible: 3}
-csrc/common/compilation.cc: {total: 4, infeasible: 2}
+csrc/common/compilation.cc: {total: 6, infeasible: 4}
 csrc/common/compilation_cache.cc: {total: 2, infeasible: 1}
 csrc/common/compilation_cache_test_utils.cc: {total: 1, infeasible: 1}
 csrc/common/compilation_cache_utils.cc: {total: 1, infeasible: 1}
@@ -95,21 +106,22 @@ csrc/common/environment.cc: {total: 2, infeasible: 2}
 csrc/common/error_utils.cc: {total: 9, infeasible: 4}
 csrc/common/error_utils.h: {total: 2, infeasible: 2}
 csrc/common/excess_precision.cc: {total: 1, infeasible: 0}
-csrc/common/layout_utils.cc: {total: 5, infeasible: 1}
+csrc/common/layout_utils.cc: {total: 5, infeasible: 0}
 csrc/common/libtpu_version.cc: {total: 1, infeasible: 0}
 csrc/common/static_shape_check.cc: {total: 1, infeasible: 0}
 csrc/common/tier2_compilation_cache.cc: {total: 3, infeasible: 3}
 csrc/common/tpu_hardware.cc: {total: 1, infeasible: 1}
 csrc/common/unbounded_dynamic_kernel_registry.cc: {total: 3, infeasible: 3}
 csrc/common/version.cc: {total: 2, infeasible: 0}
-csrc/distributed/process_group_tpu.cc: {total: 102, infeasible: 46}
+csrc/distributed/broadcast.cc: {total: 4, infeasible: 3}
+csrc/distributed/process_group_tpu.cc: {total: 122, infeasible: 57}
 csrc/distributed/slicebuilder/discovery.cc: {total: 4, infeasible: 0}
 csrc/distributed/utils.cc: {total: 3, infeasible: 0}
 csrc/distributed/window_tpu.cc: {total: 13, infeasible: 1}
 csrc/eager/device_assignment_pipeline.cc: {total: 5, infeasible: 4}
 csrc/eager/device_buffer.cc: {total: 16, infeasible: 11}
 csrc/eager/device_buffer_utils.cc: {total: 12, infeasible: 10}
-csrc/eager/device_gen_impl.cc: {total: 32, infeasible: 11}
+csrc/eager/device_gen_impl.cc: {total: 33, infeasible: 10}
 csrc/eager/events_queue.cc: {total: 9, infeasible: 7}
 csrc/eager/execution_task.cc: {total: 8, infeasible: 8}
 csrc/eager/graph_capture_state.cc: {total: 2, infeasible: 0}
@@ -118,6 +130,7 @@ csrc/eager/host_allocator.cc: {total: 1, infeasible: 0}
 csrc/eager/materialize.cc: {total: 6, infeasible: 3}
 csrc/eager/op_dispatcher.cc: {total: 1, infeasible: 1}
 csrc/eager/op_dispatcher.h: {total: 1, infeasible: 0}
+csrc/eager/prepare_traversal.cc: {total: 3, infeasible: 0}
 csrc/eager/tensor_to_buffer.cc: {total: 14, infeasible: 8}
 csrc/eager/tpu_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/eager/tpu_graph.cc: {total: 28, infeasible: 3}
@@ -126,11 +139,11 @@ csrc/eager/traversal.cc: {total: 14, infeasible: 12}
 csrc/experimental/batch_transfer/batch_transfer.cc: {total: 19, infeasible: 2}
 csrc/experimental/precompiled_kernels/kernel_utils.cc: {total: 2, infeasible: 2}
 csrc/experimental/precompiled_kernels/mosaic_custom_call.cc: {total: 1, infeasible: 1}
-csrc/internal/compile/compiled_mode.cc: {total: 17, infeasible: 1}
+csrc/internal/compile/compiled_mode.cc: {total: 18, infeasible: 1}
 csrc/internal/compile/dispatch_invoke_subgraph.cc: {total: 17, infeasible: 17}
 csrc/internal/compile/dispatch_scan.cc: {total: 19, infeasible: 19}
 csrc/internal/compile/dispatch_while_loop.cc: {total: 30, infeasible: 28}
-csrc/internal/compile/tpu_torch_compile.cc: {total: 24, infeasible: 3}
+csrc/internal/compile/tpu_torch_compile.cc: {total: 22, infeasible: 3}
 csrc/internal/device/device_rt.cc: {total: 8, infeasible: 6}
 csrc/internal/dynamism/dynamism.cc: {total: 2, infeasible: 0}
 csrc/internal/dynamism/dynamism_ops.cc: {total: 10, infeasible: 8}
@@ -363,6 +376,7 @@ csrc/ops/upsample/upsample_bilinear2d_aa_aten_kernels.cc: {total: 6, infeasible:
 csrc/ops/upsample/upsample_linear1d_aten_kernels.cc: {total: 11, infeasible: 0}
 csrc/ops/view/view_aten_kernels.cc: {total: 14, infeasible: 0}
 csrc/ops/view_decomposition/contiguous_to_view.cc: {total: 2, infeasible: 1}
+csrc/ops/view_decomposition/force_strides.cc: {total: 4, infeasible: 0}
 csrc/ops/view_decomposition/reshape_primitive.cc: {total: 7, infeasible: 7}
 csrc/ops/view_decomposition/slice_primitive.cc: {total: 1, infeasible: 0}
 csrc/ops/view_decomposition/view_sequence.cc: {total: 1, infeasible: 1}

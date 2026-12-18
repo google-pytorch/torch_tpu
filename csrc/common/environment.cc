@@ -176,6 +176,7 @@ void EnsureUndefokFlag(std::string_view flag_name,
   flags.emplace_back(absl::StrCat("--undefok=", flag_name));
 }
 
+// LINT.IfChange(oss_libtpu_init_args)
 // Normalizes `LIBTPU_INIT_ARGS` (`raw_args`) for distributed execution by
 // disabling the enhanced launch barrier and defaulting to insecure SliceBuilder
 // gRPC credentials along with `--undefok=slicebuilder_use_insecure_grpc`.
@@ -207,6 +208,7 @@ void EnsureUndefokFlag(std::string_view flag_name,
   EnsureUndefokFlag("slicebuilder_use_insecure_grpc", flags);
   return absl::StrJoin(flags, " ");
 }
+// LINT.ThenChange(../../../../csrc/aot/compatibility.cc:oss_libtpu_init_args)
 
 // Returns true if `libtpu_init_args` sets libtpu's
 // `--deepsea_hal_included_devicepaths` flag, to which libtpu also maps

@@ -27,10 +27,13 @@ before the open source release.
 """
 
 import datetime
+import inspect
+import json
 import os
+import pathlib
 import re
 import time
-from typing import Final
+from typing import Any, Final
 import unittest
 
 from absl.testing import absltest
@@ -39,9 +42,11 @@ from jax.sharding import PartitionSpec as P
 import torch
 from torch import distributed as dist
 import torch.multiprocessing as mp
+from torch_tpu._internal import dynamism
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal import pallas
 from torch_tpu._internal import testing as tt_testing
+from torch_tpu._internal.distributed import tpu_distributed
 from torch_tpu._internal.utils import test_utils as utils
 from torch_tpu._internal.distributed import multiprocessing
 from tests import error_testing as et
@@ -841,6 +846,46 @@ def run_process_group_validation_errors() -> None:
   ):
     pg.broadcast([x, x], dist.BroadcastOptions())
 
+  bad_bcast_opts = dist.BroadcastOptions()
+  bad_bcast_opts.rootRank = world_size
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu=f"""distributed.broadcast(): expected root rank in [0, {world_size}), got {world_size}""",
+  ):
+    pg.broadcast([x], bad_bcast_opts)
+
+  @torch.tpu.distributed.spmd_safe
+  def _spmd_broadcast_dynamic(dim: int) -> None:
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      dyn_x = torch.ones((2, 4), dtype=torch.float32, device="tpu")
+      dynamism.mark_dynamic(dyn_x, dim, 2, 8)
+      dist.broadcast(dyn_x, src=0)
+      dyn_x.cpu()
+
+  for dyn_dim in (0, 1):
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""distributed.broadcast(): expected static tensor shape for broadcast, got dynamic shape""",
+    ):
+      _spmd_broadcast_dynamic(dyn_dim)
+
+  fp4_0d = (
+      torch.tensor([0x11], dtype=torch.uint8)
+      .view(torch.float4_e2m1fn_x2)
+      .to("tpu")
+      .squeeze(0)
+  )
+
+  @torch.tpu.distributed.spmd_safe
+  def _spmd_broadcast_tensor(t: torch.Tensor) -> None:
+    dist.broadcast(t, src=0)
+
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu="""distributed.broadcast(): expected float4_e2m1fn_x2 tensors to be at least 1D, got 0D""",
+  ):
+    _spmd_broadcast_tensor(fp4_0d)
+
   with et.assert_raises_message(
       RuntimeError,
       tpu="""distributed.all_gather_into_tensor(): expected inputs and outputs to have the same size, got 2 vs 1""",
@@ -914,6 +959,27 @@ def run_process_group_validation_errors() -> None:
       tpu="""distributed.barrier(): expected device in barrier options to be unset, got 'tpu:0'""",
   ):
     backend.barrier(barrier_device_opts)
+
+  fp4_0d = (
+      torch.tensor([0x11], dtype=torch.uint8)
+      .view(torch.float4_e2m1fn_x2)
+      .to("tpu")
+      .squeeze(0)
+  )
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu="""recv(): expected float4_e2m1fn_x2 tensors to be at least 1D, got 0D""",
+  ):
+    dist.recv(fp4_0d, src=(rank + 1) % world_size)
+
+  fp4_strided = torch.zeros((4,), dtype=torch.uint8, device="tpu").view(
+      torch.float4_e2m1fn_x2
+  )[::2]
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu="""recv(): expected packed dimension to be contiguous (stride 1) for float4_e2m1fn_x2 view, got strides [2]""",
+  ):
+    dist.recv(fp4_strided, src=(rank + 1) % world_size)
 
 
 def run_conflicting_device_assignments_error() -> None:
@@ -1620,8 +1686,8 @@ def run_initial_pg_size_mismatch_and_missing_rank_errors() -> None:
   _barrier(store, "missing_rank_done")
 
   # Run after the missing-rank check so rank 0's failed init_process_group()
-  # does not advance PyTorch's per-process PrefixStore group counter ahead of the
-  # other ranks while they still share `store`.
+  # does not advance PyTorch's per-process PrefixStore group counter ahead of
+  # the other ranks while they still share `store`.
   if rank == 0:
     with et.assert_raises_message(
         RuntimeError,
@@ -1793,6 +1859,162 @@ class CollectiveErrorsTest(
     finally:
       dist.destroy_process_group(pg)
 
+  def test_p2p_rank_out_of_bounds_errors(self):
+    world_size = dist.get_world_size()
+    if dist.get_rank() == 0:
+      t = torch.ones((4,), dtype=torch.float32, device="tpu")
+      for bad_rank in (-1, world_size):
+        with self.subTest(bad_rank=bad_rank):
+          with et.assert_raises_message(
+              RuntimeError,
+              tpu=f"""send(): expected dst rank in [0, {world_size}), got {bad_rank}""",
+          ):
+            dist.send(t, group_dst=bad_rank)
+          with et.assert_raises_message(
+              RuntimeError,
+              tpu=f"""recv(): expected src rank in [0, {world_size}), got {bad_rank}""",
+          ):
+            dist.recv(t, group_src=bad_rank)
+
+    if world_size >= 2:
+      half = world_size // 2
+      low = dist.new_group(ranks=list(range(half)))
+      high = dist.new_group(ranks=list(range(half, world_size)))
+      try:
+        if dist.get_rank() == 0:
+          t = torch.ones((4,), dtype=torch.float32, device="tpu")
+          for bad_rank in (-1, half):
+            with self.subTest(subgroup_bad_rank=bad_rank):
+              with et.assert_raises_message(
+                  RuntimeError,
+                  tpu=f"""send(): expected dst rank in [0, {half}), got {bad_rank}""",
+              ):
+                dist.send(t, group_dst=bad_rank, group=low)
+              with et.assert_raises_message(
+                  RuntimeError,
+                  tpu=f"""recv(): expected src rank in [0, {half}), got {bad_rank}""",
+              ):
+                dist.recv(t, group_src=bad_rank, group=low)
+      finally:
+        dist.destroy_process_group(low)
+        dist.destroy_process_group(high)
+
+  def test_p2p_wait_timeout(self):
+    rank = dist.get_rank()
+    store = dist.distributed_c10d._get_default_store()  # pylint: disable=protected-access
+    pg = dist.new_group()
+    store_keys = (
+        "p2p_wait_timeout_threw",
+        "p2p_wait_timeout_drained",
+        "p2p_send_timeout_threw",
+        "p2p_send_timeout_drained",
+    )
+    try:
+      x = torch.arange(4, dtype=torch.float32, device="tpu")
+      if rank == 1:
+        buf = torch.zeros_like(x)
+        work = dist.irecv(buf, src=0, group=pg, tag=79)
+        try:
+          with et.assert_raises_message(
+              RuntimeError,
+              tpu="""wait(): timed out waiting for p2p operation after 150 ms""",
+          ):
+            work.wait(datetime.timedelta(milliseconds=150))
+          store.set("p2p_wait_timeout_threw", "OK")
+        # Catch all exceptions so rank 1 always notifies the store and rank 0
+        # never hangs waiting on `store.get("p2p_wait_timeout_threw")`.
+        except Exception as exc:  # pylint: disable=broad-except
+          store.set("p2p_wait_timeout_threw", f"ERR:{exc!r}")
+          raise
+        finally:
+          store.wait(["p2p_wait_timeout_drained"])
+        work.wait()
+        self.assertTrue(work.wait(datetime.timedelta(seconds=5)))
+        utils.assert_close(buf.cpu(), x.cpu())
+      elif rank == 0:
+        try:
+          status = store.get("p2p_wait_timeout_threw").decode("utf-8")
+          if status == "OK":
+            dist.send(x, dst=1, group=pg, tag=79)
+        finally:
+          store.set("p2p_wait_timeout_drained", "1")
+
+      x_send = x + 10.0
+      if rank == 0:
+        send_work = dist.isend(x_send, dst=1, group=pg, tag=80)
+        try:
+          with et.assert_raises_message(
+              RuntimeError,
+              tpu="""wait(): timed out waiting for p2p operation after 150 ms""",
+          ):
+            send_work.wait(datetime.timedelta(milliseconds=150))
+          store.set("p2p_send_timeout_threw", "OK")
+        # Catch all exceptions so rank 0 always notifies the store and rank 1
+        # never hangs waiting on `store.get("p2p_send_timeout_threw")`.
+        except Exception as exc:  # pylint: disable=broad-except
+          store.set("p2p_send_timeout_threw", f"ERR:{exc!r}")
+          raise
+        finally:
+          store.wait(["p2p_send_timeout_drained"])
+        send_work.wait()
+        self.assertTrue(send_work.wait(datetime.timedelta(seconds=5)))
+      elif rank == 1:
+        recv_buf = torch.zeros_like(x_send)
+        try:
+          status = store.get("p2p_send_timeout_threw").decode("utf-8")
+          if status == "OK":
+            dist.recv(recv_buf, src=0, group=pg, tag=80)
+        finally:
+          store.set("p2p_send_timeout_drained", "1")
+        utils.assert_close(recv_buf.cpu(), x_send.cpu())
+
+      dist.barrier(group=pg)
+      if rank == 0:
+        for key in store_keys:
+          store.delete_key(key)
+    finally:
+      dist.destroy_process_group(pg)
+
+  def test_p2p_recv_validation_error_preserves_seq(self):
+    if dist.get_world_size() < 2:
+      return
+    rank = dist.get_rank()
+    pg = dist.new_group()
+    try:
+      valid = torch.arange(4, dtype=torch.float32, device="tpu")
+      if rank == 1:
+        first = torch.zeros_like(valid)
+        fp4_strided = torch.zeros((4,), dtype=torch.uint8, device="tpu").view(
+            torch.float4_e2m1fn_x2
+        )[::2]
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""recv(): expected packed dimension to be contiguous (stride 1) for float4_e2m1fn_x2 view, got strides [2]""",
+        ):
+          pg.recv([first, fp4_strided], 0, 23)
+        cpu_tensor = torch.zeros((4,), dtype=torch.float32)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""recv(): expected tensor to be on tpu, got cpu""",
+        ):
+          pg.recv([first, cpu_tensor], 0, 23)
+        overlapping = torch.zeros(
+            (1, 4), dtype=torch.float32, device="tpu"
+        ).expand(2, 4)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""recv(): inplace writes to overlapping views are undefined behavior and are not supported""",
+        ):
+          pg.recv([first, overlapping], 0, 23)
+        utils.assert_close(first.cpu(), torch.zeros_like(valid.cpu()))
+        out = torch.zeros_like(valid)
+        dist.recv(out, src=0, group=pg, tag=23)
+        utils.assert_close(out.cpu(), valid.cpu())
+      elif rank == 0:
+        dist.send(valid, dst=1, group=pg, tag=23)
+    finally:
+      dist.destroy_process_group(pg)
+
   def test_non_divisible_group_error(self):
     rank = dist.get_rank()
     world_size = dist.get_world_size()
@@ -1939,6 +2161,721 @@ class CollectiveErrorsTest(
         tpu="""map_remote_tensor(): expected a registered window tensor, got unregistered window""",
     ):
       win_tpu.map_remote_tensor(rank)
+
+  def _aot_shared_dir(self, name: str) -> pathlib.Path:
+    store = dist.distributed_c10d._get_default_store()  # pylint: disable=protected-access
+    key = f"aot_spmd_err_shared_dir:{name}"
+    if dist.get_rank() == 0:
+      path = self.create_tempdir(name=f"aot_spmd_err_{name}").full_path
+      store.set(key, path)
+    else:
+      path = store.get(key).decode("utf-8")
+    return pathlib.Path(path)
+
+  def test_aot_spmd_symmetry_errors(self):
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    shared_dir = self._aot_shared_dir("symmetry")
+    x = torch.ones((4,), dtype=torch.float32, device="tpu")
+
+    # 1. Group size symmetry mismatch.
+    attrs = tpu_distributed.global_device_attributes()
+    coords_by_rank = [tuple(a.coords) for a in attrs]
+    by_y: dict[tuple[int, int], list[int]] = {}
+    for r, (cx, cy, cz) in enumerate(coords_by_rank):
+      by_y.setdefault((cy, cz), []).append(r)
+    x_pairs = [sorted(rs) for rs in by_y.values()]
+    created_pgs: list[Any] = []
+    try:
+      tp_group = None
+      for ranks in x_pairs:
+        g = dist.new_group(ranks=ranks)
+        if rank in ranks:
+          tp_group = g
+          created_pgs.append(g)
+      self.assertIsNotNone(tp_group)
+
+      class _GroupAllReduceModel(torch.nn.Module):
+
+        def __init__(self, group: dist.ProcessGroup | None):
+          super().__init__()
+          self._group = group
+
+        @torch.tpu.distributed.spmd_safe
+        def forward(self, inp: torch.Tensor) -> torch.Tensor:
+          y = inp + 1.0
+          dist.all_reduce(y, group=self._group)
+          return y
+
+      ep_gs = torch.export.export(
+          _GroupAllReduceModel(None if rank == 0 else tp_group).eval(), (x,)
+      )
+      with et.assert_raises_message(
+          ValueError,
+          tpu=f"""aot_compile_and_package(): symmetry mismatch for group_sizes on ranks {list(range(1, world_size))} compared to rank 0 ([{world_size}])""",
+      ):
+        torch.tpu.compiler.aot_compile_and_package(
+            ep_gs, package_path=shared_dir / f"sym_gs_{rank}.pt2"
+        )
+
+      # 2. Overlapping subgroup partition mismatch (same group_size, different
+      # contiguous subgroup memberships along x-axis vs y-axis).
+      by_x_half_y: dict[tuple[int, int, int], list[int]] = {}
+      for r, (cx, cy, cz) in enumerate(coords_by_rank):
+        by_x_half_y.setdefault((cx, cy // 2, cz), []).append(r)
+      y_pairs = [sorted(rs) for rs in by_x_half_y.values()]
+      alt_group = None
+      for ranks in y_pairs:
+        g = dist.new_group(ranks=ranks)
+        if rank in ranks:
+          alt_group = g
+          created_pgs.append(g)
+      self.assertIsNotNone(alt_group)
+
+      ep_sub = torch.export.export(
+          _GroupAllReduceModel(tp_group if rank == 0 else alt_group).eval(),
+          (x,),
+      )
+      with et.assert_raises_message(
+          ValueError,
+          tpu=re.compile(
+              r"aot_compile_and_package\(\): symmetry mismatch for process"
+              r" group"
+              r" 0 subgroups across ranks: got \[.*\]"
+          ),
+      ):
+        torch.tpu.compiler.aot_compile_and_package(
+            ep_sub, package_path=shared_dir / f"sym_sub_{rank}.pt2"
+        )
+    finally:
+      for pg in created_pgs:
+        dist.destroy_process_group(pg)
+
+    # 3. Executable symmetry check failure.
+    class _Rank0ExecModel(torch.nn.Module):
+
+      @torch.tpu.distributed.spmd_safe
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        y = inp * 2.0
+        dist.all_reduce(y)
+        return y
+
+    class _PeerExecModel(torch.nn.Module):
+
+      @torch.tpu.distributed.spmd_safe
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        y = inp + 2.0
+        dist.all_reduce(y)
+        return y
+
+    diff_model = (_Rank0ExecModel() if rank == 0 else _PeerExecModel()).eval()
+    ep_diff = torch.export.export(diff_model, (x,))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r"aot_compile_and_package\(\): executable symmetry check failed:"
+            rf" ranks {re.escape(str(list(range(1, world_size))))} compiled"
+            r" a different PJRT executable than rank 0"
+            r" \(unique_identifier=.*\)"
+        ),
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          ep_diff, package_path=shared_dir / f"sym_uid_{rank}.pt2"
+      )
+
+    # 4. Metadata symmetry mismatch with identical compiled executable.
+    class _ParamNamedA(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.w_a = torch.nn.Parameter(torch.ones(4, device="tpu"))
+
+      @torch.tpu.distributed.spmd_safe
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        y = inp + self.w_a
+        dist.all_reduce(y)
+        return y
+
+    class _ParamNamedB(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.w_b = torch.nn.Parameter(torch.ones(4, device="tpu"))
+
+      @torch.tpu.distributed.spmd_safe
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        y = inp + self.w_b
+        dist.all_reduce(y)
+        return y
+
+    schema_model = (_ParamNamedA() if rank == 0 else _ParamNamedB()).eval()
+    ep_schema = torch.export.export(schema_model, (x,))
+    with et.assert_raises_message(
+        ValueError,
+        tpu=f"""aot_compile_and_package(): symmetry mismatch for constants_schema on ranks {list(range(1, world_size))} compared to rank 0 (w_a (float32 [4]))""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          ep_schema, package_path=shared_dir / f"sym_schema_{rank}.pt2"
+      )
+
+    # 5. Host contract mismatch with identical executable: differing output
+    # dictionary keys must be rejected across all ranks before publication.
+    class _DictKeyAModel(torch.nn.Module):
+
+      @torch.tpu.distributed.spmd_safe
+      def forward(self, inp: torch.Tensor) -> dict[str, torch.Tensor]:
+        y = inp + 1.0
+        dist.all_reduce(y)
+        return {"a": y}
+
+    class _DictKeyBModel(torch.nn.Module):
+
+      @torch.tpu.distributed.spmd_safe
+      def forward(self, inp: torch.Tensor) -> dict[str, torch.Tensor]:
+        y = inp + 1.0
+        dist.all_reduce(y)
+        return {"b": y}
+
+    dict_model = (_DictKeyAModel() if rank == 0 else _DictKeyBModel()).eval()
+    ep_dict = torch.export.export(dict_model, (x,))
+    dict_out_path = shared_dir / "sym_dict_keys.pt2"
+    with et.assert_raises_message(
+        ValueError,
+        tpu=f"""aot_compile_and_package(): symmetry mismatch for host contract field 'out_spec' on ranks {list(range(1, world_size))} compared to rank 0""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          ep_dict,
+          package_path=dict_out_path,
+          options={"weights_mode": "external"},
+      )
+    self.assertFalse(dict_out_path.exists())
+
+    # 6. Host contract mismatch with identical flat tensor computation:
+    # differing user-input mutation target must be rejected before publication.
+    class _MutateFirstModel(torch.nn.Module):
+
+      @torch.tpu.distributed.spmd_safe
+      def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        y = a + b
+        dist.all_reduce(y)
+        a.copy_(y)
+        return y
+
+    class _MutateSecondModel(torch.nn.Module):
+
+      @torch.tpu.distributed.spmd_safe
+      def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        y = a + b
+        dist.all_reduce(y)
+        b.copy_(y)
+        return y
+
+    mut_model = (
+        _MutateFirstModel() if rank == 0 else _MutateSecondModel()
+    ).eval()
+    ep_mut = torch.export.export(mut_model, (x.clone(), x.clone()))
+    mut_out_path = shared_dir / "sym_mut_target.pt2"
+    with et.assert_raises_message(
+        ValueError,
+        tpu=f"""aot_compile_and_package(): symmetry mismatch for host contract field 'user_input_mutations' on ranks {list(range(1, world_size))} compared to rank 0""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          ep_mut,
+          package_path=mut_out_path,
+          options={"weights_mode": "external"},
+      )
+    self.assertFalse(mut_out_path.exists())
+
+    # 7. Asymmetric local plan failure on rank 1 reports promptly to peers
+    # without hanging or desynchronizing a subsequent valid call.
+    ep_valid = torch.export.export(_DictKeyAModel().eval(), (x,))
+    if rank == 1:
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""aot_compile_and_package(): expected weights_mode to be 'embedded', 'external', or 'sharded', got 'bogus'""",
+      ):
+        torch.tpu.compiler.aot_compile_and_package(
+            ep_valid,
+            package_path=shared_dir / "asym_fail.pt2",
+            options={"weights_mode": "bogus"},
+        )
+    else:
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=re.compile(
+              r"aot_compile_and_package\(\): peer rank 1 failed during AOT"
+              r" packaging phase 'plan' \(ValueError\):.*weights_mode.*"
+          ),
+      ):
+        torch.tpu.compiler.aot_compile_and_package(
+            ep_valid,
+            package_path=shared_dir / "asym_fail.pt2",
+            options={"weights_mode": "external"},
+        )
+    recovery_pt2 = shared_dir / "asym_recover.pt2"
+    torch.tpu.compiler.aot_compile_and_package(
+        ep_valid,
+        package_path=recovery_pt2,
+        options={"weights_mode": "external"},
+    )
+    self.assertTrue(recovery_pt2.exists())
+
+    # 8. Shape bucket count/order mismatch across ranks fails closed on plan
+    #    exchange before ranks diverge on compilation.
+    class _DynAllReduceModel(torch.nn.Module):
+
+      @torch.tpu.distributed.spmd_safe
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        y = inp + 1.0
+        dist.all_reduce(y)
+        return y
+
+    batch = torch.export.Dim("batch", min=1, max=8)
+    dyn_x = torch.ones((2, 4), dtype=torch.float32, device="tpu")
+    ep_dyn = torch.export.export(
+        _DynAllReduceModel().eval(),
+        (dyn_x,),
+        dynamic_shapes={"inp": {0: batch}},
+    )
+    rank_buckets = [(1, 4), (4, 4)] if rank == 0 else [(1, 4)]
+    with et.assert_raises_message(
+        ValueError,
+        tpu=f"""aot_compile_and_package(): symmetry mismatch for shape_buckets on ranks {list(range(1, world_size))} compared to rank 0 ([[[1, 4]], [[4, 4]]])""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          ep_dyn,
+          package_path=shared_dir / f"sym_buckets_{rank}.pt2",
+          options={"shape_buckets": rank_buckets},
+      )
+    dist.barrier()
+
+  def test_aot_spmd_path_and_weights_errors(self):
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    shared_dir = self._aot_shared_dir("paths")
+    x = torch.ones((4,), dtype=torch.float32, device="tpu")
+
+    class _SymWeightModel(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(4, device="tpu"))
+
+      @torch.tpu.distributed.spmd_safe
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        y = inp + self.weight
+        dist.all_reduce(y)
+        return y
+
+    ep_sym = torch.export.export(_SymWeightModel().eval(), (x,))
+
+    # 1. Partial package_path overlap across ranks.
+    partial_path = (
+        shared_dir / "overlap_pair.pt2"
+        if rank < 2
+        else shared_dir / f"overlap_rank_{rank}.pt2"
+    )
+    with et.assert_raises_message(
+        ValueError,
+        tpu=f"""aot_compile_and_package(): expected ranks to pass either one shared package_path or distinct per-rank package_path values, got {world_size - 1} unique paths across {world_size} ranks""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          ep_sym, package_path=partial_path
+      )
+
+    # 2. Colliding external weights_path across ranks (missing {rank}).
+    with et.assert_raises_message(
+        ValueError,
+        tpu=f"""aot_compile_and_package(): expected distinct external weights_path per rank, got colliding paths across {world_size} ranks; include '{{rank}}' in weights_path""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          ep_sym,
+          package_path=shared_dir / "ext_collide.pt2",
+          options={
+              "weights_mode": "external",
+              "weights_path": shared_dir / "shared_weights.bin",
+          },
+      )
+
+    # 3. Sharded weights require shared package_path.
+    with et.assert_raises_message(
+        ValueError,
+        tpu=re.compile(
+            r"aot_compile_and_package\(\): expected all ranks to pass the"
+            r" same shared package_path for weights_mode 'sharded', got \[.*\]"
+        ),
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          ep_sym,
+          package_path=shared_dir / f"sharded_diff_{rank}",
+          options={"unpacked": True, "weights_mode": "sharded"},
+      )
+
+    # 4. Embedded weights forbid shared package_path (both with and without
+    # collectives).
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""aot_compile_and_package(): all ranks passed the same package_path with weights_mode='embedded', which cannot hold per-rank weights without overwriting; use weights_mode='sharded' with unpacked=True, weights_mode='external', or a per-rank package_path""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          ep_sym, package_path=shared_dir / "same_embedded.pt2"
+      )
+
+    class _CollectiveFreeModel(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(4, device="tpu"))
+
+      def forward(self, inp: torch.Tensor) -> torch.Tensor:
+        return inp + self.weight
+
+    ep_local = torch.export.export(_CollectiveFreeModel().eval(), (x,))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""aot_compile_and_package(): all ranks passed the same package_path with weights_mode='embedded', which cannot hold per-rank weights without overwriting; use weights_mode='sharded' with unpacked=True, weights_mode='external', or a per-rank package_path""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          ep_local, package_path=shared_dir / "same_embedded_local.pt2"
+      )
+
+    # 5. Mismatched weights_mode across ranks on shared package_path fails
+    # closed.
+    with et.assert_raises_message(
+        ValueError,
+        tpu=f"""aot_compile_and_package(): symmetry mismatch for weights_mode on ranks {list(range(1, world_size))} compared to rank 0 (sharded)""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          ep_sym,
+          package_path=shared_dir / "mismatched_weights_mode",
+          options={
+              "unpacked": True,
+              "weights_mode": "sharded" if rank == 0 else "external",
+          },
+      )
+
+    # 6. Mismatched unpacked flag across ranks on shared .pt2 path fails closed.
+    with et.assert_raises_message(
+        ValueError,
+        tpu=f"""aot_compile_and_package(): symmetry mismatch for unpacked on ranks {list(range(1, world_size))} compared to rank 0 (True)""",
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          ep_sym,
+          package_path=shared_dir / "mismatched_unpacked.pt2",
+          options={
+              "unpacked": rank == 0,
+              "weights_mode": "external",
+          },
+      )
+
+    # 7. Peer output conflict: rank 0's external weights_path equals rank 1's
+    # package_path -> rejected before writing any file.
+    peer_pkg = shared_dir / f"peer_pkg_{rank}.pt2"
+    peer_weights = (
+        shared_dir / "peer_pkg_1.pt2"
+        if rank == 0
+        else shared_dir / f"peer_weights_{rank}.bin"
+    )
+    with et.assert_raises_message(
+        ValueError,
+        tpu=re.compile(
+            r"aot_compile_and_package\(\): external weights_path"
+            r" '.*peer_pkg_1\.pt2' on rank 0 collides with package_path"
+            r" '.*peer_pkg_1\.pt2' on rank 1; choose separate destinations"
+        ),
+    ):
+      torch.tpu.compiler.aot_compile_and_package(
+          ep_sym,
+          package_path=peer_pkg,
+          options={
+              "weights_mode": "external",
+              "weights_path": peer_weights,
+          },
+      )
+    self.assertFalse(peer_pkg.exists())
+    dist.barrier()
+
+  def test_aot_spmd_submesh_and_load_errors(self):
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    shared_dir = self._aot_shared_dir("submesh")
+    x = torch.ones((4,), dtype=torch.float32, device="tpu")
+
+    attrs = tpu_distributed.global_device_attributes()
+    coords_by_rank = [tuple(a.coords) for a in attrs]
+    group_even = [r for r, c in enumerate(coords_by_rank) if sum(c) % 2 == 0]
+    group_odd = [r for r, c in enumerate(coords_by_rank) if sum(c) % 2 == 1]
+    created_pgs: list[Any] = []
+    try:
+      non_contig_group = None
+      for ranks in (group_even, group_odd):
+        g = dist.new_group(ranks=ranks)
+        if rank in ranks:
+          non_contig_group = g
+          created_pgs.append(g)
+      self.assertIsNotNone(non_contig_group)
+
+      class _SubmeshModel(torch.nn.Module):
+
+        def __init__(self, group: dist.ProcessGroup):
+          super().__init__()
+          self._group = group
+
+        @torch.tpu.distributed.spmd_safe
+        def forward(self, inp: torch.Tensor) -> torch.Tensor:
+          y = inp + 1.0
+          dist.all_reduce(y, group=self._group)
+          return y
+
+      # 1. Non-contiguous sub-mesh packaging rejected fail-closed.
+      ep_nc = torch.export.export(_SubmeshModel(non_contig_group).eval(), (x,))
+      with et.assert_raises_message(
+          ValueError,
+          tpu=f"""aot_compile_and_package(): sub-mesh AOT packaging requires a contiguous axis-aligned TPU subslice for {len(group_even)} partitions on {world_size} devices""",
+      ):
+        torch.tpu.compiler.aot_compile_and_package(
+            ep_nc, package_path=shared_dir / f"non_contig_{rank}.pt2"
+        )
+
+      # Package a valid contiguous sub-mesh for load-time tamper tests.
+      max_y = max(c[1] for c in coords_by_rank)
+      if max_y >= 3:
+        box0 = [r for r, c in enumerate(coords_by_rank) if c[1] < 2]
+        box1 = [r for r, c in enumerate(coords_by_rank) if c[1] >= 2]
+      else:
+        split_axis = max(
+            range(3), key=lambda d: max(c[d] for c in coords_by_rank)
+        )
+        half = (max(c[split_axis] for c in coords_by_rank) + 1) // 2
+        box0 = [r for r, c in enumerate(coords_by_rank) if c[split_axis] < half]
+        box1 = [
+            r for r, c in enumerate(coords_by_rank) if c[split_axis] >= half
+        ]
+      has_sort_ranks = (
+          "sort_ranks" in inspect.signature(dist.new_group).parameters
+      )
+      if has_sort_ranks:
+        box0 = sorted(box0, key=lambda r: (coords_by_rank[r], r))
+        box1 = sorted(box1, key=lambda r: (coords_by_rank[r], r))
+      contig_group = None
+      for ranks in (box0, box1):
+        g = dist.new_group(
+            ranks=ranks,
+            **({"sort_ranks": False} if has_sort_ranks else {}),
+        )
+        if rank in ranks:
+          contig_group = g
+          created_pgs.append(g)
+      self.assertIsNotNone(contig_group)
+
+      ep_contig = torch.export.export(_SubmeshModel(contig_group).eval(), (x,))
+      base_pkg = shared_dir / "contig_submesh"
+      torch.tpu.compiler.aot_compile_and_package(
+          ep_contig,
+          package_path=base_pkg,
+          options={
+              "unpacked": True,
+              "weights_mode": "external",
+              "compat_policy": "recompile_from_stablehlo",
+          },
+      )
+      manifest_path = (
+          base_pkg / "data" / "aotinductor" / "model" / "tpu_manifest.json"
+      )
+      base_manifest = json.loads(manifest_path.read_text())
+
+      def _write_manifest(mutated: dict[str, Any]) -> None:
+        dist.barrier()
+        if rank == 0:
+          manifest_path.write_text(json.dumps(mutated))
+        dist.barrier()
+
+      # 2-7b, 9 require unpacked directory loading (PyTorch >= 2.13).
+      if utils.get_torch_version() >= (2, 13):
+        # 2. Subgroup partition mismatch at load time (no live PG matches).
+        bad_subgroups = json.loads(json.dumps(base_manifest))
+        bad_subgroups["spmd"]["process_groups"][0]["subgroups"] = [
+            list(reversed(g))
+            for g in bad_subgroups["spmd"]["process_groups"][0]["subgroups"]
+        ]
+        _write_manifest(bad_subgroups)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=re.compile(
+                r"no live TPU process group matches compiled subgroup partition"
+                rf" for group '.*' \(size {world_size // 2}\)"
+            ),
+        ):
+          torch._inductor.aoti_load_package(str(base_pkg))
+
+        # 3. Subslice bounds mismatch at load time (valid product dividing
+        # num_partitions, distinct from compiled bounds).
+        bad_bounds = json.loads(json.dumps(base_manifest))
+        bad_bounds["compat_policy"] = "fail_closed"
+        orig_bounds = list(bad_bounds["spmd"]["subslice_bounds"])
+        if orig_bounds[0] != orig_bounds[1]:
+          mismatched_bounds = [orig_bounds[1], orig_bounds[0], orig_bounds[2]]
+        else:
+          mismatched_bounds = [orig_bounds[2], orig_bounds[1], orig_bounds[0]]
+        bad_bounds["spmd"]["subslice_bounds"] = mismatched_bounds
+        _write_manifest(bad_bounds)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=re.compile(
+                r"cannot load sub-mesh AOT package due to subslice_bounds"
+                r" mismatch: compiled=\[.*\] runtime=\[.*\]"
+            ),
+        ):
+          torch._inductor.aoti_load_package(str(base_pkg))
+
+        # 4. Subslice-relative device_assignment mismatch at load time.
+        bad_da = json.loads(json.dumps(base_manifest))
+        bad_da["compat_policy"] = "fail_closed"
+        bad_da["spmd"]["device_assignment"] = list(
+            reversed(bad_da["spmd"]["device_assignment"])
+        )
+        _write_manifest(bad_da)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=re.compile(
+                r"cannot load sub-mesh AOT package due to device_assignment"
+                r" mismatch: compiled=\[.*\] runtime=\[.*\]"
+            ),
+        ):
+          torch._inductor.aoti_load_package(str(base_pkg))
+
+        # 5. Live non-contiguous PG rejected on load (fail_closed).
+        nc_subgroups = sorted([group_even, group_odd], key=lambda g: g[0])
+        nc_fail_closed = json.loads(json.dumps(base_manifest))
+        nc_fail_closed["compat_policy"] = "fail_closed"
+        nc_fail_closed["spmd"].pop("component_partition_world_ranks", None)
+        nc_fail_closed["spmd"]["process_groups"][0]["subgroups"] = nc_subgroups
+        _write_manifest(nc_fail_closed)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot load sub-mesh AOT package: live process group device assignment does not form a valid contiguous TPU subslice""",
+        ):
+          torch._inductor.aoti_load_package(str(base_pkg))
+
+        # 6. Live non-contiguous PG rejected on recompile_from_stablehlo.
+        nc_recompile = json.loads(json.dumps(base_manifest))
+        nc_recompile["compat_policy"] = "recompile_from_stablehlo"
+        nc_recompile["spmd"].pop("component_partition_world_ranks", None)
+        nc_recompile["spmd"]["process_groups"][0]["subgroups"] = nc_subgroups
+        _write_manifest(nc_recompile)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""cannot recompile sub-mesh AOT package: live process group device assignment does not form a valid contiguous TPU subslice""",
+        ):
+          torch._inductor.aoti_load_package(str(base_pkg))
+
+        # 7. Partition replica group order mismatch rejected fail-closed.
+        self.assertIn("component_partition_world_ranks", base_manifest["spmd"])
+        self.assertIn(
+            "partition_replica_groups",
+            base_manifest["spmd"]["process_groups"][0],
+        )
+        bad_prg = json.loads(json.dumps(base_manifest))
+        bad_prg["spmd"]["process_groups"][0]["partition_replica_groups"] = [
+            list(reversed(g))
+            for g in bad_prg["spmd"]["process_groups"][0][
+                "partition_replica_groups"
+            ]
+        ]
+        _write_manifest(bad_prg)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=re.compile(
+                r"compiled partition replica groups for SPMD group '.*' do not"
+                r" match live process group topology"
+            ),
+        ):
+          torch._inductor.aoti_load_package(str(base_pkg))
+
+        # 7b. Ambiguous cross-slice sub-mesh match (two live PGs of matching
+        # size with live_num_devices > num_partitions) fails closed.
+        ambig_cross = json.loads(json.dumps(base_manifest))
+        ambig_cross["compat_policy"] = "recompile_from_stablehlo"
+        ambig_cross["compatibility"]["num_devices"] = 2 * world_size
+        ambig_cross["spmd"]["world_size"] = 2 * world_size
+        ambig_cross["spmd"]["num_partitions"] = world_size // 2
+        ambig_cross["spmd"].pop("component_partition_world_ranks", None)
+        ambig_cross["spmd"]["process_groups"][0]["subgroups"] = [
+            list(range(i * (world_size // 2), (i + 1) * (world_size // 2)))
+            for i in range(4)
+        ]
+        _write_manifest(ambig_cross)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=re.compile(
+                r"ambiguous cross-slice sub-mesh match for group '.*'"
+                rf" \(size {world_size // 2}\): found \d+ live TPU process"
+                r" groups of matching size"
+            ),
+        ):
+          torch._inductor.aoti_load_package(str(base_pkg))
+
+        # 9. Ambiguous live TPU process groups rejected for deviceless
+        # single-group subslice fallback (both `contig_group` and
+        # `non_contig_group` have size `world_size // 2` and neither matches
+        # `unmatched_subgroups`).
+        ambig_manifest = json.loads(json.dumps(base_manifest))
+        ambig_manifest["compat_policy"] = "fail_closed"
+        ambig_manifest["deviceless"] = True
+        ambig_manifest["spmd"]["deviceless"] = True
+        unmatched0 = list(box0)
+        unmatched1 = list(box1)
+        # Pick a partition distinct from both `[box0, box1]` and
+        # `[group_even, group_odd]`.
+        unmatched_subgroups = sorted(
+            [unmatched0, unmatched1], key=lambda g: g[0]
+        )
+        for i in range(len(unmatched0)):
+          cand0 = list(box0)
+          cand1 = list(box1)
+          cand0[i], cand1[0] = cand1[0], cand0[i]
+          cand = sorted([sorted(cand0), sorted(cand1)], key=lambda g: g[0])
+          if cand != sorted(
+              [sorted(box0), sorted(box1)], key=lambda g: g[0]
+          ) and cand != sorted(
+              [sorted(group_even), sorted(group_odd)], key=lambda g: g[0]
+          ):
+            unmatched_subgroups = cand
+            break
+        ambig_manifest["spmd"]["process_groups"][0][
+            "subgroups"
+        ] = unmatched_subgroups
+        _write_manifest(ambig_manifest)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu=re.compile(
+                r"ambiguous live TPU process group for SPMD group '.*' of size"
+                r" \d+: found \d+ matching live groups"
+            ),
+        ):
+          torch._inductor.aoti_load_package(str(base_pkg))
+
+      # 8. Size-1 process group collective on multi-chip host rejected
+      # fail-closed.
+      size1_group = None
+      for r in range(world_size):
+        g = dist.new_group(ranks=[r])
+        if r == rank:
+          size1_group = g
+          created_pgs.append(g)
+      self.assertIsNotNone(size1_group)
+      ep_size1 = torch.export.export(_SubmeshModel(size1_group).eval(), (x,))
+      with et.assert_raises_message(
+          ValueError,
+          tpu=f"""aot_compile_and_package(): sub-mesh AOT packaging requires a contiguous axis-aligned TPU subslice for 1 partitions on {world_size} devices""",
+      ):
+        torch.tpu.compiler.aot_compile_and_package(
+            ep_size1, package_path=shared_dir / f"size1_{rank}.pt2"
+        )
+      dist.barrier()
+    finally:
+      for pg in created_pgs:
+        dist.destroy_process_group(pg)
 
 
 class ProcessGroupTpuErrorsTest(et.TpuOnlyDistributedErrorTestBase):

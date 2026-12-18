@@ -29,6 +29,8 @@
 #include "ATen/core/TensorBody.h"
 #include "absl/algorithm/container.h"
 #include "absl/types/span.h"
+#include "c10/core/ScalarType.h"
+#include "c10/util/ArrayRef.h"
 #include "c10/util/DimVector.h"
 #include "csrc/common/dimension_types.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -92,6 +94,45 @@ Indices FilterIndices(size_t until, const Predicate& predicate) {
 
 // Does the given tensor have a trivial and standard layout in memory.
 bool TensorHasTrivialLayout(const at::Tensor& tensor);
+
+// Returns whether the tensor layout matches standard row-major contiguous
+// strides with zero storage offset.
+[[nodiscard]] bool IsStandardContiguousLayout(absl::Span<const int64_t> shape,
+                                              absl::Span<const int64_t> stride,
+                                              int64_t storage_offset);
+
+// Returns whether `storage_offset` is zero and every element of a tensor with
+// the given layout maps to the same memory offset as in the standard contiguous
+// layout of `shape`, i.e. the strides differ at most along size-1 dimensions
+// (or `shape` has no elements).
+[[nodiscard]] bool IsPhysicallyContiguousLayout(
+    absl::Span<const int64_t> shape, absl::Span<const int64_t> stride,
+    int64_t storage_offset);
+
+// Returns the packed (stride-1) dimension index for a `float4_e2m1fn_x2`
+// tensor layout, or -1 if no valid packed dimension exists.
+[[nodiscard]] int64_t FindFp4PackedDim(absl::Span<const int64_t> sizes,
+                                       absl::Span<const int64_t> strides);
+
+// Returns whether a tensor of `dtype` and `shape` with source layout
+// (`src_stride`, `src_storage_offset`) can be reinterpreted as having
+// (`dst_stride`, `dst_storage_offset`) via metadata-only stride updates (no
+// data copy or buffer allocation). Both layouts must be physically contiguous
+// with zero storage offset, and for `float4_e2m1fn_x2` the packed (stride-1)
+// dimension must be valid and unchanged.
+[[nodiscard]] bool CanRestrideMetadataOnly(at::ScalarType dtype,
+                                           absl::Span<const int64_t> shape,
+                                           absl::Span<const int64_t> src_stride,
+                                           int64_t src_storage_offset,
+                                           absl::Span<const int64_t> dst_stride,
+                                           int64_t dst_storage_offset);
+
+// Same as `CanRestrideMetadataOnly` when the source tensor has the standard
+// row-major contiguous layout with zero storage offset (e.g. a freshly
+// allocated PJRT output buffer).
+[[nodiscard]] bool CanRestrideContiguousMetadataOnly(
+    at::ScalarType dtype, absl::Span<const int64_t> shape,
+    absl::Span<const int64_t> dst_stride, int64_t dst_storage_offset);
 
 }  // namespace torch_tpu
 
