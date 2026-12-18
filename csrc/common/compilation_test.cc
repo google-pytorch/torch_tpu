@@ -34,15 +34,21 @@
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
+#include "csrc/common/cache_key.h"
+#include "csrc/common/compilation_cache_utils.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/compilation_test_helper.h"
+#include "csrc/common/compile_options_key.h"
 #include "csrc/common/context_manager.h"
+#include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/excess_precision.h"
 #include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/mlir_test_modules.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/common/tpu_subslice_test_helper.h"
+#include "csrc/common/tpu_subslice_utils.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/pjrt/pjrt_state.h"
@@ -58,6 +64,7 @@
 #include "xla/layout_util.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_device_dimensions.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/service/computation_layout.h"
 #include "xla/shape.h"
@@ -72,6 +79,7 @@ using absl_testing::IsOkAndHolds;
 using absl_testing::StatusIs;
 using testing::Contains;
 using testing::ElementsAre;
+using testing::HasSubstr;
 using testing::IsEmpty;
 using testing::MatchesRegex;
 using testing::Pair;
@@ -922,6 +930,163 @@ TEST_F(DeviceShapesTest, CompileAndLoadContextedModuleConcurrent) {
     EXPECT_EQ(fps[t], fp_before);
     EXPECT_EQ(bcs[t].get(), bc_before.get());
   }
+}
+
+TEST(SetDeviceAssignmentOnCompileOptionsTest, PopulatesBuildOptions) {
+  xla::CompileOptions compile_options;
+  const std::vector<int64_t> device_ids = {3, 1, 2, 0};  // INT_VEC_OK
+  ASSERT_EQ(SetDeviceAssignmentOnCompileOptions(device_ids, compile_options),
+            absl::OkStatus());
+
+  const xla::ExecutableBuildOptions& build_opts =
+      compile_options.executable_build_options;
+  EXPECT_EQ(build_opts.num_replicas(), 1);
+  EXPECT_EQ(build_opts.num_partitions(), 4);
+  ASSERT_TRUE(build_opts.has_device_assignment());
+  EXPECT_THAT(FlattenDeviceAssignment(build_opts.device_assignment()),
+              ElementsAre(3, 1, 2, 0));
+
+  xla::CompileOptions empty_options;
+  EXPECT_THAT(SetDeviceAssignmentOnCompileOptions({}, empty_options),
+              StatusIs(error::kInvalidArgument, HasSubstr("non-empty")));
+}
+
+TEST_F(DeviceShapesTest,
+       SubslicePlacementMetadataPreservedAcrossWrapperCopies) {
+  xla::XlaBuilder builder("passthrough");
+  const xla::XlaOp p0 = xla::Parameter(
+      &builder, 0, xla::ShapeUtil::MakeShape(xla::F32, {2, 3}), "p0");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation computation,
+                          builder.Build(p0));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> raw_exec,
+      client_->CompileAndLoad(computation, xla::CompileOptions()));
+  const xla::PjRtDeviceDimensions origin{0, 1, 0};
+  const xla::PjRtDeviceDimensions bounds{2, 2, 1};
+  const std::vector<int64_t> resolved_da = {4, 5, 6, 7};  // INT_VEC_OK
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata exec,
+      LoadedExecutableWithMetadata::MakeShared(
+          std::move(raw_exec), /*argument_indices=*/{},
+          /*unbounded_dynamic_execution_metadata=*/std::nullopt, origin, bounds,
+          resolved_da));
+
+  EXPECT_EQ(exec->subslice_origin(), origin);
+  EXPECT_EQ(exec->subslice_bounds(), bounds);
+  ASSERT_TRUE(exec->resolved_device_assignment().has_value());
+  EXPECT_THAT(*exec->resolved_device_assignment(), ElementsAre(4, 5, 6, 7));
+
+  const SharedLoadedExecutableWithMetadata with_args =
+      LoadedExecutableWithMetadata::WithArgumentIndices(exec, {0});
+  EXPECT_EQ(with_args->subslice_origin(), origin);
+  EXPECT_EQ(with_args->subslice_bounds(), bounds);
+  EXPECT_EQ(with_args->resolved_device_assignment(),
+            exec->resolved_device_assignment());
+
+  const SharedLoadedExecutableWithMetadata with_dyn =
+      LoadedExecutableWithMetadata::WithDynamicExecutionMetadata(
+          with_args, UnboundedDynamicExecutionMetadata{});
+  EXPECT_EQ(with_dyn->subslice_origin(), origin);
+  EXPECT_EQ(with_dyn->subslice_bounds(), bounds);
+  EXPECT_EQ(with_dyn->resolved_device_assignment(),
+            exec->resolved_device_assignment());
+}
+
+TEST_F(DeviceShapesTest, CompileAndLoadPropagateSubsliceAndDeviceAssignment) {
+  xla::XlaBuilder builder("subslice_metadata_passthrough");
+  const xla::XlaOp p0 = xla::Parameter(
+      &builder, 0, xla::ShapeUtil::MakeShape(xla::F32, {2, 3}), "p0");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation computation,
+                          builder.Build(p0));
+
+  const auto make_builder = [&computation]() -> LoadedExecutableBuilder {
+    return [&computation](xla::PjRtClient& client, UniqueCompileOptions opts) {
+      return client.CompileAndLoad(computation, std::move(*opts));
+    };
+  };
+
+  // Without a device assignment, placement and resolved_device_assignment stay
+  // unset.
+  auto default_options = std::make_unique<xla::CompileOptions>();
+  ASSERT_FALSE(
+      default_options->executable_build_options.has_device_assignment());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata default_exec,
+      Compile(*client_, make_builder(), std::move(default_options)));
+  EXPECT_EQ(default_exec->subslice_origin(), std::nullopt);
+  EXPECT_EQ(default_exec->subslice_bounds(), std::nullopt);
+  EXPECT_EQ(default_exec->resolved_device_assignment(), std::nullopt);
+
+  // With a device assignment, Compile() records `resolved_device_assignment`
+  // matching the compile options and `GetSubslicePlacement`.
+  ASSERT_FALSE(client_->devices().empty());
+  const int64_t dev0 = client_->devices()[0]->global_device_id().value();
+  UniqueCompileOptions da_options =
+      GetCompileOptions(CompilationMode::kFastCompile);
+  ASSERT_EQ(SetDeviceAssignmentOnCompileOptions({dev0}, *da_options),
+            absl::OkStatus());
+  const CompileOptionsKey options_key = MakeCompileOptionsKey(*da_options);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata da_exec,
+      Compile(*client_, make_builder(), std::move(da_options)));
+  EXPECT_EQ(da_exec->subslice_origin(), std::nullopt);
+  EXPECT_EQ(da_exec->subslice_bounds(), std::nullopt);
+  ASSERT_TRUE(da_exec->resolved_device_assignment().has_value());
+  EXPECT_THAT(*da_exec->resolved_device_assignment(), ElementsAre(dev0));
+
+  // LoadSerializedExecutable propagates subslice placement and resolved device
+  // assignment metadata through deserialization.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::string serialized,
+      da_exec->GetLoadedExecutable()->SerializeExecutable());
+  const CompilationCacheKey cache_key(
+      GraphKey(ExtentlessKey(77), DimensionsKey(Dimensions{2, 3})),
+      options_key);
+  const std::optional<xla::PjRtDeviceDimensions> expected_origin =
+      xla::PjRtDeviceDimensions{0, 0, 0};
+  const xla::PjRtDeviceDimensions expected_bounds{1, 1, 1};
+  const std::vector<int64_t> expected_da = {dev0};  // INT_VEC_OK
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata deserialized,
+      LoadSerializedExecutable(CacheTier::kTier2, cache_key, serialized,
+                               expected_origin, expected_bounds, expected_da));
+  EXPECT_EQ(deserialized->subslice_origin(), expected_origin);
+  EXPECT_EQ(deserialized->subslice_bounds(), expected_bounds);
+  ASSERT_TRUE(deserialized->resolved_device_assignment().has_value());
+  EXPECT_THAT(*deserialized->resolved_device_assignment(), ElementsAre(dev0));
+}
+
+TEST_F(DeviceShapesTest, CompilePopulatesSubslicePlacementFromMultiChipClient) {
+  xla::XlaBuilder builder("subslice_placement_population");
+  const xla::XlaOp p0 = xla::Parameter(
+      &builder, 0, xla::ShapeUtil::MakeShape(xla::F32, {2, 3}), "p0");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation computation,
+                          builder.Build(p0));
+
+  FakeTpuClient fake_tpu_client({2, 2, 1});
+  UniqueCompileOptions options =
+      GetCompileOptions(CompilationMode::kFastCompile);
+  // Devices 2 and 3 occupy chips (0, 1, 0) and (1, 1, 0) on the 2x2x1 slice,
+  // forming a 2x1x1 subslice at origin (0, 1, 0).
+  ASSERT_EQ(SetDeviceAssignmentOnCompileOptions({2, 3}, *options),
+            absl::OkStatus());
+  bool builder_saw_da = false;
+  const auto builder_fn = [&](xla::PjRtClient& passed_client,
+                              UniqueCompileOptions opts)
+      -> absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>> {
+    EXPECT_EQ(&passed_client, &fake_tpu_client);
+    builder_saw_da = opts->executable_build_options.has_device_assignment();
+    return client_->CompileAndLoad(computation, xla::CompileOptions());
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata exec,
+      Compile(fake_tpu_client, builder_fn, std::move(options)));
+  EXPECT_TRUE(builder_saw_da);
+  EXPECT_EQ(exec->subslice_origin(), (xla::PjRtDeviceDimensions{0, 1, 0}));
+  EXPECT_EQ(exec->subslice_bounds(), (xla::PjRtDeviceDimensions{2, 1, 1}));
+  ASSERT_TRUE(exec->resolved_device_assignment().has_value());
+  EXPECT_THAT(*exec->resolved_device_assignment(), ElementsAre(2, 3));
 }
 
 }  // namespace
