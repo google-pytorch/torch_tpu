@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>
@@ -136,12 +137,12 @@ void MaybeRegisterProfiler(std::string_view plugin_name) {
   static_cast<void>(factory_registered);  // VOID_CAST_OK=dummy result.
 }
 
-std::optional<int64_t> GetIntAttribute(const xla::PjRtDevice* device,
-                                       std::string_view key) {
-  const auto& attributes = device->Attributes();
-  auto it = attributes.find(key);
-  if (it != attributes.end()) {
-    if (const auto* val = std::get_if<int64_t>(&it->second)) {
+std::optional<int64_t> GetIntAttribute(
+    const absl::flat_hash_map<std::string, xla::PjRtDeviceAttribute>&
+        attributes,
+    const std::string_view key) {
+  if (const auto it = attributes.find(key); it != attributes.end()) {
+    if (const auto* const val = std::get_if<int64_t>(&it->second)) {
       return *val;
     }
   }
@@ -149,11 +150,11 @@ std::optional<int64_t> GetIntAttribute(const xla::PjRtDevice* device,
 }
 
 std::optional<std::vector<int64_t>> GetIntVecAttribute(  // INT_VEC_OK
-    const xla::PjRtDevice* device, std::string_view key) {
-  const auto& attributes = device->Attributes();
-  auto it = attributes.find(key);
-  if (it != attributes.end()) {
-    if (const auto* val =
+    const absl::flat_hash_map<std::string, xla::PjRtDeviceAttribute>&
+        attributes,
+    const std::string_view key) {
+  if (const auto it = attributes.find(key); it != attributes.end()) {
+    if (const auto* const val =
             std::get_if<std::vector<int64_t>>(&it->second)) {  // INT_VEC_OK
       return *val;
     }
@@ -327,12 +328,8 @@ absl::Status PjrtBackend::InitializeInternal() {
   const int64_t premapped_buffer_size_bytes =
       GetPremappedBufferSizeFromEnvOnce().value_or(0);
 
-  TT_ASSIGN_OR_RETURN(bool is_initialized,
-                      pjrt::IsPjrtPluginInitialized(plugin_name));
-  if (!is_initialized) {
-    TT_RETURN_IF_ERROR(pjrt::InitializePjrtPlugin(plugin_name)).SetPrepend()
-        << "failed to initialize the PjRt plugin: ";
-  }
+  TT_RETURN_IF_ERROR(EnsurePjrtPluginInitialized(
+      plugin_name, PjrtPluginInitMode::kLiveRuntime));
 
   // Mem tracking note: Background threads in XLA spun up during GetPjRtClient.
   TT_ASSIGN_OR_RETURN(client_,
@@ -485,16 +482,107 @@ absl::StatusOr<PjRtDeviceAttributes> PjrtBackend::GetDeviceAttributes() {
            << "PjRt device is not initialized";
   }
 
-  const xla::PjRtDevice* const device = device_;
-  PjRtDeviceAttributes attrs;
-  attrs.id = static_cast<int64_t>(device->global_device_id().value());
-  attrs.process_index = static_cast<int64_t>(device->process_index());
-  attrs.device_kind = std::string(device->device_kind());
+  return ExtractPjRtDeviceAttributes(device_->description());
+}
 
-  attrs.coords = GetIntVecAttribute(device, "coords");
-  attrs.core_on_chip = GetIntAttribute(device, "core_on_chip");
-  attrs.slice_index = GetIntAttribute(device, "slice_index");
-  return attrs;
+PjRtDeviceAttributes ExtractPjRtDeviceAttributes(
+    const xla::PjRtDeviceDescription& description) {
+  const auto& attributes = description.Attributes();
+  return PjRtDeviceAttributes{
+      .id = static_cast<int64_t>(description.id()),
+      .process_index = static_cast<int64_t>(description.process_index()),
+      .device_kind = std::string(description.device_kind()),
+      .coords = GetIntVecAttribute(attributes, "coords"),
+      .core_on_chip = GetIntAttribute(attributes, "core_on_chip"),
+      .slice_index = GetIntAttribute(attributes, "slice_index"),
+  };
+}
+
+namespace {
+
+// Temporarily sets deviceless TPU plugin init env vars (skipping GCE MDS probes
+// on CPU/RBE hosts) and restores `TPU_SKIP_MDS_QUERY` on scope exit so child
+// TPU worker processes do not inherit it.
+class ScopedDevicelessTpuPluginEnv {
+ public:
+  explicit ScopedDevicelessTpuPluginEnv(bool enable) {
+    if (!enable) {
+      return;
+    }
+    if (std::getenv(  // GETENV_OK=skip /tmp/libtpu_lockfile only if unset.
+            kAllowMultipleLibtpuLoadEnvVar) == nullptr) {
+      SafeSetEnv<kAllowMultipleLibtpuLoadEnvVar>("1");
+    }
+    const char* const orig_skip_mds =
+        std::getenv(  // GETENV_OK=temporarily bypass GCE MDS probe during
+                      // deviceless plugin init.
+            kTpuSkipMdsQueryEnvVar);
+    if (orig_skip_mds == nullptr || orig_skip_mds[0] == '\0') {
+      had_empty_skip_mds_query_ = (orig_skip_mds != nullptr);
+      SafeSetEnv<kTpuSkipMdsQueryEnvVar>("1");
+      set_skip_mds_query_ = true;
+    }
+  }
+
+  ~ScopedDevicelessTpuPluginEnv() {
+    if (!set_skip_mds_query_) {
+      return;
+    }
+    if (had_empty_skip_mds_query_) {
+      SafeSetEnv<kTpuSkipMdsQueryEnvVar>("");
+    } else {
+      SafeUnsetEnv<kTpuSkipMdsQueryEnvVar>();
+    }
+  }
+
+  ScopedDevicelessTpuPluginEnv(const ScopedDevicelessTpuPluginEnv&) = delete;
+  ScopedDevicelessTpuPluginEnv& operator=(const ScopedDevicelessTpuPluginEnv&) =
+      delete;
+
+ private:
+  bool set_skip_mds_query_ = false;
+  bool had_empty_skip_mds_query_ = false;
+};
+
+}  // namespace
+
+absl::Status PjrtBackend::EnsurePjrtPluginInitialized(
+    const std::string_view plugin_name, const PjrtPluginInitMode mode) {
+  static absl::NoDestructor<absl::Mutex> plugin_init_mu;
+  static bool deviceless_tpu_plugin_initialized = false;
+  absl::MutexLock lock(*plugin_init_mu);
+  if (plugin_name == "tpu") {
+    // Memoize TPU_PREMAPPED_BUFFER_SIZE before InitializePjrtPlugin can let
+    // libtpu overwrite an unset env var with its 4 GiB default.
+    [[maybe_unused]] const auto& premapped_size =
+        GetPremappedBufferSizeFromEnvOnce();
+  }
+  TT_ASSIGN_OR_RETURN(const bool is_initialized,
+                      pjrt::IsPjrtPluginInitialized(plugin_name));
+  if (!is_initialized) {
+    const bool is_deviceless_tpu =
+        mode == PjrtPluginInitMode::kDevicelessCompilation &&
+        plugin_name == "tpu";
+    const ScopedDevicelessTpuPluginEnv env_guard(is_deviceless_tpu);
+    TT_RETURN_IF_ERROR(pjrt::InitializePjrtPlugin(plugin_name)).SetPrepend()
+        << "failed to initialize the PjRt plugin: ";
+    if (is_deviceless_tpu) {
+      deviceless_tpu_plugin_initialized = true;
+    }
+  }
+#if !TT_IS_INTERNAL_TORCH_TPU
+  if (mode == PjrtPluginInitMode::kLiveRuntime && plugin_name == "tpu" &&
+      deviceless_tpu_plugin_initialized) {
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=OSS-only path where libtpu.so
+                      // freezes environment flags on first plugin init.
+               error::kFailedPrecondition)
+           << "cannot initialize live TPU runtime in the same process after "
+              "deviceless compilation in OSS builds because libtpu plugin "
+              "flags were already initialized; run deviceless compilation in "
+              "a separate process";
+  }
+#endif
+  return absl::OkStatus();
 }
 
 absl::StatusOr<tsl::AllocatorStats> PjrtBackend::GetAllocatorStats() {

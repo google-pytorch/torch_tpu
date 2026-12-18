@@ -17,6 +17,7 @@
 #include "csrc/common/tpu_subslice_utils.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -41,42 +42,64 @@
 namespace torch_tpu {
 namespace {
 
-struct Subslice {
-  std::unique_ptr<xla::PjRtTopologyDescription> topology;
-  // Chip coordinates (x, y, z) of the subslice in the slice.
-  xla::PjRtDeviceDimensions origin;
-  // The device assignment, with the device ids of the subslice.
-  xla::DeviceAssignment device_assignment;
-};
-
 // The chip coordinates and core index of a device.
 struct ChipAndCore {
   xla::PjRtDeviceDimensions chip;
   int32_t core;
 };
 
-// Returns the subslice for `options` (see CompileAndLoadMaybeSubslice), or
-// nullopt to compile for the full slice.
-absl::StatusOr<std::optional<Subslice>> MaybeMakeSubslice(
-    const xla::PjRtClient& client, const xla::CompileOptions& options) {
+// Cheap pre-check before touching topology metadata.
+bool IsSubsliceCandidate(const xla::CompileOptions& options) {
   const xla::ExecutableBuildOptions& build = options.executable_build_options;
-  if (client.platform_id() != xla::TpuId() || !build.has_device_assignment()) {
-    return std::nullopt;
+  if (!build.has_device_assignment()) {
+    return false;
   }
-  const xla::DeviceAssignment& device_assignment = build.device_assignment();
-  const int num_partitions = device_assignment.computation_count();
-  if (device_assignment.replica_count() != 1 || num_partitions < 2) {
+  const xla::DeviceAssignment& da = build.device_assignment();
+  return da.replica_count() == 1 && da.computation_count() >= 2;
+}
+
+absl::StatusOr<std::optional<TopologySubslice>> MaybeMakeSubslice(
+    const xla::PjRtClient& client, const xla::CompileOptions& options) {
+  if (client.platform_id() != xla::TpuId() || !IsSubsliceCandidate(options)) {
     return std::nullopt;
   }
   TT_ASSIGN_OR_RETURN(const xla::PjRtTopologyDescription* const topology,
                       client.GetTopologyDescription());
+  return MaybeMakeSubsliceFromTopology(*topology, options);
+}
+
+}  // namespace
+
+std::vector<int64_t> FlattenDeviceAssignment(  // INT_VEC_OK
+    const xla::DeviceAssignment& device_assignment) {
+  std::vector<int64_t> flat;  // INT_VEC_OK
+  flat.reserve(static_cast<size_t>(device_assignment.replica_count()) *
+               static_cast<size_t>(device_assignment.computation_count()));
+  for (int r = 0; r < device_assignment.replica_count(); ++r) {
+    for (int c = 0; c < device_assignment.computation_count(); ++c) {
+      flat.push_back(device_assignment(r, c));
+    }
+  }
+  return flat;
+}
+
+absl::StatusOr<std::optional<TopologySubslice>> MaybeMakeSubsliceFromTopology(
+    const xla::PjRtTopologyDescription& topology,
+    const xla::CompileOptions& options) {
+  if (topology.platform_id() != xla::TpuId() || !IsSubsliceCandidate(options)) {
+    return std::nullopt;
+  }
+  const xla::DeviceAssignment& device_assignment =
+      options.executable_build_options.device_assignment();
+  const int num_partitions = device_assignment.computation_count();
+
   TT_ASSIGN_OR_RETURN(const int num_devices,
-                      topology->LogicalDeviceCountOfDefaultType());
+                      topology.LogicalDeviceCountOfDefaultType());
   if (num_partitions >= num_devices) {
     return std::nullopt;
   }
   TT_ASSIGN_OR_RETURN(const int cores_per_chip,
-                      topology->LogicalDeviceCountOfDefaultTypePerChip());
+                      topology.LogicalDeviceCountOfDefaultTypePerChip());
 
   // The chip and core of each partition, and the box of their chips.
   std::vector<ChipAndCore> chip_and_core;
@@ -91,7 +114,7 @@ absl::StatusOr<std::optional<Subslice>> MaybeMakeSubslice(
     }
     TT_ASSIGN_OR_RETURN(
         const auto location,
-        topology->ChipCoordAndCoreIndexForLogicalDeviceOfDefaultType(
+        topology.ChipCoordAndCoreIndexForLogicalDeviceOfDefaultType(
             xla::GlobalDeviceId(device_id)));
     chip_and_core.push_back({location.first, location.second});
   }
@@ -115,7 +138,7 @@ absl::StatusOr<std::optional<Subslice>> MaybeMakeSubslice(
   // torch_tpu runs one process per core with single-device chips-per-host
   // bounds (see environment.cc), so the box of chips is given as host bounds.
   absl::StatusOr<std::unique_ptr<xla::PjRtTopologyDescription>>
-      subslice_topology = topology->Subslice(
+      subslice_topology = topology.Subslice(
           MakeSingleDeviceTpuBounds<xla::PjRtDeviceDimensions>(cores_per_chip),
           MakeTpuChipBounds<xla::PjRtDeviceDimensions>(box[0], box[1], box[2],
                                                        cores_per_chip));
@@ -124,8 +147,8 @@ absl::StatusOr<std::optional<Subslice>> MaybeMakeSubslice(
                  << box.ToString() << ": " << subslice_topology.status();
     return std::nullopt;
   }
-  Subslice subslice{*std::move(subslice_topology), min_chip,
-                    xla::DeviceAssignment(1, num_partitions)};
+  TopologySubslice subslice{*std::move(subslice_topology), min_chip, box,
+                            xla::DeviceAssignment(1, num_partitions)};
   for (int p = 0; p < num_partitions; ++p) {
     const auto& [chip, core] = chip_and_core[p];
     const xla::PjRtDeviceDimensions subslice_chip{
@@ -140,23 +163,26 @@ absl::StatusOr<std::optional<Subslice>> MaybeMakeSubslice(
   return subslice;
 }
 
-}  // namespace
-
-absl::StatusOr<std::optional<xla::PjRtDeviceDimensions>> GetSubsliceOrigin(
+absl::StatusOr<std::optional<SubslicePlacement>> GetSubslicePlacement(
     const xla::PjRtClient& client, const xla::CompileOptions& options) {
-  TT_ASSIGN_OR_RETURN(std::optional<Subslice> subslice,
+  TT_ASSIGN_OR_RETURN(std::optional<TopologySubslice> subslice,
                       MaybeMakeSubslice(client, options));
   if (!subslice.has_value()) {
     return std::nullopt;
   }
-  return subslice->origin;
+  return SubslicePlacement{
+      .origin = subslice->origin,
+      .bounds = subslice->bounds,
+      .subslice_device_assignment =
+          FlattenDeviceAssignment(subslice->device_assignment),
+  };
 }
 
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
 CompileAndLoadMaybeSubslice(xla::PjRtClient& client,
                             xla::MaybeOwningMlirModule module,
                             xla::CompileOptions options) {
-  TT_ASSIGN_OR_RETURN(std::optional<Subslice> subslice,
+  TT_ASSIGN_OR_RETURN(std::optional<TopologySubslice> subslice,
                       MaybeMakeSubslice(client, options));
   if (!subslice.has_value()) {
     return client.CompileAndLoad(std::move(module), std::move(options));

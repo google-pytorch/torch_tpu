@@ -608,6 +608,65 @@ def _run_broadcast() -> None:
     handle.wait()
     utils.assert_close(x.cpu(), expected)
 
+  # Also exercise the SPMD-symmetric broadcast lowering (used under
+  # `@spmd_safe` / FX tracing) for 1D, scalar, and packed `float4_e2m1fn_x2`
+  # tensors.
+  @torch.tpu.distributed.spmd_safe
+  def _spmd_broadcast(t: torch.Tensor, src_rank: int) -> torch.Tensor:
+    torch.distributed.broadcast(t, src=src_rank)
+    return t
+
+  @torch.tpu.distributed.spmd_safe
+  def _spmd_functional_broadcast(
+      t: torch.Tensor, src_rank: int
+  ) -> torch.Tensor:
+    # pylint: disable=protected-access
+    out = torch.ops._c10d_functional.broadcast(
+        t, src_rank, dist.group.WORLD.group_name
+    )
+    return torch.ops._c10d_functional.wait_tensor(out)
+    # pylint: enable=protected-access
+
+  compiled_spmd_broadcast = torch.compile(
+      _spmd_functional_broadcast, backend="tpu", fullgraph=True
+  )
+
+  def _fp4_bytes_for_rank(r: int) -> torch.Tensor:
+    # Avoid the -0.0 nibble (0x8), which TPU FP4 canonicalizes to +0.0 (0x0).
+    hi0 = (r % 7) + 1
+    lo0 = ((r + 2) % 7) + 1
+    hi1 = ((r + 4) % 7) + 9
+    lo1 = ((r + 6) % 7) + 1
+    return torch.tensor([(hi0 << 4) | lo0, (hi1 << 4) | lo1], dtype=torch.uint8)
+
+  for broadcast_fn in (_spmd_broadcast, compiled_spmd_broadcast):
+    for src_rank in (0, world_size - 1):
+      x_spmd = torch.tensor(
+          [0.0, 1.0, float(rank), float(rank**2)], device="tpu"
+      )
+      x_out = broadcast_fn(x_spmd, src_rank)
+      utils.assert_close(
+          x_out.cpu(),
+          torch.tensor([0.0, 1.0, float(src_rank), float(src_rank**2)]),
+      )
+
+      s_spmd = torch.tensor(float(rank + 3), device="tpu")
+      s_out = broadcast_fn(s_spmd, src_rank)
+      utils.assert_close(s_out.cpu(), torch.tensor(float(src_rank + 3)))
+
+      empty_spmd = torch.empty((0, 4), dtype=torch.float32, device="tpu")
+      empty_out = broadcast_fn(empty_spmd, src_rank)
+      utils.assert_close(
+          empty_out.cpu(), torch.empty((0, 4), dtype=torch.float32)
+      )
+
+      fp4_spmd = (
+          _fp4_bytes_for_rank(rank).view(torch.float4_e2m1fn_x2).to("tpu")
+      )
+      fp4_out = broadcast_fn(fp4_spmd, src_rank)
+      expected_fp4 = _fp4_bytes_for_rank(src_rank)
+      utils.assert_close(fp4_out.cpu().view(torch.uint8), expected_fp4)
+
 
 def _run_broadcast_objects() -> None:
   """Tests broadcast_object_list collective."""
@@ -664,9 +723,6 @@ def _run_isend_irecv() -> None:
   if rank > 0:
     src_rank = rank - 1
     recv_work = torch.tpu.ops.recv([recv_buffer], src=src_rank, tag=src_rank)
-
-    # For irecv, we must wait to ensure the buffer is filled before assertion
-    assert recv_work is not None
     recv_work.wait()
 
     expected = torch.tensor([[float(src_rank), float(src_rank**2)]])
@@ -675,6 +731,26 @@ def _run_isend_irecv() -> None:
   # Ensure the send operation is also completed before exiting
   if send_work is not None:
     send_work.wait()
+
+  # Also exercise c10d::Work.wait(timeout) via dist.isend / dist.irecv (positive
+  # timeout wait followed by a second wait hitting the completed-future path).
+  dist_recv_buf = torch.zeros_like(x)
+  dist_send_work = (
+      dist.isend(x, dst=rank + 1, tag=100 + rank)
+      if rank < world_size - 1
+      else None
+  )
+  if rank > 0:
+    src_rank = rank - 1
+    dist_recv_work = dist.irecv(dist_recv_buf, src=src_rank, tag=100 + src_rank)
+    assert dist_recv_work is not None
+    assert dist_recv_work.wait(datetime.timedelta(seconds=60))
+    assert dist_recv_work.wait(datetime.timedelta(seconds=5))
+    expected = torch.tensor([[float(src_rank), float(src_rank**2)]])
+    utils.assert_close(dist_recv_buf.cpu(), expected)
+
+  if dist_send_work is not None:
+    assert dist_send_work.wait(datetime.timedelta(seconds=60))
 
 
 def _synchronized_store_num_keys(store: dist.Store) -> int:
@@ -1635,6 +1711,65 @@ class CollectiveOpsTest(continuous_test_utils.TpuMultiProcContinuousTest):
   @absltest.skipIf(_IS_TPU_V7, _SKIP_P2P_ON_TPU_V7_REASON)
   def test_isend_irecv_does_not_leak_store_keys(self) -> None:
     _run_isend_irecv_does_not_leak_store_keys()
+
+  @absltest.skipIf(_IS_TPU_V7, _SKIP_P2P_ON_TPU_V7_REASON)
+  def test_p2p_float4_roundtrip(self) -> None:
+    world_size = dist.get_world_size()
+    if world_size < 2 or world_size % 2 != 0:
+      return
+    rank = dist.get_rank()
+    peer = rank ^ 1
+    # Avoid -0.0 nibble (0x8) since TPU FP4 can canonicalize -0.0 to +0.0.
+    fp4_bytes = torch.tensor(
+        [0x12, 0x34, 0x56, 0x79], dtype=torch.uint8, device="tpu"
+    )
+    if rank % 2 == 0:
+      dist.send(fp4_bytes.view(torch.float4_e2m1fn_x2), dst=peer, tag=1)
+    else:
+      fp4_recv = torch.zeros(4, dtype=torch.uint8, device="tpu").view(
+          torch.float4_e2m1fn_x2
+      )
+      dist.recv(fp4_recv, src=peer, tag=1)
+      utils.assert_close(fp4_recv.view(torch.uint8).cpu(), fp4_bytes.cpu())
+
+    # Also verify a transposed 2D FP4 view whose packed dim is axis 0.
+    fp4_bytes_2d = torch.tensor(
+        [[0x12, 0x34], [0x56, 0x79]], dtype=torch.uint8, device="tpu"
+    )
+    if rank % 2 == 0:
+      dist.send(fp4_bytes_2d.view(torch.float4_e2m1fn_x2).t(), dst=peer, tag=2)
+    else:
+      fp4_recv_2d = (
+          torch.zeros((2, 2), dtype=torch.uint8, device="tpu")
+          .view(torch.float4_e2m1fn_x2)
+          .t()
+      )
+      dist.recv(fp4_recv_2d, src=peer, tag=2)
+      utils.assert_close(
+          fp4_recv_2d.t().contiguous().view(torch.uint8).cpu(),
+          fp4_bytes_2d.cpu(),
+          preamble="transposed FP4 roundtrip mismatch",
+      )
+
+    # Also verify a sliced non-zero-offset FP4 view (partial overwrite via
+    # AsStridedInverse) preserves flanking rows.
+    fp4_slice_bytes = torch.tensor(
+        [[0x12, 0x34], [0x56, 0x79]], dtype=torch.uint8, device="tpu"
+    )
+    if rank % 2 == 0:
+      dist.send(fp4_slice_bytes.view(torch.float4_e2m1fn_x2), dst=peer, tag=3)
+    else:
+      fp4_buf = torch.zeros((4, 2), dtype=torch.uint8, device="tpu").view(
+          torch.float4_e2m1fn_x2
+      )
+      dist.recv(fp4_buf[1:3], src=peer, tag=3)
+      expected_buf = torch.zeros((4, 2), dtype=torch.uint8)
+      expected_buf[1:3] = fp4_slice_bytes.cpu()
+      utils.assert_close(
+          fp4_buf.view(torch.uint8).cpu(),
+          expected_buf,
+          preamble="sliced offset FP4 roundtrip mismatch",
+      )
 
 
 @absltest.skipIf(
