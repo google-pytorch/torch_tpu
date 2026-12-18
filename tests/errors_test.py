@@ -12900,8 +12900,8 @@ Note: this function is intended to be used with the output produced by torch.lin
 
   def test_uniform_unsupported_dtype(self):
     with et.assert_raises_message(
-        RuntimeError,
-        tpu="""uniform_(): expected the input dtype to be floating point or complex, got int32""",
+        NotImplementedError,
+        tpu="""uniform_(): not implemented for int32""",
         gpu=""""check_uniform_bounds" not implemented for 'Int'""",
     ):
       torch.zeros(5, dtype=torch.int32, device=et.device()).uniform_()
@@ -12918,8 +12918,8 @@ Note: this function is intended to be used with the output produced by torch.lin
   def test_uniform_empty_unsupported_dtype(self):
     t_int = torch.empty(0, dtype=torch.int32, device=et.device())
     with et.assert_raises_message(
-        RuntimeError,
-        tpu="""uniform_(): expected the input dtype to be floating point or complex, got int32""",
+        NotImplementedError,
+        tpu="""uniform_(): not implemented for int32""",
         gpu=""""check_uniform_bounds" not implemented for 'Int'""",
     ):
       t_int.uniform_(0.0, 1.0)
