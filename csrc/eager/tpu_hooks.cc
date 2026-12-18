@@ -499,7 +499,22 @@ bool TpuDeviceGuardImpl::IsStreamCapturing(const c10::Stream& stream) const {
   return torch_tpu::IsStreamCapturing(stream.device_index(), stream.id());
 }
 
-C10_REGISTER_GUARD_IMPL(PrivateUse1, TpuDeviceGuardImpl);
+namespace {
+
+// Register with static storage instead of C10_REGISTER_GUARD_IMPL (which
+// heap-allocates with `new`): on CPU-only hosts, PyTorch's
+// ensureDeviceGuardSet() overwrites the registry slot with a static
+// FakeGuardImpl, which would otherwise orphan the heap allocation and trigger
+// a LeakSanitizer failure.
+const TpuDeviceGuardImpl* GetTpuDeviceGuardImpl() {
+  static const absl::NoDestructor<TpuDeviceGuardImpl> guard_impl;
+  return guard_impl.get();
+}
+
+const c10::impl::DeviceGuardImplRegistrar kTpuDeviceGuardRegistrar(
+    c10::DeviceType::PrivateUse1, GetTpuDeviceGuardImpl());
+
+}  // namespace
 
 struct TORCH_API TpuHooksInterface : public at::PrivateUse1HooksInterface {
   ~TpuHooksInterface() override = default;
