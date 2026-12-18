@@ -62,6 +62,18 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "pallas_mesh_metadata_test",
+    srcs = ["pallas_mesh_metadata_test.py"],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/device:_device_ops_backend",
+        "//src/torch_tpu/_internal/pallas:pallas_lib",
+    ],
+)
+
+torch_tpu_py_test(
     name = "pallas_signature_test",
     srcs = ["pallas_signature_test.py"],
     env = {
