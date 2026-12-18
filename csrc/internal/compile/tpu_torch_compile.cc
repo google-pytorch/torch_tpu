@@ -80,6 +80,7 @@
 #include "csrc/ops/view_decomposition/contiguous_to_view.h"
 #include "csrc/ops/view_decomposition/decomposition.h"
 #include "csrc/ops/view_decomposition/strided_layout.h"
+#include "csrc/pjrt/pjrt_execute.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/LogicalResult.h"
@@ -2759,6 +2760,15 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         "Returns a tensor with equivalent logical values to the input tensor, "
         "but with the given strides and storage offset, copying "
         "data as necessary.");
+  m.def("get_argument_relayout_fallback_count",
+        &GetArgumentRelayoutFallbackCount,
+        "Returns the number of argument buffers relaid out on-device by the "
+        "argument-layout mismatch fallback.");
+  m.def("reset_argument_relayout_fallback_count",
+        &ResetArgumentRelayoutFallbackCount,
+        "Resets the argument-layout mismatch fallback counter to zero.");
+  m.def("get_argument_relayout_cache_size", &GetArgumentRelayoutCacheSize,
+        "Returns the number of cached 1-op argument relayout executables.");
   m.def("is_graph_capture_active", &IsGraphCaptureActive,
         "Returns whether a TPU graph capture is currently active in this "
         "process.");

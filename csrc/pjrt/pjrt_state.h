@@ -45,9 +45,11 @@
 
 namespace torch_tpu {
 
-// Function pointer hooks for fork detection and runtime initialization.
+// Function pointer hooks for fork detection, runtime initialization, and
+// shutdown cleanup.
 using BadForkChecker = bool (*)();
 using OnInitializedHook = void (*)();
+using PreShutdownHook = void (*)();
 
 // PjRt initialization options. Defaults to TPU.
 struct PjRtInitializationOptions {
@@ -233,10 +235,17 @@ class PjrtBackend {
       std::vector<std::shared_ptr<xla::PjRtBuffer>> ephemeral_buffers)
       ABSL_LOCKS_EXCLUDED(ephemeral_callbacks_mu_);
 
+  // Registers a hook to run during `Shutdown()` after waiting for pending
+  // `RetainUntilReady()` callbacks and before destroying the PjRt client.
+  // Duplicate registrations of the same function pointer are ignored.
+  void RegisterPreShutdownHook(PreShutdownHook hook)
+      ABSL_LOCKS_EXCLUDED(pre_shutdown_hooks_mu_);
+
   // Shuts down the PjRt runtime and resets the global state. Waits for pending
-  // `RetainUntilReady()` callbacks without holding `mutex_`, and then destroys
-  // the PjRt client.
-  void Shutdown() ABSL_LOCKS_EXCLUDED(mutex_, ephemeral_callbacks_mu_);
+  // `RetainUntilReady()` callbacks without holding `mutex_`, invokes any
+  // registered pre-shutdown hooks, and then destroys the PjRt client.
+  void Shutdown() ABSL_LOCKS_EXCLUDED(mutex_, ephemeral_callbacks_mu_,
+                                      pre_shutdown_hooks_mu_);
 
  private:
   friend class absl::NoDestructor<PjrtBackend>;
@@ -271,6 +280,9 @@ class PjrtBackend {
   // `Shutdown()` waits until it is zero.
   int64_t pending_ephemeral_callbacks_
       ABSL_GUARDED_BY(ephemeral_callbacks_mu_) = 0;
+  absl::Mutex pre_shutdown_hooks_mu_;
+  std::vector<PreShutdownHook> pre_shutdown_hooks_
+      ABSL_GUARDED_BY(pre_shutdown_hooks_mu_);
   std::atomic<BadForkChecker> bad_fork_checker_{nullptr};
   std::atomic<OnInitializedHook> on_initialized_hook_{nullptr};
 };

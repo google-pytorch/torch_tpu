@@ -302,6 +302,7 @@ TORCH_TPU_ENABLE_DEBUG_CHECKS: {category: Environment Variable, defined_in: csrc
 TORCH_TPU_INTERNAL_BLOCK_ON_STREAM_EXIT: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Internal}
 TORCH_TPU_INTERNAL_CHECK_ERROR_FORMAT: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Internal}
 TORCH_TPU_INTERNAL_DETECT_REPEATED_OPS: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Internal}
+TORCH_TPU_INTERNAL_DISABLE_ARGUMENT_RELAYOUT_FALLBACK: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Internal}
 TORCH_TPU_INTERNAL_DISABLE_INPLACE_BUFFER_DONATION: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Internal}
 TORCH_TPU_INTERNAL_DUMP_MLIR_PASSES_TO: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Internal}
 TORCH_TPU_INTERNAL_ENABLE_REASSOCIATE_NORM_WEIGHTS: {category: Environment Variable, defined_in: csrc/common/env_vars.h, stage: Internal}

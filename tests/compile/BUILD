@@ -916,4 +916,73 @@ torch_tpu_py_test(
     ],
 )
 
+torch_tpu_py_test(
+    name = "argument_relayout_fallback_test",
+    srcs = ["argument_relayout_fallback_test.py"],
+    oss_presubmit_tpu_generation = tpu_gen(
+        "v7",
+        reason = "Faster compilation on single-chip TPU v7",
+    ),
+    tags = [
+        "requires-tpu-v5lite",
+    ],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "argument_relayout_fallback_disabled_test",
+    srcs = ["argument_relayout_fallback_test.py"],
+    env = {
+        "TORCH_TPU_INTERNAL_DISABLE_ARGUMENT_RELAYOUT_FALLBACK": "1",
+    },
+    main = "argument_relayout_fallback_test.py",
+    oss_presubmit_tpu_generation = tpu_gen(
+        "v7",
+        reason = "Faster compilation on single-chip TPU v7",
+    ),
+    tags = [
+        "requires-tpu-v5lite",
+    ],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "argument_relayout_fallback_benchmark_test",
+    srcs = ["argument_relayout_fallback_benchmark_test.py"],
+    oss_presubmit_tpu_generation = tpu_gen(
+        "v7",
+        reason = "Faster compilation and high HBM bandwidth on single-chip TPU v7",
+    ),
+    tags = [
+        "nofastbuild",
+        "requires-tpu-v5lite",
+    ],
+    deps = [
+        "//shims/absl_py/flags",
+        "//shims/absl_py/logging",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
 torch_tpu_package_end()

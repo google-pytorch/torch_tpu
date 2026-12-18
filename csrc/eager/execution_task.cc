@@ -378,7 +378,8 @@ absl::StatusOr<ExecutionTask> ExecutionTask::FromExecutable(
     std::vector<DeviceBufferRef> arguments,
     std::vector<DeviceBufferRef> outputs, std::string_view task_name,
     const BufferDonationPolicy donation_policy,
-    absl::flat_hash_set<int> non_donatable_parameters) {
+    absl::flat_hash_set<int> non_donatable_parameters,
+    const ArgumentLayoutValidation layout_validation) {
 #ifndef NDEBUG
   for (const auto& argument : arguments) {
     if (argument.is_placeholder()) {
@@ -402,9 +403,8 @@ absl::StatusOr<ExecutionTask> ExecutionTask::FromExecutable(
 
   return ExecutionTask(std::string(task_name), std::move(arguments),
                        std::move(outputs), std::move(compiled_kernel),
-                       ArgumentLayoutValidation::kValidate,
-                       CorePinningMode::kUnpinned, donation_policy,
-                       std::move(non_donatable_parameters));
+                       layout_validation, CorePinningMode::kUnpinned,
+                       donation_policy, std::move(non_donatable_parameters));
 }
 
 absl::StatusOr<ExecutionTask> ExecutionTask::FromTraversalWithLogging(
@@ -496,7 +496,7 @@ absl::StatusOr<PjRtBufferPointers> RunSequentialExecutables(
     stage_known_shapes.clear();
     const absl::Span<const xla::Shape> stage_output_shapes =
         executable->output_device_shapes();
-    if (layout_validation == ArgumentLayoutValidation::kValidate &&
+    if (layout_validation != ArgumentLayoutValidation::kSkip &&
         &executable != &executables.back() &&
         stage_output_shapes.size() == results.size()) {
       stage_known_shapes.reserve(stage_output_shapes.size());
@@ -728,7 +728,7 @@ absl::Status ExecutionTask::RunInternal() {
 
   absl::InlinedVector<const xla::Shape* absl_nullable, 64>
       known_argument_shapes;
-  if (layout_validation_ == ArgumentLayoutValidation::kValidate) {
+  if (layout_validation_ != ArgumentLayoutValidation::kSkip) {
     known_argument_shapes.reserve(arguments_.size());
     for (const DeviceBufferRef& argument : arguments_) {
       known_argument_shapes.push_back(argument.known_device_shape());

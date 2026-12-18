@@ -120,7 +120,9 @@ class ExecutionTask {
       std::vector<DeviceBufferRef> arguments,
       std::vector<DeviceBufferRef> outputs, std::string_view task_name = "",
       BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow,
-      absl::flat_hash_set<int> non_donatable_parameters = {});
+      absl::flat_hash_set<int> non_donatable_parameters = {},
+      ArgumentLayoutValidation layout_validation =
+          ArgumentLayoutValidation::kValidate);
 
   // Runs the execution task. This will:
   //   * Wait for all arguments to be materialized

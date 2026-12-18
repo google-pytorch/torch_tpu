@@ -126,6 +126,7 @@ torch_tpu_cc_library(
         "//csrc/ops/view_decomposition:contiguous_to_view",
         "//csrc/ops/view_decomposition:decomposition",
         "//csrc/ops/view_decomposition:strided_layout",
+        "//csrc/pjrt:pjrt_execute",
         "//csrc/pjrt:pjrt_state",
         "//shims/pybind11",
         "//shims/torch",
