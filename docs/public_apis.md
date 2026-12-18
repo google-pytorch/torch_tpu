@@ -158,6 +158,7 @@ process. Use it at your own risk. Using it triggers a one-time warning.
 *   `torch.tpu.manual_seed_all`
 *   `torch.tpu.ops.align_jagged_to_multiple`
 *   `torch.tpu.ops.all_gather_dim`
+*   `torch.tpu.ops.linear_cross_entropy`
 *   `torch.tpu.ops.optimization_barrier`
 *   `torch.tpu.ops.ragged_all_to_all`
 *   `torch.tpu.ops.ragged_dot`

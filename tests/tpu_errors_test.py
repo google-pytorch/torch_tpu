@@ -11207,5 +11207,418 @@ class LinearCrossEntropyTpuErrorsTest(et.TpuOnlyErrorTestBase):
       torch.nn.functional.linear_cross_entropy(x, w, t, options=options)
 
 
+class TpuLinearCrossEntropyTpuErrorsTest(et.TpuOnlyErrorTestBase):
+  """TPU-only error tests for fused chunked torch.ops.tpu._linear_cross_entropy."""
+
+  @parameterized.parameters("input", "weight", "target", "bias")
+  @et.why_tpu_only("torch.ops.tpu._linear_cross_entropy is a TPU-only op.")
+  def test_non_tpu_device(self, on_cpu: str):
+    dev = et.device()
+    x = torch.randn((4, 3), device="cpu" if on_cpu == "input" else dev)
+    w = torch.randn((5, 3), device="cpu" if on_cpu == "weight" else dev)
+    t = torch.zeros(
+        (4,), dtype=torch.int64, device="cpu" if on_cpu == "target" else dev
+    )
+    b = torch.randn((5,), device="cpu" if on_cpu == "bias" else dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""linear_cross_entropy(): expected tensor to be on tpu, got cpu""",
+    ):
+      torch.ops.tpu._linear_cross_entropy(
+          x, w, t, b, 1.0, None, -100, False, False, 4, torch.float32
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="non_float_input",
+          x_dtype=torch.int32,
+          w_dtype=torch.int32,
+          t_dtype=torch.int64,
+          b_dtype=None,
+          acc_dtype=torch.float32,
+          expected_tpu="""linear_cross_entropy(): expected input to have floating point dtype, got int32""",
+      ),
+      dict(
+          testcase_name="weight_dtype_mismatch",
+          x_dtype=torch.float32,
+          w_dtype=torch.bfloat16,
+          t_dtype=torch.int64,
+          b_dtype=None,
+          acc_dtype=torch.float32,
+          expected_tpu="""linear_cross_entropy(): expected weight dtype to match input dtype float32, got bfloat16""",
+      ),
+      dict(
+          testcase_name="bias_dtype_mismatch",
+          x_dtype=torch.float32,
+          w_dtype=torch.float32,
+          t_dtype=torch.int64,
+          b_dtype=torch.bfloat16,
+          acc_dtype=torch.float32,
+          expected_tpu="""linear_cross_entropy(): expected bias dtype to match input dtype float32, got bfloat16""",
+      ),
+      dict(
+          testcase_name="invalid_acc_dtype",
+          x_dtype=torch.float32,
+          w_dtype=torch.float32,
+          t_dtype=torch.int64,
+          b_dtype=None,
+          acc_dtype=torch.bfloat16,
+          expected_tpu="""linear_cross_entropy(): expected acc_dtype to match input dtype float32 (or float32 for float16/bfloat16 input), got bfloat16""",
+      ),
+      dict(
+          testcase_name="invalid_target_dtype",
+          x_dtype=torch.float32,
+          w_dtype=torch.float32,
+          t_dtype=torch.float32,
+          b_dtype=None,
+          acc_dtype=torch.float32,
+          expected_tpu="""linear_cross_entropy(): expected target dtype to be int32 or int64, got float32""",
+      ),
+  )
+  @et.why_tpu_only("torch.ops.tpu._linear_cross_entropy is a TPU-only op.")
+  def test_invalid_dtypes(
+      self,
+      x_dtype: torch.dtype,
+      w_dtype: torch.dtype,
+      t_dtype: torch.dtype,
+      b_dtype: torch.dtype | None,
+      acc_dtype: torch.dtype,
+      expected_tpu: str,
+  ):
+    dev = et.device()
+    x = torch.zeros((4, 3), dtype=x_dtype, device=dev)
+    w = torch.zeros((5, 3), dtype=w_dtype, device=dev)
+    t = torch.zeros((4,), dtype=t_dtype, device=dev)
+    b = (
+        torch.zeros((5,), dtype=b_dtype, device=dev)
+        if b_dtype is not None
+        else None
+    )
+    with et.assert_raises_message(RuntimeError, tpu=expected_tpu):
+      torch.ops.tpu._linear_cross_entropy(
+          x, w, t, b, 1.0, None, -100, False, False, 4, acc_dtype
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="zero_temperature",
+          temperature=0.0,
+          logit_softcap=None,
+          chunk_size=4,
+          expected_tpu="""linear_cross_entropy(): expected temperature to be finite and > 0, got 0""",
+      ),
+      dict(
+          testcase_name="nan_temperature",
+          temperature=float("nan"),
+          logit_softcap=None,
+          chunk_size=4,
+          expected_tpu="""linear_cross_entropy(): expected temperature to be finite and > 0, got nan""",
+      ),
+      dict(
+          testcase_name="zero_softcap",
+          temperature=1.0,
+          logit_softcap=0.0,
+          chunk_size=4,
+          expected_tpu="""linear_cross_entropy(): expected logit_softcap to be finite and > 0, got 0""",
+      ),
+      dict(
+          testcase_name="nan_softcap",
+          temperature=1.0,
+          logit_softcap=float("nan"),
+          chunk_size=4,
+          expected_tpu="""linear_cross_entropy(): expected logit_softcap to be finite and > 0, got nan""",
+      ),
+      dict(
+          testcase_name="non_positive_chunk_size",
+          temperature=1.0,
+          logit_softcap=None,
+          chunk_size=0,
+          expected_tpu="""linear_cross_entropy(): expected chunk_size >= 1, got 0""",
+      ),
+  )
+  @et.why_tpu_only("torch.ops.tpu._linear_cross_entropy is a TPU-only op.")
+  def test_invalid_scalars(
+      self,
+      temperature: float,
+      logit_softcap: float | None,
+      chunk_size: int,
+      expected_tpu: str,
+  ):
+    dev = et.device()
+    x = torch.randn((4, 3), device=dev)
+    w = torch.randn((5, 3), device=dev)
+    t = torch.zeros((4,), dtype=torch.int64, device=dev)
+    with et.assert_raises_message(RuntimeError, tpu=expected_tpu):
+      torch.ops.tpu._linear_cross_entropy(
+          x,
+          w,
+          t,
+          None,
+          temperature,
+          logit_softcap,
+          -100,
+          False,
+          False,
+          chunk_size,
+          torch.float32,
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="input_not_2d",
+          x_shape=(4, 3, 2),
+          w_shape=(5, 3),
+          t_shape=(4,),
+          b_shape=None,
+          exc_type=RuntimeError,
+          expected_tpu="""linear_cross_entropy(): expected the input argument to be a 2D tensor (matrix), got 3D of shape [4, 3, 2]""",
+      ),
+      dict(
+          testcase_name="weight_not_2d",
+          x_shape=(4, 3),
+          w_shape=(5,),
+          t_shape=(4,),
+          b_shape=None,
+          exc_type=RuntimeError,
+          expected_tpu="""linear_cross_entropy(): expected the weight argument to be a 2D tensor (matrix), got 1D of shape [5]""",
+      ),
+      dict(
+          testcase_name="inner_dim_mismatch",
+          x_shape=(4, 3),
+          w_shape=(5, 4),
+          t_shape=(4,),
+          b_shape=None,
+          exc_type=RuntimeError,
+          expected_tpu="""linear_cross_entropy(): expected input and weight to have equal last dimension, got 3 and 4""",
+      ),
+      dict(
+          testcase_name="zero_vocab_with_nonzero_batch",
+          x_shape=(4, 3),
+          w_shape=(0, 3),
+          t_shape=(4,),
+          b_shape=None,
+          exc_type=IndexError,
+          expected_tpu="""linear_cross_entropy(): expected non-zero vocab dimension when batch size > 0, got 0""",
+      ),
+      dict(
+          testcase_name="target_shape_mismatch",
+          x_shape=(4, 3),
+          w_shape=(5, 3),
+          t_shape=(3,),
+          b_shape=None,
+          exc_type=RuntimeError,
+          expected_tpu="""linear_cross_entropy(): expected target shape [4], got [3]""",
+      ),
+      dict(
+          testcase_name="bias_shape_mismatch",
+          x_shape=(4, 3),
+          w_shape=(5, 3),
+          t_shape=(4,),
+          b_shape=(6,),
+          exc_type=RuntimeError,
+          expected_tpu="""linear_cross_entropy(): expected bias shape [5], got [6]""",
+      ),
+  )
+  @et.why_tpu_only("torch.ops.tpu._linear_cross_entropy is a TPU-only op.")
+  def test_invalid_shapes(
+      self,
+      x_shape: tuple[int, ...],
+      w_shape: tuple[int, ...],
+      t_shape: tuple[int, ...],
+      b_shape: tuple[int, ...] | None,
+      exc_type: type[Exception],
+      expected_tpu: str,
+  ):
+    dev = et.device()
+    x = torch.zeros(x_shape, device=dev)
+    w = torch.zeros(w_shape, device=dev)
+    t = torch.zeros(t_shape, dtype=torch.int64, device=dev)
+    b = torch.zeros(b_shape, device=dev) if b_shape is not None else None
+    with et.assert_raises_message(exc_type, tpu=expected_tpu):
+      torch.ops.tpu._linear_cross_entropy(
+          x, w, t, b, 1.0, None, -100, False, False, 4, torch.float32
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="grad_loss_dtype_mismatch",
+          g_loss_dtype=torch.bfloat16,
+          g_ent_dtype=None,
+          g_lse_dtype=None,
+          g_loss_shape=(4,),
+          expected_tpu="""linear_cross_entropy_backward(): expected grad_loss dtype to match acc_dtype float32, got bfloat16""",
+      ),
+      dict(
+          testcase_name="grad_entropy_dtype_mismatch",
+          g_loss_dtype=None,
+          g_ent_dtype=torch.bfloat16,
+          g_lse_dtype=None,
+          g_loss_shape=(4,),
+          expected_tpu="""linear_cross_entropy_backward(): expected grad_entropy dtype to match acc_dtype float32, got bfloat16""",
+      ),
+      dict(
+          testcase_name="grad_lse_dtype_mismatch",
+          g_loss_dtype=None,
+          g_ent_dtype=None,
+          g_lse_dtype=torch.bfloat16,
+          g_loss_shape=(4,),
+          expected_tpu="""linear_cross_entropy_backward(): expected grad_lse dtype to match acc_dtype float32, got bfloat16""",
+      ),
+      dict(
+          testcase_name="grad_loss_shape_mismatch",
+          g_loss_dtype=torch.float32,
+          g_ent_dtype=None,
+          g_lse_dtype=None,
+          g_loss_shape=(3,),
+          expected_tpu="""linear_cross_entropy_backward(): expected grad_loss shape [4], got [3]""",
+      ),
+  )
+  @et.why_tpu_only("torch.ops.tpu._linear_cross_entropy is a TPU-only op.")
+  def test_backward_invalid_grad_outputs(
+      self,
+      g_loss_dtype: torch.dtype | None,
+      g_ent_dtype: torch.dtype | None,
+      g_lse_dtype: torch.dtype | None,
+      g_loss_shape: tuple[int, ...],
+      expected_tpu: str,
+  ):
+    dev = et.device()
+    x = torch.randn((4, 3), device=dev)
+    w = torch.randn((5, 3), device=dev)
+    t = torch.zeros((4,), dtype=torch.int64, device=dev)
+    g_loss = (
+        torch.ones(g_loss_shape, dtype=g_loss_dtype, device=dev)
+        if g_loss_dtype is not None
+        else None
+    )
+    g_ent = (
+        torch.ones((4,), dtype=g_ent_dtype, device=dev)
+        if g_ent_dtype is not None
+        else None
+    )
+    g_lse = (
+        torch.ones((4,), dtype=g_lse_dtype, device=dev)
+        if g_lse_dtype is not None
+        else None
+    )
+    with et.assert_raises_message(RuntimeError, tpu=expected_tpu):
+      torch.ops.tpu._linear_cross_entropy_backward(
+          g_loss,
+          g_ent,
+          g_lse,
+          x,
+          w,
+          t,
+          None,
+          1.0,
+          None,
+          -100,
+          4,
+          torch.float32,
+          True,
+          True,
+          False,
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="static_batch_mismatch_with_dynamic_d",
+          x_shape=(6, 8),
+          w_shape=(10, 8),
+          t_shape=(4,),
+          b_shape=None,
+          marks={"x": (1, 2, 16), "w": (1, 2, 16)},
+          expected_tpu="""Failed to lower FX graph with dynamic shapes to MLIR with error: linear_cross_entropy(): failed to compile traversal: expected matching static batch dimensions, got 6 and 4. Please set torch.compile(..., dynamic=False, ...) and try again.""",
+      ),
+      dict(
+          testcase_name="static_batch_exceeds_dynamic_bound",
+          x_shape=(6, 8),
+          w_shape=(10, 8),
+          t_shape=(20,),
+          b_shape=None,
+          marks={"x": (0, 2, 12)},
+          expected_tpu="""Failed to lower FX graph with dynamic shapes to MLIR with error: linear_cross_entropy(): failed to compile traversal: expected static batch dimension <= 12 (dynamic upper bound), got 20. Please set torch.compile(..., dynamic=False, ...) and try again.""",
+      ),
+      dict(
+          testcase_name="static_bias_exceeds_dynamic_vocab_bound",
+          x_shape=(6, 8),
+          w_shape=(6, 8),
+          t_shape=(6,),
+          b_shape=(16,),
+          marks={"w": (0, 2, 10)},
+          expected_tpu="""Failed to lower FX graph with dynamic shapes to MLIR with error: linear_cross_entropy(): failed to compile traversal: expected static vocab_size dimension <= 10 (dynamic upper bound), got 16. Please set torch.compile(..., dynamic=False, ...) and try again.""",
+      ),
+  )
+  @et.why_tpu_only("Bounded dynamism is a TorchTPU feature.")
+  def test_dynamic_incompatible_axis_bounds(
+      self,
+      x_shape: tuple[int, int],
+      w_shape: tuple[int, int],
+      t_shape: tuple[int, ...],
+      b_shape: tuple[int, ...] | None,
+      marks: Mapping[str, tuple[int, int, int]],
+      expected_tpu: str,
+  ):
+    dev = et.device()
+    x = torch.randn(x_shape, dtype=torch.float32, device=dev)
+    w = torch.randn(w_shape, dtype=torch.float32, device=dev)
+    t = torch.zeros(t_shape, dtype=torch.int64, device=dev)
+    b = (
+        torch.zeros(b_shape, dtype=torch.float32, device=dev)
+        if b_shape is not None
+        else None
+    )
+    tensors = {"x": x, "w": w, "t": t}
+    for name, (dim, min_val, max_val) in marks.items():
+      torch._dynamo.mark_dynamic(tensors[name], dim, min=min_val, max=max_val)
+
+    def fn(inp, weight, target, bias):
+      return torch.ops.tpu._linear_cross_entropy(
+          inp,
+          weight,
+          target,
+          bias,
+          1.0,
+          None,
+          -100,
+          False,
+          False,
+          4,
+          torch.float32,
+      )
+
+    compiled = torch.compile(fn, backend="tpu", fullgraph=True, dynamic=None)
+    with et.assert_raises_message(NotImplementedError, tpu=expected_tpu):
+      compiled(x, w, t, b)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="scalar_0d_input",
+          x_shape=(),
+          t_shape=(),
+          expected_tpu="""linear_cross_entropy(): expected input to be at least 1D, got 0D""",
+      ),
+      dict(
+          testcase_name="target_leading_shape_mismatch_3d",
+          x_shape=(2, 3, 4),
+          t_shape=(3, 2),
+          expected_tpu="""linear_cross_entropy(): expected target shape to match input leading shape [2, 3], got [3, 2]""",
+      ),
+  )
+  @et.why_tpu_only("torch.tpu.ops.linear_cross_entropy is TPU-only.")
+  def test_public_wrapper_invalid_shapes(
+      self,
+      x_shape: tuple[int, ...],
+      t_shape: tuple[int, ...],
+      expected_tpu: str,
+  ):
+    dev = et.device()
+    x = torch.zeros(x_shape, dtype=torch.float32, device=dev)
+    w = torch.zeros((5, 4), dtype=torch.float32, device=dev)
+    t = torch.zeros(t_shape, dtype=torch.int64, device=dev)
+    with et.assert_raises_message(ValueError, tpu=expected_tpu):
+      torch.tpu.ops.linear_cross_entropy(x, w, t)
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)

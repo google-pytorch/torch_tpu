@@ -18,6 +18,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import torch
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal.utils import annotations
 
 
@@ -830,9 +831,127 @@ def sparse_map_row(
   )
 
 
+@annotations.experimental(
+    "torch.tpu.ops.linear_cross_entropy is experimental and subject to change."
+)
+def linear_cross_entropy(
+    input: torch.Tensor,  # pylint: disable=redefined-builtin
+    weight: torch.Tensor,
+    target: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    temperature: float = 1.0,
+    logit_softcap: float | None = None,
+    ignore_index: int = -100,
+    return_entropy: bool = False,
+    return_lse: bool = False,
+    chunk_size: int | None = None,
+    acc_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+  """Fused batch-chunked LM-head projection and per-token cross-entropy on TPU.
+
+  TPU-extended counterpart to `torch.nn.functional.linear_cross_entropy` adding
+  `logit_softcap`, `temperature`, `return_entropy`, `return_lse`, per-token
+  `(loss, entropy, lse)` outputs, and PyTorch < 2.14 support. Computes positive
+  per-token cross-entropy (`loss = -log_probs >= 0`; RL callers can negate
+  output 0 for `log_probs = -loss`) plus optional Shannon entropy and
+  log-sum-exp directly from hidden states and the LM-head weight without
+  materializing the full `[..., V]` logits tensor in HBM (either in forward or
+  saved across forward/backward).
+
+  Distributed support:
+    - Works with `SimpleFSDP` (`full_dtensor=False`), `FSDP2` (`fully_shard`
+      wrapping the module whose `forward` invokes this op so parameters are
+      unsharded before the call), and `@torch.tpu.distributed.spmd_safe`.
+    - Direct `DTensor` inputs (e.g. vocab-parallel sharded `weight`) are not
+      currently supported.
+
+  Args:
+    input: Hidden states of shape `(*, D)` on TPU (`bfloat16`, `float16`,
+      `float32`, or `float64`).
+    weight: Projection weight of shape `(V, D)` on TPU matching `input.dtype`.
+    target: Target token indices of shape `(*,)` on TPU (`int32` or `int64`).
+    bias: Optional projection bias of shape `(V,)` on TPU matching
+      `input.dtype`.
+    temperature: Positive finite logit temperature divisor (applied after
+      `logit_softcap`).
+    logit_softcap: Optional positive finite soft-capping bound `c * tanh(h / c)`
+      applied before `temperature`.
+    ignore_index: Target index whose `loss` output and gradient are masked to
+      `0.0` (`entropy` and `lse` are not masked).
+    return_entropy: Whether to return per-token Shannon entropy `H(p)` in slot 1
+      (`None` when `False`).
+    return_lse: Whether to return per-token `logsumexp(z)` in slot 2 (`None`
+      when `False`).
+    chunk_size: Token chunk size for the fused StableHLO loop (defaults to
+      `1024`).
+    acc_dtype: Output and reduction accumulation dtype. Defaults to
+      `torch.float32` for `bfloat16`/`float16` inputs, or `input.dtype`
+      otherwise.
+
+  Returns:
+    Fixed 3-tuple `(loss, entropy, lse)` where `loss` is positive per-token
+    cross-entropy (`-log_probs >= 0`) of shape `(*,)` and dtype `acc_dtype`,
+    `entropy` has shape `(*,)` if `return_entropy` else `None`, and `lse` has
+    shape `(*,)` if `return_lse` else `None`.
+  """
+  if input.ndim == 0:
+    raise tt_errors.tt_error(
+        ValueError, "expected input to be at least 1D, got 0D"
+    )
+  if acc_dtype is None:
+    acc_dtype = (
+        torch.float32
+        if input.dtype in (torch.float16, torch.bfloat16)
+        else input.dtype
+    )
+
+  ndim = input.ndim
+  leading_shape = input.shape[:-1]
+  if ndim != 2:
+    if target.shape != leading_shape:
+      raise tt_errors.tt_error(
+          ValueError,
+          "expected target shape to match input leading shape"
+          f" {tt_errors.to_string(leading_shape)}, got"
+          f" {tt_errors.to_string(target.shape)}",
+      )
+    if ndim == 1:
+      input = input.unsqueeze(0)
+      target = target.unsqueeze(0)
+    else:
+      input = input.reshape(-1, input.shape[-1])
+      target = target.reshape(-1)
+
+  loss, entropy, lse = (
+      torch.ops.tpu._linear_cross_entropy(  # pylint: disable=protected-access
+          input,
+          weight,
+          target,
+          bias,
+          temperature,
+          logit_softcap,
+          ignore_index,
+          return_entropy,
+          return_lse,
+          1024 if chunk_size is None else chunk_size,
+          acc_dtype,
+      )
+  )
+
+  out_ent = entropy if return_entropy else None
+  out_lse = lse if return_lse else None
+  if ndim != 2:
+    loss = loss.reshape(leading_shape)
+    out_ent = None if out_ent is None else out_ent.reshape(leading_shape)
+    out_lse = None if out_lse is None else out_lse.reshape(leading_shape)
+  return (loss, out_ent, out_lse)
+
+
 # PEP 8 requires this to be a list of strings, not a tuple or a list of objects.
 __all__ = [
     # go/keep-sorted start
+    "linear_cross_entropy",
     "max_pool1d",
     "max_pool1d_backward",
     "max_pool2d",
