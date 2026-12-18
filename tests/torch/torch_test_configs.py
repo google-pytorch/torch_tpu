@@ -851,6 +851,9 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             # Asserts CUDA-specific ValueError regexes; covered in
             # errors_test.py.
             "test_scaled_addmm_validation",
+            # TODO(https://github.com/pytorch/pytorch/issues/210109): remove
+            # once the upstream test computes its float32 reference on CPU.
+            *_if_tpu_v7(["test_scaled_addmm_wgrad_accumulation"], []),
             "test_scaled_mm_block_wise_numerics",
             "test_scaled_mm_change_stride",
             "test_scaled_mm_few_rows",
