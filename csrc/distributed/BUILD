@@ -144,6 +144,23 @@ torch_tpu_cc_test(
     ],
 )
 
+torch_tpu_cc_test(
+    name = "process_group_tpu_tpu_test",
+    srcs = ["process_group_tpu_tpu_test.cc"],
+    exec_properties = {
+        "cpp_link.mem": "16g",
+    },
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":process_group_tpu",
+        "//csrc/common:oss_test_main",
+        "//csrc/pjrt:pjrt_state",
+        "//shims/torch",
+        "//shims/torch:torch_headers",
+        "//shims/torch/c10/util:base_headers",
+    ],
+)
+
 torch_tpu_cc_library(
     name = "types",
     srcs = [
