@@ -206,6 +206,7 @@ _ACCELERATOR_SPECIFIC_TEST_MODULES: Final[frozenset[str]] = frozenset({
     "inductor/test_cudacodecache",
     "inductor/test_cudagraph_trees",
     "inductor/test_custom_partitioner_fn",
+    "inductor/test_extra_kernel_configs",
     "inductor/test_flex_flash",
     "inductor/test_flex_gemm",
     "inductor/test_flydsl_flex_attention",
@@ -213,7 +214,10 @@ _ACCELERATOR_SPECIFIC_TEST_MODULES: Final[frozenset[str]] = frozenset({
     "inductor/test_flydsl_template",
     "inductor/test_fuzzer",
     "inductor/test_gpu_select_algorithm",
+    "inductor/test_inplace_padding",
     "inductor/test_mem_estimation",
+    "inductor/test_memory",
+    "inductor/test_memory_planning",
     "inductor/test_metrics",
     "inductor/test_minifier_isolate",
     "inductor/test_mix_order_reduction",
@@ -226,13 +230,17 @@ _ACCELERATOR_SPECIFIC_TEST_MODULES: Final[frozenset[str]] = frozenset({
     "inductor/test_online_softmax",
     "inductor/test_op_dtype_prop",
     "inductor/test_optimize_loop_body",
+    "inductor/test_pad_as_cat",
     "inductor/test_padding",
     "inductor/test_persistent_reduction_lanes",
+    "inductor/test_profiler",
     "inductor/test_quantization",
+    "inductor/test_regional_aoti",
     "inductor/test_reorder_for_locality_in_training",
     "inductor/test_selective_lowering",
     "inductor/test_smoke",
     "inductor/test_snode_runtime",
+    "inductor/test_split_cat_fx_aten_passes",
     "inductor/test_static_triton_launcher",
     "inductor/test_strict_numerics",
     "inductor/test_symm_mem_registry",
@@ -250,7 +258,11 @@ _ACCELERATOR_SPECIFIC_TEST_MODULES: Final[frozenset[str]] = frozenset({
     "profiler/test_kineto",
     "profiler/test_trace_validator",
     "python_native/test_native_aot_bmm",
+    "python_native/test_pointwise_cutedsl",
+    "python_native/test_pointwise_kernel",
+    "python_native/test_pointwise_tma",
     "python_native/test_rmsnorm_cutedsl",
+    "python_native/test_rng_dsl",
     "quantization/core/test_quantized_op",
     "test_cow",
     "test_cpp_extensions_aot",
@@ -293,6 +305,8 @@ _UNRUNNABLE_TEST_MODULES: Final[frozenset[str]] = frozenset({
     "distributed/_composable/fsdp/test_fully_shard_ignore_params",
     # Requires at least 4 accelerator devices (@skip_if_lt_x_gpu(4)).
     "distributed/_composable/fsdp/test_fully_shard_spmd_types",
+    # Requires at least 2 accelerator devices (@skip_if_lt_x_gpu(WORLD_SIZE)).
+    "distributed/algorithms/test_join",
     # Spawns 4 worker processes (world_size=NUM_DEVICES): workers bypass
     # torch_test_runner's upfront PrivateUse1TestBase.setUpClass()
     # (AttributeError in __mp_main__) and collide on the single /dev/vfio/*
@@ -305,6 +319,8 @@ _UNRUNNABLE_TEST_MODULES: Final[frozenset[str]] = frozenset({
     "distributed/fsdp/test_fsdp_backward_prefetch",
     # Requires at least 2 accelerator devices (@skip_if_lt_x_gpu(2)).
     "distributed/fsdp/test_fsdp_freezing_weights",
+    # Requires at least 2 accelerator devices (@skip_if_lt_x_gpu(2)).
+    "distributed/fsdp/test_fsdp_grad_acc",
     # Spawns 2-4 worker processes (world_size=2/4): workers bypass
     # torch_test_runner's upfront PrivateUse1TestBase.setUpClass()
     # (AttributeError in __mp_main__) and collide on the single /dev/vfio/*

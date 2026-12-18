@@ -270,6 +270,11 @@ torch_tpu_torch_test(
 )
 
 torch_tpu_torch_test(
+    name = "distributed_transport_fake_test",
+    torch_test_module = "distributed/test_transport_fake",
+)
+
+torch_tpu_torch_test(
     name = "distributions_constraints_test",
     torch_test_module = "distributions/test_constraints",
 )
