@@ -183,10 +183,10 @@ def _handle_scan_impl(combine_fn, init, xs, additional_inputs, reverse=False):
       ys_shape = [seq_len] + list(y.shape)
       dummy_ys.append(torch.zeros(ys_shape, dtype=y.dtype, device="meta"))
 
-  # Compile the body sub-graph to MLIR.
+  # Trace the body sub-graph to MLIR without triggering standalone compilation.
   body_args = init_args + x_list + extra_args
   body_args = _pin_offloaded_body_args(actual_combine_fn, body_args)
-  body_mlir = export.fx_to_mlir(actual_combine_fn, args=body_args)
+  body_mlir = export.trace_fx_to_mlir(actual_combine_fn, args=body_args)
 
   # Call the C++ binding to create a deferred scan operation.
   scan_direction = (
