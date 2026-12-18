@@ -12,9 +12,9 @@ description: >-
   tt-update-tolerances, and difficulty analysis for fundamentally constrained
   operators. Use when fixing operator accuracy test failures, investigating
   loose tolerances in ops_test.py, or stabilizing low-precision
-  (bfloat16/float16) lowerings. Don't use for non-lowering test failures, build
-  errors, or standard tolerance updates without lowering changes (use
-  tt-update-tolerances).
+  (bfloat16/float16) lowerings. Don't use for refreshing tolerance entries when
+  the lowering is unchanged and already correct, e.g. after a golden refresh
+  (use tt-update-tolerances), non-lowering test failures, or build errors.
 ---
 
 # TorchTPU Fixing Op Lowering Tolerances
