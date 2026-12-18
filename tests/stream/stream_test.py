@@ -456,6 +456,174 @@ class TpuStreamsTest(seed_test_utils.RepeatableTest):
 
     self.assertEqual(actual, 2)
 
+  def _keep_busy(self, stream: torch.Stream) -> torch.Tensor:
+    """Queues 100 matmuls on `stream` after warming the kernel."""
+    x = torch.full((8192, 8192), 1 / 8192, device='tpu')
+    (x @ x).to('cpu')
+    y = x
+    with torch.tpu.stream(stream):
+      for _ in range(100):
+        y = y @ x
+    return y
+
+  @oss_utils.skip_in_oss(
+      'OSS libtpu version not high enough to support pinning'
+  )
+  def test_dense_and_sparse_streams_wait_on_each_other(self):
+    """A SparseCore stream waits on a busy TensorCore stream and vice versa."""
+    dense = torch.tpu.Stream(pinned='dense')
+    sparse = torch.tpu.Stream(pinned='sparse')
+    last = torch.tpu.Stream(pinned='dense')
+    ones = torch.ones(1024).to('tpu')
+    # Warm the kernels, so that only device time is pending below.
+    with torch.tpu.stream(sparse):
+      (ones + ones).to('cpu')
+    with torch.tpu.stream(last):
+      (ones * 2).to('cpu')
+
+    y = self._keep_busy(dense)
+    with torch.tpu.stream(dense):
+      row = y[0, :1024] * 1
+      dense_done = dense.record_event()
+    sparse.wait_event(dense_done)
+    with torch.tpu.stream(sparse):
+      z = row + ones
+      sparse_done = sparse.record_event()
+    last.wait_event(sparse_done)
+    with torch.tpu.stream(last):
+      w = z * 2
+      last_done = last.record_event()
+
+    self.assertFalse(dense_done.query())
+    self.assertFalse(sparse_done.query())
+    self.assertFalse(last_done.query())
+    last_done.synchronize()
+    self.assertTrue(dense_done.query())
+    self.assertTrue(sparse_done.query())
+    utils.assert_close(z.to('cpu'), torch.full((1024,), 1 / 8192 + 1))
+    utils.assert_close(w.to('cpu'), torch.full((1024,), (1 / 8192 + 1) * 2))
+
+  @oss_utils.skip_in_oss(
+      'OSS libtpu version not high enough to support pinning'
+  )
+  def test_wait_chain_across_many_sparse_streams(self):
+    """A chain of waits across ten streams pinned to SparseCore adds up."""
+    streams = [torch.tpu.Stream(pinned='sparse') for _ in range(10)]
+    total = torch.zeros(1024).to('tpu')
+
+    previous = torch.accelerator.current_stream()
+    for stream in streams:
+      stream.wait_stream(previous)
+      with torch.tpu.stream(stream):
+        total = total + 1
+      previous = stream
+    torch.accelerator.current_stream().wait_stream(previous)
+
+    utils.assert_close(total.to('cpu'), torch.full((1024,), 10.0))
+
+  # An in-place write frees a buffer a queued op still reads; passes once
+  # queued readers keep their input buffer alive.
+  @absltest.expectedFailure
+  @oss_utils.skip_in_oss(
+      'OSS libtpu version not high enough to support pinning'
+  )
+  def test_sparse_reader_queued_behind_an_event_and_a_dense_write(self):
+    """A queued SparseCore reader and a later TensorCore write both complete."""
+    busy_stream = torch.tpu.Stream(pinned='dense')
+    sparse = torch.tpu.Stream(pinned='sparse')
+    x, warm = (torch.ones(1024).to('tpu') for _ in range(2))
+    # Warm the kernels, so that only device time is pending below.
+    with torch.tpu.stream(sparse):
+      (warm + 1).to('cpu')
+    warm.add_(1)
+    torch.accelerator.synchronize()
+
+    self._keep_busy(busy_stream)
+    busy = busy_stream.record_event()
+    sparse.wait_event(busy)
+    with torch.tpu.stream(sparse):
+      read_out = x + 1
+    x.add_(1)
+    reader_was_queued = not busy.query()
+    torch.accelerator.synchronize()
+
+    self.assertTrue(reader_was_queued, 'the busy stream ended before the write')
+    utils.assert_close(x.to('cpu'), torch.full((1024,), 2.0))
+    # The reader sees the value at the time of its call.
+    utils.assert_close(read_out.to('cpu'), torch.full((1024,), 2.0))
+
+  @parameterized.named_parameters(
+      ('sparse_reads_dense_copy', 'dense', 'sparse'),
+      ('dense_reads_sparse_copy', 'sparse', 'dense'),
+  )
+  @oss_utils.skip_in_oss(
+      'OSS libtpu version not high enough to support pinning'
+  )
+  def test_stream_consumes_copy_issued_on_other_core_stream(
+      self, issuer_pin: str, consumer_pin: str
+  ):
+    """An op on one core stream reads an in-flight host copy from the other."""
+    issuer = torch.tpu.Stream(pinned=issuer_pin)
+    consumer = torch.tpu.Stream(pinned=consumer_pin)
+    ones = torch.ones(1024).to('tpu')
+    pinned = torch.full((16384, 16384), 2.0, pin_memory=True)
+    # Warm the kernel with a different value, so only device time is pending.
+    with torch.tpu.stream(consumer):
+      (pinned.to('tpu')[-1, -1024:] + ones).to('cpu')
+    pinned.fill_(1.0)
+
+    with torch.tpu.stream(issuer):
+      batch = pinned.to('tpu', non_blocking=True)
+      copied = issuer.record_event()
+    with torch.tpu.stream(consumer):
+      out = batch[-1, -1024:] + ones
+      done = consumer.record_event()
+    copy_pending = not copied.query()
+    consumer_pending = not done.query()
+    done.synchronize()
+    copy_done = copied.query()
+
+    self.assertTrue(
+        copy_pending, 'the copy ended before its consumer was issued'
+    )
+    self.assertTrue(consumer_pending, 'the consumer ran before the copy ended')
+    self.assertTrue(copy_done, 'the consumer finished before the copy')
+    utils.assert_close(out.to('cpu'), torch.full((1024,), 2.0))
+
+  # No chip configuration runs SparseCore streams and compiler offloads;
+  # passes once one chip configuration supports both together.
+  @absltest.expectedFailure
+  @oss_utils.skip_in_oss(
+      'OSS libtpu version not high enough to support pinning'
+  )
+  def test_sparse_core_op_next_to_a_sparse_stream(self):
+    """An op the compiler runs on SparseCore works next to a pinned stream."""
+    num_rows, max_non_zeroes = 16, 8
+    int_max = 2**31 - 1
+    table = torch.arange(64, dtype=torch.float32).unsqueeze(1).repeat(1, 8)
+    # Row i holds the single index i, padded to `max_non_zeroes` slots.
+    row_pointers = torch.tensor(
+        [i * max_non_zeroes + 1 for i in range(num_rows)], dtype=torch.int32
+    )
+    indices = torch.tensor(
+        [[i] + [int_max] * (max_non_zeroes - 1) for i in range(num_rows)],
+        dtype=torch.int32,
+    ).flatten()
+    sparse_stream = torch.tpu.Stream(pinned='sparse')
+    x = torch.arange(16, dtype=torch.float32).to('tpu')
+
+    gathered = torch.tpu.ops.sparse_gather(
+        row_pointers.to('tpu'),
+        indices.to('tpu'),
+        table.to('tpu'),
+        max_non_zeroes_per_row=max_non_zeroes,
+    )
+    with torch.tpu.stream(sparse_stream):
+      y = x + 1
+
+    utils.assert_close(gathered.to('cpu')[:num_rows], table[:num_rows])
+    utils.assert_close(y.to('cpu'), torch.arange(16, dtype=torch.float32) + 1)
+
   @oss_utils.skip_in_oss(
       'OSS libtpu version not high enough to support pinning'
   )
