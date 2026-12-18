@@ -17,10 +17,13 @@
 #ifndef TORCH_TPU_CSRC_COMMON_COMPILATION_CACHE_UTILS_H_
 #define TORCH_TPU_CSRC_COMMON_COMPILATION_CACHE_UTILS_H_
 
+#include <cstdint>
+#include <memory>
 #include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -28,6 +31,7 @@
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/fingerprint_utils.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_device_dimensions.h"
 #include "xla/pjrt/pjrt_executable.h"
@@ -49,9 +53,31 @@ void AbslStringify(Sink& sink, const CacheTier tier) {
   absl::Format(&sink, "%s", absl::FormatStreamed(tier));
 }
 
+// Prefix preceding the runtime ABI fingerprint line in strings produced by
+// `FormatPjRtVersion`.
+inline constexpr std::string_view kPjRtAbiFingerprintPrefix =
+    "\nRuntime ABI fingerprint: ";
+
+// Sentinel value written after `kPjRtAbiFingerprintPrefix` when a PJRT plugin
+// does not expose a runtime ABI version.
+inline constexpr std::string_view kPjRtAbiFingerprintUnavailable =
+    "unavailable";
+
+// Formats a PjRt version string from platform version, C API major/minor
+// version, and runtime ABI version (treating `kUnimplemented` as
+// `kPjRtAbiFingerprintUnavailable`).
+absl::StatusOr<std::string> FormatPjRtVersion(
+    std::string_view platform_version, int c_api_major_version,
+    int c_api_minor_version,
+    const absl::StatusOr<std::unique_ptr<xla::PjRtRuntimeAbiVersion>>&
+        abi_version);
+
 // Returns a string that identifies the PjRt runtime behind `client`: its
 // platform version, C API version, and runtime ABI version if it reports one.
 absl::StatusOr<std::string> GetPjRtVersion(const xla::PjRtClient& client);
+
+// Returns the TorchTPU binary format/behavior version integer.
+[[nodiscard]] int GetTorchTpuBinaryVersion();
 
 // Returns the fingerprint of the TorchTPU binary version. The intent is to
 // detect potential change in TorchTPU's behavior: whenever this changes, we
@@ -65,11 +91,14 @@ absl::StatusOr<std::string> GetPjRtVersion(const xla::PjRtClient& client);
 absl::Status EnsureDirExistsRecursively(const std::string& path);
 
 // Loads a serialized executable read from the given cache, at
-// `subslice_origin` (see GetSubsliceOrigin), or with no computation origin if
-// nullopt.
+// `subslice_origin` with `subslice_bounds` (see GetSubslicePlacement), or with
+// no computation origin if nullopt.
 absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutable(
     CacheTier tier, const CompilationCacheKey& key, std::string_view data,
-    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin);
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin,
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_bounds,
+    const std::optional<std::vector<int64_t>>&  // INT_VEC_OK
+        resolved_device_assignment = std::nullopt);
 
 // Writes serialized bytes to the given tier-2 or tier-3 cache file. This is
 // best effort.

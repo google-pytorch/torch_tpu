@@ -36,6 +36,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/hash/hash.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/statusor.h"
@@ -46,6 +47,9 @@
 #include "c10/core/GradMode.h"
 #include "c10/core/ScalarType.h"
 #include "c10/util/Optional.h"
+#include "csrc/aot/compatibility.h"
+#include "csrc/aot/deviceless_compiler.h"
+#include "csrc/aot/manifest.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_cache.h"
@@ -63,8 +67,10 @@
 #include "csrc/common/tpu_subslice_utils.h"
 #include "csrc/common/utils.h"
 #include "csrc/distributed/handshake.h"
+#include "csrc/distributed/types.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_gen_impl.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/tensor_to_buffer.h"
@@ -77,8 +83,8 @@
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
 #include "csrc/ops/scan_builder.h"
-#include "csrc/ops/view_decomposition/contiguous_to_view.h"
 #include "csrc/ops/view_decomposition/decomposition.h"
+#include "csrc/ops/view_decomposition/force_strides.h"
 #include "csrc/ops/view_decomposition/strided_layout.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -875,8 +881,7 @@ at::Tensor PyGetDeviceStateTensor(const at::Generator& gen) {
 
 // Sets the internal TPU RNG state tensor {seed, offset} on a generator.
 void PySetDeviceStateTensor(const at::Generator& gen, at::Tensor rng_state) {
-  auto* device_gen = at::check_generator<DeviceGeneratorImplBase>(gen);
-  TT_THROW_IF_ERROR(device_gen->SetDeviceStateTensor(std::move(rng_state)));
+  TT_THROW_IF_ERROR(SetDeviceGeneratorStateTensor(gen, std::move(rng_state)));
 }
 
 // Creates a new export-mode generator by cloning the state of an eager
@@ -1488,77 +1493,28 @@ bool PyIsConstantTensor(const at::Tensor& tensor) {
          deferred_op->op_name() == OpName::kTorchTpuInternalConstant;
 }
 
-// Returns whether `storage_offset` is zero and every element of a tensor with
-// the given layout maps to the same memory offset as in the standard contiguous
-// layout of `shape`, i.e. the strides differ at most along size-1 dimensions
-// (or `shape` has no elements).
-bool IsPhysicallyContiguousLayout(at::IntArrayRef shape, at::IntArrayRef stride,
-                                  int64_t storage_offset) {
-  if (storage_offset != 0 || shape.size() != stride.size()) {
-    return false;
-  }
-  if (absl::c_linear_search(shape, 0)) {
-    return true;
-  }
-  int64_t expected_stride = 1;
-  for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
-    if (shape[i] > 1 && stride[i] != expected_stride) {
-      return false;
-    }
-    expected_stride *= std::max<int64_t>(shape[i], 1);
-  }
-  return true;
-}
-
-at::Tensor ForceStrides(const at::Tensor& tensor,
-                        const Dimensions& target_strides,
-                        int64_t target_storage_offset) {
-  TT_CHECK_THROW(tensor.dim() == target_strides.size(), error::kInvalidArgument)
-      << "expected target strides to have the same number of dimensions as "
-      << "the tensor, got " << target_strides.size() << " vs "
-      << tensor.ndimension();
-  TT_CHECK_THROW(target_storage_offset >= 0, error::kInvalidArgument)
-      << "expected target_storage_offset to be >= 0, got "
-      << target_storage_offset;
-
-  const at::IntArrayRef target_strides_ref(target_strides.data(),
-                                           target_strides.size());
-  if (tensor.strides() == target_strides_ref &&
-      tensor.storage_offset() == target_storage_offset) {
-    return tensor;
-  }
-
-  // Fast path: if the tensor is already contiguous with zero storage offset and
-  // the target layout only differs in strides along size-1 dimensions (e.g.
-  // shape (1, 32, 512) with stride (512, 512, 1)), every element maps to the
-  // exact same physical memory address. Update TensorImpl stride metadata on a
-  // shallow alias without allocating a new device buffer or launching a TPU
-  // copy kernel via ContiguousToView.
-  if (target_storage_offset == 0 && tensor.storage_offset() == 0 &&
-      tensor.is_contiguous() &&
-      IsPhysicallyContiguousLayout(tensor.sizes(), target_strides_ref,
-                                   target_storage_offset)) {
-    at::Tensor view = tensor.alias();
-    view.unsafeGetTensorImpl()->set_sizes_and_strides(tensor.sizes(),
-                                                      target_strides_ref, 0);
-    return view;
-  }
-
-  TT_ASSIGN_OR_THROW(DeviceBufferRef contiguous_buffer, GetBuffer(tensor));
-
-  ScopedPythonContextCapturer capturer(OpName::kForceStrides);
-  TT_ASSIGN_OR_THROW(at::Tensor view_tensor,
-                     ContiguousToView(std::move(contiguous_buffer),
-                                      target_strides, target_storage_offset));
-  return view_tensor;
+at::Tensor ForceStridesOrThrow(const at::Tensor& tensor,
+                               absl::Span<const int64_t> target_strides,
+                               int64_t target_storage_offset) {
+  TT_ASSIGN_OR_THROW(at::Tensor result, ForceStrides(tensor, target_strides,
+                                                     target_storage_offset));
+  return result;
 }
 
 at::Tensor PyForceStrides(
     const at::Tensor& tensor,
     const std::vector<int64_t>& target_strides,  // INT_VEC_OK
     int64_t target_storage_offset) {
-  return ForceStrides(tensor, CopyIntVector(target_strides),
-                      target_storage_offset);
+  return ForceStridesOrThrow(tensor, target_strides, target_storage_offset);
+}
+
+bool PyCanRestrideContiguousMetadataOnly(
+    const at::ScalarType dtype,
+    const std::vector<int64_t>& shape,           // INT_VEC_OK
+    const std::vector<int64_t>& target_strides,  // INT_VEC_OK
+    const int64_t target_storage_offset) {
+  return CanRestrideContiguousMetadataOnly(dtype, shape, target_strides,
+                                           target_storage_offset);
 }
 
 // A context manager for locking multiple generators' mutexes.
@@ -1683,7 +1639,7 @@ class FxOutputReconstructor {
     int64_t storage_offset;
     bool is_dynamic = false;
     bool is_standard_contiguous = false;
-    bool is_physically_contiguous = false;
+    bool can_restride_contiguous_metadata_only = false;
 
     bool MatchesTensor(const at::Tensor& tensor) const {
       if (is_standard_contiguous && tensor.is_contiguous() &&
@@ -1697,22 +1653,6 @@ class FxOutputReconstructor {
              tensor.strides() == at::IntArrayRef(stride.data(), stride.size());
     }
   };
-
-  static bool IsStandardContiguousLayout(const Dimensions& shape,
-                                         const Dimensions& stride,
-                                         int64_t storage_offset) {
-    if (storage_offset != 0 || shape.size() != stride.size()) {
-      return false;
-    }
-    int64_t expected_stride = 1;
-    for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
-      if (stride[i] != expected_stride) {
-        return false;
-      }
-      expected_stride *= std::max<int64_t>(shape[i], 1);
-    }
-    return true;
-  }
 
   // Fast-path categories for PyTree unflattening.
   enum class SpecKind : uint8_t {
@@ -1845,10 +1785,9 @@ class FxOutputReconstructor {
       layout.is_dynamic = idx < dynamic_flags.size() && dynamic_flags[idx];
       layout.is_standard_contiguous = IsStandardContiguousLayout(
           layout.shape, layout.stride, layout.storage_offset);
-      layout.is_physically_contiguous = IsPhysicallyContiguousLayout(
-          at::IntArrayRef(layout.shape.data(), layout.shape.size()),
-          at::IntArrayRef(layout.stride.data(), layout.stride.size()),
-          layout.storage_offset);
+      layout.can_restride_contiguous_metadata_only =
+          CanRestrideContiguousMetadataOnly(
+              layout.dtype, layout.shape, layout.stride, layout.storage_offset);
       layouts_.push_back(std::move(layout));
       ++idx;
     }
@@ -2018,13 +1957,17 @@ class FxOutputReconstructor {
     if ((entry.needs_layout_check || !outputs_are_fresh_pjrt) &&
         !layout.is_dynamic && !layout.MatchesTensor(tensor)) {
       if (outputs_are_fresh_pjrt && entry.can_move &&
-          layout.is_physically_contiguous) {
+          layout.can_restride_contiguous_metadata_only &&
+          tensor.scalar_type() == layout.dtype &&
+          tensor.sizes() ==
+              at::IntArrayRef(layout.shape.data(), layout.shape.size())) {
         tensor.unsafeGetTensorImpl()->set_sizes_and_strides(
-            at::IntArrayRef(layout.shape.data(), layout.shape.size()),
+            tensor.sizes(),
             at::IntArrayRef(layout.stride.data(), layout.stride.size()),
             layout.storage_offset);
       } else {
-        tensor = ForceStrides(tensor, layout.stride, layout.storage_offset);
+        tensor =
+            ForceStridesOrThrow(tensor, layout.stride, layout.storage_offset);
       }
     }
     return THPVariable_Wrap(std::move(tensor));
@@ -2342,6 +2285,176 @@ class CompiledExecutableRunner {
   bool updates_default_generator_state_ = false;
 };
 
+py::dict CompatibilityInfoToPyDict(const aot::RuntimeCompatibilityInfo& info) {
+  py::dict out;
+  out["torchtpu_binary_version"] = info.torchtpu_binary_version;
+  out["pjrt_version"] = info.pjrt_version;
+  out["libtpu_version"] = info.libtpu_version;
+  out["xla_flags"] = info.xla_flags;
+  out["libtpu_init_args"] = info.libtpu_init_args;
+  out["target_device_kind"] = info.target_device_kind;
+  out["num_devices"] = info.num_devices;
+  return out;
+}
+
+void PyValidateAotManifest(std::string_view manifest_json) {
+  TT_THROW_IF_ERROR(aot::ParseTpuAotManifest(manifest_json).status());
+}
+
+py::dict PyGetRuntimeCompatibilityInfo() {
+  TT_ASSIGN_OR_THROW(const aot::RuntimeCompatibilityInfo info,
+                     aot::CollectRuntimeCompatibilityInfo());
+  return CompatibilityInfoToPyDict(info);
+}
+
+py::dict PyResolveDevicelessTopologyInfo(const std::string& target_topology) {
+  TT_ASSIGN_OR_THROW(const aot::DevicelessTopologyInfo info,
+                     aot::ResolveDevicelessTopologyInfo(target_topology));
+  return CompatibilityInfoToPyDict(info.compatibility);
+}
+
+using PyDevicelessPgSpec = std::tuple<std::string,  // group_name
+                                      DeviceGroup,  // member_world_ranks
+                                      std::vector<DeviceGroup>>;  // subgroups
+
+class PyScopedDevicelessProcessGroups {
+ public:
+  PyScopedDevicelessProcessGroups(std::string target_topology,
+                                  std::vector<PyDevicelessPgSpec> raw_specs)
+      : target_topology_(std::move(target_topology)) {
+    specs_.reserve(raw_specs.size());
+    for (auto& [group_name, members, subgroups] : raw_specs) {
+      specs_.push_back(aot::DevicelessProcessGroupSpec{
+          .group_name = std::move(group_name),
+          .member_world_ranks = std::move(members),
+          .subgroup_member_world_ranks =
+              DeviceGroupList(std::move(subgroups), /*normalize=*/false),
+      });
+    }
+  }
+
+  py::dict Enter() {
+    TT_CHECK_THROW(!guard_.has_value(), error::kFailedPrecondition)
+        << "re-entering ScopedDevicelessProcessGroups is not allowed";
+    TT_ASSIGN_OR_THROW(
+        aot::ScopedDevicelessProcessGroups guard,
+        aot::ScopedDevicelessProcessGroups::Create(target_topology_, specs_));
+    guard_.emplace(std::move(guard));
+    py::dict mapping;
+    for (const auto& [pub_name, priv_name] :
+         guard_->public_to_private_names()) {
+      mapping[py::str(pub_name)] = py::str(priv_name);
+    }
+    return mapping;
+  }
+
+  void Exit(py::handle /*exc_type*/, py::handle /*exc_val*/,
+            py::handle /*exc_tb*/) {
+    if (guard_.has_value()) {
+      guard_->Restore();
+      guard_.reset();
+    }
+  }
+
+ private:
+  std::string target_topology_;
+  std::vector<aot::DevicelessProcessGroupSpec> specs_;
+  std::optional<aot::ScopedDevicelessProcessGroups> guard_;
+};
+
+struct PyDevicelessCompileResult {
+  std::shared_ptr<ContextedModule> module;
+  aot::DevicelessCompiledExecutable executable;
+  std::vector<int64_t> partition_world_ranks;  // INT_VEC_OK
+  std::optional<std::vector<int32_t>> subslice_bounds;
+  py::dict compatibility;
+};
+
+PyDevicelessCompileResult PyTraverseAndCompileDeviceless(
+    const std::vector<at::Tensor>& result_tensors,
+    const std::vector<at::Tensor>& argument_tensors,
+    const std::string& target_topology, const bool build_mlir_module = false,
+    const std::optional<std::string>& module_name = std::nullopt) {
+  ScopedPythonContextCapturer capturer(OpName::kCompileMlir);
+  ScopedPythonContextProvider provider(
+      ScopedPythonContextCapturer::GetContext());
+
+  const aot::DevicelessCompileOptions compile_options{
+      .compilation_mode = CompilationMode::kFastRuntime,
+      .build_mlir_module = build_mlir_module,
+      .module_name = module_name,
+  };
+  absl::StatusOr<aot::DevicelessCompileResult> compile_result;
+  {
+    py::gil_scoped_release release;
+    compile_result = aot::TraverseAndCompileDeviceless(
+        result_tensors, argument_tensors, target_topology, compile_options);
+  }
+  TT_ASSIGN_OR_THROW(aot::DevicelessCompileResult compiled,
+                     std::move(compile_result));
+  std::optional<std::vector<int32_t>> bounds;
+  if (compiled.executable.subslice_bounds.has_value()) {
+    bounds = std::vector<int32_t>(compiled.executable.subslice_bounds->begin(),
+                                  compiled.executable.subslice_bounds->end());
+  }
+  return PyDevicelessCompileResult{
+      .module = std::move(compiled.module),
+      .executable = std::move(compiled.executable),
+      .partition_world_ranks = std::move(compiled.partition_world_ranks),
+      .subslice_bounds = std::move(bounds),
+      .compatibility = CompatibilityInfoToPyDict(compiled.compatibility),
+  };
+}
+
+namespace {
+
+void RegisterDevicelessAotBindings(PyBindModule& m) {
+  m.def("resolve_deviceless_topology_info", &PyResolveDevicelessTopologyInfo,
+        py::arg("target_topology"),
+        "Resolves deviceless TPU topology compatibility metadata.");
+  PyBindClass<PyScopedDevicelessProcessGroups>(
+      m, "ScopedDevicelessProcessGroups",
+      "Context manager installing trace-private, hardware-free "
+      "ProcessGroupTpu backends for deviceless tracing/lowering.")
+      .def(py::init<std::string, std::vector<PyDevicelessPgSpec>>(),
+           py::arg("target_topology"), py::arg("group_specs"))
+      .def("__enter__",
+           [](PyScopedDevicelessProcessGroups& self) { return self.Enter(); })
+      .def("__exit__",
+           [](PyScopedDevicelessProcessGroups& self, const py::handle exc_type,
+              const py::handle exc_val, const py::handle exc_tb) {
+             self.Exit(exc_type, exc_val, exc_tb);
+           });
+  PyBindClass<PyDevicelessCompileResult>(m, "DevicelessCompileResult")
+      .def_readonly("module", &PyDevicelessCompileResult::module)
+      .def_property_readonly(
+          "serialized_executable",
+          [](const PyDevicelessCompileResult& self) {
+            return py::bytes(self.executable.serialized_executable);
+          })
+      .def_property_readonly("device_assignment",
+                             [](const PyDevicelessCompileResult& self) {
+                               return self.executable.device_assignment;
+                             })
+      .def_readonly("partition_world_ranks",
+                    &PyDevicelessCompileResult::partition_world_ranks)
+      .def_readonly("subslice_bounds",
+                    &PyDevicelessCompileResult::subslice_bounds)
+      .def_property_readonly(
+          "device_assignment_permutation_invariant",
+          [](const PyDevicelessCompileResult& self) {
+            return self.executable.device_assignment_permutation_invariant;
+          })
+      .def_readonly("compatibility", &PyDevicelessCompileResult::compatibility);
+  m.def("traverse_and_compile_deviceless", &PyTraverseAndCompileDeviceless,
+        py::arg("result_tensors"), py::arg("argument_tensors"),
+        py::arg("target_topology"), py::arg("build_mlir_module") = false,
+        py::arg("module_name") = py::none(),
+        "Traverses the traced graph and compiles offline against "
+        "`target_topology` without initializing TPU hardware.");
+}
+
+}  // namespace
 TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   PyBindClass<FxOutputReconstructor>(
       m, "FxOutputReconstructor",
@@ -2376,13 +2489,23 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
           [](const DeviceBufferRef& a, const DeviceBufferRef& b) {
             return a == b;
           },
-          py::is_operator());
+          py::is_operator())
+      .def("__hash__", [](const DeviceBufferRef& ref) {
+        return absl::HashOf(ref);  // HASH_OK=ephemeral trace-local map.
+      });
   m.def("base_buffer",
         [](const at::Tensor& t) -> std::optional<DeviceBufferRef> {
           absl::StatusOr<DeviceBufferRef> ref = PeekBaseBuffer(t);
           return ref.ok() ? std::optional<DeviceBufferRef>(*std::move(ref))
                           : std::nullopt;
         });
+  m.def("base_tensor", [](const at::Tensor& t) -> std::optional<at::Tensor> {
+    absl::StatusOr<DeviceBufferRef> ref = PeekBaseBuffer(t);
+    if (!ref.ok()) {
+      return std::nullopt;
+    }
+    return MakeTensor(*std::move(ref), t.device().index());
+  });
 
   PyBindClass<TensorInfo>(m, "TensorInfo")
       .def(py::init([](const py::tuple& t) {
@@ -2479,6 +2602,49 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
           "loaded at, or None if it was loaded for the full topology. Pass it "
           "to load_serialized_executable to load the executable again, e.g. "
           "after pickling.")
+      .def(
+          "subslice_bounds",
+          [](const LoadedExecutableWithMetadata& executable)
+              -> std::optional<std::vector<int32_t>> {
+            const std::optional<xla::PjRtDeviceDimensions>& bounds =
+                executable.subslice_bounds();
+            if (!bounds.has_value()) {
+              return std::nullopt;
+            }
+            return std::vector<int32_t>(bounds->begin(), bounds->end());
+          },
+          "Chip bounding dimensions (x, y, z) of the TPU subslice the "
+          "executable was compiled for, or None for full-topology executables.")
+      .def(
+          "device_assignment",
+          [](const LoadedExecutableWithMetadata& executable)
+              -> std::optional<std::vector<int64_t>> {  // INT_VEC_OK
+            const xla::PjRtExecutable* const pjrt_exec =
+                executable.GetExecutable();
+            if (pjrt_exec == nullptr) {
+              return std::nullopt;
+            }
+            const absl::StatusOr<xla::CompileOptions> compile_options =
+                pjrt_exec->GetCompileOptions();
+            if (!compile_options.ok()) {
+              TT_THROW_TT_ERROR_(compile_options.status(), TT_SOURCE_LOCATION);
+            }
+            if (!compile_options->executable_build_options
+                     .has_device_assignment()) {
+              return std::nullopt;
+            }
+            return FlattenDeviceAssignment(
+                compile_options->executable_build_options.device_assignment());
+          },
+          "Flattened PJRT executable device assignment IDs, or None if unset.")
+      .def(
+          "loaded_device_assignment",
+          [](const LoadedExecutableWithMetadata& executable)
+              -> std::optional<std::vector<int64_t>> {  // INT_VEC_OK
+            return executable.resolved_device_assignment();
+          },
+          "Pre-subslice global device assignment IDs passed into compilation, "
+          "or None if unset.")
       .def(
           "executable_unique_identifier",
           [](const LoadedExecutableWithMetadata& executable) -> std::string {
@@ -2714,6 +2880,12 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("pop_context_state_snapshot", &PopContextStateSnapshot);
   m.def("serialize_executable", PySerializeExecutable, py::arg("executable"),
         "Serializes a PjRtLoadedExecutable to bytes for caching.");
+  m.def("get_runtime_compatibility_info", &PyGetRuntimeCompatibilityInfo,
+        "Returns runtime compatibility metadata for AOT packaging.");
+  m.def("validate_aot_manifest", &PyValidateAotManifest,
+        py::arg("manifest_json"),
+        "Validates a serialized tpu_manifest.json string with the C++ parser.");
+  RegisterDevicelessAotBindings(m);
   m.def("load_serialized_executable", PyLoadSerializedExecutable,
         py::arg("serialized_bytes"), py::arg("subslice_origin") = py::none(),
         "Loads a PjRtLoadedExecutable from serialized bytes. "
@@ -2743,6 +2915,19 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("make_export_mode_device_generator", &PyMakeExportModeDeviceGenerator,
         py::arg("generator"),
         "Creates a new export-mode generator for the given generator.");
+  m.def(
+      "make_export_mode_placeholder_generator",
+      [](const c10::DeviceIndex device_index) -> at::Generator {
+        TT_ASSIGN_OR_THROW(at::Generator gen,
+                           MakeExportModePlaceholderGenerator(device_index));
+        return gen;
+      },
+      py::arg("device_index") = -1,
+      "Creates an export-mode placeholder generator for the given device "
+      "index without initializing eager default generators.");
+  m.def("set_deviceless_tracing", &SetDevicelessTracing, py::arg("enabled"),
+        "Sets whether the current thread is tracing for offline deviceless "
+        "compilation and returns the previous value.");
   m.def("clear_export_mode_default_device_generators",
         &PyClearExportModeDefaultDeviceGenerators,
         "Clears all export-mode default generator overrides.");
@@ -2759,6 +2944,13 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         "Returns a tensor with equivalent logical values to the input tensor, "
         "but with the given strides and storage offset, copying "
         "data as necessary.");
+  m.def("can_restride_contiguous_metadata_only",
+        &PyCanRestrideContiguousMetadataOnly, py::arg("dtype"),
+        py::arg("shape"), py::arg("target_strides"),
+        py::arg("target_storage_offset"),
+        "Returns whether a standard contiguous tensor of the given dtype and "
+        "shape can be reinterpreted with target_strides and "
+        "target_storage_offset via metadata-only stride updates.");
   m.def("is_graph_capture_active", &IsGraphCaptureActive,
         "Returns whether a TPU graph capture is currently active in this "
         "process.");
