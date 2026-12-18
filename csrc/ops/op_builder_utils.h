@@ -1041,6 +1041,16 @@ absl::StatusOr<mlir::MlirOp> BuildMaybeSlice(mlir::MlirOp op, int64_t dimension,
                                              int64_t left_pad,
                                              int64_t right_pad);
 
+// Rolls `input` by `shifts[i]` along `dims[i]` for each `i`, like `torch.roll`.
+// `shifts` and `dims` have the same length, and `dims` are in [0, rank). Empty
+// `dims` leave `input` unchanged, unlike `torch.roll`, which then flattens.
+//
+// Supports bounded dynamic dimensions. A bounded dimension rolls within its
+// runtime size, and every bounded dimension keeps its runtime size.
+absl::StatusOr<mlir::MlirOp> Roll(mlir::MlirOp input,
+                                  absl::Span<const int64_t> shifts,
+                                  absl::Span<const int64_t> dims);
+
 // Returns a vector containing all dimensions of the given MlirOp.
 Dimensions GetAllDimensions(mlir::MlirOp op);
 
