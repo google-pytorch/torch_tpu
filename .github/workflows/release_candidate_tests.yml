@@ -277,13 +277,9 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Resolve highest unpinned dependencies
         run: |
-          uv pip compile pyproject.toml \
-            --all-extras \
+          ./requirements/compile_lock.sh \
             --python-version "${PYTHON_VERSION}" \
-            --python-platform x86_64-manylinux_2_31 \
-            --resolution highest \
-            --generate-hashes \
-            --output-file "requirements/requirements_${PYTHON_VERSION//./_}.txt"
+            --resolution highest
       - name: Run CPU Bazel test suite
         run: |
           bazel test //... \
@@ -365,23 +361,12 @@ jobs:
           path: pytorch
       - name: Fix Git Workspace Ownership
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      # Same flags as requirements/lock_environments.sh, with torch pinned.
       - name: Lock dependencies around torch ${{ env.TORCH_VERSION }}
         run: |
-          PYTHON_VERSION_UND="${PYTHON_VERSION//./_}"
-          EXTRA_LOCK_ARGS=(--overrides requirements/overrides_3_15.txt)
-          if [ -f "requirements/constraints_${PYTHON_VERSION_UND}.txt" ]; then
-            EXTRA_LOCK_ARGS+=(--constraint "requirements/constraints_${PYTHON_VERSION_UND}.txt")
-          fi
-          uv pip compile pyproject.toml \
-            --all-extras \
+          ./requirements/compile_lock.sh \
             --python-version "${PYTHON_VERSION}" \
-            --python-platform x86_64-manylinux_2_31 \
             --resolution lowest-direct \
-            --constraint <(echo "torch==${TORCH_VERSION}") \
-            "${EXTRA_LOCK_ARGS[@]}" \
-            --generate-hashes \
-            --output-file "requirements/requirements_${PYTHON_VERSION_UND}.txt"
+            --constraint <(echo "torch==${TORCH_VERSION}")
       - name: Run upstream PyTorch tests
         run: |
           # tests/torch/BUILD tracks PyTorch nightly on main; regenerate it for

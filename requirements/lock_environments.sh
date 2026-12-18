@@ -116,14 +116,10 @@ if [ -f "$REQUIREMENTS_FILE" ]; then
   rm "$REQUIREMENTS_FILE"
 fi
 
-uv pip compile pyproject.toml \
-  --all-extras \
+./requirements/compile_lock.sh \
   --python-version "$LATEST_PYTHON_VERSION" \
-  --python-platform "$PYTHON_PLATFORM" \
-  --resolution highest \
-  --generate-hashes \
-  --overrides requirements/overrides_3_15.txt \
-  --output-file "$REQUIREMENTS_FILE"
+  --output-file "$REQUIREMENTS_FILE" \
+  --resolution highest
 
 # Benchmark locks (CPU and CUDA) on DEFAULT_PYTHON_VERSION, anchored to
 # perflab/benchmark_registry.pbtxt (torch, libtpu) and
