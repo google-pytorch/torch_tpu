@@ -543,6 +543,17 @@ void PjrtBackend::RetainUntilReady(
   });
 }
 
+void PjrtBackend::RegisterPreShutdownHook(const PreShutdownHook hook) {
+  if (hook == nullptr) {
+    return;
+  }
+  absl::MutexLock lock(pre_shutdown_hooks_mu_);
+  if (std::find(pre_shutdown_hooks_.begin(), pre_shutdown_hooks_.end(), hook) ==
+      pre_shutdown_hooks_.end()) {
+    pre_shutdown_hooks_.push_back(hook);
+  }
+}
+
 void PjrtBackend::Shutdown() {
   if (IsInBadFork()) {
     return;
@@ -557,6 +568,16 @@ void PjrtBackend::Shutdown() {
     };
     absl::MutexLock cb_lock(ephemeral_callbacks_mu_);
     ephemeral_callbacks_mu_.Await(absl::Condition(&no_pending_callbacks));
+  }
+  // Invoke pre-shutdown hooks (e.g. to release cached executables owned by the
+  // client) without holding `mutex_` or `pre_shutdown_hooks_mu_`.
+  std::vector<PreShutdownHook> hooks;
+  {
+    absl::MutexLock hooks_lock(pre_shutdown_hooks_mu_);
+    hooks = pre_shutdown_hooks_;
+  }
+  for (const PreShutdownHook hook : hooks) {
+    hook();
   }
   absl::MutexLock lock(mutex_);
   if (!init_attempted_) {

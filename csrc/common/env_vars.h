@@ -190,6 +190,12 @@ inline constexpr char kTorchTpuInternalCheckErrorFormatEnvVar[] =
 // Other values are no-ops.
 inline constexpr char kTorchTpuInternalDetectRepeatedOpsEnvVar[] =
     "TORCH_TPU_INTERNAL_DETECT_REPEATED_OPS";
+// If set to "1" or "true", disables the on-device argument relayout fallback in
+// `Execute()` when a runtime argument buffer's on-device layout differs from
+// the layout the executable was compiled for, returning an InvalidArgument
+// error instead. Default is "false" (relayout fallback is enabled).
+inline constexpr char kTorchTpuInternalDisableArgumentRelayoutFallbackEnvVar[] =
+    "TORCH_TPU_INTERNAL_DISABLE_ARGUMENT_RELAYOUT_FALLBACK";
 // If set to "1" or "true", disables input buffer donation for in-place ATen
 // operations in eager mode. Default is false (buffer donation is enabled).
 inline constexpr char kTorchTpuInternalDisableInplaceBufferDonationEnvVar[] =
@@ -422,6 +428,8 @@ inline constexpr auto kEnvVarInfo = MakeConstexprMap<std::string_view,
      {SymbolStage::InternalApi(), EnvVarType::kBoolean}},
     {kTorchTpuInternalDetectRepeatedOpsEnvVar,
      {SymbolStage::InternalApi(), EnvVarType::kString}},
+    {kTorchTpuInternalDisableArgumentRelayoutFallbackEnvVar,
+     {SymbolStage::InternalApi(), EnvVarType::kBoolean}},
     {kTorchTpuInternalDisableInplaceBufferDonationEnvVar,
      {SymbolStage::InternalApi(), EnvVarType::kBoolean}},
     {kTorchTpuInternalDumpMlirPassesToEnvVar,

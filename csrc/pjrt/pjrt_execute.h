@@ -17,6 +17,7 @@
 #ifndef TORCH_TPU_CSRC_PJRT_PJRT_EXECUTE_H_
 #define TORCH_TPU_CSRC_PJRT_PJRT_EXECUTE_H_
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -42,7 +43,14 @@ using PjRtBufferPointers =
 // on-device layout matches the layout the executable was compiled for.
 enum class ArgumentLayoutValidation {
   // Validate runtime argument layouts against compiled parameter layouts.
+  // When a static on-device argument's layout differs from the compiled
+  // parameter layout (same element type, dimensions, and memory space),
+  // relayout the argument on-device via a cached copy executable unless
+  // TORCH_TPU_INTERNAL_DISABLE_ARGUMENT_RELAYOUT_FALLBACK is enabled.
   kValidate,
+  // Validate runtime argument layouts and fail with kInvalidArgument on any
+  // mismatch without attempting an on-device relayout.
+  kValidateStrict,
   // Skip runtime argument layout validation. Safe when the executable was just
   // compiled or looked up in the compilation cache using the exact layouts of
   // the provided argument buffers.
@@ -70,8 +78,13 @@ enum class BufferDonationPolicy {
 // parameter positions.
 // When `layout_validation` is `ArgumentLayoutValidation::kValidate`, checks
 // that each static argument buffer's on-device layout matches the layout the
-// executable was compiled for. Each non-null `known_argument_shapes[i]` must
-// equal `argument_buffers[i]->on_device_shape()` and avoids querying the buffer
+// executable was compiled for, relayouting mismatched static on-device
+// arguments via a cached copy executable (unless
+// TORCH_TPU_INTERNAL_DISABLE_ARGUMENT_RELAYOUT_FALLBACK is set). When
+// `layout_validation` is `ArgumentLayoutValidation::kValidateStrict`, any
+// layout mismatch returns `kInvalidArgument`. Each non-null
+// `known_argument_shapes[i]` must equal
+// `argument_buffers[i]->on_device_shape()` and avoids querying the buffer
 // directly; `known_argument_shapes` is ignored when
 // `executable->unbounded_dynamic_execution_metadata()` is present.
 // `donation_policy` controls whether PJRT may donate logical inputs marked
@@ -90,6 +103,20 @@ absl::StatusOr<PjRtBufferPointers> Execute(
         {},
     BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow,
     absl::flat_hash_set<int> non_donatable_parameters = {});
+
+// Returns the number of argument buffers relaid out on-device by the
+// argument-layout mismatch fallback since startup or the last reset.
+int64_t GetArgumentRelayoutFallbackCount();
+
+// Resets the argument-relayout fallback counter to zero.
+void ResetArgumentRelayoutFallbackCount();
+
+// Returns the number of cached 1-op relayout executables currently held.
+int64_t GetArgumentRelayoutCacheSize();
+
+// Clears all cached 1-op relayout executables. Also invoked automatically by
+// PjrtBackend::Shutdown() before destroying the PjRt client.
+void ClearArgumentRelayoutCache();
 
 }  // namespace torch_tpu
 
