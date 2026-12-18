@@ -81,6 +81,9 @@ def validate_dynamic_example_inputs(example_inputs: Sequence[Any]) -> None:
       _validate_nonzero_dynamic_tensor(idx, arg)
 
 
+_UNSET: Any = object()
+
+
 class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
   """A callable wrapper for dynamic MLIR programs with TPU executable."""
 
@@ -95,6 +98,7 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
       use_pad_real_to_static: bool = True,
       module_name: str | None = None,
       num_lookahead_buckets: int | None = None,
+      context_state: Any = _UNSET,
   ):
     """Initializes DynamicTpuCompiledExecutable.
 
@@ -117,6 +121,8 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
       num_lookahead_buckets: Number of subsequent buckets to asynchronously
         pre-compile ahead of the current bucket. Defaults to the total number of
         buckets.
+      context_state: Optional TorchTPU C++ context state snapshot captured at
+        graph compile time and re-installed during lazy bucket compilation.
     """
     super().__init__()
     self._static_compiler = static_compiler
@@ -134,6 +140,7 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
         if num_lookahead_buckets is None
         else num_lookahead_buckets
     )
+    self._context_state = context_state
 
     # Cache for compiled executables: (bucket_idx, layout_key) -> executable.
     self._model_executables: dict[
@@ -499,15 +506,21 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
         bucket_idx=bucket_idx,
     ):
       spec = self._bucket_specs[bucket_idx]
-      return self._static_compiler(
-          spec.graph_module,
-          spec.bounded_model_inputs,
-          is_fwd=self._is_fwd,
-          bounds=spec.model_input_bounds,
-          argument_layouts=argument_layouts,
-          dynamic_outputs=self._dynamic_outputs,
-          module_name=self._module_name,
-      )
+      if self._context_state is not _UNSET:
+        tpu_torch_compile.push_context_state_snapshot(self._context_state)
+      try:
+        return self._static_compiler(
+            spec.graph_module,
+            spec.bounded_model_inputs,
+            is_fwd=self._is_fwd,
+            bounds=spec.model_input_bounds,
+            argument_layouts=argument_layouts,
+            dynamic_outputs=self._dynamic_outputs,
+            module_name=self._module_name,
+        )
+      finally:
+        if self._context_state is not _UNSET:
+          tpu_torch_compile.pop_context_state_snapshot()
 
   def get_executable(
       self,
