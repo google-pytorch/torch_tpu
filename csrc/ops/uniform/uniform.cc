@@ -17,14 +17,20 @@
 #include "csrc/ops/uniform/uniform.h"
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
+#include "csrc/common/dtype.h"
+#include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
@@ -151,6 +157,192 @@ absl::StatusOr<MlirOpResults<1>> BuildUniformShlo(
   mlir::RankedTensorType output_tensor_type =
       makeTensorType(builder.getContext(), sizes, mlir_type);
   return BuildUniformShlo(rng_input_state, from, to, output_tensor_type);
+}
+
+namespace {
+
+// Upper bound on the number of chunks of a chunked random fill, which bounds
+// the loop overhead when the dimensions have no suitable divisors.
+constexpr int64_t kMaxRngFillChunks = 1024;
+// Bits per Philox RNG step (matches ComputePhiloxStepCount). Each chunk must
+// be a multiple of this so `num_chunks * chunk_steps` matches the full fill's
+// generator advance and subsequent RNG ops cannot reuse Philox counters.
+constexpr int64_t kPhiloxBlockBits = 128;
+
+// Returns the start indices of chunk `chunk_index` (a scalar I32 op) in a
+// tensor of shape `dims` split as described by `chunking`.
+llvm::SmallVector<mlir::MlirOp> GetChunkStartIndices(
+    mlir::MlirBuilder& builder, mlir::MlirOp chunk_index,
+    const llvm::ArrayRef<int64_t> dims, const RngFillChunking& chunking) {
+  const auto make_i32 = [&builder](const int64_t value) {
+    return MakeScalarConstant(builder, static_cast<int32_t>(value),
+                              mlir::ElementType::I32);
+  };
+  const int64_t split_dim = chunking.split_dim;
+  llvm::SmallVector<mlir::MlirOp> start_indices(dims.size(), make_i32(0));
+  mlir::MlirOp chunk_size = make_i32(chunking.chunk_dims[split_dim]);
+  if (split_dim == 0) {
+    start_indices[0] = stablehlo::Mul(chunk_index, chunk_size);
+    return start_indices;
+  }
+  // Chunk `i` covers chunk `i % chunks_per_split_dim` of `split_dim` at the
+  // index `i / chunks_per_split_dim` of the dimensions before it, flattened in
+  // row-major order.
+  mlir::MlirOp chunks_per_split_dim = make_i32(chunking.chunks_per_split_dim);
+  mlir::MlirOp index_in_split_dim =
+      stablehlo::Rem(chunk_index, chunks_per_split_dim);
+  start_indices[split_dim] = stablehlo::Mul(index_in_split_dim, chunk_size);
+  mlir::MlirOp outer_index = stablehlo::Div(chunk_index, chunks_per_split_dim);
+  for (int64_t dim = split_dim - 1; dim >= 0; --dim) {
+    mlir::MlirOp dim_size = make_i32(dims[dim]);
+    start_indices[dim] = stablehlo::Rem(outer_index, dim_size);
+    outer_index = stablehlo::Div(outer_index, dim_size);
+  }
+  return start_indices;
+}
+
+// Builds the chunk of a chunked random fill from `chunk_state` with
+// `build_chunk`, and checks that it has type `chunk_type`.
+absl::StatusOr<mlir::MlirOp> BuildRngFillChunk(
+    const RngFillChunkBuilder build_chunk, mlir::MlirOp chunk_state,
+    const mlir::RankedTensorType chunk_type) {
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp chunk,
+                      build_chunk(chunk_state, chunk_type.getShape()));
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal invariant
+      GetTensorTypeOrDie(chunk) == chunk_type, error::kInternal)
+      << "expected a random fill chunk of type "
+      << ToString(mlir::Type(chunk_type)) << ", got "
+      << ToString(mlir::Type(GetTensorTypeOrDie(chunk)));
+  return chunk;
+}
+
+}  // namespace
+
+std::optional<RngFillChunking> GetRngFillChunking(
+    const llvm::ArrayRef<int64_t> dims, const mlir::ElementType type) {
+  if (dims.empty() ||
+      GetBooleanEnvOnce<kTorchTpuInternalDisableChunkedRngFillEnvVar>()
+          .value_or(false)) {
+    return std::nullopt;
+  }
+  const int64_t bit_width = TorchEquivalentBitwidth(type);
+  if (bit_width < 8) {
+    return std::nullopt;
+  }
+  int64_t num_elements = 1;
+  for (const int64_t dim : dims) {
+    // Chunk start indices are I32, and the number of bits must not overflow.
+    if (mlir::ShapedType::isDynamic(dim) || dim <= 0 ||
+        dim > std::numeric_limits<int32_t>::max() ||
+        num_elements > std::numeric_limits<int64_t>::max() / bit_width / dim) {
+      return std::nullopt;
+    }
+    num_elements *= dim;
+  }
+  const int64_t num_bytes = num_elements * bit_width / 8;
+  if (num_bytes <= kMaxRngFillChunkBytes) {
+    return std::nullopt;
+  }
+  const int64_t min_num_chunks =
+      (num_bytes + kMaxRngFillChunkBytes - 1) / kMaxRngFillChunkBytes;
+
+  // Split the outermost dimension that can be split into equal chunks that are
+  // small enough, into as few chunks as possible.
+  int64_t num_outer_indices = 1;
+  for (int64_t split_dim = 0; split_dim < static_cast<int64_t>(dims.size());
+       ++split_dim) {
+    const int64_t dim = dims[split_dim];
+    for (int64_t chunks_per_split_dim = 1; chunks_per_split_dim <= dim;
+         ++chunks_per_split_dim) {
+      const int64_t num_chunks = num_outer_indices * chunks_per_split_dim;
+      if (num_chunks > kMaxRngFillChunks) {
+        break;
+      }
+      if (num_chunks < min_num_chunks || dim % chunks_per_split_dim != 0 ||
+          ((num_elements / num_chunks) * bit_width) % kPhiloxBlockBits != 0) {
+        continue;
+      }
+      RngFillChunking chunking{.split_dim = split_dim,
+                               .chunks_per_split_dim = chunks_per_split_dim,
+                               .num_chunks = num_chunks,
+                               .chunk_dims = llvm::SmallVector<int64_t>(dims)};
+      for (int64_t outer_dim = 0; outer_dim < split_dim; ++outer_dim) {
+        chunking.chunk_dims[outer_dim] = 1;
+      }
+      chunking.chunk_dims[split_dim] = dim / chunks_per_split_dim;
+      return chunking;
+    }
+    num_outer_indices *= dim;
+    if (num_outer_indices > kMaxRngFillChunks) {
+      break;
+    }
+  }
+  return std::nullopt;
+}
+
+absl::StatusOr<mlir::MlirOp> BuildChunkedRngFillShlo(
+    mlir::MlirOp rng_state, const llvm::ArrayRef<int64_t> dims,
+    const mlir::ElementType type, const RngFillChunking& chunking,
+    const RngFillChunkBuilder build_chunk) {
+  mlir::MlirBuilder& builder = rng_state.getBuilder();
+  int64_t chunk_num_elements = 1;
+  for (const int64_t dim : chunking.chunk_dims) {
+    chunk_num_elements *= dim;
+  }
+  TT_ASSIGN_OR_RETURN(const uint64_t chunk_steps,
+                      ComputePhiloxStepCount(chunk_num_elements,
+                                             TorchEquivalentBitwidth(type)));
+  const mlir::RankedTensorType chunk_type =
+      makeTensorType(builder.getContext(), chunking.chunk_dims, type);
+
+  // Every element is overwritten by exactly one chunk.
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp init_out,
+                      BroadcastIfNeeded(MakeScalarConstant(builder, 0.0, type),
+                                        absl::MakeConstSpan(dims)));
+  mlir::MlirOp init_index =
+      MakeScalarConstant(builder, int32_t{0}, mlir::ElementType::I32);
+
+  // The loop carries `(i, rng_state, out)`: the index of the next chunk, the
+  // RNG state of the next chunk, and the output with the chunks before `i`.
+  absl::Status body_status = absl::OkStatus();
+  mlir::SmallVector<mlir::MlirOp> loop = stablehlo::While(
+      builder, {init_index, rng_state, init_out},
+      [&chunking](
+          mlir::RegionBuilder& cond) {  // REF_CAPTURE_OK=called synchronously
+        mlir::SmallVector<mlir::MlirOp> args =
+            stablehlo::Arguments(cond, cond.getOp<stablehlo::WhileOp>());
+        mlir::MlirOp num_chunks =
+            MakeScalarConstant(cond, static_cast<int32_t>(chunking.num_chunks),
+                               mlir::ElementType::I32);
+        stablehlo::Return(
+            cond, stablehlo::Compare(args[0], num_chunks,
+                                     stablehlo::ComparisonDirection::LT));
+      },
+      [&](mlir::RegionBuilder& body) {  // REF_CAPTURE_OK=called synchronously
+        mlir::SmallVector<mlir::MlirOp> args =
+            stablehlo::Arguments(body, body.getOp<stablehlo::WhileOp>());
+        mlir::MlirOp chunk_index = args[0];
+        mlir::MlirOp chunk_state = args[1];
+        mlir::MlirOp out = args[2];
+        absl::StatusOr<mlir::MlirOp> chunk =
+            BuildRngFillChunk(build_chunk, chunk_state, chunk_type);
+        if (!chunk.ok()) {
+          body_status = chunk.status();
+          stablehlo::Return(body, args);
+          return;
+        }
+        mlir::MlirOp next_out = stablehlo::DynamicUpdateSlice(
+            out, *chunk,
+            GetChunkStartIndices(body, chunk_index, dims, chunking));
+        mlir::MlirOp next_state =
+            BuildRngStepOffsetShlo(chunk_state, chunk_steps);
+        mlir::MlirOp one =
+            MakeScalarConstant(body, int32_t{1}, mlir::ElementType::I32);
+        mlir::MlirOp next_index = stablehlo::Add(chunk_index, one);
+        stablehlo::Return(body, {next_index, next_state, next_out});
+      });
+  TT_RETURN_IF_ERROR(body_status);
+  return loop[2];
 }
 
 }  // namespace torch_tpu
