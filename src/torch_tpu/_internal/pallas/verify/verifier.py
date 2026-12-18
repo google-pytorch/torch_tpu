@@ -89,7 +89,7 @@ class VerificationOptions:
       event-trace grid points in the model checker. Anything beyond it is
       reported as incomplete.
     solver_timeout_seconds: Time budget in seconds for each model-checking query
-      (`0` skips CP-SAT solving; `float("inf")` disables the time limit).
+      (`0` skips Z3 solving; `float("inf")` disables the time limit).
     tpu_version: TPU generation used across contract, lowering, and
       model-checking phases. An explicit non-CPU TPU mesh on the kernel or its
       example arguments takes precedence (since TPU lowering targets that mesh's

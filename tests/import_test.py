@@ -36,8 +36,8 @@ from torch_tpu._internal.distributed import multiprocessing
 # environments.
 _OPTIONAL_EXTERNAL_DEPS: Final[frozenset[str]] = frozenset({
     "jax",
-    "ortools",
     "tensorboardX",
+    "z3",
 })
 
 # Sanity check to ensure that some work was done when walking and importing
