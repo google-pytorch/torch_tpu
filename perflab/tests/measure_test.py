@@ -108,11 +108,23 @@ class _EventTimingOps(fakes.RecordingOps):
         fail_check_on_calls=fail_check_on_calls,
     )
     self._timings = list(timings)
+    self.final_step_calls: list[bool] = []
+    self.event_sessions_entered = 0
+    self.event_sessions_exited = 0
 
   def supports_event_device_time(self) -> bool:
     return True
 
-  def measure_step_device_time(self, step_fn):
+  @contextlib.contextmanager
+  def event_device_time_session(self):
+    self.event_sessions_entered += 1
+    try:
+      yield
+    finally:
+      self.event_sessions_exited += 1
+
+  def measure_step_device_time(self, step_fn, *, final_step: bool = True):
+    self.final_step_calls.append(final_step)
     out = step_fn()
     self.await_result(out)
     self.check_result(out)
@@ -2000,6 +2012,9 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
     # 3 E2E wall-time steps + 2 event-timed steps = 5 steps total.
     self.assertEqual(step.calls, 5)
     self.assertEqual(ops.checked, ["out-1", "out-2", "out-3", "out-4", "out-5"])
+    self.assertEqual(ops.final_step_calls, [False, True])
+    self.assertEqual(ops.event_sessions_entered, 1)
+    self.assertEqual(ops.event_sessions_exited, 1)
     self.assertAlmostEqual(
         result.average_post_warmup_device_time_seconds, 0.015
     )
@@ -2044,6 +2059,8 @@ class MeasurePostWarmupXprofTest(_XprofTestCase):
         measure_lib._post_warmup_run(
             step, ops, name="test_cuda_recompile", enable_xprof=False
         )
+    self.assertEqual(ops.event_sessions_entered, 1)
+    self.assertEqual(ops.event_sessions_exited, 1)
 
   def test_post_warmup_hook_per_step_and_final_xprof_hook_outside_session(
       self,

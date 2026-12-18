@@ -15,10 +15,13 @@
 """TorchDeviceOps: the torch implementation of the DeviceOps protocol."""
 
 import collections
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+import contextlib
 import datetime
+import os
 from typing import Any
 
+from absl import logging
 import torch
 from torch.distributed import distributed_c10d as c10d
 from torch_tpu._internal.benchmarks import xprof_adapter
@@ -165,6 +168,7 @@ class TorchDeviceOps:
 
     self.device = self._materialise_device()
     self.dtype = get_torch_dtype(self.target.dtype)
+    self._cupti_teardown_deferred = False
 
     # In distributed mode, each worker process only sees its single assigned
     # addressable device (device_count() == 1), so skip the host-level check.
@@ -297,20 +301,75 @@ class TorchDeviceOps:
     """Returns whether this backend can measure per-step device time via device events."""
     return self.target.device_kind == target_lib.DeviceKind.CUDA
 
-  def measure_step_device_time(self, step_fn: Callable[[], Any]) -> float:
-    """Executes one step and returns its active device time in seconds, or -1.0."""
+  @contextlib.contextmanager
+  def event_device_time_session(self) -> Iterator[None]:
+    """Scopes consecutive `measure_step_device_time` calls for one case.
+
+    If the loop exits early after an intermediate step deferred CUPTI teardown
+    (for example, `post_warmup_hook()` or a recompile check raises), triggers
+    teardown once so CUPTI callbacks do not leak to later in-process CUDA cases.
+    """
+    self._cupti_teardown_deferred = False
+    try:
+      yield
+    finally:
+      if self._cupti_teardown_deferred:
+        self._cupti_teardown_deferred = False
+        env = os.environ  # PY_ENVIRON_OK=Kineto reads TEARDOWN_CUPTI via getenv
+        if env.get("TEARDOWN_CUPTI") == "1":
+          try:
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CUDA],
+                record_shapes=False,
+            ):
+              pass
+          except Exception:  # pylint: disable=broad-exception-caught
+            logging.warning(
+                "Best-effort CUPTI teardown failed during early session exit.",
+                exc_info=True,
+            )
+
+  def measure_step_device_time(
+      self, step_fn: Callable[[], Any], *, final_step: bool = True
+  ) -> float:
+    """Executes one step and returns its active device time in seconds, or -1.0.
+
+    Args:
+      step_fn: Callable executing one benchmark step.
+      final_step: Whether this is the last event-timed step of the current case.
+        When False on CUDA, `TEARDOWN_CUPTI` is temporarily suppressed on normal
+        profile exit so Kineto's async teardown thread cannot race with the next
+        step's profiler entry.
+    """
     if not self.supports_event_device_time():
       out = step_fn()
       self.await_result(out)
       self.check_result(out)
       return -1.0
     self.await_result(None)
-    with torch.profiler.profile(
-        activities=[torch.profiler.ProfilerActivity.CUDA],
-        record_shapes=False,
-    ) as prof:
-      out = step_fn()
-      self.await_result(out)
+    # Kineto's TEARDOWN_CUPTI=1 spawns an unsynchronized detached thread on
+    # profile exit. Suppress teardown on normal exit of intermediate steps so it
+    # cannot race with the next step's profile entry, while keeping
+    # TEARDOWN_CUPTI=1 across __enter__() so lazy CUPTI callback re-init runs.
+    env = os.environ  # PY_ENVIRON_OK=Kineto reads TEARDOWN_CUPTI via getenv
+    suppressed = False
+    try:
+      with torch.profiler.profile(
+          activities=[torch.profiler.ProfilerActivity.CUDA],
+          record_shapes=False,
+      ) as prof:
+        # Entering the profiler guarantees __exit__ runs; clear any deferred
+        # teardown flag unless this step also suppresses teardown below.
+        self._cupti_teardown_deferred = False
+        out = step_fn()
+        self.await_result(out)
+        if not final_step and env.get("TEARDOWN_CUPTI") == "1":
+          env["TEARDOWN_CUPTI"] = "0"
+          suppressed = True
+          self._cupti_teardown_deferred = True
+    finally:
+      if suppressed:
+        env["TEARDOWN_CUPTI"] = "1"
     self.check_result(out)
     return _cuda_device_time_from_profile(prof)
 

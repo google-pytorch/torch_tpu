@@ -20,6 +20,7 @@ the measuring utilities.
 """
 
 from collections.abc import Callable
+import contextlib
 from typing import Any, Protocol, runtime_checkable
 
 
@@ -177,8 +178,30 @@ class DeviceOps(Protocol):
     """Returns whether this backend can measure per-step device time via device events."""
     ...
 
-  def measure_step_device_time(self, step_fn: Callable[[], Any]) -> float:
-    """Executes one step and returns its active device time in seconds, or -1.0."""
+  def event_device_time_session(
+      self,
+  ) -> contextlib.AbstractContextManager[None]:
+    """Scopes consecutive `measure_step_device_time` calls for one case.
+
+    Backends that defer asynchronous profiler teardown across intermediate steps
+    use this context manager to guarantee teardown still runs if the loop exits
+    early before the final step (e.g. on a post-warmup hook or recompile error).
+    Backends without deferred teardown may return `contextlib.nullcontext()`.
+    """
+    ...
+
+  def measure_step_device_time(
+      self, step_fn: Callable[[], Any], *, final_step: bool = True
+  ) -> float:
+    """Executes one step and returns its active device time in seconds, or -1.0.
+
+    Args:
+      step_fn: Callable executing one benchmark step.
+      final_step: Whether this is the last event-timed step of the current case.
+        Backends whose profiler teardown runs asynchronously on exit (such as
+        CUPTI) may suppress teardown on intermediate steps to avoid racing with
+        the next step's profiler entry.
+    """
     ...
 
   def compile_count(self) -> int:
