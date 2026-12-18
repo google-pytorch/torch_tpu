@@ -2280,7 +2280,17 @@ class SplitCompiler(compiler.Compiler):
     )
 
     # See NOTE: [Deferring tensor pack/unpack hooks until runtime]
-    with torch._dynamo.utils._disable_saved_tensors_hooks_during_tracing():  # pylint: disable=protected-access
+    # Multi-partition graphs pass intermediate outputs to downstream partitions
+    # that are compiled from FakeTensors expecting default device layouts.
+    layout_ctx = (
+        compiler.compute_friendly_output_layouts(False)
+        if len(partition_ids) > 1
+        else contextlib.nullcontext()
+    )
+    with (
+        torch._dynamo.utils._disable_saved_tensors_hooks_during_tracing(),  # pylint: disable=protected-access
+        layout_ctx,
+    ):
       submod_compiler.run(*example_inputs)
     split_gm.recompile()
     eager_tpu_uids: dict[str, str] = {}

@@ -49,6 +49,7 @@
 #include "csrc/common/compile_options_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
+#include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
@@ -324,15 +325,23 @@ GraphKey AnnotateGraphKeyWithDonatedInputs(
 CompilationCacheKey Traversal::GetCacheKey(
     CompileOptionsKey compile_options_key,
     absl::Span<const CustomLayout> argument_layouts,
-    absl::Span<const int64_t> donated_inputs) const {
+    absl::Span<const int64_t> donated_inputs,
+    const OutputLayoutPolicy output_layout_policy) const {
   if (graph_key_ == std::nullopt) {
     graph_key_ = BuildGraphKey();
   }
   const GraphKey layout_key =
       AnnotateGraphKeyWithArgumentLayouts(*graph_key_, argument_layouts);
-  return CompilationCacheKey(
-      AnnotateGraphKeyWithDonatedInputs(layout_key, donated_inputs),
-      compile_options_key);
+  GraphKey key = AnnotateGraphKeyWithDonatedInputs(layout_key, donated_inputs);
+  // The output layout policy changes the executable's output layouts, so
+  // executables built with different policies must not share a cache entry.
+  if (output_layout_policy != OutputLayoutPolicy::kDeviceDefault) {
+    key = GraphKey(
+        ExtentlessKey(FingerprintCat(key.extentless_key().key(),
+                                     static_cast<int>(output_layout_policy))),
+        key.dimensions_key());
+  }
+  return CompilationCacheKey(std::move(key), compile_options_key);
 }
 
 GraphKey Traversal::BuildGraphKey() const {
@@ -623,8 +632,17 @@ void AnnotateArgumentLayouts(
   }
 }
 
+// Annotates the layouts of the outputs of `@main` in `module`: the layout of an
+// output whose buffer has a non-default layout, and otherwise the layout that
+// `output_layout_policy` gives it. Outputs with the element type and dimensions
+// of an argument keep the default layout: they may alias a donated argument,
+// which XLA only does if their layouts match, or be passed back in place of
+// that argument, e.g. updated parameters or caches, to programs compiled for
+// the argument's default layout.
 void AnnotateOutputLayouts(mlir::ModuleOp module,
-                           const absl::Span<const DeviceBufferRef> outputs) {
+                           const absl::Span<const DeviceBufferRef> outputs,
+                           const absl::Span<const DeviceBufferRef> arguments,
+                           const OutputLayoutPolicy output_layout_policy) {
   mlir::func::FuncOp main = module.lookupSymbol<mlir::func::FuncOp>("main");
   ABSL_CHECK(main)  // CRASH_OK: Should never call API on a malformed module.
       << "MLIR module does not contain a main function for output layouts. "
@@ -636,18 +654,48 @@ void AnnotateOutputLayouts(mlir::ModuleOp module,
 
   mlir::Builder builder(main.getContext());
   for (size_t i = 0; i < outputs.size(); ++i) {
-    if (!outputs[i].shape().layout().has_value()) continue;
-    const CustomLayout& layout = *outputs[i].shape().layout();
-    if (!layout.minor_to_major.empty() &&
-        !IsDefaultDeviceLayout(layout, outputs[i].element_type(),
-                               outputs[i].dimensions())) {
-      main.setResultAttr(i, "mhlo.layout_mode",
-                         builder.getStringAttr(ToXlaLayout(layout).ToString()));
+    const DeviceBufferRef& output = outputs[i];
+    if (output.shape().layout().has_value()) {
+      const CustomLayout& layout = *output.shape().layout();
+      if (!layout.minor_to_major.empty() &&
+          !IsDefaultDeviceLayout(layout, output.element_type(),
+                                 output.dimensions())) {
+        main.setResultAttr(
+            i, "mhlo.layout_mode",
+            builder.getStringAttr(ToXlaLayout(layout).ToString()));
+      }
+      continue;
     }
+    const auto result_type =
+        mlir::dyn_cast<mlir::RankedTensorType>(main.getResultTypes()[i]);
+    if (output_layout_policy != OutputLayoutPolicy::kComputeFriendly ||
+        output.is_pinned_host() || !output.dynamic_dimensions().empty() ||
+        output.may_have_dynamic_on_device_shape() || !result_type ||
+        !result_type.hasStaticShape() ||
+        IsPackedSubByteType(output.element_type())) {
+      continue;
+    }
+    const bool may_replace_argument =
+        absl::c_any_of(arguments, [&output](const DeviceBufferRef& argument) {
+          return argument.element_type() == output.element_type() &&
+                 absl::c_equal(argument.dimensions(), output.dimensions());
+        });
+    if (may_replace_argument) {
+      continue;
+    }
+    main.setResultAttr(i, "mhlo.layout_mode", builder.getStringAttr("auto"));
   }
 }
 
 }  // namespace
+
+OutputLayoutPolicy GetCompiledGraphOutputLayoutPolicy() {
+  return GetBooleanEnvOnce<
+             kTorchTpuInternalDisableComputeFriendlyOutputLayoutsEnvVar>()
+                 .value_or(false)
+             ? OutputLayoutPolicy::kDeviceDefault
+             : OutputLayoutPolicy::kComputeFriendly;
+}
 
 const PythonContext* absl_nullable Traversal::GetPythonContext() const {
   if (!execution_order().empty() && execution_order().back()->deferred_op()) {
@@ -663,7 +711,8 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> Traversal::BuildMlirModule(
     mlir::MLIRContext& mlir_context, bool use_stablehlo_bounds,
     absl::Span<const int64_t> donated_inputs,
     std::optional<std::string_view> module_name,
-    const absl::Span<const CustomLayout> argument_layouts) const {
+    const absl::Span<const CustomLayout> argument_layouts,
+    const OutputLayoutPolicy output_layout_policy) const {
   TT_ASSIGN_OR_RETURN(const DeviceAssignment resolved_da,
                       ResolveDeviceAssignment());
 
@@ -863,7 +912,7 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> Traversal::BuildMlirModule(
 
   AnnotateArgumentLayouts(*module, arguments, argument_layouts,
                           use_stablehlo_bounds);
-  AnnotateOutputLayouts(*module, outputs);
+  AnnotateOutputLayouts(*module, outputs, arguments, output_layout_policy);
 
   return module;
 }
@@ -1013,7 +1062,8 @@ absl::StatusOr<CompiledKernel> Traversal::Compile(
     absl::Span<const CustomLayout> argument_layouts,
     absl::Span<const int64_t> donated_inputs,
     std::optional<std::string_view> module_name,
-    std::optional<CompilationCacheKey>* absl_nullable out_cache_key) const {
+    std::optional<CompilationCacheKey>* absl_nullable out_cache_key,
+    const OutputLayoutPolicy output_layout_policy) const {
   tsl::profiler::TraceMe trace_await("Traversal::Compile");
   if (out_cache_key != nullptr) {
     *out_cache_key = std::nullopt;
@@ -1034,12 +1084,13 @@ absl::StatusOr<CompiledKernel> Traversal::Compile(
   // builder before the function returns and in the same thread it is invoked.
   MlirComputationBuilder final_op_builder =
       [this, use_stablehlo_bounds, donated_inputs, argument_layouts,
-       module_name, out_mlir_text](mlir::MLIRContext& mlir_context)
+       module_name, out_mlir_text,
+       output_layout_policy](mlir::MLIRContext& mlir_context)
       -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
     TT_ASSIGN_OR_RETURN(
         auto module,
         BuildMlirModule(mlir_context, use_stablehlo_bounds, donated_inputs,
-                        module_name, argument_layouts));
+                        module_name, argument_layouts, output_layout_policy));
     if (out_mlir_text != nullptr) {
       *out_mlir_text = MlirModuleToString(*module);
     }
@@ -1055,7 +1106,7 @@ absl::StatusOr<CompiledKernel> Traversal::Compile(
 
   CompilationCacheKey compilation_cache_key =
       GetCacheKey(effective_compilation_spec.compile_options_key,
-                  argument_layouts, donated_inputs);
+                  argument_layouts, donated_inputs, output_layout_policy);
   if (out_cache_key != nullptr) {
     out_cache_key->emplace(compilation_cache_key);
   }

@@ -493,12 +493,20 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
 
   const CompilationSpec compilation_spec =
       GetCompilationSpec(options.compilation_mode);
+  // Inference graphs return their outputs in the layouts that XLA computes them
+  // in, rather than converting them to the device's default layouts at the end
+  // of the program, where an output and its converted copy are both alive.
+  const OutputLayoutPolicy output_layout_policy =
+      options.compute_friendly_output_layouts
+          ? GetCompiledGraphOutputLayoutPolicy()
+          : OutputLayoutPolicy::kDeviceDefault;
   TT_ASSIGN_OR_RETURN(
       auto compiled_kernel,
       traversal->Compile(compilation_spec, UnboundedKernelPolicy::kDisallow,
                          nullptr, options.use_stablehlo_bounds,
                          base_argument_layouts, unique_donated_inputs,
-                         options.module_name),
+                         options.module_name, /*out_cache_key=*/nullptr,
+                         output_layout_policy),
       _.SetPrepend() << "failed to compile traversal: ");
 
   std::shared_ptr<ContextedModule> module = nullptr;
@@ -515,7 +523,7 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
               return traversal->BuildMlirModule(
                   mlir_context, options.use_stablehlo_bounds,
                   unique_donated_inputs, options.module_name,
-                  base_argument_layouts);
+                  base_argument_layouts, output_layout_policy);
             }),
         _.SetPrepend() << "failed to build MLIR module: ");
     module = std::make_shared<ContextedModule>(std::move(contexted_module));
