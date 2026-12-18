@@ -2176,5 +2176,169 @@ class NoOpCompiledArtifactTest(seed_test_utils.RepeatableTest):
     self.assertEqual(wrapped([torch.randn(4)]), (None,))
 
 
+class CanonicalizeSavedTensorsTest(seed_test_utils.RepeatableTest):
+  """Tests cloning non-contiguous intermediate activations saved for backward."""
+
+  def _run_pass(self, make_saved, make_bw=None, *, alias_output=False):
+    def call(g, op, *args, **kwargs):
+      node = g.call_function(op, args, kwargs)
+      node.meta["val"] = op(
+          *(a.meta["val"] if isinstance(a, torch.fx.Node) else a for a in args),
+          **kwargs,
+      )
+      return node
+
+    with torch._subclasses.fake_tensor.FakeTensorMode():
+      fw_graph = torch.fx.Graph()
+      inp = fw_graph.placeholder("primals_1")
+      inp.meta["val"] = torch.empty((4, 12), dtype=torch.bfloat16, device="tpu")
+      base = call(fw_graph, torch.ops.aten.add.Tensor, inp, 1.0)
+      saved_node = make_saved(fw_graph, call, inp, base)
+      user_out = (
+          base
+          if alias_output
+          else call(fw_graph, torch.ops.aten.sum.default, base)
+      )
+      fw_graph.output((user_out, saved_node))
+      fw_gm = torch.fx.GraphModule({}, fw_graph)
+
+      bw_graph = torch.fx.Graph()
+      bw_ph = bw_graph.placeholder(saved_node.name)
+      bw_ph.meta = saved_node.meta
+      bw_out = make_bw(bw_graph, call, bw_ph) if make_bw is not None else bw_ph
+      bw_graph.output((bw_out,))
+      bw_gm = torch.fx.GraphModule({}, bw_graph)
+
+    orig_fw_val = saved_node.meta["val"]
+    # pylint: disable-next=protected-access
+    _backend._canonicalize_saved_tensors_for_backward(fw_gm, bw_gm, 1)
+    saved_out = fw_gm.graph.output_node().args[0][1]
+    return saved_out, saved_node, orig_fw_val, bw_ph, bw_out
+
+  def test_clones_transposed_view_rewrites_view_and_refreshes_meta(self):
+    def _bw(g, call, ph):
+      perm = call(g, torch.ops.aten.permute.default, ph, [1, 0])
+      return call(g, torch.ops.aten.view.default, perm, size=[48])
+
+    saved_out, saved_node, orig_fw_val, bw_ph, viewed = self._run_pass(
+        lambda g, call, _inp, base: call(
+            g, torch.ops.aten.permute.default, base, [1, 0]
+        ),
+        _bw,
+    )
+    self.assertEqual(saved_out.target, torch.ops.aten.clone.default)
+    self.assertEqual(
+        saved_out.kwargs, {"memory_format": torch.contiguous_format}
+    )
+    # Original fw_node metadata must remain unchanged even when shared.
+    self.assertIs(saved_node.meta["val"], orig_fw_val)
+    self.assertIsNot(bw_ph.meta, saved_node.meta)
+    self.assertTrue(bw_ph.meta["val"].is_contiguous())
+    self.assertEqual(bw_ph.meta["val"].storage_offset(), 0)
+    self.assertEqual(viewed.target, torch.ops.aten.reshape.default)
+    self.assertEqual(viewed.kwargs, {"shape": [48]})
+    self.assertFalse(viewed.args[0].meta["val"].is_contiguous())
+    self.assertTrue(viewed.meta["val"].is_contiguous())
+
+  def test_canonicalize_eligibility(self):
+    def _transpose_base(g, call, _inp, base):
+      return call(g, torch.ops.aten.permute.default, base, [1, 0])
+
+    for name, make_saved, make_bw, alias_output, should_clone in (
+        (
+            "gapped",
+            lambda g, call, _i, b: call(
+                g, torch.ops.aten.slice.Tensor, b, 1, 4, 8
+            ),
+            None,
+            False,
+            True,
+        ),
+        (
+            "offset_shifted",
+            lambda g, call, _i, b: call(
+                g, torch.ops.aten.slice.Tensor, b, 0, 1, 4
+            ),
+            None,
+            False,
+            True,
+        ),
+        (
+            "input_alias",
+            lambda g, call, inp, _b: call(
+                g, torch.ops.aten.permute.default, inp, [1, 0]
+            ),
+            None,
+            False,
+            False,
+        ),
+        ("output_alias", _transpose_base, None, True, False),
+        (
+            "broadcast",
+            lambda g, call, _i, b: call(
+                g,
+                torch.ops.aten.expand.default,
+                call(g, torch.ops.aten.slice.Tensor, b, 0, 0, 1),
+                [4, 12],
+            ),
+            None,
+            False,
+            False,
+        ),
+        (
+            "overlapping",
+            lambda g, call, _i, b: call(
+                g, torch.ops.aten.as_strided.default, b, [3, 3], [1, 1]
+            ),
+            None,
+            False,
+            False,
+        ),
+        (
+            "as_strided_user",
+            _transpose_base,
+            lambda g, call, ph: call(
+                g, torch.ops.aten.as_strided.default, ph, [4, 4], [1, 4]
+            ),
+            False,
+            False,
+        ),
+        (
+            "view_copy_default_user",
+            _transpose_base,
+            lambda g, call, ph: call(
+                g,
+                torch.ops.aten.view_copy.default,
+                call(g, torch.ops.aten.permute.default, ph, [1, 0]),
+                [48],
+            ),
+            False,
+            False,
+        ),
+        (
+            "view_copy_dtype_user",
+            _transpose_base,
+            lambda g, call, ph: call(
+                g,
+                torch.ops.aten.view_copy.dtype,
+                call(g, torch.ops.aten.permute.default, ph, [1, 0]),
+                torch.int16,
+            ),
+            False,
+            False,
+        ),
+    ):
+      with self.subTest(case=name):
+        saved_out, saved_node, _, bw_ph, _ = self._run_pass(
+            make_saved, make_bw, alias_output=alias_output
+        )
+        if should_clone:
+          self.assertEqual(saved_out.target, torch.ops.aten.clone.default)
+          self.assertTrue(bw_ph.meta["val"].is_contiguous())
+          self.assertEqual(bw_ph.meta["val"].storage_offset(), 0)
+        else:
+          self.assertIs(saved_out, saved_node)
+
+
 if __name__ == "__main__":
   absltest.main()
