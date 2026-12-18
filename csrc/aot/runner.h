@@ -1,0 +1,237 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef TORCH_TPU_CSRC_AOT_RUNNER_H_
+#define TORCH_TPU_CSRC_AOT_RUNNER_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>  // NOLINT(build/c++11)
+#include <vector>
+
+#include "ATen/core/TensorBody.h"
+#include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/types/span.h"
+#include "c10/core/Device.h"
+#include "csrc/aot/manifest.h"
+#include "csrc/aot/output_reconstructor.h"
+#include "csrc/common/compilation.h"
+#include "torch/csrc/inductor/aoti_runner/model_container_runner.h"
+#include "torch/csrc/inductor/aoti_runtime/interface.h"
+#include "torch/csrc/inductor/aoti_runtime/utils.h"
+#include "torch/csrc/inductor/aoti_torch/c/macros.h"
+
+namespace torch_tpu::aot {
+
+// AOTInductor-compatible runner implementation for TorchTPU ("tpu" device key).
+//
+// Loads a serialized PJRT executable (or optionally recompiles embedded
+// StableHLO bytecode when configured with `recompile_from_stablehlo`), manages
+// constant/parameter/buffer storage on TPU HBM, and executes without any
+// Python interpreter or generated model.so dependency.
+//
+// For SPMD collective packages, callers must invoke `run()` in identical order
+// across all participating ranks (matching PyTorch c10d semantics); concurrent
+// `run()` calls on collective packages are unsupported.
+class AOTIModelContainerRunnerTpu final
+    : public torch::inductor::AOTIModelContainerRunner {
+ public:
+  AOTIModelContainerRunnerTpu(const std::string& model_so_path,
+                              size_t num_models, const std::string& device_str,
+                              const std::string& bin_dir,
+                              bool run_single_threaded);
+
+  ~AOTIModelContainerRunnerTpu() override;
+
+  AOTIModelContainerRunnerTpu(const AOTIModelContainerRunnerTpu&) = delete;
+  AOTIModelContainerRunnerTpu& operator=(const AOTIModelContainerRunnerTpu&) =
+      delete;
+
+ protected:
+  std::vector<at::Tensor> run_impl(std::vector<AtenTensorHandle>& input_handles,
+                                   void* stream_handle) override;
+
+ private:
+  enum class ConstantBufferTarget {
+    kActive,
+    kInactive,
+  };
+
+  enum class FullUpdateValidation {
+    kSkip,
+    kRequired,
+  };
+
+  enum class ConstantOwnership {
+    kRunnerOwned,
+    kUserManaged,
+  };
+
+  enum class HostTransferPolicy {
+    kTpuOnly,
+    kAllowH2dCopy,
+  };
+
+  struct StagedConstant {
+    size_t index;
+    at::Tensor tensor;  // UNINITIALIZED_TENSOR_OK
+  };
+
+  struct CarriedOverConstant {
+    size_t index;
+    at::Tensor tensor;  // UNINITIALIZED_TENSOR_OK
+    bool user_managed;
+  };
+
+  void Init(size_t num_models, const std::string& device_str,
+            const std::string& bin_dir, bool run_single_threaded);
+  void LoadRankWeightShardIfConfigured(std::string_view base_dir);
+  std::vector<at::Tensor> RunImpl(std::vector<AtenTensorHandle>& input_handles);
+  std::vector<at::Tensor> PrepareUserInputs(
+      absl::Span<const at::Tensor> user_inputs) const;
+  std::vector<at::Tensor> SnapshotActiveConstants();
+  std::vector<at::Tensor> ExecuteWithOptionalRngState(
+      absl::Span<const at::Tensor> constants_snapshot,
+      absl::Span<const at::Tensor> prepared_inputs);
+  void ApplyOutputMutations(absl::Span<const at::Tensor> outputs,
+                            absl::Span<at::Tensor> user_inputs);
+  void RegisterCallbacks();
+
+  static AOTIModelContainerRunnerTpu* FromHandle(
+      AOTInductorModelContainerHandle handle);
+
+  static AOTIRuntimeError GetNumOutputsCallback(
+      AOTInductorModelContainerHandle handle, size_t* ret_num_outputs);
+  static AOTIRuntimeError GetNumConstantsCallback(
+      AOTInductorModelContainerHandle handle, size_t* num_constants);
+  static AOTIRuntimeError GetConstantNameCallback(
+      AOTInductorModelContainerHandle handle, size_t idx, const char** name);
+  static AOTIRuntimeError GetConstantOriginalFqnCallback(
+      AOTInductorModelContainerHandle handle, size_t idx,
+      const char** original_fqn);
+  static AOTIRuntimeError GetConstantDtypeCallback(
+      AOTInductorModelContainerHandle handle, size_t idx, int32_t* dtype);
+  static AOTIRuntimeError ExtractConstantsMapCallback(
+      AOTInductorModelContainerHandle handle,
+      AOTInductorConstantMapHandle constant_map_handle, bool use_inactive);
+  static AOTIRuntimeError UpdateUserManagedConstantBufferCallback(
+      AOTInductorModelContainerHandle handle,
+      AOTInductorConstantMapHandle constant_map_handle, bool use_inactive,
+      bool validate_full_update);
+  static AOTIRuntimeError UpdateConstantBufferCallback(
+      AOTInductorModelContainerHandle handle,
+      AOTInductorConstantMapHandle constant_map_handle, bool use_inactive,
+      bool validate_full_update);
+  static AOTIRuntimeError UpdateConstantBufferFromCpuCallback(
+      AOTInductorModelContainerHandle handle,
+      AOTInductorConstantMapHandle constant_map_handle, bool use_inactive,
+      bool validate_full_update);
+  static AOTIRuntimeError UpdateInactiveConstantBufferCallback(
+      AOTInductorModelContainerHandle handle,
+      AOTInductorConstantMapHandle constant_map_handle);
+  static AOTIRuntimeError RunConstFoldCallback(
+      AOTInductorModelContainerHandle handle, bool use_inactive,
+      AOTInductorStreamHandle stream_handle,
+      AOTIProxyExecutorHandle proxy_executor_handle);
+  static AOTIRuntimeError SwapConstantBufferCallback(
+      AOTInductorModelContainerHandle handle);
+  static AOTIRuntimeError FreeInactiveConstantBufferCallback(
+      AOTInductorModelContainerHandle handle);
+  static AOTIRuntimeError GetCallSpecCallback(
+      AOTInductorModelContainerHandle handle, const char** in_spec,
+      const char** out_spec);
+  static AOTIRuntimeError GetConstantsBlobSizeCallback(
+      AOTInductorModelContainerHandle handle, uint64_t* ret_size);
+  static AOTIRuntimeError DidCallLoadConstantsCallback(
+      AOTInductorModelContainerHandle handle, bool* did_call_load_constants);
+  static AOTIRuntimeError UpdateConstantsFromBlobCallback(
+      AOTInductorModelContainerHandle handle, const uint8_t* weight_blob_ptr);
+  static AOTIRuntimeError GetLastErrorCallback(const char** error_msg);
+
+  absl::Status UpdateConstantsFromBlobImpl(const uint8_t* weight_blob_ptr);
+  absl::StatusOr<at::Tensor> PrepareConstantTensor(const ConstantSpec& spec,
+                                                   const at::Tensor& src,
+                                                   bool user_managed,
+                                                   bool allow_h2d_copy) const;
+  absl::Status StageConstantsFromMap(
+      const torch::inductor::TensorConstantMap& const_map, bool user_managed,
+      bool allow_h2d_copy, std::vector<StagedConstant>& staged,
+      std::vector<bool>& seen) const;
+  absl::Status ValidateRequiredConstants(const std::vector<bool>& seen) const;
+  std::vector<CarriedOverConstant> CollectCarriedOverConstants(
+      const std::vector<bool>& seen);
+  void CommitStagedConstants(bool use_inactive, bool user_managed,
+                             std::vector<CarriedOverConstant>& carried_over,
+                             std::vector<StagedConstant>& staged);
+  absl::Status UpdateConstantsImpl(
+      const torch::inductor::TensorConstantMap& const_map,
+      ConstantBufferTarget target, FullUpdateValidation validation,
+      ConstantOwnership ownership, HostTransferPolicy transfer_policy);
+  absl::Status SwapConstantBufferImpl();
+  absl::Status FreeInactiveConstantBufferImpl();
+  absl::Status ExtractConstantsMapImpl(
+      torch::inductor::TensorConstantMap* out_map, ConstantBufferTarget target);
+
+  c10::DeviceIndex device_index_ = 0;
+  TpuAotManifest manifest_;
+  std::optional<AotOutputReconstructor> output_reconstructor_;
+  std::optional<SharedLoadedExecutableWithMetadata> executable_;
+
+  absl::flat_hash_map<std::string, size_t> name_to_constant_idx_;
+
+  absl::Mutex exec_mutex_ ABSL_ACQUIRED_BEFORE(constants_mutex_);
+  absl::Mutex constants_mutex_;
+  std::vector<at::Tensor> active_constants_ ABSL_GUARDED_BY(constants_mutex_);
+  std::vector<bool> user_managed_flags_ ABSL_GUARDED_BY(constants_mutex_);
+  std::vector<at::Tensor> inactive_constants_ ABSL_GUARDED_BY(constants_mutex_);
+  std::vector<bool> inactive_user_managed_flags_
+      ABSL_GUARDED_BY(constants_mutex_);
+  std::vector<bool> inactive_staged_flags_ ABSL_GUARDED_BY(constants_mutex_);
+  bool did_load_constants_ ABSL_GUARDED_BY(constants_mutex_) = false;
+
+  // Per-thread constant snapshots owned by the runner so extracted raw
+  // `at::Tensor*` handles remain valid across concurrent swaps/updates without
+  // leaking TPU buffers past thread exit, runner destruction, or
+  // `torch_tpu::Shutdown()`.
+  struct SnapshotRegistry {
+    absl::Mutex mutex;
+    absl::flat_hash_map<std::thread::id,
+                        std::unique_ptr<std::vector<at::Tensor>>>
+        snapshots ABSL_GUARDED_BY(mutex);
+  };
+  std::shared_ptr<SnapshotRegistry> snapshot_registry_ =
+      std::make_shared<SnapshotRegistry>();
+};
+
+// Factory registered under the "tpu" AOTIModelRunnerRegistry key.
+std::unique_ptr<torch::inductor::AOTIModelContainerRunner>
+CreateAOTIModelContainerRunnerTpu(const std::string& model_so_path,
+                                  size_t num_models,
+                                  const std::string& device_str,
+                                  const std::string& bin_dir,
+                                  bool run_single_threaded);
+
+}  // namespace torch_tpu::aot
+
+#endif  // TORCH_TPU_CSRC_AOT_RUNNER_H_

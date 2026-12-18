@@ -16,10 +16,13 @@
 
 #include "csrc/common/utils.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 
+#include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "absl/log/absl_log.h"
 #include "absl/strings/str_cat.h"
@@ -68,6 +71,98 @@ bool TensorHasTrivialLayout(const at::Tensor& tensor) {
   return tensor.is_contiguous() &&
          tensor.sym_storage_offset().expect_int() == 0 &&
          tensor.sym_numel().expect_int() > 0;
+}
+
+bool IsStandardContiguousLayout(at::IntArrayRef shape, at::IntArrayRef stride,
+                                int64_t storage_offset) {
+  if (storage_offset != 0 || shape.size() != stride.size()) {
+    return false;
+  }
+  int64_t expected_stride = 1;
+  for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
+    if (shape[i] < 0 || stride[i] != expected_stride) {
+      return false;
+    }
+    if (i > 0) {
+      const int64_t dim = std::max<int64_t>(shape[i], 1);
+      if (dim > 1 &&
+          expected_stride > std::numeric_limits<int64_t>::max() / dim) {
+        return false;
+      }
+      expected_stride *= dim;
+    }
+  }
+  return true;
+}
+
+namespace {
+
+bool HasNonNegativeStrideSequence(at::IntArrayRef shape,
+                                  at::IntArrayRef stride) {
+  int64_t expected_stride = 1;
+  for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
+    if (stride[i] < 0) {
+      return false;
+    }
+    if (shape[i] > 1 && stride[i] != expected_stride) {
+      return false;
+    }
+    if (i > 0) {
+      const int64_t dim = std::max<int64_t>(shape[i], 1);
+      if (dim > 1 &&
+          expected_stride > std::numeric_limits<int64_t>::max() / dim) {
+        return false;
+      }
+      expected_stride *= dim;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool IsPhysicallyContiguousLayout(at::IntArrayRef shape, at::IntArrayRef stride,
+                                  int64_t storage_offset) {
+  if (storage_offset != 0 || shape.size() != stride.size()) {
+    return false;
+  }
+  if (std::any_of(shape.begin(), shape.end(),
+                  [](int64_t dim) { return dim < 0; })) {
+    return false;
+  }
+  if (std::any_of(stride.begin(), stride.end(),
+                  [](int64_t s) { return s < 0; })) {
+    return false;
+  }
+  if (std::any_of(shape.begin(), shape.end(),
+                  [](int64_t dim) { return dim == 0; })) {
+    return true;
+  }
+  return HasNonNegativeStrideSequence(shape, stride);
+}
+
+int64_t FindFp4PackedDim(at::IntArrayRef sizes, at::IntArrayRef strides) {
+  const int64_t rank = static_cast<int64_t>(sizes.size());
+  if (rank == 0 || strides.size() != sizes.size()) {
+    return -1;
+  }
+  if (strides[rank - 1] != 1) {
+    for (int64_t d = 0; d < rank - 1; ++d) {
+      if (strides[d] == 1 && sizes[d] > 1) {
+        return d;
+      }
+    }
+    return -1;
+  }
+  if (sizes[rank - 1] == 1) {
+    return rank - 1;
+  }
+  for (int64_t d = 0; d < rank - 1; ++d) {
+    if (sizes[d] == 1 && strides[d] == 1) {
+      return d;
+    }
+  }
+  return rank - 1;
 }
 
 }  // namespace torch_tpu
