@@ -18,6 +18,7 @@ import functools
 import inspect
 from typing import Any
 import torch
+from perflab import descriptors
 from perflab import step_lib
 from perflab import target as target_lib
 from perflab.steps import common
@@ -513,11 +514,11 @@ class DecodeStepper(common.BaseStepper):
 
   # Pipelined decode steps are not timed yet, so the decode throughput still
   # comes from the synchronized steps (see measure's _post_warmup_run).
-  supports_pipelined_steps = False
+  supports_pipelining = False
 
   def __init__(
       self,
-      output_tokens: int = step_lib.DEFAULT_DECODE_OUTPUT_TOKENS,
+      output_tokens: int = descriptors.DEFAULT_DECODE_OUTPUT_TOKENS,
       dynamism: bool = False,
   ):
     super().__init__()
@@ -585,12 +586,10 @@ class DecodeStepper(common.BaseStepper):
               device=self.device,
           )
 
-  def init_with_benchmark_args(
-      self, model, input_args, input_kwargs, *args, **kwargs
-  ) -> None:
-    del input_args
-    super().init_with_benchmark_args(model, *args, **kwargs)
+  def init_with_benchmark_args(self, inputs: descriptors.ModelInputs) -> None:
+    super().init_with_benchmark_args(inputs)
     assert self._model is not None
+    input_kwargs = inputs.kwargs
     self.input_ids = input_kwargs["input_ids"]
     self.batch_size = self.input_ids.shape[0]
     self.prompt_len = self.input_ids.shape[1]
@@ -734,9 +733,11 @@ class DecodeStepper(common.BaseStepper):
       self,
       compile_config: common.CompileConfig,
       target: target_lib.Target,
+      compile_fn: common.CompileFn,
   ) -> None:
-    # We ignore compile_config.scope and always compile the model for decoding
-    self._decode_model = compile_config.apply(self._model, target)
+    # We ignore compile_config.scope and always compile the model for decoding.
+    del compile_config, target
+    self._decode_model = compile_fn(self._model)
 
   @staticmethod
   def _prepare_forward_kwargs(
@@ -949,7 +950,7 @@ class DecodeStepper(common.BaseStepper):
       self._prefill_cache_snapshot = None
 
   # Always eager prefill and save state for future decode.
-  def pre_warmup_init(self):
+  def prepare(self) -> None:
     assert self._model is not None
     _activate_past_recording(self.cache)
     prefill_kwargs = {"use_cache": True}
@@ -973,7 +974,7 @@ class DecodeStepper(common.BaseStepper):
 
   # In-place reset of cache to return it to its post-prefill state.
   # This is used to facilitate warmup decode runs to warm the compilation cache w/o post warmup recompilation.
-  def post_warmup_hook(self):
+  def reset(self) -> None:
     assert self.prefill_next_token is not None
     assert self.prompt_len is not None
     self.next_token = self.prefill_next_token.clone()
@@ -1006,56 +1007,52 @@ class DecodeStepper(common.BaseStepper):
   def get_cache(self):
     return self.cache
 
-  def get_step_fn(self) -> step_lib.StepFn:
-
-    def step_fn():
-      with torch.no_grad():
-        decode_output = None
-        for _ in range(self.output_tokens):
-          assert self.current_pos is not None
-          cache_position = self._decode_cache_positions.get(self.current_pos)
-          if cache_position is None or cache_position.device != self.device:
-            cache_position = torch.tensor(
-                [self.current_pos], dtype=torch.long, device=self.device
-            )
-          step_kwargs = {"use_cache": True, "cache_position": cache_position}
-          if self._decode_attention_mask is not None:
-            assert self.batch_size is not None
-            step_kwargs["attention_mask"] = self._decode_attention_mask
-            position_ids = self._decode_position_ids.get(self.current_pos)
-            if (
-                position_ids is None
-                or position_ids.device != self.device
-                or position_ids.shape != (self.batch_size, 1)
-            ):
-              position_ids = torch.full(
-                  (self.batch_size, 1),
-                  self.current_pos,
-                  dtype=torch.long,
-                  device=self.device,
-              )
-            step_kwargs["position_ids"] = position_ids
-          decode_output = self._inner_stepper(
-              self._decode_model,
-              self.next_token,
-              step_kwargs,
-              self.cache,
+  def run(self) -> Any:
+    with torch.no_grad():
+      decode_output = None
+      for _ in range(self.output_tokens):
+        assert self.current_pos is not None
+        cache_position = self._decode_cache_positions.get(self.current_pos)
+        if cache_position is None or cache_position.device != self.device:
+          cache_position = torch.tensor(
+              [self.current_pos], dtype=torch.long, device=self.device
           )
-          logits = self._unpack_output_and_update_cache(decode_output)
-          # keepdim=True rather than .unsqueeze(-1): on TPU the unsqueeze is a
-          # pending view, which the next compiled forward must first build
-          # with an extra eager as_strided program (compiled on first use).
-          self.next_token = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)
-          self.current_pos += 1
-        return decode_output
-
-    return step_fn
+        step_kwargs = {"use_cache": True, "cache_position": cache_position}
+        if self._decode_attention_mask is not None:
+          assert self.batch_size is not None
+          step_kwargs["attention_mask"] = self._decode_attention_mask
+          position_ids = self._decode_position_ids.get(self.current_pos)
+          if (
+              position_ids is None
+              or position_ids.device != self.device
+              or position_ids.shape != (self.batch_size, 1)
+          ):
+            position_ids = torch.full(
+                (self.batch_size, 1),
+                self.current_pos,
+                dtype=torch.long,
+                device=self.device,
+            )
+          step_kwargs["position_ids"] = position_ids
+        decode_output = self._inner_stepper(
+            self._decode_model,
+            self.next_token,
+            step_kwargs,
+            self.cache,
+        )
+        logits = self._unpack_output_and_update_cache(decode_output)
+        # keepdim=True rather than .unsqueeze(-1): on TPU the unsqueeze is a
+        # pending view, which the next compiled forward must first build
+        # with an extra eager as_strided program (compiled on first use).
+        self.next_token = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)
+        self.current_pos += 1
+      return decode_output
 
 
 @step_lib.register_stepper(step_lib.StepperType.DECODER_ONLY_DECODE)
 def decode(
-    output_tokens: int = step_lib.DEFAULT_DECODE_OUTPUT_TOKENS,
+    output_tokens: int = descriptors.DEFAULT_DECODE_OUTPUT_TOKENS,
     dynamism: bool = False,
-) -> step_lib.Stepper:
+) -> DecodeStepper:
   """Stateful decode step: prefill, reset, and decode iterations."""
   return DecodeStepper(output_tokens=output_tokens, dynamism=dynamism)

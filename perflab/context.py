@@ -21,7 +21,6 @@ the benchmark, which is declared on the spec.
 import dataclasses
 import enum
 
-from absl import flags
 from perflab import target as target_lib
 from perflab import workload as workload_lib
 
@@ -36,14 +35,6 @@ class RunScope(enum.Enum):
   # Fast smoke test to prevent benchmarks from breaking (e.g., failing to
   # compile).
   PRESUBMIT = "presubmit"
-
-
-RUN_SCOPE = flags.DEFINE_enum_class(  # PYTHON_FLAG_OK=benchmark
-    "run_scope",
-    RunScope.FULL,
-    RunScope,
-    "The execution scope of the benchmark run (full vs. presubmit).",
-)
 
 
 @dataclasses.dataclass(frozen=True)

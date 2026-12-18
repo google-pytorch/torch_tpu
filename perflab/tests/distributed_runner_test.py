@@ -37,6 +37,7 @@ import torch.multiprocessing as mp
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.distributed import multiprocessing
 from perflab import common
+from perflab import descriptors
 from perflab import discovery as discovery_lib
 from perflab import distributed_runner
 from perflab import export as export_lib
@@ -44,6 +45,7 @@ from perflab import known_failures
 from perflab import measure as measure_lib
 from perflab import metrics as metrics_lib
 from perflab import mode as mode_lib
+from perflab import probes as probes_lib
 from perflab import registry as registry_lib
 from perflab import steps
 from perflab import target as target_lib
@@ -185,17 +187,17 @@ def _gloo_run_single_target_worker(
     del ctx
     model = _AllReduceModule()
     built_models.append(model)
-    return model, (torch.ones(1, 2),), {}
+    return descriptors.ModelInputs(model=model, args=(torch.ones(1, 2),))
 
   spec = fakes.tiny_spec("gloo_all_reduce_xprof", factory=_factory)
 
   with (
       mock.patch.dict(registry_lib.REGISTRY, {spec.name: spec}, clear=True),
       mock.patch.object(
-          measure_lib.xprof_adapter, "XprofSession", xprof_sessions
+          probes_lib.xprof_adapter, "XprofSession", xprof_sessions
       ),
       mock.patch.object(
-          measure_lib.xprof_adapter, "TraceMe", _recording_traceme
+          probes_lib.xprof_adapter, "TraceMe", _recording_traceme
       ),
       mock.patch.object(export_lib, "export", exporter),
       flagsaver.flagsaver(

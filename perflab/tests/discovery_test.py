@@ -81,16 +81,16 @@ class DiscoveryTest(seed_test_utils.RepeatableTest):
       pkg = self._make_pkg({
           "m": (
               """
+              from perflab import descriptors
               from perflab import registry as registry_lib
-              from perflab import step_lib
 
               @registry_lib.register_benchmark(
-                  stepper=step_lib.StepperType.FORWARD,
+                  step=descriptors.Forward(),
                   presubmit=registry_lib.PresubmitPolicy.RUN,
                   workload=None,
               )
               def discovered_probe():
-                return ("m", (), {}, None)
+                return descriptors.ModelInputs(model="m")
               """
           ),
       })

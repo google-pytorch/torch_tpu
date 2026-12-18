@@ -28,6 +28,7 @@ from absl.testing import flagsaver
 from absl.testing import parameterized
 from perflab import base_test
 from perflab import common
+from perflab import descriptors
 from perflab import device_ops as device_ops_lib
 from perflab import discovery as discovery_lib
 from perflab import export as export_lib
@@ -294,8 +295,8 @@ def _run_case_spec(
 ) -> registry_lib.BenchmarkSpec:
   return registry_lib.BenchmarkSpec(
       name=name,
-      factory=lambda ctx: None,
-      stepper=step_lib.StepperType.FORWARD,
+      factory=lambda ctx: descriptors.ModelInputs(model=None),
+      step=descriptors.Forward(),
       presubmit=registry_lib.PresubmitPolicy.RUN,
       dtype=target_lib.DType.FP32,
       skipped_run_modes=skipped_run_modes,
@@ -347,7 +348,11 @@ def _fake_run_case_test_class(
       calls.append("make_device_ops")
       if failing_hook == "make_device_ops":
         raise RuntimeError("simulated make_device_ops failure")
-      return mock.create_autospec(device_ops_lib.DeviceOps, instance=True)
+      return object()
+
+    def make_backend(self, device_ops):
+      del device_ops
+      return mock.create_autospec(device_ops_lib.Backend, instance=True)
 
     def reset_state(self, target, device_ops, mode):
       calls.append("reset_state")
@@ -366,10 +371,11 @@ def _fake_run_case_test_class(
         raise RuntimeError("simulated build failure")
       if spec.name == "unsupported":
         raise target_lib.UnsupportedBenchmark("simulated unsupported target")
-      return mock.create_autospec(step_lib.Stepper, instance=True), None
+      return mock.create_autospec(step_lib.Step, instance=True), None
 
     def after_measure(self, spec, ctx, target, case_name, metrics):
       calls.append(f"after_measure:{case_name}")
+      return metrics
 
     def measured_case(self):
       self.run_case(_MEASURED_SPEC, common.RunMode.EAGER_DEFAULT)
@@ -399,7 +405,7 @@ class BaseBenchmarkTestRunCaseTest(seed_test_utils.RepeatableTest):
             (flags_lib.RUN_IN_SUBPROCESS, False),
             (flags_lib.SKIP_BEHAVIOR, "skip"),
             (flags_lib.DRY_RUN, False),
-            (measure_lib.POST_WARMUP_STEPS, 0),
+            (flags_lib.POST_WARMUP_STEPS, 0),
         )
     )
     self.exported = []
@@ -590,7 +596,7 @@ class BaseBenchmarkTestRunCaseTest(seed_test_utils.RepeatableTest):
 _SWEPT = types.SimpleNamespace(
     name="swept",
     skipped_run_modes=frozenset(),
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     batch_sweep=registry_lib.BatchSweep(),
     microbenchmark_name=None,
 )

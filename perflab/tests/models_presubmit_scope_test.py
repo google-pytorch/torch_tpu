@@ -28,6 +28,7 @@ from absl.testing import flagsaver
 from absl.testing import parameterized
 import torch
 from perflab import context as context_lib
+from perflab import flags as flags_lib
 from perflab import registry as registry_lib
 from perflab import target as target_lib
 from perflab.models import gemma
@@ -122,7 +123,9 @@ class LargeModelPresubmitScopeTest(seed_test_utils.RepeatableTest):
         mock.patch.dict(os.environ, {target_lib.PLATFORM_ENV_VAR: "cpu"})
     )
     self.enter_context(
-        flagsaver.flagsaver(run_scope=context_lib.RunScope.PRESUBMIT)
+        flagsaver.flagsaver(
+            (flags_lib.RUN_SCOPE, context_lib.RunScope.PRESUBMIT)
+        )
     )
 
   @parameterized.named_parameters(*_LARGE_MODEL_CASES)

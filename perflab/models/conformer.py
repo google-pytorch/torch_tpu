@@ -24,8 +24,8 @@ which perflab factories must not do (see `context.Context`).
 
 import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
 
@@ -303,28 +303,22 @@ def _load_conformer(
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=_WORKLOAD,
 )
 def conformer_forward(ctx: context_lib.Context):
   """Benchmark factory for Conformer forward."""
   model, input_args = _load_conformer(ctx, is_training=False)
-  return model, input_args, {}
+  return descriptors.ModelInputs(model=model, args=input_args)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=_WORKLOAD,
 )
 def conformer_training(ctx: context_lib.Context):
   """Benchmark factory for Conformer training."""
   model, input_args = _load_conformer(ctx, is_training=True)
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, input_args, {}, opt
+  return descriptors.ModelInputs(model=model, args=input_args)

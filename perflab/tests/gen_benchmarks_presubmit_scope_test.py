@@ -56,14 +56,14 @@ def _gen_names() -> Set[str]:
   """Returns the names of all generated benchmarks."""
   return {
       spec.benchmark_name(is_training=is_training, suffix="gen")
-      for spec, is_training, _ in gen_benchmarks._iter_gen_benchmark_specs()  # pylint: disable=protected-access
+      for spec, is_training in gen_benchmarks._iter_gen_benchmark_specs()  # pylint: disable=protected-access
   }
 
 
 def _fake_tensor_smoke_names() -> Set[str]:
   """Returns the generated benchmarks expected in the FakeTensorMode smoke."""
   names = set()
-  for spec, is_training, _ in gen_benchmarks._iter_gen_benchmark_specs():  # pylint: disable=protected-access
+  for spec, is_training in gen_benchmarks._iter_gen_benchmark_specs():  # pylint: disable=protected-access
     name = spec.benchmark_name(is_training=is_training, suffix="gen")
     if (
         name not in gen_benchmarks._FAKE_TENSOR_MODE_UNSUPPORTED  # pylint: disable=protected-access
@@ -95,7 +95,7 @@ class GenBenchmarksPresubmitScopeTest(seed_test_utils.RepeatableTest):
   def _registered_names_at_import_time(self, argv: list[str]) -> set[str]:
     # Unparsed flags, as when production imports gen_benchmarks.
     import_time_flags = flags.FlagValues()
-    for flag in (context_lib.RUN_SCOPE, flags_lib.FAKE_TENSOR_MODE):
+    for flag in (flags_lib.RUN_SCOPE, flags_lib.FAKE_TENSOR_MODE):
       import_time_flags[flag.name] = copy.deepcopy(flags.FLAGS[flag.name])
     with (
         mock.patch.object(flags, "FLAGS", import_time_flags),
@@ -209,7 +209,7 @@ class GenBenchmarksPresubmitScopeTest(seed_test_utils.RepeatableTest):
         spec.benchmark_name(
             is_training=is_training, suffix="gen"
         ): spec.model_id
-        for spec, is_training, _ in gen_benchmarks._iter_gen_benchmark_specs()  # pylint: disable=protected-access
+        for spec, is_training in gen_benchmarks._iter_gen_benchmark_specs()  # pylint: disable=protected-access
     }
     for name, reason in gen_benchmarks._FAKE_TENSOR_MODE_UNSUPPORTED.items():  # pylint: disable=protected-access
       with self.subTest(name):
@@ -224,7 +224,7 @@ class GenBenchmarksPresubmitScopeTest(seed_test_utils.RepeatableTest):
         spec.benchmark_name(
             is_training=is_training, suffix="gen"
         ): spec.model_id
-        for spec, is_training, _ in gen_benchmarks._iter_gen_benchmark_specs()  # pylint: disable=protected-access
+        for spec, is_training in gen_benchmarks._iter_gen_benchmark_specs()  # pylint: disable=protected-access
     }
     for name in gen_benchmarks._FAKE_TENSOR_MODE_DATA_DEPENDENT:  # pylint: disable=protected-access
       with self.subTest(name):

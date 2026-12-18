@@ -33,9 +33,16 @@ package(
 exports_files(["benchmark_registry.pbtxt"])
 
 torch_tpu_py_library(
+    name = "run_mode",
+    srcs = ["run_mode.py"],
+    deps = [":target"],
+)
+
+torch_tpu_py_library(
     name = "common",
     srcs = ["common.py"],
     deps = [
+        ":run_mode",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
     ],
@@ -97,6 +104,7 @@ torch_tpu_py_library(
         ":cases",
         ":common",
         ":context",
+        ":descriptors",
         ":device_ops",
         ":discovery",
         ":export",
@@ -119,22 +127,39 @@ torch_tpu_py_library(
     name = "flags",
     srcs = ["flags.py"],
     deps = [
-        ":common",
+        ":config",
         ":context",
+        ":run_mode",
         ":target",
         "//shims/absl_py/flags",
     ],
 )
 
 torch_tpu_py_library(
+    name = "config",
+    srcs = ["config.py"],
+    deps = [
+        ":context",
+        ":run_mode",
+        ":target",
+    ],
+)
+
+torch_tpu_py_library(
+    name = "result",
+    srcs = ["result.py"],
+    deps = [":metrics"],
+)
+
+torch_tpu_py_library(
     name = "export",
     srcs = ["export.py"],
     deps = [
-        ":common",
         ":known_failures",
         ":metrics",
-        ":mode",
         ":registry",
+        ":result",
+        ":run_mode",
         ":target",
         "//shims/absl_py/logging",
         "//src/torch_tpu/_internal/benchmarks:export_adapter",
@@ -177,7 +202,7 @@ py_library(
     name = "workload",
     srcs = ["workload.py"],
     type_checking = True,
-    deps = [":step_lib"],
+    deps = [":descriptors"],
 )
 
 torch_tpu_py_library(
@@ -194,14 +219,23 @@ torch_tpu_py_library(
     name = "measure",
     srcs = ["measure.py"],
     deps = [
-        ":common",
+        ":config",
         ":device_ops",
         ":metrics",
         ":step_lib",
-        "//shims/absl_py/flags",
         "//shims/absl_py/logging",
-        "//src/torch_tpu/_internal/benchmarks:xprof_adapter",
         "@pypi//numpy",
+    ],
+)
+
+torch_tpu_py_library(
+    name = "probes",
+    srcs = ["probes.py"],
+    deps = [
+        ":device_ops",
+        "//shims/absl_py/logging",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal/benchmarks:xprof_adapter",
     ],
 )
 
@@ -209,8 +243,8 @@ torch_tpu_py_library(
     name = "mode",
     srcs = ["mode.py"],
     deps = [
-        ":common",
         ":flags",
+        ":run_mode",
         ":target",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
@@ -220,9 +254,17 @@ torch_tpu_py_library(
 
 py_library(
     # PY_LIBRARY_OK=Decouple from torch_tpu to avoid C++ dependency in coverage tests.
+    name = "descriptors",
+    srcs = ["descriptors.py"],
+    type_checking = True,
+)
+
+py_library(
+    # PY_LIBRARY_OK=Decouple from torch_tpu to avoid C++ dependency in coverage tests.
     name = "step_lib",
     srcs = ["step_lib.py"],
     type_checking = True,
+    deps = [":descriptors"],
 )
 
 py_library(
@@ -242,7 +284,7 @@ torch_tpu_py_library(
     deps = [
         ":compile",
         ":context",
-        ":step_lib",
+        ":descriptors",
         ":target",
         ":workload",
     ],
@@ -259,22 +301,30 @@ torch_tpu_py_library(
     name = "torch_device_ops",
     srcs = ["torch_device_ops.py"],
     deps = [
+        ":common",
+        ":device_ops",
         ":device_utils",
+        ":probes",
         ":target",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
-        "//src/torch_tpu/_internal/benchmarks:xprof_adapter",
     ],
 )
 
-torch_tpu_py_library(
+py_library(
+    # PY_LIBRARY_OK=Decouple from torch_tpu to avoid C++ dependency in coverage tests.
     name = "compile",
     srcs = ["compile.py"],
+    type_checking = True,
+)
+
+torch_tpu_py_library(
+    name = "torch_compile",
+    srcs = ["torch_compile.py"],
     deps = [
+        ":compile",
         ":device_utils",
-        ":flags",
         ":target",
-        "//perflab/steps:common",
         "//shims/torch:pytorch",
         "//src/torch_tpu/_internal/compile",
         "//src/torch_tpu/_internal/distributed:spmd_util",
@@ -287,7 +337,6 @@ torch_tpu_py_library(
     deps = [
         ":target",
         ":workload",
-        "//shims/absl_py/flags",
     ],
 )
 
@@ -296,13 +345,13 @@ torch_tpu_py_library(
     srcs = ["cases.py"],
     deps = [
         ":batch_sweep_benchmarks",
-        ":common",
         ":context",
+        ":descriptors",
         ":flags",
         ":known_failures",
         ":mode",
         ":registry",
-        ":step_lib",
+        ":run_mode",
         ":target",
         "//shims/absl_py/flags",
         "//shims/absl_py/logging",
@@ -319,8 +368,7 @@ torch_tpu_py_library(
     name = "known_failures",
     srcs = ["known_failures.py"],
     deps = [
-        ":common",
-        ":mode",
+        ":run_mode",
         ":target",
     ],
 )
@@ -357,6 +405,7 @@ torch_tpu_py_library(
         ":registry",
         ":step_lib",
         ":target",
+        ":torch_compile",
         ":torch_device_ops",
         ":workload",
         "//shims/torch:pytorch",
@@ -638,6 +687,7 @@ torch_tpu_py_library(
         ":registry",
         ":step_lib",
         ":target",
+        ":torch_compile",
         ":torch_device_ops",
         ":workload",
         "//perflab/distributed_models",

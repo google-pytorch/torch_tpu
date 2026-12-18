@@ -33,12 +33,12 @@ from absl.testing import absltest
 import torch
 from torch.nn import attention
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import discovery as discovery_lib
 from perflab import layers
 from perflab import mode as mode_lib
 from perflab import models
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import target as target_lib
 from perflab.layer_utils import builders
 from perflab.layer_utils import configs
@@ -115,7 +115,7 @@ def _layer_specs() -> list[registry_lib.BenchmarkSpec]:
 
 
 def _step(spec: registry_lib.BenchmarkSpec) -> registration.Step:
-  if spec.stepper is step_lib.StepperType.TRAINING:
+  if isinstance(spec.step, descriptors.Training):
     return registration.Step.TRAIN
   return registration.Step.EVAL
 
@@ -160,9 +160,9 @@ class LayersContractTest(seed_test_utils.RepeatableTest):
   def test_layer_benchmark_names_derive_from_benchmark_step_and_micro(self):
     for spec in _layer_specs():
       with self.subTest(spec.name):
-        self.assertIn(
-            spec.stepper,
-            (step_lib.StepperType.TRAINING, step_lib.StepperType.FORWARD),
+        self.assertIsInstance(
+            spec.step,
+            (descriptors.Training, descriptors.Forward),
         )
         benchmark = _benchmark(spec)
         self.assertNotEmpty(benchmark)

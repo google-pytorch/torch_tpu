@@ -17,13 +17,13 @@
 from collections.abc import Mapping
 import functools
 import itertools
+from typing import Any
 
-import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import flags as flags_lib
 from perflab import mode as mode_lib
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import workload as workload_lib
 from perflab.gen_utils import gen_utils
 
@@ -105,33 +105,44 @@ def _make_factory(
 ):
   """Creates a benchmark factory for a given model."""
 
-  def factory(ctx: context_lib.Context):
+  def factory(ctx: context_lib.Context) -> descriptors.ModelInputs:
     if allow_data_dependent_outputs:
       mode_lib.allow_data_dependent_fake_outputs()
     model, inputs = model_load_fn(ctx, model_id, is_training)
-    if is_training:
-      opt = torch.optim.AdamW(
-          model.parameters(),
-          lr=1e-4,
-          capturable=True,
-          fused=True,
-      )
-      return model, (), inputs, opt
-    return model, (), inputs
+    return descriptors.ModelInputs(model=model, kwargs=inputs)
 
   return factory
 
 
+def _step_from_extra_config(
+    is_training: bool, step_kwargs: Mapping[str, Any]
+) -> descriptors.StepKind:
+  """Translates `gen_utils` step_kwargs into a typed step descriptor."""
+  if not is_training:
+    if step_kwargs:
+      raise ValueError(  # RAW_RAISE_OK=benchmark
+          "Forward generated benchmark does not accept step_kwargs:"
+          f" {step_kwargs!r}"
+      )
+    return descriptors.Forward()
+  allowed = {"compute_loss", "accum_steps", "use_single_trace"}
+  unknown = set(step_kwargs) - allowed
+  if unknown:
+    raise ValueError(  # RAW_RAISE_OK=benchmark
+        f"Unsupported generated benchmark step_kwargs: {sorted(unknown)!r}"
+    )
+  return descriptors.Training(
+      loss=step_kwargs.get("compute_loss"),
+      accum_steps=step_kwargs.get(
+          "accum_steps", descriptors.DEFAULT_ACCUM_STEPS
+      ),
+      single_trace=step_kwargs.get("use_single_trace", True),
+  )
+
+
 def _iter_gen_benchmark_specs():
-  """Yields all combinations of models and execution steps for benchmarking."""
-  for model_gen_spec, (is_training, step) in itertools.product(
-      gen_utils.iter_models_csv(),
-      [
-          (False, step_lib.StepperType.FORWARD),
-          (True, step_lib.StepperType.TRAINING),
-      ],
-  ):
-    yield model_gen_spec, is_training, step
+  """Yields all combinations of models and training flags for benchmarking."""
+  return itertools.product(gen_utils.iter_models_csv(), (False, True))
 
 
 def _register_gen_benchmarks():
@@ -143,7 +154,7 @@ def _register_gen_benchmarks():
   registered (see `fake_tensor_smoke_skip_reason`).
   """
   _, fake_tensor_mode = flags_lib.collection_flag_values()
-  for model_gen_spec, is_training, step in _iter_gen_benchmark_specs():
+  for model_gen_spec, is_training in _iter_gen_benchmark_specs():
     name = model_gen_spec.benchmark_name(is_training=is_training, suffix="gen")
     if fake_tensor_mode and fake_tensor_smoke_skip_reason(
         model_gen_spec.model_id, name
@@ -153,7 +164,7 @@ def _register_gen_benchmarks():
     skipped_run_modes = mode_lib.smoke_skipped_run_modes(
         extra_config.skipped_run_modes, fake_tensor_mode=fake_tensor_mode
     )
-    step_kwargs = extra_config.step_kwargs
+    step = _step_from_extra_config(is_training, extra_config.step_kwargs)
     model_load_fn = extra_config.model_load_fn
 
     registry_lib.add_benchmark(
@@ -165,8 +176,7 @@ def _register_gen_benchmarks():
                 name in _FAKE_TENSOR_MODE_DATA_DEPENDENT
             ),
         ),
-        stepper=step,
-        stepper_kwargs=step_kwargs,
+        step=step,
         name=name,
         skipped_run_modes=skipped_run_modes,
         presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,

@@ -14,15 +14,13 @@
 
 """Tests for registry."""
 
-from collections.abc import Mapping, Sequence
 import dataclasses
-from typing import Any
 
 from absl.testing import absltest
 from perflab import compile as compile_lib
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import target as target_lib
 from perflab import workload as workload_lib
 from tests import seed_test_utils
@@ -30,8 +28,8 @@ from tests import seed_test_utils
 _RUN = registry_lib.PresubmitPolicy.RUN
 
 
-def _factory() -> tuple[str, Sequence[Any], Mapping[str, Any], Any | None]:
-  return ("model", (), {}, None)
+def _factory() -> descriptors.ModelInputs:
+  return descriptors.ModelInputs(model="model")
 
 
 class RegisterTest(seed_test_utils.RepeatableTest):
@@ -49,10 +47,10 @@ class RegisterTest(seed_test_utils.RepeatableTest):
   def test_register_with_function_name(self):
 
     @registry_lib.register_benchmark(
-        stepper=step_lib.StepperType.FORWARD, presubmit=_RUN, workload=None
+        step=descriptors.Forward(), presubmit=_RUN, workload=None
     )
     def llama_1b_inference():
-      return ("m", (), {}, None)
+      return descriptors.ModelInputs(model="m")
 
     self.assertIn("llama_1b_inference", registry_lib.REGISTRY)
 
@@ -60,54 +58,57 @@ class RegisterTest(seed_test_utils.RepeatableTest):
     """Standalone tests import factories directly, so decorator must preserve them."""
 
     @registry_lib.register_benchmark(
-        stepper=step_lib.StepperType.FORWARD, presubmit=_RUN, workload=None
+        step=descriptors.Forward(), presubmit=_RUN, workload=None
     )
     def sample_benchmark():
-      return ("dummy_model", ("input_args",), {"kw": "input_kwargs"}, None)
+      return descriptors.ModelInputs(
+          model="dummy_model",
+          args=("input_args",),
+          kwargs={"kw": "input_kwargs"},
+      )
 
     self.assertTrue(callable(sample_benchmark))
-    self.assertEqual(sample_benchmark()[0], "dummy_model")
-    self.assertEqual(sample_benchmark()[1], ("input_args",))
-    self.assertEqual(sample_benchmark()[2], {"kw": "input_kwargs"})
+    self.assertEqual(sample_benchmark().model, "dummy_model")
+    self.assertEqual(sample_benchmark().args, ("input_args",))
+    self.assertEqual(sample_benchmark().kwargs, {"kw": "input_kwargs"})
     self.assertIs(
         registry_lib.REGISTRY["sample_benchmark"].factory, sample_benchmark
     )
 
   def test_duplicate_name_raises(self):
     registry_lib.register_benchmark(
-        stepper=step_lib.StepperType.FORWARD, presubmit=_RUN, workload=None
+        step=descriptors.Forward(), presubmit=_RUN, workload=None
     )(_factory)
     with self.assertRaises(ValueError):  # ASSERT_RAISES_OK=benchmark
       registry_lib.register_benchmark(
-          stepper=step_lib.StepperType.FORWARD, presubmit=_RUN, workload=None
+          step=descriptors.Forward(), presubmit=_RUN, workload=None
       )(_factory)
 
-  def test_step_kwargs_not_aliased(self):
-    """A shared mutable default would let one benchmark's kwargs leak into another."""
-    kwargs = {"accum_steps": 4}
+  def test_step_descriptor_is_frozen(self):
+    step = descriptors.Training(accum_steps=4)
     registry_lib.register_benchmark(
-        stepper=step_lib.StepperType.TRAINING,
-        stepper_kwargs=kwargs,
+        step=step,
         presubmit=_RUN,
         workload=None,
     )(_factory)
-    kwargs["accum_steps"] = 999
-    self.assertEqual(
-        registry_lib.REGISTRY["_factory"].stepper_kwargs["accum_steps"], 4
-    )
+    self.assertEqual(registry_lib.REGISTRY["_factory"].step, step)
+    with self.assertRaises(  # ASSERT_RAISES_OK=benchmark
+        dataclasses.FrozenInstanceError
+    ):
+      step.accum_steps = 999  # type: ignore[misc]
 
   def test_registered_specs_defaults(self):
     registry_lib.register_benchmark(
-        stepper=step_lib.StepperType.FORWARD, presubmit=_RUN, workload=None
+        step=descriptors.Forward(), presubmit=_RUN, workload=None
     )(_factory)
     spec = registry_lib.REGISTRY["_factory"]
-    self.assertEqual(spec.stepper_kwargs, {})
+    self.assertEqual(spec.step, descriptors.Forward())
     self.assertIsNone(spec.compile_config)
     self.assertIsNone(spec.microbenchmark_name)
 
   def test_register_with_microbenchmark_name(self):
     registry_lib.register_benchmark(
-        stepper=step_lib.StepperType.FORWARD,
+        step=descriptors.Forward(),
         presubmit=_RUN,
         workload=None,
         microbenchmark_name="batch_size_1",
@@ -118,7 +119,7 @@ class RegisterTest(seed_test_utils.RepeatableTest):
   def test_add_benchmark_with_microbenchmark_name(self):
     registry_lib.add_benchmark(
         factory=_factory,
-        stepper=step_lib.StepperType.FORWARD,
+        step=descriptors.Forward(),
         name="linear_batch_size_1",
         presubmit=_RUN,
         workload=None,
@@ -132,7 +133,7 @@ class RegisterTest(seed_test_utils.RepeatableTest):
         scope=compile_lib.Scope.STEP, dynamic=True, fullgraph=True
     )
     registry_lib.register_benchmark(
-        stepper=step_lib.StepperType.FORWARD,
+        step=descriptors.Forward(),
         compile_config=cfg,
         presubmit=_RUN,
         workload=None,
@@ -142,7 +143,7 @@ class RegisterTest(seed_test_utils.RepeatableTest):
 
   def test_registered_entry_frozen(self):
     registry_lib.register_benchmark(
-        stepper=step_lib.StepperType.FORWARD, presubmit=_RUN, workload=None
+        step=descriptors.Forward(), presubmit=_RUN, workload=None
     )(_factory)
     with self.assertRaises(  # ASSERT_RAISES_OK=benchmark
         dataclasses.FrozenInstanceError
@@ -152,25 +153,25 @@ class RegisterTest(seed_test_utils.RepeatableTest):
   def test_presubmit_policy_is_required(self):
     with self.assertRaisesRegex(TypeError, "presubmit"):
       registry_lib.register_benchmark(  # pytype: disable=missing-parameter
-          stepper=step_lib.StepperType.FORWARD
+          step=descriptors.Forward()
       )
     with self.assertRaisesRegex(TypeError, "presubmit"):
       registry_lib.add_benchmark(  # pytype: disable=missing-parameter
-          factory=_factory, stepper=step_lib.StepperType.FORWARD
+          factory=_factory, step=descriptors.Forward()
       )
     self.assertEmpty(registry_lib.REGISTRY)
 
   def test_presubmit_policy_must_be_enum(self):
     with self.assertRaisesRegex(TypeError, "must be a PresubmitPolicy"):
       registry_lib.register_benchmark(
-          stepper=step_lib.StepperType.FORWARD,
+          step=descriptors.Forward(),
           presubmit="run",
           workload=None,  # pytype: disable=wrong-arg-types
       )(_factory)
 
   def test_registers_presubmit_policy_and_reason(self):
     registry_lib.register_benchmark(
-        stepper=step_lib.StepperType.FORWARD,
+        step=descriptors.Forward(),
         presubmit=registry_lib.PresubmitPolicy.SKIP,
         workload=None,
         presubmit_reason="too big",
@@ -191,7 +192,7 @@ class RegisterTest(seed_test_utils.RepeatableTest):
           ):
             registry_lib.add_benchmark(
                 factory=_factory,
-                stepper=step_lib.StepperType.FORWARD,
+                step=descriptors.Forward(),
                 presubmit=policy,
                 workload=None,
                 presubmit_reason=reason,
@@ -201,7 +202,7 @@ class RegisterTest(seed_test_utils.RepeatableTest):
   def test_workload_is_required(self):
     with self.assertRaisesRegex(TypeError, "workload"):
       registry_lib.add_benchmark(  # pytype: disable=missing-parameter
-          factory=_factory, stepper=step_lib.StepperType.FORWARD, presubmit=_RUN
+          factory=_factory, step=descriptors.Forward(), presubmit=_RUN
       )
     self.assertEmpty(registry_lib.REGISTRY)
 
@@ -210,7 +211,7 @@ class RegisterTest(seed_test_utils.RepeatableTest):
         full=workload_lib.Workload(16, 2048)
     )
     registry_lib.register_benchmark(
-        stepper=step_lib.StepperType.FORWARD,
+        step=descriptors.Forward(),
         presubmit=_RUN,
         workload=workload_fn,
     )(_factory)
@@ -218,7 +219,7 @@ class RegisterTest(seed_test_utils.RepeatableTest):
 
   def test_devices_per_replica_defaults_to_one(self):
     registry_lib.register_benchmark(
-        stepper=step_lib.StepperType.FORWARD, presubmit=_RUN, workload=None
+        step=descriptors.Forward(), presubmit=_RUN, workload=None
     )(_factory)
     self.assertEqual(
         registry_lib.REGISTRY["_factory"].devices_per_replica(8), 1
@@ -226,7 +227,7 @@ class RegisterTest(seed_test_utils.RepeatableTest):
 
   def test_registers_devices_per_replica(self):
     registry_lib.register_benchmark(
-        stepper=step_lib.StepperType.FORWARD,
+        step=descriptors.Forward(),
         presubmit=_RUN,
         workload=None,
         devices_per_replica=lambda world_size: world_size // 2,
@@ -239,7 +240,7 @@ class RegisterTest(seed_test_utils.RepeatableTest):
     with self.assertRaisesRegex(ValueError, "presubmit_reason is only allowed"):
       registry_lib.add_benchmark(
           factory=_factory,
-          stepper=step_lib.StepperType.FORWARD,
+          step=descriptors.Forward(),
           presubmit=_RUN,
           workload=None,
           presubmit_reason="unused",
@@ -292,7 +293,7 @@ def _spec(
   return registry_lib.BenchmarkSpec(
       name="spec",
       factory=_factory,
-      stepper=step_lib.StepperType.FORWARD,
+      step=descriptors.Forward(),
       presubmit=_RUN,
       workload=workload,
   )

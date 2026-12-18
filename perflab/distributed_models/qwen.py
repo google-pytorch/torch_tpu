@@ -26,8 +26,8 @@ import torch
 from torch import nn
 from perflab import compile as compile_lib
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import target as target_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
@@ -377,7 +377,7 @@ def _load_qwen3_5_397b(
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     compile_config=compile_lib.CompileConfig(
         scope=compile_lib.Scope.MODEL, dynamic=False
     ),
@@ -391,7 +391,7 @@ def _load_qwen3_5_397b(
 )
 def qwen3_5_397b_a17b_forward(
     ctx: context_lib.Context,
-) -> tuple[torch.nn.Module, tuple[torch.Tensor, ...], dict[str, Any]]:
+) -> descriptors.ModelInputs:
   """Benchmark factory for Qwen 3.5 397B forward across multi-host slices."""
   if ctx.target.platform not in _SUPPORTED_PLATFORMS:
     raise target_lib.UnsupportedBenchmark(
@@ -399,4 +399,4 @@ def qwen3_5_397b_a17b_forward(
     )
 
   model, example_inputs = _load_qwen3_5_397b(ctx)
-  return model, example_inputs, {}
+  return descriptors.ModelInputs(model=model, args=example_inputs)

@@ -27,8 +27,8 @@ from fairscale.nn.model_parallel import initialize as fairscale_init
 import llama_models.llama3.model as llama_model
 import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import target as target_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
@@ -183,7 +183,7 @@ def _load_meta_llama(
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(1, 2048),
@@ -209,4 +209,4 @@ def meta_llama_8b_forward(ctx: context_lib.Context):
     )
 
   model, example_inputs = _load_meta_llama(ctx, "Llama-3.2-8B")
-  return model, example_inputs, {}
+  return descriptors.ModelInputs(model=model, args=example_inputs)

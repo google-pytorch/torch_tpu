@@ -18,9 +18,9 @@ from typing import Any
 
 import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import model_helpers
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
 
@@ -72,7 +72,7 @@ def _load_diffusers_wan(
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.SKIP,
     presubmit_reason=(
         "Wan2.2-TI2V-5B uses too much memory to run on TPUs with smaller"
@@ -87,11 +87,11 @@ def wan_2_2_ti2v_5b_forward(ctx: context_lib.Context):
       "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
       is_training=False,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     # The legacy suite measured the 256x256 variants in compiled mode only;
     # eager modes are covered by the full-resolution specs.
     skipped_run_modes=frozenset({"eager_default", "eager_optimized"}),
@@ -113,11 +113,11 @@ def wan_2_2_ti2v_5b_256x256_forward(ctx: context_lib.Context):
       width=256,
       num_frames=1,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.SKIP,
     presubmit_reason=(
         "Wan2.2-TI2V-5B uses too much memory to run on TPUs with smaller"
@@ -132,17 +132,11 @@ def wan_2_2_ti2v_5b_training(ctx: context_lib.Context):
       "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
       is_training=True,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 @registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+    step=descriptors.Training(),
     # The legacy suite measured the 256x256 variants in compiled mode only;
     # eager modes are covered by the full-resolution specs.
     skipped_run_modes=frozenset({"eager_default", "eager_optimized"}),
@@ -163,10 +157,4 @@ def wan_2_2_ti2v_5b_256x256_training(ctx: context_lib.Context):
       width=256,
       num_frames=1,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
