@@ -75,6 +75,7 @@
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 #include "torch/csrc/autograd/custom_function.h"
+#include "torch/csrc/autograd/function_hook.h"
 #include "torch/csrc/autograd/functions/utils.h"
 #include "torch/headeronly/core/ScalarType.h"
 
@@ -6828,7 +6829,7 @@ std::tuple<at::Tensor, at::Tensor> AtenGruInputForward(
         (num_layers - 1) * seq_len * batch * (num_directions * hidden);
     TT_ASSIGN_OR_THROW(const mlir::ElementType in_dtype,
                        ConvertTo<mlir::ElementType>(input.scalar_type()));
-    const int64_t bit_width = TorchEquivalentBitwidth(in_dtype);
+    TT_ASSIGN_OR_THROW(const int64_t bit_width, UniformRngBitWidth(in_dtype));
     TT_KERNEL(
         OpName::kGruInput, param_keys,
         (input, hx, params, has_biases, num_layers, dropout, train,
@@ -6893,7 +6894,7 @@ AtenGruInputForwardCached(const at::Tensor& input, const at::Tensor& hx,
         (num_layers - 1) * seq_len * batch * (num_directions * hidden);
     TT_ASSIGN_OR_THROW(const mlir::ElementType in_dtype,
                        ConvertTo<mlir::ElementType>(input.scalar_type()));
-    const int64_t bit_width = TorchEquivalentBitwidth(in_dtype);
+    TT_ASSIGN_OR_THROW(const int64_t bit_width, UniformRngBitWidth(in_dtype));
     TT_KERNEL(
         OpName::kGruInputForwardCached, param_keys,
         (input, hx, params, has_biases, num_layers, dropout, train,

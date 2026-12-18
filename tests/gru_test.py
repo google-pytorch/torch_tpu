@@ -725,6 +725,71 @@ class GruOpTest(seed_test_utils.RepeatableTest):
     for _, p in tpu_gru.named_parameters():
       self.assertIsNotNone(p.grad)
 
+  @parameterized.named_parameters(
+      ("bfloat16", torch.bfloat16),
+      ("float16", torch.float16),
+  )
+  def test_multi_layer_dropout_low_precision_rng_offset(
+      self, dtype: torch.dtype
+  ) -> None:
+    """Verifies low-precision GRU dropout advances RNG offset by 32 bits/elem."""
+    batch = 2
+    seq_len = 8
+    input_size = 8
+    hidden_size = 16
+    num_layers = 3
+    dropout = 0.5
+    num_elements = (num_layers - 1) * seq_len * batch * hidden_size
+    expected_delta = (num_elements * 32 + 127) // 128
+
+    _, tpu_gru = self._create_models(
+        input_size=input_size,
+        hidden_size=hidden_size,
+        num_layers=num_layers,
+        bias=True,
+        batch_first=False,
+        dtype=dtype,
+        dropout=dropout,
+    )
+    tpu_gru.train()
+
+    x_base = torch.randn(seq_len, batch, input_size, dtype=dtype).to("tpu")
+    h0_base = torch.randn(num_layers, batch, hidden_size, dtype=dtype).to("tpu")
+    gen = torch.tpu.default_generators[0]
+
+    # Exercise AtenGruInputForward (non-cached forward path).
+    with self.subTest(mode="no_grad"):
+      offset_before = gen.get_offset()
+      with torch.no_grad():
+        out_tpu, hy_tpu = tpu_gru(x_base, h0_base)
+      self.assertEqual(gen.get_offset() - offset_before, expected_delta)
+      self.assertEqual(out_tpu.dtype, dtype)
+      self.assertTrue(torch.isfinite(out_tpu).all().item())
+      self.assertTrue(torch.isfinite(hy_tpu).all().item())
+
+    # Exercise AtenGruInputForwardCached (training/autograd path).
+    with self.subTest(mode="train_backward"):
+      x_tpu = x_base.detach().clone().requires_grad_(True)
+      h0_tpu = h0_base.detach().clone().requires_grad_(True)
+      offset_before = gen.get_offset()
+      out_tpu, hy_tpu = tpu_gru(x_tpu, h0_tpu)
+      self.assertEqual(gen.get_offset() - offset_before, expected_delta)
+      self.assertEqual(out_tpu.dtype, dtype)
+      self.assertTrue(torch.isfinite(out_tpu).all().item())
+      self.assertTrue(torch.isfinite(hy_tpu).all().item())
+
+      (out_tpu.sum() + hy_tpu.sum()).backward()
+      self.assertIsNotNone(x_tpu.grad)
+      self.assertIsNotNone(h0_tpu.grad)
+      self.assertTrue(torch.isfinite(x_tpu.grad).all().item())
+      self.assertTrue(torch.isfinite(h0_tpu.grad).all().item())
+      for name, p in tpu_gru.named_parameters():
+        self.assertIsNotNone(p.grad, f"Parameter {name} grad is None")
+        self.assertTrue(
+            torch.isfinite(p.grad).all().item(),
+            f"Parameter {name} grad is not finite",
+        )
+
   def test_multi_layer_dropout_batch_first_train_and_backward(self):
     """Verifies batch_first multi-layer GRU with dropout>0 runs in train mode and computes gradients.
 
