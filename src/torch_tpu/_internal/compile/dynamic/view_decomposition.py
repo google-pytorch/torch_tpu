@@ -750,8 +750,58 @@ def decompose_into_view_sequence(
   return base_shape, view_ops
 
 
+def materialize_base_tensor(
+    tensor: torch.Tensor,
+    base_shape: Sequence[int],
+) -> torch.Tensor:
+  """Materializes a contiguous base tensor with `base_shape` from `tensor`.
+
+  Constructs a `torch.as_strided(..., storage_offset=0)` view with `base_shape`
+  when `tensor`'s storage is large enough, or copies the live storage prefix
+  into a fresh padded contiguous tensor reshaped to `base_shape` when
+  `required_numel` exceeds `tensor`'s storage.
+
+  Args:
+    tensor: Runtime tensor whose underlying contiguous storage to expose.
+    base_shape: Concrete shape for the contiguous base view.
+
+  Returns:
+    A contiguous `torch.Tensor` aliasing `tensor`'s storage from offset 0, or a
+    fresh padded contiguous copy when `required_numel` exceeds `tensor`'s
+    storage.
+  """
+  assert isinstance(
+      tensor, torch.Tensor
+  ), f"Expected torch.Tensor, got {type(tensor)}"
+  required_numel = math.prod(base_shape)
+  storage_numel = tensor.untyped_storage().nbytes() // tensor.element_size()
+  if required_numel > storage_numel:
+    # Dynamo does not guard `untyped_storage().nbytes()`, so a valid runtime
+    # tensor whose tight storage satisfies `view_span <= storage_numel` may
+    # still be smaller than a compile-time `base_shape` that pads trailing
+    # unreferenced elements (e.g. dynamic inner-stride `select` lifting). Copy
+    # the live storage prefix into a padded contiguous base so view replay
+    # reads exact elements without raising an out-of-bounds `as_strided` error.
+    padded = tensor.new_empty((required_numel,))
+    if storage_numel > 0:
+      with torch.no_grad():
+        padded[:storage_numel].copy_(
+            torch.as_strided(tensor.detach(), (storage_numel,), (1,), 0)
+        )
+    return padded.view(tuple(base_shape))
+  base_strides = [1] * len(base_shape)
+  for i in reversed(range(len(base_shape) - 1)):
+    base_strides[i] = base_strides[i + 1] * base_shape[i + 1]
+  return torch.as_strided(
+      tensor,
+      size=tuple(base_shape),
+      stride=tuple(base_strides),
+      storage_offset=0,
+  )
+
+
 def get_base_tensor(tensor: torch.Tensor) -> torch.Tensor:
-  """Reconstructs the contiguous base tensor view for a runtime view tensor."""
+  """Infers and materializes the contiguous base tensor view for `tensor`."""
   assert isinstance(
       tensor, torch.Tensor
   ), f"Expected torch.Tensor, got {type(tensor)}"
@@ -765,12 +815,4 @@ def get_base_tensor(tensor: torch.Tensor) -> torch.Tensor:
     return tensor
 
   base_shape, _, _ = _decompose_layout(tensor, compute_slice_ops=False)
-  base_strides = [1] * len(base_shape)
-  for i in reversed(range(len(base_shape) - 1)):
-    base_strides[i] = base_strides[i + 1] * base_shape[i + 1]
-  return torch.as_strided(
-      tensor,
-      size=tuple(base_shape),
-      stride=tuple(base_strides),
-      storage_offset=0,
-  )
+  return materialize_base_tensor(tensor, base_shape)
