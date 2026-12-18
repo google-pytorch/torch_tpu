@@ -413,11 +413,6 @@ class DeviceGenerators {
 
   static absl::StatusOr<DeviceGenerators* absl_nonnull> GetDefaultInstance();
 
-  // Returns the default generator for the given device index. If idx is -1,
-  // returns the default generator for the current device.
-  absl::StatusOr<at::Generator* absl_nonnull> GetDefaultGenerator(
-      c10::DeviceIndex idx = -1);
-
   // Returns the eager default generator for the given device index. If idx is
   // -1, returns the eager default generator for the current device.
   absl::StatusOr<at::Generator* absl_nonnull> GetEagerDefaultGenerator(
@@ -429,9 +424,6 @@ class DeviceGenerators {
       c10::DeviceIndex idx = -1) const;
 
   [[nodiscard]] int num_devices() const { return num_devices_; }
-
-  absl::Status SetExportModeDefaultGenerator(c10::DeviceIndex idx,
-                                             c10::optional<at::Generator> gen);
 
   static void ClearExportModeDefaultGenerators() {
     GetExportModeDefaultGenerators().clear();
@@ -474,6 +466,40 @@ absl::StatusOr<c10::DeviceIndex> NormalizeDeviceIndex(c10::DeviceIndex idx) {
       << "expected device_index between 0 and " << num_devices - 1 << ", got "
       << static_cast<int32_t>(idx);
   return idx;
+}
+
+// Resolves `idx` without triggering PJRT hardware initialization when tracing
+// an offline deviceless FX graph.
+absl::StatusOr<c10::DeviceIndex> ResolveExportModeDeviceIndex(
+    c10::DeviceIndex idx) {
+  if (GetEagerMode() == EagerMode::kInternalCompileFxGraph &&
+      IsDevicelessTracing()) {
+    if (idx == -1) {
+      const auto* guard =
+          c10::impl::getDeviceGuardImpl(c10::DeviceType::PrivateUse1);
+      idx = guard != nullptr ? guard->getDevice().index() : 0;
+    }
+    TT_RET_CHECK(idx >= 0, error::kInvalidArgument)
+        << "expected device_index >= 0, got " << static_cast<int32_t>(idx);
+    return idx;
+  }
+  return NormalizeDeviceIndex(idx);
+}
+
+absl::Status SetExportModeDefaultGeneratorImpl(
+    const c10::DeviceIndex idx, c10::optional<at::Generator> gen) {
+  if (gen.has_value()) {
+    at::check_generator<ExportModeDeviceGeneratorImpl>(*gen);
+    TT_RET_CHECK(gen->device().index() == idx, error::kInvalidArgument)
+        << "generator device index ("
+        << static_cast<int32_t>(gen->device().index())
+        << ") does not match target device index (" << static_cast<int32_t>(idx)
+        << ")";
+    GetExportModeDefaultGenerators()[idx] = std::move(*gen);
+  } else {
+    GetExportModeDefaultGenerators().erase(idx);
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace
@@ -585,24 +611,6 @@ DeviceGenerators::DeviceGenerators(int num_devices)
   ResetGenerators();
 }
 
-absl::Status DeviceGenerators::SetExportModeDefaultGenerator(
-    c10::DeviceIndex idx, c10::optional<at::Generator> gen) {
-  if (gen.has_value()) {
-    at::check_generator<ExportModeDeviceGeneratorImpl>(*gen);
-    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Defensive check against device
-                   // mismatch.
-        gen->device().index() == idx, error::kInvalidArgument)
-        << "generator device index ("
-        << static_cast<int32_t>(gen->device().index())
-        << ") does not match target device index (" << static_cast<int32_t>(idx)
-        << ")";
-    GetExportModeDefaultGenerators()[idx] = std::move(*gen);
-  } else {
-    GetExportModeDefaultGenerators().erase(idx);
-  }
-  return absl::OkStatus();
-}
-
 absl::StatusOr<at::Generator* absl_nonnull>
 DeviceGenerators::GetEagerDefaultGenerator(at::DeviceIndex idx) {
   ABSL_VLOG(1) << "[DeviceGenerators::GetEagerDefaultGenerator] idx: "
@@ -634,24 +642,6 @@ DeviceGenerators::GetEagerDefaultGenerator(at::DeviceIndex idx) {
     return generator.status();
   }
   return &*generator;
-}
-
-absl::StatusOr<at::Generator* absl_nonnull>
-DeviceGenerators::GetDefaultGenerator(at::DeviceIndex idx) {
-  ABSL_VLOG(1) << "[DeviceGenerators::GetDefaultGenerator] idx: "
-               << static_cast<int>(idx);
-  TT_ASSIGN_OR_RETURN(idx, NormalizeDeviceIndex(idx));
-
-  if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
-    const auto it = GetExportModeDefaultGenerators().find(idx);
-    TT_RET_CHECK(it != GetExportModeDefaultGenerators().end(),
-                 error::kFailedPrecondition)
-        << "expected export mode default generator to be set for device "
-        << static_cast<int32_t>(idx) << ", got none";
-    return &it->second;
-  }
-
-  return GetEagerDefaultGenerator(idx);
 }
 
 absl::StatusOr<at::Generator> DeviceGenerators::CreateGenerator(
@@ -1251,10 +1241,8 @@ void PyResetDefaultDeviceGeneratorsForTesting() {
 
 absl::Status SetExportModeDefaultDeviceGenerator(
     c10::optional<at::Generator> gen, c10::DeviceIndex idx) {
-  TT_ASSIGN_OR_RETURN(idx, NormalizeDeviceIndex(idx));
-  TT_ASSIGN_OR_RETURN(DeviceGenerators* const instances,
-                      DeviceGenerators::GetDefaultInstance());
-  return instances->SetExportModeDefaultGenerator(idx, std::move(gen));
+  TT_ASSIGN_OR_RETURN(idx, ResolveExportModeDeviceIndex(idx));
+  return SetExportModeDefaultGeneratorImpl(idx, std::move(gen));
 }
 
 void ClearExportModeDefaultDeviceGenerators() {
@@ -1282,9 +1270,18 @@ bool HasIsolatedExportModeGenerator() {
 
 absl::StatusOr<at::Generator* absl_nonnull> GetDefaultDeviceGenerator(
     c10::DeviceIndex idx) {
+  if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+    TT_ASSIGN_OR_RETURN(idx, ResolveExportModeDeviceIndex(idx));
+    auto& overrides = GetExportModeDefaultGenerators();
+    const auto it = overrides.find(idx);
+    TT_RET_CHECK(it != overrides.end(), error::kFailedPrecondition)
+        << "expected export mode default generator to be set for device "
+        << static_cast<int32_t>(idx) << ", got none";
+    return &it->second;
+  }
   TT_ASSIGN_OR_RETURN(DeviceGenerators* const instances,
                       DeviceGenerators::GetDefaultInstance());
-  return instances->GetDefaultGenerator(idx);
+  return instances->GetEagerDefaultGenerator(idx);
 }
 
 absl::StatusOr<DeviceGeneratorImplBase*> GetDeviceGeneratorImpl(
@@ -1313,7 +1310,7 @@ absl::StatusOr<DeviceGeneratorImplBase*> GetDeviceGeneratorImpl(
 absl::StatusOr<at::Generator> MakeExportModePlaceholderGenerator(
     c10::DeviceIndex device_index) {
   TT_ASSIGN_OR_RETURN(const c10::DeviceIndex normalized_index,
-                      NormalizeDeviceIndex(device_index));
+                      ResolveExportModeDeviceIndex(device_index));
   c10::DeviceGuard guard(
       c10::Device(c10::DeviceType::PrivateUse1, normalized_index));
   TT_ASSIGN_OR_RETURN(
@@ -1326,6 +1323,12 @@ absl::StatusOr<at::Generator> MakeExportModePlaceholderGenerator(
       MakeTensor(std::move(placeholder), normalized_index);
   return at::make_generator<ExportModeDeviceGeneratorImpl>(
       normalized_index, std::move(placeholder_tensor));
+}
+
+absl::Status SetDeviceGeneratorStateTensor(const at::Generator& gen,
+                                           at::Tensor rng_state) {
+  auto* device_gen = at::check_generator<DeviceGeneratorImplBase>(gen);
+  return device_gen->SetDeviceStateTensor(std::move(rng_state));
 }
 
 }  // namespace torch_tpu

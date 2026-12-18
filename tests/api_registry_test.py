@@ -26,6 +26,7 @@ import torch_tpu
 from torch_tpu import _loader  # build_cleaner: keep
 from torch_tpu._internal import compiler_options as internal_compiler_options
 from torch_tpu._internal import execution_mode as _internal_execution_mode
+from torch_tpu._internal.aot import package as internal_aot_package
 from torch_tpu._internal.device_utils import annotations as tpu_annotations
 from torch_tpu._internal.distributed.distributed import (
     set_tpu_launch_env as internal_set_tpu_launch_env,
@@ -450,6 +451,10 @@ class ApiRegistryTest(seed_test_utils.RepeatableTest):
         torch.tpu.compiler.custom_compiler_options,
         internal_compiler_options.custom_compiler_options,
     )
+    self.assertIs(
+        torch.tpu.compiler.aot_compile_and_package,
+        internal_aot_package.aot_compile_and_package,
+    )
 
     # 2. Lifecycle stage metadata
     fn = torch.tpu.compiler.custom_compiler_options
@@ -462,9 +467,40 @@ class ApiRegistryTest(seed_test_utils.RepeatableTest):
         "torch.tpu.compiler.custom_compiler_options is experimental and subject"
         " to change.",
     )
+    aot_fn = torch.tpu.compiler.aot_compile_and_package
+    self.assertEqual(
+        getattr(aot_fn, annotations.TT_API_STAGE, None),
+        annotations.Stage.EXPERIMENTAL.value,
+    )
+    self.assertEqual(
+        getattr(aot_fn, annotations.TT_API_STAGE_REASON, None),
+        "torch.tpu.compiler.aot_compile_and_package is experimental and"
+        " subject to change.",
+    )
+    with warnings.catch_warnings(record=True) as w:
+      warnings.simplefilter("always")
+      with self.assertRaises(  # ASSERT_RAISES_OK=Verifies public callable emits experimental warning before raising TypeError on bad input
+          TypeError
+      ):
+        torch.tpu.compiler.aot_compile_and_package(
+            123, package_path="ignored.pt2"
+        )
+      experimental_warnings = [
+          item for item in w if issubclass(item.category, UserWarning)
+      ]
+      self.assertNotEmpty(experimental_warnings)
+      self.assertTrue(
+          any(
+              "aot_compile_and_package is experimental" in str(item.message)
+              for item in experimental_warnings
+          )
+      )
 
     # 3. Proxy dir and invalid attribute handling
-    self.assertEqual(dir(torch.tpu.compiler), ["custom_compiler_options"])
+    self.assertEqual(
+        dir(torch.tpu.compiler),
+        ["aot_compile_and_package", "custom_compiler_options"],
+    )
     with self.assertRaises(  # ASSERT_RAISES_OK=Verifies proxy module raises AttributeError for non-existent attributes
         AttributeError
     ):
