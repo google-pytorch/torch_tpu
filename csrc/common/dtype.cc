@@ -385,9 +385,7 @@ absl::StatusOr<mlir::ElementType> ToElementType(mlir::Type type) {
           .Default([](mlir::Type) { return std::nullopt; });
 
   if (!element_type) {
-    return TT_ERROR(  // ERROR_COV_INFEASIBLE=All MLIR types produced by
-                      // TorchTPU lowerings are supported.
-               error::kInvalidArgument)
+    return TT_ERROR(error::kInvalidArgument)
            << "unsupported MLIR type: " << ToString(type);
   }
   return *element_type;

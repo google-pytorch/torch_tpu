@@ -93,6 +93,7 @@ torch_tpu_cc_library(
     srcs = ["tpu_torch_compile.cc"],
     deps = [
         ":compiled_mode",
+        ":dispatch_invoke_subgraph",
         ":dispatch_scan",
         ":dispatch_while_loop",
         "//csrc/common:cache_key",
@@ -105,6 +106,7 @@ torch_tpu_cc_library(
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
+        "//csrc/common:fingerprint_utils",
         "//csrc/common:layout_utils",
         "//csrc/common:pybind_error_utils",
         "//csrc/common:shape",

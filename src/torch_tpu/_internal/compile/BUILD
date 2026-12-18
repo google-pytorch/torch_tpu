@@ -131,11 +131,13 @@ torch_tpu_py_library(
     name = "nested_compile_region",
     srcs = ["nested_compile_region.py"],
     deps = [
+        ":compiler",
         ":tpu_torch_compile",
         "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal:errors",
         "//src/torch_tpu/_internal/compile/fx_passes:mark_embedded_constants",
+        "//src/torch_tpu/_internal/execution_mode",
         "//src/torch_tpu/_internal/export",
-        "//src/torch_tpu/_internal/pallas:tpu_torch_pallas",
     ],
 )
 
@@ -242,6 +244,7 @@ pybind_extension(
         "//csrc/common:dtype",
         "//csrc/common:env_vars",
         "//csrc/common:error_utils",
+        "//csrc/common:fingerprint_utils",
         "//csrc/common:layout_utils",
         "//csrc/common:pybind_error_utils",
         "//csrc/common:shape",
@@ -256,6 +259,7 @@ pybind_extension(
         "//csrc/eager:tensor_to_buffer",
         "//csrc/eager:traversal",
         "//csrc/internal/compile:compiled_mode",
+        "//csrc/internal/compile:dispatch_invoke_subgraph",
         "//csrc/internal/compile:dispatch_scan",
         "//csrc/internal/compile:dispatch_while_loop",
         "//csrc/internal/dynamism:dynamism_ops",
