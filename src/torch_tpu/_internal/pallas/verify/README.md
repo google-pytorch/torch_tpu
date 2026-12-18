@@ -42,7 +42,7 @@ print(verifier.verify(my_pallas_fn, (spec,)))
 `mode=VerificationMode.STATIC` skips everything that executes kernels (CPU
 TPU-interpret sweeps and autograd parity), which is much faster.
 `VerificationOptions` controls the autograd check (`check_autograd`), the
-unrolling bound (`max_unrolled_iterations`), the per-query CP-SAT solver timeout
+unrolling bound (`max_unrolled_iterations`), the per-query Z3 solver timeout
 (`solver_timeout_seconds`, 5.0 seconds by default), the TPU generation of the
 lowering and static hardware checks (`tpu_version`), and the CPU TPU-interpret
 schedule/NaN-poisoning sweep (`interpret`).
@@ -136,10 +136,9 @@ parameters of Pallas primitives in the jaxprs of the public `jax.make_jaxpr`,
 and reports `verification_incomplete` when they do not match. Everything else
 uses only public Pallas and JAX APIs.
 
-The constraints are decided by the Google OR-Tools CP-SAT solver
-(`ortools.sat.python.cp_model`), installed via `pip install "torch_tpu[verify]"`
-(semaphore conservation and parallel-grid conflict checks run even without
-OR-Tools).
+The constraints are decided by the Z3 SMT solver (`z3-solver`), installed via
+`pip install "torch_tpu[verify]"` (semaphore conservation and parallel-grid
+conflict checks run even without Z3).
 
 ## Limitations
 
@@ -169,7 +168,7 @@ OR-Tools).
     completes, so kernels (including those called by a custom backward) only run
     in CPU interpret mode when model checking proves that their waits can
     complete: they have no waits, or their synchronization is fully modeled and
-    CP-SAT finds a schedule that completes every wait.
+    Z3 finds a schedule that completes every wait.
 *   On JAX releases before 0.12.2, `pl.pallas_call` and `pl.kernel` read
     `pltpu.force_tpu_interpret_mode` at construction time rather than call time,
     so kernels built before `verify` runs (for example at module level) cannot
