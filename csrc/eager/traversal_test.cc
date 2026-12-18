@@ -59,6 +59,7 @@
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/ValueRange.h"
+#include "mlir/Support/LLVM.h"
 #include "stablehlo/dialect/Register.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
@@ -72,6 +73,7 @@ namespace {
 using absl_testing::IsOk;
 using absl_testing::StatusIs;
 using testing::HasSubstr;
+using testing::Not;
 
 // A dummy MLIR op builder for testing purposes.
 absl::StatusOr<DynamicMlirOpResults> DummyBuilder(
@@ -413,6 +415,250 @@ TEST_F(TraversalTest, BuildMlirModuleAnnotatesArgumentAndOutputLayouts) {
       StatusIs(error::kInvalidArgument,
                HasSubstr("expected the size of argument layouts to be equal "
                          "to 1 (number of arguments), got 2")));
+}
+
+// Returns an MLIR op builder that reshapes its single input to `dimensions`.
+MlirOpBuilder MakeReshapeBuilder(Dimensions dimensions) {
+  return [dimensions = std::move(dimensions)](mlir::MlirBuilder& builder,
+                                              absl::Span<mlir::MlirOp> inputs)
+             -> absl::StatusOr<DynamicMlirOpResults> {
+    const auto input_type =
+        mlir::cast<mlir::RankedTensorType>(inputs[0].getValue().getType());
+    return DynamicMlirOpResults{builder.create<mlir::stablehlo::ReshapeOp>(
+        input_type.clone(
+            llvm::SmallVector<int64_t>(dimensions.begin(), dimensions.end())),
+        inputs[0].getValue())};
+  };
+}
+
+TEST_F(TraversalTest, BuildMlirModuleAnnotatesComputeFriendlyOutputLayouts) {
+  const Shape hidden_in_shape(Dimensions{4, 16, 8, 128},
+                              mlir::ElementType::BF16);
+  const Shape logits_in_shape(Dimensions{4, 16, 2, 500},
+                              mlir::ElementType::BF16);
+  const Shape cache_in_shape(Dimensions{4, 32, 64}, mlir::ElementType::BF16);
+  const Shape hidden_shape(Dimensions{4, 16, 1024}, mlir::ElementType::BF16);
+  const Shape logits_shape(Dimensions{4, 16, 1000}, mlir::ElementType::BF16);
+  const Shape cache_shape(Dimensions{4, 2, 16, 64}, mlir::ElementType::BF16);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef hidden_in,
+      DeviceBufferList::CreatePlaceholder(hidden_in_shape.dimensions(),
+                                          hidden_in_shape.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef logits_in,
+      DeviceBufferList::CreatePlaceholder(logits_in_shape.dimensions(),
+                                          logits_in_shape.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef cache_in,
+      DeviceBufferList::CreatePlaceholder(cache_in_shape.dimensions(),
+                                          cache_in_shape.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> hidden_out,
+      DeviceBufferList::CreateDeferred(
+          OpName::kView, MakeReshapeBuilder({4, 16, 1024}), {hidden_in},
+          OpParamCacheKeys::Empty(), {hidden_shape}));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> logits_out,
+      DeviceBufferList::CreateDeferred(
+          OpName::kView, MakeReshapeBuilder({4, 16, 1000}), {logits_in},
+          OpParamCacheKeys::Empty(), {logits_shape}));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> cache_out,
+      DeviceBufferList::CreateDeferred(
+          OpName::kView, MakeReshapeBuilder({4, 2, 16, 64}), {cache_in},
+          OpParamCacheKeys::Empty(), {cache_shape}));
+  // An output with the dimensions of an argument, e.g. an updated parameter.
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> updated_out,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kNeg, NegBuilder, {cache_in},
+                              OpParamCacheKeys::Empty(), {cache_in_shape}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({hidden_out[0], logits_out[0],
+                                             cache_out[0], updated_out[0]}));
+  ASSERT_THAT(tr->ValidateAndReorderArguments({hidden_in, logits_in, cache_in}),
+              IsOk());
+  const std::unique_ptr<mlir::MLIRContext> mlir_context = MakeMlirContext();
+
+  // The device default policy leaves the output layouts to PJRT.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> default_module,
+      tr->BuildMlirModule(*mlir_context));
+  EXPECT_THAT(
+      DebugString(default_module.get(), DebugStringOptions::kDisableDebugInfo),
+      Not(HasSubstr("mhlo.layout_mode")));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> friendly_module,
+      tr->BuildMlirModule(*mlir_context, /*use_stablehlo_bounds=*/false,
+                          /*donated_inputs=*/{}, /*module_name=*/std::nullopt,
+                          /*argument_layouts=*/{},
+                          OutputLayoutPolicy::kComputeFriendly));
+  EXPECT_THAT(
+      DebugString(friendly_module.get(), DebugStringOptions::kDisableDebugInfo),
+      HasSubstr("-> (tensor<4x16x1024xbf16> {mhlo.layout_mode = \"auto\"}, "
+                "tensor<4x16x1000xbf16> {mhlo.layout_mode = \"auto\"}, "
+                "tensor<4x2x16x64xbf16> {mhlo.layout_mode = \"auto\"}, "
+                "tensor<4x32x64xbf16>)"));
+
+  // Executables of different output layout policies do not share a cache
+  // entry.
+  EXPECT_NE(tr->GetCacheKey(compile_options_key_, /*argument_layouts=*/{},
+                            /*donated_inputs=*/{},
+                            OutputLayoutPolicy::kDeviceDefault),
+            tr->GetCacheKey(compile_options_key_, /*argument_layouts=*/{},
+                            /*donated_inputs=*/{},
+                            OutputLayoutPolicy::kComputeFriendly));
+}
+
+TEST_F(TraversalTest, BuildMlirModuleKeepsRequestedOutputLayouts) {
+  const Shape shape_2d(Dimensions{128, 1000}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef ref_a,
+                          DeviceBufferList::CreatePlaceholder(
+                              shape_2d.dimensions(), shape_2d.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> refs_b,
+      DeviceBufferList::CreateDeferred(OpName::kNeg, NegBuilder, {ref_a},
+                                       OpParamCacheKeys::Empty(), {shape_2d}));
+  refs_b[0].set_layout(CustomLayout{.minor_to_major = {0, 1}});
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> tr,
+                          Traversal::Create({refs_b[0]}));
+  const std::unique_ptr<mlir::MLIRContext> mlir_context = MakeMlirContext();
+  TT_ASSERT_OK_AND_ASSIGN(
+      const mlir::OwningOpRef<mlir::ModuleOp> module,
+      tr->BuildMlirModule(*mlir_context, /*use_stablehlo_bounds=*/false,
+                          /*donated_inputs=*/{}, /*module_name=*/std::nullopt,
+                          /*argument_layouts=*/{},
+                          OutputLayoutPolicy::kComputeFriendly));
+  EXPECT_THAT(
+      DebugString(module.get(), DebugStringOptions::kDisableDebugInfo),
+      HasSubstr("-> (tensor<128x1000xf32> {mhlo.layout_mode = \"{0,1}\"})"));
+}
+
+TEST_F(TraversalTest,
+       BuildMlirModuleSkipsComputeFriendlyLayoutsForGuardrailedOutputs) {
+  const Shape dyn_in_shape(Dimensions{64, 64}, mlir::ElementType::F32);
+  const Shape dyn_out_shape(Dimensions{64, 64}, mlir::ElementType::BF16);
+  const Shape dyn_static_mlir_out_shape(Dimensions{16, 32},
+                                        mlir::ElementType::BF16);
+  const Shape static_in_shape(Dimensions{4, 16, 8, 128},
+                              mlir::ElementType::BF16);
+  const Shape static_out_shape(Dimensions{4, 16, 1024},
+                               mlir::ElementType::BF16);
+  const Shape fp4_in_shape(Dimensions{4, 256}, mlir::ElementType::F4E2M1FN);
+  const Shape fp4_out_shape(Dimensions{8, 128}, mlir::ElementType::F4E2M1FN);
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef dyn_in,
+                          DeviceBufferList::CreatePlaceholder(
+                              dyn_in_shape.dimensions(), dyn_in_shape.dtype()));
+  ASSERT_THAT(dyn_in.MarkDynamic(/*dimension=*/0, /*lower_bound=*/2,
+                                 /*upper_bound=*/128),
+              IsOk());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef pinned_in,
+      DeviceBufferList::CreatePlaceholder(static_in_shape.dimensions(),
+                                          static_in_shape.dtype(),
+                                          /*is_pinned_host=*/true));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef fp4_in,
+                          DeviceBufferList::CreatePlaceholder(
+                              fp4_in_shape.dimensions(), fp4_in_shape.dtype()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef static_in,
+      DeviceBufferList::CreatePlaceholder(static_in_shape.dimensions(),
+                                          static_in_shape.dtype()));
+
+  // Deferred dynamic-dimension output: `dynamic_dimensions()` is empty, while
+  // `may_have_dynamic_on_device_shape()` is propagated from `dyn_in` and the
+  // MLIR result type is bounded-dynamic.
+  MlirOpBuilder cast_to_bf16_builder = [](mlir::MlirBuilder& builder,
+                                          absl::Span<mlir::MlirOp> inputs)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    const auto input_type =
+        mlir::cast<mlir::RankedTensorType>(inputs[0].getValue().getType());
+    const auto output_type = mlir::RankedTensorType::get(
+        input_type.getShape(),
+        mlir::getElementType(builder.getContext(), mlir::ElementType::BF16),
+        input_type.getEncoding());
+    return DynamicMlirOpResults{builder.create<mlir::stablehlo::ConvertOp>(
+        output_type, inputs[0].getValue())};
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> deferred_dyn_out,
+      DeviceBufferList::CreateDeferred(
+          OpName::kToCopy, std::move(cast_to_bf16_builder), {dyn_in},
+          OpParamCacheKeys::Empty(), {dyn_out_shape}));
+  ASSERT_TRUE(deferred_dyn_out[0].dynamic_dimensions().empty());
+  ASSERT_TRUE(deferred_dyn_out[0].may_have_dynamic_on_device_shape());
+
+  // Deferred output whose MLIR result type is static while
+  // `may_have_dynamic_on_device_shape()` is true (propagated from `dyn_in`).
+  MlirOpBuilder static_const_builder = [](mlir::MlirBuilder& builder,
+                                          absl::Span<mlir::MlirOp> /*inputs*/)
+      -> absl::StatusOr<DynamicMlirOpResults> {
+    const auto output_type = mlir::RankedTensorType::get(
+        {16, 32},
+        mlir::getElementType(builder.getContext(), mlir::ElementType::BF16));
+    const auto zero_attr = mlir::DenseElementsAttr::get(
+        output_type,
+        builder.getOpBuilder().getFloatAttr(output_type.getElementType(), 0.0));
+    return DynamicMlirOpResults{
+        builder.create<mlir::stablehlo::ConstantOp>(zero_attr)};
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> deferred_dyn_static_mlir_out,
+      DeviceBufferList::CreateDeferred(
+          OpName::kAdd, std::move(static_const_builder), {dyn_in},
+          OpParamCacheKeys::Empty(), {dyn_static_mlir_out_shape}));
+  ASSERT_TRUE(deferred_dyn_static_mlir_out[0].dynamic_dimensions().empty());
+  ASSERT_TRUE(
+      deferred_dyn_static_mlir_out[0].may_have_dynamic_on_device_shape());
+
+  // Pinned-host output.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> pinned_out,
+      DeviceBufferList::CreateDeferred(
+          OpName::kView, MakeReshapeBuilder({4, 16, 1024}), {pinned_in},
+          OpParamCacheKeys::Empty(), {static_out_shape}));
+  pinned_out[0].set_is_pinned_host();
+
+  // Packed sub-byte output (`f4E2M1FN`).
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> fp4_out,
+      DeviceBufferList::CreateDeferred(
+          OpName::kView, MakeReshapeBuilder({8, 128}), {fp4_in},
+          OpParamCacheKeys::Empty(), {fp4_out_shape}));
+
+  // Static control output that should receive `mhlo.layout_mode = "auto"`.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> static_out,
+      DeviceBufferList::CreateDeferred(
+          OpName::kView, MakeReshapeBuilder({4, 16, 1024}), {static_in},
+          OpParamCacheKeys::Empty(), {static_out_shape}));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::unique_ptr<Traversal> tr,
+      Traversal::Create({deferred_dyn_out[0], deferred_dyn_static_mlir_out[0],
+                         pinned_out[0], fp4_out[0], static_out[0]}));
+  ASSERT_THAT(
+      tr->ValidateAndReorderArguments({dyn_in, pinned_in, fp4_in, static_in}),
+      IsOk());
+
+  const std::unique_ptr<mlir::MLIRContext> mlir_context = MakeMlirContext();
+  for (const bool use_stablehlo_bounds : {false, true}) {
+    TT_ASSERT_OK_AND_ASSIGN(
+        const mlir::OwningOpRef<mlir::ModuleOp> module,
+        tr->BuildMlirModule(*mlir_context, use_stablehlo_bounds,
+                            /*donated_inputs=*/{}, /*module_name=*/std::nullopt,
+                            /*argument_layouts=*/{},
+                            OutputLayoutPolicy::kComputeFriendly));
+    EXPECT_THAT(
+        DebugString(module.get(), DebugStringOptions::kDisableDebugInfo),
+        HasSubstr(
+            "-> (tensor<?x64xbf16, #stablehlo.bounds<128, ?>>, "
+            "tensor<16x32xbf16>, "
+            "tensor<4x16x1024xbf16> {mhlo.memory_kind = \"pinned_host\"}, "
+            "tensor<8x128xf4E2M1FN>, "
+            "tensor<4x16x1024xbf16> {mhlo.layout_mode = \"auto\"})"));
+  }
 }
 
 TEST_F(TraversalTest,

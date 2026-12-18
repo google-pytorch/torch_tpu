@@ -361,6 +361,10 @@ def _tpu_runtime_cache_key_tag() -> str:
   info = _device_module.TpuDeviceInterface.get_cache_system_info()
   parts = [f"{key}={value}" for key, value in sorted(info.items())]
   parts.append(f"tpu_binary={compiler_options_impl.get_torch_tpu_binary_key()}")
+  # Kill switches of features that change the compiled program, so that
+  # disabling one does not load programs that were compiled with it.
+  if not compiler.compute_friendly_output_layouts_enabled():
+    parts.append("compute_friendly_output_layouts=disabled")
   return ";".join(parts)
 
 
@@ -1078,6 +1082,19 @@ class TpuBackend:
               input_layouts,
           ),
       )
+      inference_compiler = SerializableAOTDispatchCompiler(  # pyrefly: ignore[bad-specialization]
+          output_code_ty=compiler.CompiledArtifact,
+          compiler_fn=functools.partial(  # pyrefly: ignore[bad-specialization]
+              self._compile_graph_module,
+              compiler_instance,
+              True,
+              custom_module_name,
+              debug,
+              compiled_artifacts,
+              input_layouts,
+              is_inference=True,
+          ),
+      )
     else:
       fw_compiler = functools.partial(
           self._compile_graph_module,
@@ -1087,6 +1104,16 @@ class TpuBackend:
           debug,
           compiled_artifacts,
           input_layouts,
+      )
+      inference_compiler = functools.partial(
+          self._compile_graph_module,
+          compiler_instance,
+          True,
+          custom_module_name,
+          debug,
+          compiled_artifacts,
+          input_layouts,
+          is_inference=True,
       )
 
     bw_compiler = functools.partial(
@@ -1117,12 +1144,13 @@ class TpuBackend:
           result = aot_autograd(
               fw_compiler=fw_compiler,
               bw_compiler=bw_compiler,
+              inference_compiler=inference_compiler,
               partition_fn=min_cut_rematerialization_partition,
               decompositions=_TPU_DECOMPOSITIONS,  # pyrefly: ignore[bad-argument-type]
               keep_inference_input_mutations=False,
           )(graph_module, example_inputs)
 
-      if input_indices:
+      if input_indices and not compiler.has_dynamic_symints(example_inputs):
         # An input can lose its layout after compilation, e.g. copy_() from a
         # TPU tensor gives a tensor the source's layout. Like Dynamo does
         # for new shapes, compile again for the new layouts of these inputs.
@@ -1208,6 +1236,7 @@ class TpuBackend:
       input_layouts: Mapping[_aot_descriptors.AOTInput, Any],
       graph_module: torch.fx.GraphModule,
       example_inputs: Sequence[torch.Tensor],
+      is_inference: bool = False,
   ) -> Callable[..., Any]:
     """Compiles the graph_module with the given inputs for TPU.
 
@@ -1226,6 +1255,9 @@ class TpuBackend:
       graph_module: The FX graph module to compile.
       example_inputs: Example inputs to the FX graph for tracing (not the actual
         inputs).
+      is_inference: Whether the graph is an inference graph, i.e. AOTAutograd
+        compiles no backward graph for it. Inference graphs return their outputs
+        in compute-friendly layouts.
 
     Returns:
       A function that executes the compiled graph on the TPU.
@@ -1258,9 +1290,13 @@ class TpuBackend:
     self._num_compiled_executables += 1
     module_name = _get_module_name(custom_module_name, is_fwd, split_idx)
 
-    executable = compiler_instance(
-        graph_module, example_inputs, is_fwd, module_name=module_name
+    use_compute_friendly_layouts = (
+        is_inference and not compiler.has_dynamic_symints(example_inputs)
     )
+    with compiler.compute_friendly_output_layouts(use_compute_friendly_layouts):
+      executable = compiler_instance(
+          graph_module, example_inputs, is_fwd, module_name=module_name
+      )
     compiled_artifacts.append(executable)
     if self._debug:
       self._compiled_executables.append(executable)

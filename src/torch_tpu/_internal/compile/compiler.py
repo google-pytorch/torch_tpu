@@ -22,8 +22,11 @@ artifacts produced during compilation.
 
 import abc
 import collections
+from collections.abc import Iterator
 from collections.abc import Sequence
 import concurrent.futures
+import contextlib
+import contextvars
 import dataclasses
 from typing import Any
 
@@ -52,6 +55,46 @@ from torch_tpu._internal.compile.torch_tpu_compiled_executable import NoOpCompil
 from torch_tpu._internal.compile.torch_tpu_compiled_executable import TorchTpuCompiledExecutable
 from torch_tpu._internal.utils import utils
 from torch_tpu._internal.benchmarks import xprof_adapter
+
+
+# Whether the graphs that `StaticCompiler` compiles in the current context
+# return their outputs in compute-friendly layouts (see `OutputLayoutPolicy` in
+# csrc/eager/traversal.h). Only inference graphs do: training graphs pass many
+# of their outputs, e.g. updated parameters and saved activations, back to
+# programs that were compiled for other layouts.
+_compute_friendly_output_layouts = contextvars.ContextVar(
+    "torch_tpu_compute_friendly_output_layouts", default=False
+)
+
+
+@contextlib.contextmanager
+def compute_friendly_output_layouts(enabled: bool) -> Iterator[None]:
+  """Sets whether graphs compiled in this context use compute-friendly layouts.
+
+  Args:
+    enabled: Whether the graphs that `StaticCompiler` compiles in this context
+      return their outputs in the layouts that they compute them in instead of
+      the device's default layouts.
+
+  Yields:
+    None.
+  """
+  token = _compute_friendly_output_layouts.set(enabled)
+  try:
+    yield
+  finally:
+    _compute_friendly_output_layouts.reset(token)
+
+
+def compute_friendly_output_layouts_enabled() -> bool:
+  """Returns True unless compute-friendly output layouts are disabled.
+
+  TORCH_TPU_INTERNAL_DISABLE_COMPUTE_FRIENDLY_OUTPUT_LAYOUTS disables them.
+  """
+  return not env.get_bool_env_once(
+      "TORCH_TPU_INTERNAL_DISABLE_COMPUTE_FRIENDLY_OUTPUT_LAYOUTS",
+      default_value=False,
+  )
 
 
 @dataclasses.dataclass
@@ -423,6 +466,7 @@ class StaticCompiler(Compiler):
       dynamic_outputs: Sequence[bool] | None = None,
       donated_inputs: Sequence[int] | None = None,
       module_name: str | None = None,
+      compute_friendly_output_layouts: bool = False,
   ) -> CompiledArtifact:
     with xprof_adapter.TraceMe("StaticCompiler._compile"):
       tracing_enabled = _is_tracing_enabled()
@@ -493,6 +537,7 @@ class StaticCompiler(Compiler):
               donated_inputs=donated_inputs,
               module_name=module_name,
               write_back_mutated_inputs=self._write_back_mutated_inputs,
+              compute_friendly_output_layouts=compute_friendly_output_layouts,
           )
 
       if exported_mlir.is_noop:
@@ -546,7 +591,7 @@ class StaticCompiler(Compiler):
       example_inputs: Sequence[InputType],
       is_fwd: bool = True,
       bounds: Sequence[Any] | None = None,
-      argument_layouts: Sequence[Sequence[int]] | None = None,
+      argument_layouts: Sequence[Any] | None = None,
       dynamic_outputs: Sequence[bool] | None = None,
       donated_inputs: Sequence[int] | None = None,
       module_name: str | None = None,
@@ -656,6 +701,7 @@ class StaticCompiler(Compiler):
           dynamic_outputs,
           donated_inputs,
           module_name,
+          _compute_friendly_output_layouts.get(),
       )
       return AsyncCompiledArtifact(future)
     else:
@@ -668,4 +714,5 @@ class StaticCompiler(Compiler):
           dynamic_outputs,
           donated_inputs,
           module_name,
+          _compute_friendly_output_layouts.get(),
       )

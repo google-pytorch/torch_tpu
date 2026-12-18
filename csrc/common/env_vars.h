@@ -190,6 +190,13 @@ inline constexpr char kTorchTpuInternalCheckErrorFormatEnvVar[] =
 // Other values are no-ops.
 inline constexpr char kTorchTpuInternalDetectRepeatedOpsEnvVar[] =
     "TORCH_TPU_INTERNAL_DETECT_REPEATED_OPS";
+// If set to "1" or "true", compiled inference graphs return outputs that no op
+// gave a layout in the device's default layout, which XLA may have to convert
+// them to at the end of the program, rather than letting XLA choose their
+// layouts (`mhlo.layout_mode = "auto"`). Default is false.
+inline constexpr char
+    kTorchTpuInternalDisableComputeFriendlyOutputLayoutsEnvVar[] =
+        "TORCH_TPU_INTERNAL_DISABLE_COMPUTE_FRIENDLY_OUTPUT_LAYOUTS";
 // If set to "1" or "true", disables input buffer donation for in-place ATen
 // operations in eager mode. Default is false (buffer donation is enabled).
 inline constexpr char kTorchTpuInternalDisableInplaceBufferDonationEnvVar[] =
@@ -422,6 +429,8 @@ inline constexpr auto kEnvVarInfo = MakeConstexprMap<std::string_view,
      {SymbolStage::InternalApi(), EnvVarType::kBoolean}},
     {kTorchTpuInternalDetectRepeatedOpsEnvVar,
      {SymbolStage::InternalApi(), EnvVarType::kString}},
+    {kTorchTpuInternalDisableComputeFriendlyOutputLayoutsEnvVar,
+     {SymbolStage::InternalApi(), EnvVarType::kBoolean}},
     {kTorchTpuInternalDisableInplaceBufferDonationEnvVar,
      {SymbolStage::InternalApi(), EnvVarType::kBoolean}},
     {kTorchTpuInternalDumpMlirPassesToEnvVar,
