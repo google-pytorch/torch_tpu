@@ -644,9 +644,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "lstm.input": ALL_MODES,
         # Calls getNumElements() on bounded operands. Aborts the test process.
         "masked_scatter": {COMPILE, COMPILE_GRAD},
-        # BuildNonzeroShlo / UnravelIndices calls getNumElements() on bounded
-        # operands, aborting in builds with MLIR assertions enabled.
-        "masked_select": {EAGER},
         # Backward pass calls local_scalar_dense on a placeholder tensor.
         "mean": {COMPILE_GRAD},
         # PropagateBoundedDynamism fails MarkDynamic when pooling reduces a

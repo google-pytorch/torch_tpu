@@ -2717,6 +2717,122 @@ class DynamismTest(seed_test_utils.RepeatableTest):
         torch.tensor([0.5, 1.5, 2.0, 0.25], dtype=torch.float32),
     )
 
+  # `+ 1` leaves `True` and nonzero values in `[runtime_dim..upper_bound)`,
+  # which nonzero and masked_select must ignore.
+  @parameterized.named_parameters(
+      dict(testcase_name="dim0", shape=(4, 6), dynamic_dim=0, all_false=False),
+      dict(testcase_name="dim1", shape=(4, 6), dynamic_dim=1, all_false=False),
+      dict(
+          testcase_name="all_false_in_bounds",
+          shape=(4, 6),
+          dynamic_dim=0,
+          all_false=True,
+      ),
+  )
+  def test_masked_select_bounded_nonzero_padding(
+      self, shape: tuple[int, ...], dynamic_dim: int, all_false: bool
+  ) -> None:
+    numel = torch.Size(shape).numel()
+    x = torch.arange(numel, dtype=torch.float32).reshape(shape)
+    if all_false:
+      y = torch.full(shape, -2.0, dtype=torch.float32)
+    else:
+      start = -(numel // 2)
+      y = torch.arange(start, start + numel, dtype=torch.float32).reshape(shape)
+      self.assertTrue(((y + 1) > 0).any())
+
+    def mark_dynamic(a: torch.Tensor, b: torch.Tensor) -> None:
+      dynamism.mark_dynamic(a, dynamic_dim, 2, 10)
+      dynamism.mark_dynamic(b, dynamic_dim, 2, 10)
+
+    self._run_bounded_dynamism_test(
+        lambda a, b: torch.masked_select(a + 1, (b + 1) > 0),
+        mark_dynamic,
+        x,
+        y,
+    )
+
+  # `+ 1` leaves `True` in `[runtime_dim..upper_bound)`, which nonzero must
+  # ignore while unravelling multi-dim indices against runtime strides.
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="1d",
+          shape=(5,),
+          dynamic_dim=0,
+          all_false=False,
+          as_bool=True,
+      ),
+      dict(
+          testcase_name="2d_dim0",
+          shape=(3, 4),
+          dynamic_dim=0,
+          all_false=False,
+          as_bool=True,
+      ),
+      dict(
+          testcase_name="2d_dim1",
+          shape=(3, 4),
+          dynamic_dim=1,
+          all_false=False,
+          as_bool=True,
+      ),
+      dict(
+          testcase_name="3d_dim1",
+          shape=(2, 3, 4),
+          dynamic_dim=1,
+          all_false=False,
+          as_bool=True,
+      ),
+      dict(
+          testcase_name="3d_float",
+          shape=(2, 3, 4),
+          dynamic_dim=1,
+          all_false=False,
+          as_bool=False,
+      ),
+      dict(
+          testcase_name="2d_all_false",
+          shape=(3, 4),
+          dynamic_dim=1,
+          all_false=True,
+          as_bool=True,
+      ),
+  )
+  def test_nonzero_bounded_nonzero_padding(
+      self,
+      shape: tuple[int, ...],
+      dynamic_dim: int,
+      all_false: bool,
+      as_bool: bool,
+  ) -> None:
+    if all_false:
+      y = torch.full(shape, -2.0, dtype=torch.float32)
+    else:
+      numel = torch.Size(shape).numel()
+      start = -(numel // 2)
+      y = torch.arange(start, start + numel, dtype=torch.float32).reshape(shape)
+      self.assertTrue(((y + 1) > 0 if as_bool else (y + 1) != 0).any())
+
+    self._run_bounded_dynamism_test(
+        lambda b: torch.nonzero((b + 1) > 0 if as_bool else b + 1),
+        lambda b: dynamism.mark_dynamic(b, dynamic_dim, 2, 10),
+        y,
+    )
+
+  def test_nonzero_two_bounded_dims_eager(self) -> None:
+    def mark_dynamic(a: torch.Tensor, b: torch.Tensor) -> None:
+      dynamism.mark_dynamic(a, 0, 2, 10)
+      dynamism.mark_dynamic(b, 1, 2, 10)
+
+    a = torch.tensor([[-2.0], [0.0], [1.0]], dtype=torch.float32)
+    b = torch.tensor([[-1.0, 0.0, 1.0, 2.0]], dtype=torch.float32)
+    self._run_bounded_dynamism_test(
+        lambda x, y: torch.nonzero((x + y + 1) > 0),
+        mark_dynamic,
+        a,
+        b,
+    )
+
 
 if __name__ == "__main__":
   absltest.main()
