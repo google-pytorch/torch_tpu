@@ -534,4 +534,25 @@ torch_tpu_cc_library(
     ],
 )
 
+torch_tpu_cc_library(
+    name = "force_strides",
+    srcs = ["force_strides.cc"],
+    hdrs = ["force_strides.h"],
+    deps = [
+        ":contiguous_to_view",
+        "//csrc/common:error_utils",
+        "//csrc/common:to_string",
+        "//csrc/common:utils",
+        "//csrc/eager:device_buffer",
+        "//csrc/eager:tensor_to_buffer",
+        "//csrc/ops:op_names",
+        "//csrc/ops:python_context",
+        "//shims/torch:aten_headers",
+        "//shims/torch/c10/core:base_headers",
+        "//shims/torch/torch/headeronly:torch_headeronly",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
 torch_tpu_package_end()
