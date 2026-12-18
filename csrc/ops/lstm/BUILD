@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("//build_files:build_defs.bzl", "torch_tpu_cc_library", "torch_tpu_package_end")
+load("//build_files:build_defs.bzl", "torch_tpu_cc_library", "torch_tpu_cc_test", "torch_tpu_package_end")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -35,6 +35,7 @@ torch_tpu_cc_library(
     hdrs = ["lstm_aten_kernels.h"],
     deps = [
         ":lstm_common",
+        ":lstm_mosaic_kernels",
         "//csrc/common:aten_utils",
         "//csrc/common:cache_key",
         "//csrc/common:dimension_types",
@@ -48,6 +49,7 @@ torch_tpu_cc_library(
         "//csrc/eager:device_gen_impl",
         "//csrc/eager:op_dispatcher",
         "//csrc/eager:tensor_to_buffer",
+        "//csrc/internal/device:vmem_capacity",
         "//csrc/ops:op_builder_utils",
         "//csrc/ops:op_names",
         "//csrc/ops:precision_context",
@@ -55,6 +57,7 @@ torch_tpu_cc_library(
         "//csrc/ops:rng_utils",
         "//csrc/ops/dropout",
         "//csrc/ops/macros:kernel",
+        "//csrc/ops/reductions:sum",
         "//csrc/ops/uniform",
         "//shims/torch:aten_headers",
         "//shims/torch:torch_headers",
@@ -74,6 +77,43 @@ torch_tpu_cc_library(
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
         "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
         "@stablehlo//stablehlo/integrations/cpp/builder:stablehlo_builder",
+    ],
+)
+
+torch_tpu_cc_library(
+    name = "lstm_mosaic_kernels",
+    srcs = ["lstm_mosaic_kernels.cc"],
+    hdrs = ["lstm_mosaic_kernels.h"],
+    deps = [
+        "//csrc/common:dimension_types",
+        "//csrc/common:error_utils",
+        "//csrc/internal/mosaic:kiln_custom_call",
+        "//csrc/internal/mosaic/kiln",
+        "//csrc/ops:op_builder_utils",
+        "//csrc/ops/reductions:sum",
+        "//shims/torch/torch/headeronly:torch_headeronly",
+        "@com_google_absl//absl/status:statusor",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+        "@stablehlo//:stablehlo_ops",
+        "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
+        "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
+        "@stablehlo//stablehlo/integrations/cpp/builder:stablehlo_builder",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "lstm_mosaic_kernels_test",
+    srcs = ["lstm_mosaic_kernels_test.cc"],
+    deps = [
+        ":lstm_mosaic_kernels",
+        "//csrc/common:oss_test_main",
+        "//csrc/common:status_test_utils",
+        "//csrc/internal/mosaic/kiln",
+        "//shims/torch/torch/headeronly:torch_headeronly",
+        "@com_google_absl//absl/status:status_matchers",
+        "@stablehlo//:stablehlo_ops",
+        "@xla//xla/hlo/testlib:filecheck",
     ],
 )
 
