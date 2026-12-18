@@ -111,8 +111,12 @@ torch_tpu_cc_test(
         "//csrc/internal/profiler:tpu_profiler_plugin_cc",
         "//shims/torch:kineto",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@tsl//tsl/platform:path",
         "@tsl//tsl/profiler/protobuf:profiler_options_proto_cc",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
+        "@xla//xla/tsl/platform:env",
     ],
 )
 

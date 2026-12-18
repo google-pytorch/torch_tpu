@@ -56,7 +56,8 @@ device tracer levels as well as output directory structures.
 | `device_tracer_level` | `int`          | `1`     | Controls TPU hardware device tracer <br> verbosity (0=off, 1=on). |
 | `python_tracer_level` | `int`          | `0`     | Controls Python function tracing <br> level (0=off, 1=on). |
 | `run_dir`             | `pathlib.Path` | `None`  | Output directory where TPU hardware trace <br> files (`.xplane.pb`) are saved. |
-| `worker_rank`         | `str`          | `None`  | Worker rank appended as a suffix to the <br> XPlane filename (`<hostname>_<rank>.xplane.pb`). |
+| `session_id`          | `str`          | `None`  | Optional session folder name under `plugins/profile/` <br> so multi-rank traces land in one session (`<session_id>[_cycle_<NNNN>]`). |
+| `worker_rank`         | `str`          | `None`  | Optional suffix for `<hostname>_<worker_suffix>.xplane.pb`. <br> Defaults to `torch.distributed` rank if initialized, otherwise `<pid>`. |
 <!-- mdformat on -->
 
 ```python

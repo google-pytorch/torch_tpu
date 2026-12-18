@@ -34,6 +34,7 @@ _PK_DEVICE_TRACER_LEVEL = "device_tracer_level"
 _PK_HOST_TRACER_LEVEL = "host_tracer_level"
 _PK_PYTHON_TRACER_LEVEL = "python_tracer_level"
 _PK_RUN_DIR = "run_dir"
+_PK_SESSION_ID = "session_id"
 _PK_WORKER_RANK = "worker_rank"
 # go/keep-sorted end
 # LINT.ThenChange(profiler_config.py:stable_keys_set)
@@ -48,6 +49,7 @@ _STABLE_KEYS = frozenset({
     _PK_HOST_TRACER_LEVEL,
     _PK_PYTHON_TRACER_LEVEL,
     _PK_RUN_DIR,
+    _PK_SESSION_ID,
     _PK_WORKER_RANK,
     # go/keep-sorted end
 })
@@ -98,6 +100,7 @@ class TpuProfilerConfig(torch.profiler._ExperimentalConfig):  # pylint: disable=
       python_tracer_level: int = 0,
       run_dir: os.PathLike[str] | str | None = None,
       worker_rank: str | None = None,
+      session_id: str | None = None,
       experimental_options: Mapping[str, _ExperimentalValue] | None = None,
       check_experimental_options: bool = True,
   ):
@@ -122,10 +125,16 @@ class TpuProfilerConfig(torch.profiler._ExperimentalConfig):  # pylint: disable=
         (default), falls back to Kineto's `activitiesLogFile` directory (which
         defaults to "/tmp" if no handler is provided). This ensures TPU and CPU
         traces are co-located in the same directory.
-      worker_rank: The rank of the worker. If provided, the generated XPlane
-        filename will include the rank as a suffix (e.g.,
-        `<hostname>_<rank>.xplane.pb` instead of `<hostname>.xplane.pb`). Must
-        be a string.
+      worker_rank: Optional worker suffix appended to `<hostname>` in the
+        generated XPlane filename and `xspace.hostnames()` (e.g.,
+        `<hostname>_<worker_rank>.xplane.pb`). If None, defaults to the
+        `torch.distributed` rank when initialized, or the process ID (`<pid>`).
+        Must be a string.
+      session_id: Optional session directory name under `plugins/profile/`. If
+        provided, all ranks passing the same `session_id` write into
+        `<run_dir>/plugins/profile/<session_id>[_cycle_<NNNN>]/` so XProf loads
+        them as one session. Must be a non-empty string without `/`, `\\`, `:`,
+        or `,`, and must not be `.` or `..`.
       experimental_options: Dictionary of experimental profiler options where
         supported value types are int, bool, and str. Strings will be
         automatically quoted and escaped, and keys must not contain colons or
@@ -148,6 +157,36 @@ class TpuProfilerConfig(torch.profiler._ExperimentalConfig):  # pylint: disable=
             f" {tt_errors.to_string(worker_rank)}",
         )
 
+    if session_id is not None:
+      if not isinstance(session_id, str):
+        raise tt_errors.tt_error(
+            TypeError,
+            "expected session_id to be a str, got"
+            f" {tt_errors.to_string(type(session_id))}",
+        )
+      if (
+          not session_id
+          or session_id in (".", "..")
+          or any(
+              ch in ("/", "\\", ":", ",") or ord(ch) < 32 or ord(ch) == 127
+              for ch in session_id
+          )
+      ):
+        raise tt_errors.tt_error(
+            ValueError,
+            "expected session_id to be a non-empty directory name without"
+            " path separators, control characters, ':', or ',', got"
+            f" {tt_errors.to_string(session_id)}",
+        )
+
+    effective_worker_rank = worker_rank
+    if (
+        effective_worker_rank is None
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+      effective_worker_rank = str(torch.distributed.get_rank())
+
     run_dir_posix = os.fspath(run_dir) if run_dir is not None else None
     for key in experimental_options or {}:
       if key in _STABLE_KEYS:
@@ -169,8 +208,13 @@ class TpuProfilerConfig(torch.profiler._ExperimentalConfig):  # pylint: disable=
       yield f"{_PK_PYTHON_TRACER_LEVEL}:{python_tracer_level}"
       if run_dir_posix is not None:
         yield f"{_PK_RUN_DIR}:{run_dir_posix}"
-      if worker_rank is not None:
-        yield f"{_PK_WORKER_RANK}:{_format_experimental_value(worker_rank)}"
+      if session_id is not None:
+        yield f"{_PK_SESSION_ID}:{_format_experimental_value(session_id)}"
+      if effective_worker_rank is not None:
+        yield (
+            f"{_PK_WORKER_RANK}:"
+            f"{_format_experimental_value(effective_worker_rank)}"
+        )
       if experimental_options:
         for key, value in experimental_options.items():
           yield f"{key}:{_format_experimental_value(value)}"
