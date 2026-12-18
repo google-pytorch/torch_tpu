@@ -14696,6 +14696,13 @@ Note: this function is intended to be used with the output produced by torch.lin
           f32, small, f32, 1, grad_input=small
       )
 
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""mse_loss(): output with shape [1, 2] doesn't match the broadcast shape of the tensor being operated on in-place, which has shape [2, 2]""",
+        gpu="""output with shape [1, 2] doesn't match the broadcast shape [2, 2]""",
+    ):
+      torch.ops.aten.mse_loss.out(small, f32, 0, out=small)
+
   def test_embedding_renorm_float(self):
     inp = torch.ones(3, 2, device=et.device(), dtype=torch.int64)
     indices = torch.ones(10, 2, device=et.device(), dtype=torch.int64)

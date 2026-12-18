@@ -130,24 +130,23 @@ absl::StatusOr<mlir::MlirOp> BuildMseLossBackwardShlo(
 at::Tensor& AtenMseLossOut(const at::Tensor& self, const at::Tensor& target,
                            int64_t reduction, at::Tensor& out) {
   TT_KERNEL(OpName::kMseLossOut, param_keys, (self, target, reduction, out), {
-    TT_CHECK_THROW(self.scalar_type() != at::ScalarType::Byte &&
-                       self.scalar_type() != at::ScalarType::Char &&
-                       self.scalar_type() != at::ScalarType::Short &&
-                       self.scalar_type() != at::ScalarType::Int &&
-                       self.scalar_type() != at::ScalarType::Long &&
-                       self.scalar_type() != at::ScalarType::ComplexFloat,
+    const c10::ScalarType promoted_type =
+        c10::promoteTypes(self.scalar_type(), target.scalar_type());
+    TT_CHECK_THROW(promoted_type != at::ScalarType::Byte &&
+                       promoted_type != at::ScalarType::Char &&
+                       promoted_type != at::ScalarType::Short &&
+                       promoted_type != at::ScalarType::Int &&
+                       promoted_type != at::ScalarType::Long &&
+                       promoted_type != at::ScalarType::ComplexFloat,
                    error::kInvalidArgument)
         << "expected the input dtype to be none of (uint8, int8, int16, "
            "int32, int64, complex64), got "
-        << ToString(self.scalar_type());
-    TT_CHECK_THROW(self.is_floating_point(), error::kInvalidArgument)
+        << ToString(promoted_type);
+    TT_CHECK_THROW(c10::isFloatingType(promoted_type), error::kInvalidArgument)
         << "expected the input dtype to be a floating-point type, got "
-        << ToString(self.scalar_type());
-    TT_CHECK_THROW(self.scalar_type() == target.scalar_type(),
-                   error::kInvalidArgument)
-        << "expected input and target to have the same dtype, got "
-        << ToString(self.scalar_type()) << " and "
-        << ToString(target.scalar_type());
+        << ToString(promoted_type);
+    TT_THROW_IF_ERROR(ValidateOutDtype(out, promoted_type,
+                                       /*allow_out_dtype_cast=*/true));
     TT_CHECK_THROW(reduction == at::Reduction::None ||
                        reduction == at::Reduction::Mean ||
                        reduction == at::Reduction::Sum,
@@ -158,10 +157,11 @@ at::Tensor& AtenMseLossOut(const at::Tensor& self, const at::Tensor& target,
     Dimensions out_dims = (reduction == at::Reduction::None)
                               ? std::move(bcast_shape)
                               : Dimensions();
+    TT_THROW_IF_ERROR(ValidateInPlaceBroadcast(out, {self, target}, out_dims));
 
     TT_ASSIGN_OR_THROW(const mlir::ElementType out_dtype,
                        ConvertTo<mlir::ElementType>(out.scalar_type()));
-    const auto comp_type = ToAccumulateType(self.scalar_type());
+    const at::ScalarType comp_type = InferComputationDtype(promoted_type);
     TT_ASSIGN_OR_THROW(const mlir::ElementType computation_dtype,
                        ConvertTo<mlir::ElementType>(comp_type));
 
@@ -189,13 +189,21 @@ at::Tensor AtenMseLossBackward(const at::Tensor& grad_output,
   TT_KERNEL(
       OpName::kMseLossBackward, param_keys,
       (grad_output, self, target, reduction), {
-        TT_CHECK_THROW(self.is_floating_point(), error::kInvalidArgument)
+        const c10::ScalarType promoted_type = c10::promoteTypes(
+            c10::promoteTypes(self.scalar_type(), target.scalar_type()),
+            grad_output.scalar_type());
+        TT_CHECK_THROW(c10::isFloatingType(promoted_type),
+                       error::kInvalidArgument)
             << "expected the input dtype to be a floating-point type, got "
-            << ToString(self.scalar_type());
+            << ToString(promoted_type);
+        TT_THROW_IF_ERROR(ValidateOutDtype(self, promoted_type,
+                                           /*allow_out_dtype_cast=*/true));
 
         TT_ASSIGN_OR_THROW(Dimensions out_dims,
                            InferSize(self, target, grad_output));
 
+        TT_ASSIGN_OR_THROW(const mlir::ElementType computation_dtype,
+                           ConvertTo<mlir::ElementType>(promoted_type));
         TT_ASSIGN_OR_THROW(const mlir::ElementType out_dtype,
                            ConvertTo<mlir::ElementType>(self.scalar_type()));
 
@@ -206,13 +214,10 @@ at::Tensor AtenMseLossBackward(const at::Tensor& grad_output,
                                           reduction);
         };
 
-        // `.computation_dtype` is intentionally omitted here because backward
-        // `mse_loss` is a pointwise operation (`alpha * (self - target) *
-        // grad_output`) rather than a reduction, so it executes in the input
-        // dtype.
         DispatchOpOptions<1> options = {
             .out_dtype = out_dtype,
             .out_dims = out_dims,
+            .computation_dtype = computation_dtype,
             .op_param_cache_keys = std::move(param_keys),
         };
         TT_ASSIGN_OR_THROW(
