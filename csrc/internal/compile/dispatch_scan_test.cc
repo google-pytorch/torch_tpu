@@ -395,7 +395,10 @@ TEST_F(DispatchScanTest, With1D) {
   EXPECT_THAT(outputs_buf.shape().dimensions(), ElementsAre(4, 1));
 
   SCOPED_TRACE("With1D");
-  LowerAndVerify(results, {carry_init, input}, /*expected_results_size=*/2);
+  std::string lowered_mlir;
+  LowerAndVerify(results, {carry_init, input}, /*expected_results_size=*/2,
+                 /*output_buffer_index=*/1, &lowered_mlir);
+  EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.custom_call @AllocateBuffer"));
 }
 
 TEST_F(DispatchScanTest, StepFunctionCalleeIsImported) {
@@ -1198,6 +1201,7 @@ TEST_F(DispatchScanTest, AssociativeScanTier2WhileFallbackWithConstants) {
   EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.while"));
   EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.slice"));
   EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.concatenate"));
+  EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.custom_call @AllocateBuffer"));
 }
 
 TEST_F(DispatchScanTest, AssociativeScanWithStaticInputsUsesWhile) {
@@ -1217,6 +1221,7 @@ TEST_F(DispatchScanTest, AssociativeScanWithStaticInputsUsesWhile) {
   EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.while"));
   EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.slice"));
   EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.concatenate"));
+  EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.custom_call @AllocateBuffer"));
 }
 
 TEST_F(DispatchScanTest, AssociativeScanUnwrapsMovedimView) {

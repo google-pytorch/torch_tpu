@@ -78,6 +78,7 @@
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 #include "torch/csrc/autograd/custom_function.h"  // IWYU pragma: keep for torch::autograd::variable_list
+#include "torch/csrc/autograd/function_hook.h"
 #include "torch/csrc/autograd/functions/utils.h"
 #include "torch/headeronly/core/ScalarType.h"
 
@@ -874,7 +875,7 @@ LstmLayerOutputs BuildLstmLayerForward(
 
   // --- Phase 3: Loop State Inits & Destination-Passing Output Buffer ---
   // To avoid allocating new memory buffers on every while-loop iteration,
-  // we pre-allocate the output buffer y_chunked initialized to zeros.
+  // we pre-allocate an uninitialized output buffer y_chunked.
   // StableHLO's DynamicUpdateSlice updates slices of y_chunked in-place,
   // enabling XLA buffer assignment to reuse the same device HBM buffer.
   const mlir::Type out_elem_type =
@@ -885,9 +886,7 @@ LstmLayerOutputs BuildLstmLayerForward(
   const mlir::RankedTensorType y_type =
       mlir::RankedTensorType::get(y_chunk_shape, out_elem_type);
 
-  mlir::MlirOp zero_scalar = MakeScalarConstant(builder, 0.0f, out_elem_type);
-  mlir::MlirOp y_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
+  mlir::MlirOp y_init = MakeUninitializedBuffer(builder, y_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -1160,9 +1159,7 @@ LstmLayerOutputs BuildLstmPipelinedWavefrontForward(
   const mlir::RankedTensorType y_type =
       mlir::RankedTensorType::get(y_chunk_shape, out_elem_type);
 
-  mlir::MlirOp zero_scalar = MakeScalarConstant(builder, 0.0f, out_elem_type);
-  mlir::MlirOp y_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
+  mlir::MlirOp y_init = MakeUninitializedBuffer(builder, y_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -1584,11 +1581,8 @@ LstmBidirLayerOutputs BuildLstmBidirChunkedForward(
   const mlir::RankedTensorType y_type =
       mlir::RankedTensorType::get(y_chunk_shape, out_elem_type);
 
-  mlir::MlirOp zero_scalar = MakeScalarConstant(builder, 0.0f, out_elem_type);
-  mlir::MlirOp y_fwd_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
-  mlir::MlirOp y_rev_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
+  mlir::MlirOp y_fwd_init = MakeUninitializedBuffer(builder, y_type);
+  mlir::MlirOp y_rev_init = MakeUninitializedBuffer(builder, y_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -2141,19 +2135,12 @@ LayerRecomputeResult RecomputeLayerForward(
                   : mlir::RankedTensorType::get({chunked_steps, batch, out_h},
                                                 acc_elem_type);
 
-  mlir::MlirOp zero_scalar = MakeScalarConstant(builder, 0.0f, acc_elem_type);
-  mlir::MlirOp y_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
-  mlir::MlirOp ifo_init =
-      mlir::stablehlo::BroadcastInDim(ifo_type, zero_scalar, {});
-  mlir::MlirOp cellgate_init =
-      mlir::stablehlo::BroadcastInDim(h_buf_type, zero_scalar, {});
-  mlir::MlirOp tanh_c_init =
-      mlir::stablehlo::BroadcastInDim(h_buf_type, zero_scalar, {});
-  mlir::MlirOp c_prev_init =
-      mlir::stablehlo::BroadcastInDim(h_buf_type, zero_scalar, {});
-  mlir::MlirOp h_prev_init =
-      mlir::stablehlo::BroadcastInDim(h_prev_buf_type, zero_scalar, {});
+  mlir::MlirOp y_init = MakeUninitializedBuffer(builder, y_type);
+  mlir::MlirOp ifo_init = MakeUninitializedBuffer(builder, ifo_type);
+  mlir::MlirOp cellgate_init = MakeUninitializedBuffer(builder, h_buf_type);
+  mlir::MlirOp tanh_c_init = MakeUninitializedBuffer(builder, h_buf_type);
+  mlir::MlirOp c_prev_init = MakeUninitializedBuffer(builder, h_buf_type);
+  mlir::MlirOp h_prev_init = MakeUninitializedBuffer(builder, h_prev_buf_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -2731,7 +2718,7 @@ LayerBackwardOutputs ComputeLayerBackwardChunked(
                   : mlir::RankedTensorType::get({chunked_steps, batch, in_dim},
                                                 acc_elem_type);
   mlir::MlirOp grad_x_chunked_init =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -3316,7 +3303,7 @@ MultiLayerBackwardOutputs BuildLstmPipelinedWavefrontBackward(
                   : mlir::RankedTensorType::get(
                         {chunked_steps, batch, input_size}, acc_elem_type);
   mlir::MlirOp grad_x_chunked_init =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -4262,9 +4249,9 @@ LstmBidirLayerBackwardOutputs ComputeBidirLayerBackwardChunked(
                       : llvm::ArrayRef<int64_t>{chunked_steps, batch, in_dim},
           acc_elem_type);
   mlir::MlirOp grad_x_chunked_init_fwd =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
   mlir::MlirOp grad_x_chunked_init_rev =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 

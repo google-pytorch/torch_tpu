@@ -1031,6 +1031,19 @@ mlir::MlirOp BuildFillUninitialized(mlir::MlirBuilder& builder,
                                     mlir::ElementType tensor_element_type,
                                     absl::Span<const int64_t> shape = {});
 
+// Allocates an uninitialized tensor buffer via StableHLO's `AllocateBuffer`
+// custom call (the same XLA target used by `jax.lax.empty`), avoiding an HBM
+// memset when the output will be completely overwritten.
+//
+// Requires `tensor_type` to be non-null and statically shaped. Unlike
+// `BuildFillUninitialized` (which materializes deterministic fill values for
+// `torch.empty()`), reading uninitialized elements from this buffer is
+// undefined behavior. `has_side_effect` is false so unused buffers can be
+// DCE'd; `GuardZeroOperandCustomCallsPass` prevents MLIR CSE from merging
+// distinct allocations.
+[[nodiscard]] mlir::MlirOp MakeUninitializedBuffer(
+    mlir::MlirBuilder& builder, mlir::RankedTensorType tensor_type);
+
 // Slice if left_pad or right_pad is negative to truncate the tensor in the
 // dimension specified, otherwise return op.
 //

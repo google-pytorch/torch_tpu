@@ -1301,20 +1301,41 @@ absl::StatusOr<LceLoopState> ExecuteChunkStep(mlir::MlirBuilder& builder,
 // While Loop Packaging & Output Finalization
 // -----------------------------------------------------------------------------
 
+absl::StatusOr<mlir::MlirOp> InitWriteOnlyBuffer(
+    mlir::MlirBuilder& builder, const mlir::ElementType elem_type,
+    const Dimensions& shape, const bool is_dynamic_batch) {
+  if (!is_dynamic_batch && !absl::c_linear_search(shape, 0)) {
+    const mlir::RankedTensorType type = mlir::makeTensorType(
+        builder.getContext(), AsArrayRef<int64_t>(shape), elem_type);
+    if (type.hasStaticShape()) {
+      return MakeUninitializedBuffer(builder, type);
+    }
+  }
+  return MakeZeroTensor(builder, elem_type, shape);
+}
+
 absl::StatusOr<LceLoopState> InitLoopState(mlir::MlirBuilder& builder,
                                            const LceBuildConfig& config,
-                                           const LceLoopInvariants& inv) {
+                                           const LceLoopInvariants& inv,
+                                           const bool is_dynamic_batch) {
   LceLoopState state;
+  // Static-batch runs overwrite every chunk of `per_sample_loss` and
+  // `grad_input` via `DynamicUpdateSlice`; dynamic-batch runs keep zero
+  // initialization so padding tail rows past `ceil(n_runtime / chunk) * chunk`
+  // stay zero. Accumulators (`total_loss`, `grad_weight`, `grad_bias`) must
+  // always start at zero.
   if (config.mode == LceMode::kScalarFwdGrad) {
     state.total_loss = MakeScalarConstant(builder, 0.0, config.reduce_dtype);
   } else if (config.mode == LceMode::kNoReductionFwd) {
     TT_ASSIGN_OR_RETURN(state.per_sample_loss,
-                        MakeZeroTensor(builder, config.in_dtype, {inv.n_pad}));
+                        InitWriteOnlyBuffer(builder, config.in_dtype,
+                                            {inv.n_pad}, is_dynamic_batch));
   }
   if (config.grad_mask.input && inv.d_bound > 0) {
     TT_ASSIGN_OR_RETURN(
         state.grad_input,
-        MakeZeroTensor(builder, config.in_dtype, {inv.n_pad, inv.d_bound}));
+        InitWriteOnlyBuffer(builder, config.in_dtype, {inv.n_pad, inv.d_bound},
+                            is_dynamic_batch));
   }
   if (config.grad_mask.linear_weight && inv.d_bound > 0) {
     TT_ASSIGN_OR_RETURN(state.grad_weight,
@@ -1367,7 +1388,7 @@ absl::StatusOr<LceLoopState> RunChunkedLoop(mlir::MlirBuilder& builder,
   }
 
   TT_ASSIGN_OR_RETURN(const LceLoopState init_state,
-                      InitLoopState(builder, config, inv));
+                      InitLoopState(builder, config, inv, is_dynamic_batch));
   mlir::MlirOp init_iter =
       MakeScalarConstant(builder, int32_t{0}, mlir::ElementType::I32);
   mlir::SmallVector<mlir::MlirOp> init_args =

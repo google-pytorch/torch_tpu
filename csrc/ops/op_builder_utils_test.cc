@@ -4704,5 +4704,56 @@ TEST(BuildRngStepOffsetShloTest, EmitsUi64StepIncrement) {
   EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
 }
 
+TEST(MakeUninitializedBufferTest,
+     EmitsDistinctSideEffectFreeAllocateBufferOps) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  const mlir::RankedTensorType tensor_type = mlir::makeTensorType(
+      *fb.getOpBuilder().getContext(), {2, 4}, mlir::ElementType::BF16);
+
+  mlir::MlirOp buf1 = MakeUninitializedBuffer(fb, tensor_type);
+  mlir::MlirOp buf2 = MakeUninitializedBuffer(fb, tensor_type);
+
+  auto op1 = mlir::dyn_cast_or_null<mlir::stablehlo::CustomCallOp>(
+      buf1.getValue().getDefiningOp());
+  auto op2 = mlir::dyn_cast_or_null<mlir::stablehlo::CustomCallOp>(
+      buf2.getValue().getDefiningOp());
+  ASSERT_TRUE(op1);
+  ASSERT_TRUE(op2);
+  EXPECT_EQ(op1.getCallTargetName(), "AllocateBuffer");
+  EXPECT_EQ(op2.getCallTargetName(), "AllocateBuffer");
+  EXPECT_EQ(op1->getNumOperands(), 0);
+  EXPECT_EQ(op2->getNumOperands(), 0);
+  EXPECT_FALSE(op1.getHasSideEffect());
+  EXPECT_FALSE(op2.getHasSideEffect());
+  EXPECT_EQ(buf1.getType(), tensor_type);
+  EXPECT_EQ(buf2.getType(), tensor_type);
+  EXPECT_NE(buf1.getValue(), buf2.getValue());
+
+  mlir::func::Return(fb, {buf1, buf2});
+  const mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+TEST(MakeUninitializedBufferDeathTest, DiesOnNullTensorType) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  EXPECT_DEATH((void)MakeUninitializedBuffer(fb, mlir::RankedTensorType()),
+               "Expected non-null tensor_type\\. This is a TorchTPU bug\\.");
+}
+
+TEST(MakeUninitializedBufferDeathTest, DiesOnDynamicTensorType) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  const mlir::RankedTensorType dynamic_type = mlir::RankedTensorType::get(
+      {mlir::ShapedType::kDynamic, 4}, fb.getOpBuilder().getF32Type());
+  EXPECT_DEATH((void)MakeUninitializedBuffer(fb, dynamic_type),
+               "Expected statically shaped tensor_type for AllocateBuffer\\. "
+               "This is a TorchTPU bug\\.");
+}
+
 }  // namespace
 }  // namespace torch_tpu
