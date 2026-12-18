@@ -15,10 +15,16 @@
 """Small graph test for TPU backend."""
 
 import os
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
+import torch.distributed as dist
+from torch.distributed import distributed_c10d
 import torch.export
+from torch_tpu._internal.compile import tpu_torch_compile
+from torch_tpu._internal.distributed import spmd_util
 from torch_tpu._internal.export import export as torch_tpu_export
 from tests import seed_test_utils
 
@@ -483,6 +489,163 @@ class ExportTest(seed_test_utils.RepeatableTest):
     # StableHLO.
     self.assertIn(b"ML\xefR", mlir_portable_artifact)
     self.assertIn(b"StableHLO_v1.", mlir_portable_artifact)
+
+  def test_deviceless_trace_fx_graph_factory_remap_and_while_loop(self):
+    class _FactoryAndWhileLoop(torch.nn.Module):
+
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        z = torch.zeros(4, dtype=torch.float32, device="cpu")
+        ones = torch.ones(4, dtype=torch.float32, device="cpu")
+        init_i = torch.zeros((), dtype=torch.int32, device="cpu")
+
+        def cond_fn(i: torch.Tensor, acc: torch.Tensor) -> torch.Tensor:
+          del acc
+          return i < 3
+
+        def body_fn(
+            i: torch.Tensor, acc: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+          return i + 1, acc + ones
+
+        _, out = torch._higher_order_ops.while_loop(
+            cond_fn, body_fn, (init_i, x + z)
+        )
+        return out
+
+    class _MetaFactoryMod(torch.nn.Module):
+
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + torch.ones(4, dtype=torch.float32, device="meta")
+
+    exported = torch.export.export(
+        _FactoryAndWhileLoop(),
+        (torch.ones(4, dtype=torch.float32),),
+        strict=False,
+    )
+    with torch.device("meta"):
+      meta_exported = torch.export.export(
+          _MetaFactoryMod(),
+          (torch.empty(4, dtype=torch.float32),),
+          strict=False,
+      )
+    # `_trace_fx_graph(..., deviceless=True)` must be self-contained without
+    # requiring callers to enter `EagerMode._INTERNAL_COMPILE_FX_GRAPH`.
+    with torch_tpu_export.deviceless_tracing():
+      placeholder = tpu_torch_compile.placeholder([4], torch.float32)
+    for gm in (exported.graph_module, meta_exported.graph_module):
+      traced = torch_tpu_export._trace_fx_graph(
+          gm, [placeholder], deviceless=True
+      )
+      self.assertFalse(traced.is_noop)
+      self.assertLen(traced.result_tensors, 1)
+      self.assertEqual(traced.result_tensors[0].device.type, "tpu")
+
+  def test_deviceless_trace_fx_graph_pin_memory_and_rng(self):
+    class _PinMemoryAndRngMod(torch.nn.Module):
+
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        pinned = torch.zeros_like(
+            torch.empty(4, dtype=torch.float32, device="cpu", pin_memory=True)
+        )
+        noise = torch.rand(4, dtype=torch.float32, device="cpu")
+        return x + pinned + noise
+
+    exported = torch.export.export(
+        _PinMemoryAndRngMod(),
+        (torch.ones(4, dtype=torch.float32),),
+        strict=False,
+    )
+    self.assertTrue(
+        any(
+            node.kwargs.get("pin_memory") is True
+            for node in exported.graph_module.graph.nodes
+        )
+    )
+    with torch_tpu_export.deviceless_tracing():
+      placeholder = tpu_torch_compile.placeholder([4], torch.float32)
+    traced = torch_tpu_export._trace_fx_graph(
+        exported.graph_module, [placeholder], deviceless=True
+    )
+    self.assertFalse(traced.is_noop)
+    self.assertTrue(traced.updates_default_generator_state)
+    self.assertLen(traced.argument_tensors, 2)
+    self.assertLen(traced.result_tensors, 2)
+    self.assertEqual(traced.result_tensors[0].device.type, "tpu")
+
+  def test_spmd_safe_broadcast_remap_non_strict_export(self):
+    class _BroadcastMod(torch.nn.Module):
+
+      @torch.tpu.distributed.spmd_safe
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dist.broadcast(x, src=0)
+        return x + 1.0
+
+    store = dist.HashStore()
+    dist.init_process_group(backend="fake", store=store, rank=0, world_size=2)
+    try:
+      exported = torch.export.export(
+          _BroadcastMod(),
+          (torch.ones(4, dtype=torch.float32),),
+          strict=False,
+      )
+      targets = [
+          str(n.target) for n in exported.graph.nodes if n.op == "call_function"
+      ]
+      self.assertTrue(
+          any("c10d_functional.broadcast" in t for t in targets),
+          f"Expected functional broadcast op in exported graph, got {targets}",
+      )
+      bcast_nodes = [
+          n
+          for n in exported.graph.nodes
+          if n.op == "call_function"
+          and "c10d_functional.broadcast" in str(n.target)
+      ]
+      self.assertTrue(
+          all(
+              n.meta.get("custom", {}).get("spmd_safe") is True
+              for n in bcast_nodes
+          )
+      )
+    finally:
+      dist.destroy_process_group()
+
+  def test_spmd_safe_broadcast_remap_legacy_dist_broadcast(self):
+    # Simulate PyTorch < 2.12 where dist.broadcast lacks handle_torch_function.
+
+    def _legacy_broadcast(tensor, src=0, group=None, async_op=False):
+      del tensor, src, group, async_op
+      raise AssertionError("legacy dist.broadcast should have been intercepted")
+
+    class _BroadcastMod(torch.nn.Module):
+
+      @torch.tpu.distributed.spmd_safe
+      def forward(self, x: torch.Tensor) -> torch.Tensor:
+        dist.broadcast(x, src=0)
+        return x + 1.0
+
+    store = dist.HashStore()
+    dist.init_process_group(backend="fake", store=store, rank=0, world_size=2)
+    try:
+      with (
+          mock.patch.object(dist, "broadcast", _legacy_broadcast),
+          mock.patch.object(distributed_c10d, "broadcast", _legacy_broadcast),
+          mock.patch.object(spmd_util, "_BROADCAST_SHIM_CHECKED", False),  # pylint: disable=protected-access
+      ):
+        exported = torch.export.export(
+            _BroadcastMod(),
+            (torch.ones(4, dtype=torch.float32),),
+            strict=False,
+        )
+      targets = [
+          str(n.target) for n in exported.graph.nodes if n.op == "call_function"
+      ]
+      self.assertTrue(
+          any("c10d_functional.broadcast" in t for t in targets),
+          f"Expected functional broadcast op in exported graph, got {targets}",
+      )
+    finally:
+      dist.destroy_process_group()
 
 
 if __name__ == "__main__":

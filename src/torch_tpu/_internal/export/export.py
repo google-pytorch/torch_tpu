@@ -14,8 +14,10 @@
 
 """TorchTPU support for torch.export to MLIR."""
 
+import collections.abc
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
+import contextvars
 import copy
 import dataclasses
 import re
@@ -34,14 +36,37 @@ from torch_tpu._internal.benchmarks import xprof_adapter
 
 EagerMode: TypeAlias = execution_mode.EagerMode
 _fx_to_mlir_lock = threading.RLock()
+_deviceless_tracing: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "torch_tpu_deviceless_tracing", default=False
+)
 
 __all__ = [
+    "AotOutputPlan",
     "ExportedMlir",
+    "deviceless_tracing",
     "effective_traced_strides",
     "exported_to_mlir",
     "fx_to_mlir",
     "has_dense_non_overlapping_strides",
+    "is_deviceless_tracing",
 ]
+
+
+def is_deviceless_tracing() -> bool:
+  """Returns whether the current context is tracing for deviceless compile."""
+  return _deviceless_tracing.get()
+
+
+@contextlib.contextmanager
+def deviceless_tracing() -> collections.abc.Iterator[None]:
+  """Enables offline deviceless FX tracing in both Python and C++ hooks."""
+  token = _deviceless_tracing.set(True)
+  prev_cpp = tpu_torch_compile.set_deviceless_tracing(True)
+  try:
+    yield
+  finally:
+    tpu_torch_compile.set_deviceless_tracing(prev_cpp)
+    _deviceless_tracing.reset(token)
 
 
 def _extract_states_from_exported_program(exported_model):
@@ -98,6 +123,14 @@ def _extract_sample_arguments(exported: torch.export.ExportedProgram):
 
 
 @dataclasses.dataclass(frozen=True)
+class AotOutputPlan:
+  """Flat FX-to-MLIR output index and layout mapping for AOT packaging."""
+
+  output_indices: tuple[int | None, ...]
+  expected_layouts: tuple[tuple[tuple[int, ...], tuple[int, ...], int], ...]
+
+
+@dataclasses.dataclass(frozen=True)
 class ExportedMlir:
   """The MLIR representation and compiled executable of an FX graph module.
 
@@ -130,6 +163,7 @@ class ExportedMlir:
   is_noop: bool = False
   dynamic_outputs: Sequence[bool] | None = None
   unique_output_indices: Sequence[int] | None = None
+  aot_output_plan: AotOutputPlan | None = None
 
   def serialize_text(self, enable_debug_info: bool = False) -> str:
     """Returns the MLIR representation of the graph as text."""
@@ -230,12 +264,40 @@ class EagerLikeFxInterpreter(torch.fx.Interpreter):
   def __init__(
       self,
       module: torch.fx.GraphModule,
+      *,
+      remap_device: torch.device | None = None,
   ):
+    """Initializes the interpreter for `module`.
+
+    Args:
+      module: The `torch.fx.GraphModule` to interpret.
+      remap_device: Optional target device used to rewrite `"cpu"` and `"meta"`
+        `torch.device` arguments (and force `pin_memory=False`) on
+        `call_function` nodes during deviceless FX tracing. When `None`, node
+        device arguments are left unchanged.
+    """
     super().__init__(module)
     self.state_dict = module.state_dict()
+    self._remap_device = remap_device
     self._name_scopes = named_scope.compute_graph_name_scopes(
         module.graph, _module_scope_entries
     )
+
+  def _remap_device_arg(self, val: Any) -> Any:
+    if isinstance(val, torch.device) and val.type in ("cpu", "meta"):
+      return self._remap_device
+    return val
+
+  def fetch_args_kwargs_from_env(
+      self, n: torch.fx.Node
+  ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    args, kwargs = super().fetch_args_kwargs_from_env(n)
+    if self._remap_device is not None and n.op == "call_function":
+      args = pytree.tree_map(self._remap_device_arg, args)
+      kwargs = pytree.tree_map(self._remap_device_arg, kwargs)
+      if kwargs.get("pin_memory") is True:
+        kwargs = {**kwargs, "pin_memory": False}
+    return args, kwargs
 
   def _set_func_code_to_node_source_locations(self, func, node):
     """Update the function's code locations to the node's source locations.
@@ -422,6 +484,7 @@ def _process_fx_outputs(
     tpu_torch_compile.FxOutputReconstructor,
     list[bool],
     list[int],
+    AotOutputPlan,
 ]:
   """Removes Nones, maps passthrough values, and dedups outputs.
 
@@ -481,6 +544,16 @@ def _process_fx_outputs(
           f" but got {item}"
       )
 
+  aot_output_plan = AotOutputPlan(
+      output_indices=tuple(
+          entry.tensor_idx if isinstance(entry, _DedupedTensorOutput) else None
+          for entry in output_map
+      ),
+      expected_layouts=tuple(
+          (tuple(layout.shape), tuple(layout.stride), layout.storage_offset)
+          for layout in expected_layouts
+      ),
+  )
   return (
       deduped_outputs,
       tpu_torch_compile.FxOutputReconstructor(
@@ -491,6 +564,7 @@ def _process_fx_outputs(
       ),
       deduped_dynamic_outputs,
       unique_output_indices,
+      aot_output_plan,
   )
 
 
@@ -688,6 +762,245 @@ def _apply_arg_strides(
   return strided_args
 
 
+@dataclasses.dataclass(frozen=True)
+class _TracedFxGraph:
+  """Traced FX graph inputs, outputs, and reconstruction metadata."""
+
+  argument_tensors: list[torch.Tensor]
+  result_tensors: list[torch.Tensor]
+  internal_layouts: list[Any]
+  reconstruct_fx_outputs_fn: Callable[
+      [Sequence[Any], Sequence[torch.Tensor]], Any
+  ]
+  updates_default_generator_state: bool
+  is_noop: bool
+  dynamic_outputs: Sequence[bool] | None
+  unique_output_indices: Sequence[int] | None
+  aot_output_plan: AotOutputPlan | None = None
+
+
+def _trace_fx_graph(
+    module: torch.fx.GraphModule,
+    args: Sequence[Any],
+    *,
+    deviceless: bool = False,
+    argument_layouts: (
+        Sequence[
+            tuple[Sequence[int], Sequence[Sequence[int]], int] | Sequence[int]
+        ]
+        | None
+    ) = None,
+    dynamic_outputs: Sequence[bool] | None = None,
+    donated_inputs: Sequence[int] | None = None,
+    write_back_mutated_inputs: bool = False,
+    use_stablehlo_bounds: bool = False,
+    arg_strides: Sequence[Sequence[int] | None] | None = None,
+) -> _TracedFxGraph:
+  """Traces `module` under `_fx_to_mlir_lock` and returns deferred tensors.
+
+  Args:
+    module: The `torch.fx.GraphModule` to trace.
+    args: Flattened positional arguments (tensors, generators, and scalars)
+      passed to the interpreter.
+    deviceless: Whether to trace inside `deviceless_tracing()` with a
+      placeholder default RNG generator instead of querying a live TPU runtime.
+    argument_layouts: Optional sequence of forced per-tensor input layouts
+      matching the tensor arguments in `args`. When `None`, no custom input
+      layouts are applied.
+    dynamic_outputs: Optional sequence of per-output booleans marking which
+      outputs have dynamic shapes. When `None`, outputs default to static
+      (`False`) unless inferred otherwise via `use_stablehlo_bounds`.
+    donated_inputs: Optional sequence of input tensor indices eligible for
+      buffer donation when tracking mutated inputs. When `None`, no input
+      buffers are donated.
+    write_back_mutated_inputs: Whether in-place mutations to inputs are appended
+      to `result_tensors` and restored by `reconstruct_fx_outputs_fn`.
+    use_stablehlo_bounds: Whether dynamic shape bounds are enabled for the
+      traced region.
+    arg_strides: Optional per-arg strides applied to cloned tensor inputs
+      (offset 0) while keeping MLIR `@main` args contiguous; `None` entries,
+      empty tensors, packed `float4_e2m1fn_x2` tensors, and non-dense or
+      overlapping strides leave the corresponding argument unchanged.
+
+  Returns:
+    A `_TracedFxGraph` containing traced input/output tensors, normalized
+    layouts, output reconstruction state, and RNG update metadata.
+  """
+  argument_tensors = [a for a in args if isinstance(a, torch.Tensor)]
+  if argument_layouts is not None:
+    assert len(argument_layouts) == len(argument_tensors), (
+        f"argument_layouts size mismatch: expected {len(argument_tensors)},"
+        f" got {len(argument_layouts)}"
+    )
+    internal_layouts = list(argument_layouts)
+  else:
+    internal_layouts = []
+
+  with contextlib.ExitStack() as stack:
+    stack.enter_context(_fx_to_mlir_lock)
+    stack.enter_context(_isolated_fx_name_scopes())
+    if deviceless:
+      stack.enter_context(
+          execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH)
+      )
+      stack.enter_context(deviceless_tracing())
+
+    argument_generators = [
+        arg for arg in args if isinstance(arg, torch.Generator)
+    ]
+    if deviceless:
+      default_export_gen = (
+          tpu_torch_compile.make_export_mode_placeholder_generator(-1)
+      )
+      default_device_index = default_export_gen.device.index
+      if default_device_index is None:
+        default_device_index = 0
+      export_mode_generators = {
+          gen: tpu_torch_compile.make_export_mode_device_generator(gen)
+          for gen in argument_generators
+      }
+      has_implicit_default_generator = True
+      remap_device: torch.device | None = default_export_gen.device
+      default_generator_key: Any = None
+      export_mode_generators[default_generator_key] = default_export_gen
+      traced_generators: list[Any] = [
+          *argument_generators,
+          default_generator_key,
+      ]
+    else:
+      device = torch.accelerator.current_accelerator()
+      device_module = getattr(torch, device.type)  # pyrefly: ignore[missing-attribute]
+      default_device_index = device.index or 0  # pyrefly: ignore[missing-attribute]
+      default_generator = device_module.default_generators[default_device_index]
+      has_implicit_default_generator = (
+          default_generator not in argument_generators
+      )
+      traced_generators = list(argument_generators)
+      if has_implicit_default_generator:
+        traced_generators.append(default_generator)
+      export_mode_generators = {
+          gen: tpu_torch_compile.make_export_mode_device_generator(gen)
+          for gen in traced_generators
+      }
+      default_export_gen = export_mode_generators[default_generator]
+      remap_device = None
+
+    try:
+      # Set export-mode override for the default generator.
+      tpu_torch_compile.set_export_mode_default_device_generator(
+          default_export_gen, default_device_index
+      )
+
+      # Include the state tensors from the export-mode generators in the
+      # arguments for graph traversal, as these represent mutable RNG states
+      # within the graph.
+      for gen in traced_generators:
+        argument_tensors.append(
+            tpu_torch_compile.get_device_state_tensor(
+                export_mode_generators[gen]
+            )
+        )
+        if internal_layouts:
+          internal_layouts.append([])
+
+      # We clone the args so that inplace updates do not overwrite the
+      # placeholder args. These copies will be removed in the compiled code so
+      # there is no performance impact.
+      # Remove once b/491716758 is implemented.
+      mapped_args: Sequence[Any] = [
+          export_mode_generators[x]
+          if isinstance(x, torch.Generator)
+          else (x.clone() if isinstance(x, torch.Tensor) else x)
+          for x in args
+      ]
+      if arg_strides is not None:
+        mapped_args = _apply_arg_strides(mapped_args, arg_strides)
+      inputs_before = (
+          [_snapshot_tensor_input(x) for x in mapped_args]
+          if write_back_mutated_inputs
+          else []
+      )
+      with xprof_adapter.TraceMe("EagerLikeFxInterpreter.run"):
+        fx_outputs = EagerLikeFxInterpreter(
+            module, remap_device=remap_device
+        ).run(*mapped_args)
+
+      (
+          result_tensors,
+          reconstruct_fx_outputs_fn,
+          deduped_dynamic_outputs,
+          unique_output_indices,
+          aot_output_plan,
+      ) = _process_fx_outputs(
+          module, fx_outputs, dynamic_outputs=dynamic_outputs
+      )
+
+      if write_back_mutated_inputs:
+        reconstruct_fx_outputs_fn = _append_mutated_input_write_backs(
+            mapped_args,
+            inputs_before,
+            result_tensors,
+            reconstruct_fx_outputs_fn,
+            donated_inputs=donated_inputs,
+            has_dynamic_shapes=(
+                use_stablehlo_bounds or any(deduped_dynamic_outputs)
+            ),
+        )
+
+      # Plumb the final state tensor as the last output of the graph so
+      # that the updated RNG state can be returned from the executable and
+      # persisted.
+      result_tensors.extend(
+          tpu_torch_compile.get_device_state_tensor(export_mode_generators[gen])
+          for gen in traced_generators
+      )
+
+      # Check if the module updates the default generator state.
+      if has_implicit_default_generator:
+        begin_default_state_tensor = argument_tensors[-1]
+        end_default_state_tensor = result_tensors[-1]
+        updates_default_generator_state = (
+            begin_default_state_tensor.data_ptr()
+            != end_default_state_tensor.data_ptr()
+        )
+        if not updates_default_generator_state:
+          if len(result_tensors) > 1:
+            # Remove the default generator state tensor from the arguments
+            # and outputs since it is not used.
+            argument_tensors.pop()
+            result_tensors.pop()
+            if internal_layouts:
+              internal_layouts.pop()
+          else:
+            # No RNG update and nothing to compute: this graph is a no-op.
+            return _TracedFxGraph(
+                argument_tensors=[],
+                result_tensors=[],
+                internal_layouts=[],
+                reconstruct_fx_outputs_fn=reconstruct_fx_outputs_fn,
+                updates_default_generator_state=False,
+                is_noop=True,
+                dynamic_outputs=[],
+                unique_output_indices=[],
+            )
+      else:
+        updates_default_generator_state = False
+    finally:
+      tpu_torch_compile.clear_export_mode_default_device_generators()
+
+  return _TracedFxGraph(
+      argument_tensors=argument_tensors,
+      result_tensors=result_tensors,
+      internal_layouts=internal_layouts,
+      reconstruct_fx_outputs_fn=reconstruct_fx_outputs_fn,
+      updates_default_generator_state=updates_default_generator_state,
+      is_noop=False,
+      dynamic_outputs=deduped_dynamic_outputs,
+      unique_output_indices=unique_output_indices,
+      aot_output_plan=aot_output_plan,
+  )
+
+
 # TODO(cnchan): change build_mlir_module default to False after migrating all
 # test usages with the new traverse_and_compile API.
 def fx_to_mlir(
@@ -743,150 +1056,35 @@ def fx_to_mlir(
       xprof_adapter.TraceMe("export.fx_to_mlir"),
       execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH),
   ):
-    # Filter out non-tensor arguments.
-    argument_tensors = [a for a in args if isinstance(a, torch.Tensor)]
-    if argument_layouts is not None:
-      assert len(argument_layouts) == len(argument_tensors), (
-          f"argument_layouts size mismatch: expected {len(argument_tensors)},"
-          f" got {len(argument_layouts)}"
+    traced = _trace_fx_graph(
+        module,
+        args,
+        deviceless=False,
+        argument_layouts=argument_layouts,
+        dynamic_outputs=dynamic_outputs,
+        donated_inputs=donated_inputs,
+        write_back_mutated_inputs=write_back_mutated_inputs,
+        use_stablehlo_bounds=use_stablehlo_bounds,
+        arg_strides=arg_strides,
+    )
+    if traced.is_noop:
+      return ExportedMlir(
+          module=None,
+          executable=None,
+          mlir_result_tensors=[],
+          reconstruct_fx_outputs_fn=traced.reconstruct_fx_outputs_fn,
+          updates_default_generator_state=False,
+          is_noop=True,
+          dynamic_outputs=[],
+          unique_output_indices=[],
       )
-      internal_layouts = list(argument_layouts)
-    else:
-      internal_layouts = []
-
-    with _fx_to_mlir_lock, _isolated_fx_name_scopes():
-      # Run the module through the EagerLikeFxInterpreter with MLIR location
-      # tracebacks enabled by default so that the MLIR we generate has file
-      # location info.
-      device = torch.accelerator.current_accelerator()
-      device_module = getattr(torch, device.type)  # pyrefly: ignore[missing-attribute]
-
-      # Add the default RNG generator for the device to the args if not already
-      # present.
-      default_device_index = device.index or 0  # pyrefly: ignore[missing-attribute]
-      default_generator = device_module.default_generators[default_device_index]
-      argument_generators = [
-          arg for arg in args if isinstance(arg, torch.Generator)
-      ]
-      has_implicit_default_generator = (
-          default_generator not in argument_generators
-      )
-      if has_implicit_default_generator:
-        argument_generators.append(default_generator)
-
-      export_mode_generators = {
-          gen: tpu_torch_compile.make_export_mode_device_generator(gen)
-          for gen in argument_generators
-      }
-
-      try:
-        # Set export-mode override for the default generator.
-        tpu_torch_compile.set_export_mode_default_device_generator(
-            export_mode_generators[default_generator], default_device_index
-        )
-
-        # Include the state tensors from the export-mode generators in the
-        # arguments for graph traversal, as these represent mutable RNG states
-        # within the graph.
-        for gen in argument_generators:
-          argument_tensors.append(
-              tpu_torch_compile.get_device_state_tensor(
-                  export_mode_generators[gen]
-              )
-          )
-          if internal_layouts:
-            internal_layouts.append([])
-
-        # We clone the args so that inplace updates do not overwrite the
-        # placeholder args. These copies will be removed in the compiled code so
-        # there is no performance impact.
-        # Remove once b/491716758 is implemented.
-        mapped_args: Sequence[Any] = [
-            export_mode_generators[x]
-            if isinstance(x, torch.Generator)
-            else (x.clone() if isinstance(x, torch.Tensor) else x)
-            for x in args
-        ]
-        if arg_strides is not None:
-          mapped_args = _apply_arg_strides(mapped_args, arg_strides)
-        inputs_before = (
-            [_snapshot_tensor_input(x) for x in mapped_args]
-            if write_back_mutated_inputs
-            else []
-        )
-        with xprof_adapter.TraceMe("EagerLikeFxInterpreter.run"):
-          fx_outputs = EagerLikeFxInterpreter(module).run(*mapped_args)
-
-        (
-            result_tensors,
-            reconstruct_fx_outputs_fn,
-            deduped_dynamic_outputs,
-            unique_output_indices,
-        ) = _process_fx_outputs(
-            module, fx_outputs, dynamic_outputs=dynamic_outputs
-        )
-
-        if write_back_mutated_inputs:
-          reconstruct_fx_outputs_fn = _append_mutated_input_write_backs(
-              mapped_args,
-              inputs_before,
-              result_tensors,
-              reconstruct_fx_outputs_fn,
-              donated_inputs=donated_inputs,
-              has_dynamic_shapes=(
-                  use_stablehlo_bounds or any(deduped_dynamic_outputs)
-              ),
-          )
-
-        # Plumb the final state tensor as the last output of the graph so
-        # that the updated RNG state can be returned from the executable and
-        # persisted.
-        result_tensors.extend(
-            tpu_torch_compile.get_device_state_tensor(
-                export_mode_generators[gen]
-            )
-            for gen in argument_generators
-        )
-
-        # Check if the module updates the default generator state.
-        if has_implicit_default_generator:
-          begin_default_state_tensor = argument_tensors[-1]
-          end_default_state_tensor = result_tensors[-1]
-          updates_default_generator_state = (
-              begin_default_state_tensor.data_ptr()
-              != end_default_state_tensor.data_ptr()
-          )
-          if not updates_default_generator_state:
-            if len(result_tensors) > 1:
-              # Remove the default generator state tensor from the arguments
-              # and outputs since it is not used.
-              argument_tensors.pop()
-              result_tensors.pop()
-              if internal_layouts:
-                internal_layouts.pop()
-            else:
-              # No RNG update and nothing to compute: this graph is a no-op.
-              return ExportedMlir(
-                  module=None,
-                  executable=None,
-                  mlir_result_tensors=[],
-                  reconstruct_fx_outputs_fn=reconstruct_fx_outputs_fn,
-                  updates_default_generator_state=False,
-                  is_noop=True,
-                  dynamic_outputs=[],
-                  unique_output_indices=[],
-              )
-        else:
-          updates_default_generator_state = False
-      finally:
-        tpu_torch_compile.clear_export_mode_default_device_generators()
 
     compile_result = tpu_torch_compile.traverse_and_compile(
-        result_tensors=result_tensors,
-        argument_tensors=argument_tensors,
+        result_tensors=traced.result_tensors,
+        argument_tensors=traced.argument_tensors,
         build_mlir_module=build_mlir_module,
         use_stablehlo_bounds=use_stablehlo_bounds,
-        argument_layouts=internal_layouts,
+        argument_layouts=traced.internal_layouts,
         donated_inputs=list(donated_inputs)
         if donated_inputs is not None
         else [],
@@ -896,9 +1094,10 @@ def fx_to_mlir(
     return ExportedMlir(
         module=compile_result.module,
         executable=compile_result.executable,
-        mlir_result_tensors=result_tensors,
-        reconstruct_fx_outputs_fn=reconstruct_fx_outputs_fn,
-        updates_default_generator_state=updates_default_generator_state,
-        dynamic_outputs=deduped_dynamic_outputs,
-        unique_output_indices=unique_output_indices,
+        mlir_result_tensors=traced.result_tensors,
+        reconstruct_fx_outputs_fn=traced.reconstruct_fx_outputs_fn,
+        updates_default_generator_state=traced.updates_default_generator_state,
+        dynamic_outputs=traced.dynamic_outputs,
+        unique_output_indices=traced.unique_output_indices,
+        aot_output_plan=traced.aot_output_plan,
     )

@@ -23,6 +23,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "absl/base/no_destructor.h"
@@ -40,6 +41,7 @@
 #include "xla/layout.h"
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_device_description.h"
 #include "xla/tsl/framework/allocator.h"
 #include "xla/xla_data.pb.h"
 
@@ -64,6 +66,17 @@ struct PjRtDeviceAttributes {
   std::optional<std::vector<int64_t>> coords;  // INT_VEC_OK
   std::optional<int64_t> core_on_chip;
   std::optional<int64_t> slice_index;
+};
+
+// Extracts `PjRtDeviceAttributes` from a PJRT device description.
+[[nodiscard]] PjRtDeviceAttributes ExtractPjRtDeviceAttributes(
+    const xla::PjRtDeviceDescription& description);
+
+// Controls how `PjrtBackend::EnsurePjrtPluginInitialized()` prepares libtpu
+// before invoking `pjrt::InitializePjrtPlugin()`.
+enum class PjrtPluginInitMode {
+  kLiveRuntime,
+  kDevicelessCompilation,
 };
 
 // Caches a PjRt client's default on-device layouts per `(element_type, dims)`.
@@ -142,6 +155,12 @@ class PjrtBackend {
 
   // Returns the singleton PjrtBackend instance.
   [[nodiscard]] static PjrtBackend& GetInstance();
+
+  // Ensures the PJRT plugin for `plugin_name` is initialized exactly once in a
+  // thread-safe manner without creating a `PjRtClient` or touching hardware.
+  static absl::Status EnsurePjrtPluginInitialized(
+      std::string_view plugin_name,
+      PjrtPluginInitMode mode = PjrtPluginInitMode::kLiveRuntime);
 
   // Sets the global PjRt initialization options. These options will be used
   // for lazy initialization when the first device or client is requested.
