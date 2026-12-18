@@ -105,25 +105,13 @@ jobs:
 
       # Resolve unpinned/highest upper bounds dependencies. Update the existing
       # requirements.txt with the newly resolved dependencies.
-      # TODO(b/571957709): Remove --overrides requirements/overrides_3_15.txt
-      # once the Python 3.15 dependency overrides (tracked by
-      # ci/tools/check_dependency_caveats.py) are no longer required. Pass
-      # overrides_3_15.txt so Python 3.15 excludes packages without cp315
-      # wheels and all Python versions resolve torchax>=0.0.14.dev20261002
-      # alongside PyTorch >= 2.15.
       - name: Resolve Unpinned Dependencies
         env:
           PYTHON_VERSION: ${{ matrix.python_version }}
         run: |
-          PYTHON_VERSION_UND=$(echo "${PYTHON_VERSION}" | tr '.' '_')
-          uv pip compile pyproject.toml \
-            --all-extras \
+          ./requirements/compile_lock.sh \
             --python-version "${PYTHON_VERSION}" \
-            --python-platform x86_64-manylinux_2_31 \
-            --resolution highest \
-            --overrides requirements/overrides_3_15.txt \
-            --generate-hashes \
-            --output-file "requirements/requirements_${PYTHON_VERSION_UND}.txt"
+            --resolution highest
 
       # Run the full test suite on CPU with Bazel using unpinned dependencies.
       - name: Run Bazel Tests
