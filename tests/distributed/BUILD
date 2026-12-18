@@ -362,15 +362,19 @@ torch_tpu_py_test(
 )
 
 # Like collective_ops_test, but uses a remote filesystem for the tier-3 cache.
+# The cache code path does not depend on the collective, so
+# TORCH_TPU_INTERNAL_COLLECTIVE_OPS_REMOTE_CACHE_SUBSET makes this run only the
+# cases marked `@_remote_cache_case` (one per collective kind) and skip the
+# rest, which collective_ops_test covers.
 torch_tpu_py_test(
     name = "collective_ops_remote_cache_test",
     timeout = "long",
     srcs = ["collective_ops_test.py"],
     env = {
         "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "gs://torchtpu-shared/collective_ops_remote_cache_test",
+        "TORCH_TPU_INTERNAL_COLLECTIVE_OPS_REMOTE_CACHE_SUBSET": "1",
     },
     main = "collective_ops_test.py",
-    shard_count = 6,
     tags = if_oss(
         [
             "exclusive",

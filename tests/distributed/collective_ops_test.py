@@ -80,6 +80,23 @@ _SKIP_LAUNCH_BLOCKING_REASON = (
     " stream gating and non-blocking issue."
 )
 
+# `collective_ops_remote_cache_test` tests the tier-3 compilation cache on a
+# remote filesystem: creating the cache directory, and writing and looking up
+# entries. Running every collective is slow and not needed to test that path, so
+# it runs only the cases marked with `@_remote_cache_case` (one per collective
+# kind) and reports the others as skipped.
+_ONLY_RUN_REMOTE_CACHE_SUBSET = (
+    os.environ.get("TORCH_TPU_INTERNAL_COLLECTIVE_OPS_REMOTE_CACHE_SUBSET")
+    == "1"
+)
+_NOT_IN_REMOTE_CACHE_SUBSET_REASON = "Not part of the remote-cache subset."
+
+
+def _remote_cache_case(test_method: Callable[..., None]) -> Callable[..., None]:
+  """Marks a `CollectiveOpsTest` case to also run in the remote-cache test."""
+  test_method.remote_cache_case = True
+  return test_method
+
 
 def _test_wrapper(
     test_fn: Callable[..., None], *args: Any, **kwargs: Any
@@ -1263,6 +1280,25 @@ def _run_rank_variable_dead_collective_without_hang(world_size: int) -> None:
 class CollectiveOpsTest(continuous_test_utils.TpuMultiProcContinuousTest):
   world_size = distributed_utils.get_tpu_device_count()
 
+  @classmethod
+  def setUpClass(cls) -> None:
+    # Makes sure the remote-cache test runs at least some cases.
+    if _ONLY_RUN_REMOTE_CACHE_SUBSET and not any(
+        getattr(m, "remote_cache_case", False) for m in vars(cls).values()
+    ):
+      raise AssertionError("No case is marked with `@_remote_cache_case`.")
+    super().setUpClass()
+
+  def setUp(self) -> None:
+    # Skip in the parent, before `super().setUp()` spawns the workers and sends
+    # them the case.
+    test_method = getattr(type(self), self._testMethodName)
+    if _ONLY_RUN_REMOTE_CACHE_SUBSET and not getattr(
+        test_method, "remote_cache_case", False
+    ):
+      self.skipTest(_NOT_IN_REMOTE_CACHE_SUBSET_REASON)
+    super().setUp()
+
   def test_global_device_count(self) -> None:
     # Verify that rank-related environment variables are set by launcher.
     self.assertIn("RANK", os.environ)
@@ -1294,6 +1330,7 @@ class CollectiveOpsTest(continuous_test_utils.TpuMultiProcContinuousTest):
     # `rank % device_count()`, so the count must be 1.
     self.assertEqual(torch.accelerator.device_count(), 1)
 
+  @_remote_cache_case
   def test_all_reduce_sum(self) -> None:
     w = self.world_size
     _run_all_reduce(
@@ -1397,6 +1434,7 @@ class CollectiveOpsTest(continuous_test_utils.TpuMultiProcContinuousTest):
         dtype=torch.float32,
     )
 
+  @_remote_cache_case
   def test_all_gather(self) -> None:
     _run_all_gather()
 
@@ -1456,6 +1494,7 @@ class CollectiveOpsTest(continuous_test_utils.TpuMultiProcContinuousTest):
     expected = torch.tensor(self.rank, dtype=torch.float32)
     utils.assert_close(output.cpu(), expected)
 
+  @_remote_cache_case
   def test_reduce_scatter(self) -> None:
     _run_reduce_scatter()
 
@@ -1468,6 +1507,7 @@ class CollectiveOpsTest(continuous_test_utils.TpuMultiProcContinuousTest):
   def test_reduce_scatter_tensor_avg(self) -> None:
     _run_reduce_scatter_tensor_avg()
 
+  @_remote_cache_case
   def test_broadcast(self) -> None:
     _run_broadcast()
 
@@ -1597,6 +1637,9 @@ class CollectiveOpsTest(continuous_test_utils.TpuMultiProcContinuousTest):
     _run_isend_irecv_does_not_leak_store_keys()
 
 
+@absltest.skipIf(
+    _ONLY_RUN_REMOTE_CACHE_SUBSET, _NOT_IN_REMOTE_CACHE_SUBSET_REASON
+)
 class ProcessExitTest(seed_test_utils.MultiProcessRepeatableTest):
   """Tests that need each worker process to exit at the end of the test."""
 
