@@ -33,5 +33,12 @@ TEST(OpNamesTest, AllToStringResultsAreUnique) {
   }
 }
 
+TEST(OpNamesTest, RaggedAllToAllIsDistributedAndSideEffecting) {
+  EXPECT_TRUE(IsDistributedOp(OpName::kRaggedAllToAll));
+  EXPECT_TRUE(IsSideEffectingOp(OpName::kRaggedAllToAll));
+  EXPECT_TRUE(IsDistributedOp(OpName::kRaggedAllToAllOut));
+  EXPECT_TRUE(IsSideEffectingOp(OpName::kRaggedAllToAllOut));
+}
+
 }  // namespace
 }  // namespace torch_tpu

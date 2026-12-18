@@ -72,6 +72,8 @@
 namespace torch_tpu {
 namespace {
 
+using ::testing::IsEmpty;
+
 class EventsQueueTest : public testing::Test {
  protected:
   static void SetUpTestSuite() {
@@ -2462,6 +2464,65 @@ TEST_F(EventsQueueTest, CaptureSkipsGlobalCollectivesOrder) {
   EXPECT_TRUE(
       std::holds_alternative<EagerExecution>(ready_c.ready_work_items[0]));
   EXPECT_FALSE(ready_c.blocked_after.has_value());
+}
+
+TEST_F(EventsQueueTest, DeadRaggedAllToAllRetainedAndOrderedAcrossStreams) {
+  ClearAllStreams();
+  const auto [device_index, stream_a] = GetCurrentDeviceStreamId();
+  ScopedPythonContextCapturer capturer(OpName::kEmpty);
+  const Shape shape(Dimensions{8}, mlir::ElementType::F32);
+
+  // Drop all references to the deferred ragged_all_to_all output immediately.
+  const DeviceBufferList* dead_ragged_ptr = nullptr;
+  {
+    TT_ASSERT_OK_AND_ASSIGN(std::vector<DeviceBufferRef> refs_a,
+                            DeviceBufferList::CreateDeferred(
+                                OpName::kRaggedAllToAll, DummyBuilder, {},
+                                OpParamCacheKeys::Empty(), {shape}));
+    SharedDeviceBufferList list_a = refs_a[0].device_buffer_list();
+    RecordDeferredOpCreated(list_a);
+    dead_ragged_ptr = list_a.get();
+  }
+  ASSERT_TRUE(InsertGraphBreak(device_index, stream_a, {},
+                               MaterializationReason::kUnknown,
+                               GraphSplitMode::kFullGraph)
+                  .ok());
+
+  // Enqueue a second collective on another stream without an explicit wait.
+  const c10::StreamId stream_b = NextStreamId(device_index);
+  ExchangeCurrentStreamId(device_index, stream_b);
+  const absl::Cleanup restore_stream = [device_index, stream_a] {
+    ExchangeCurrentStreamId(device_index, stream_a);
+  };
+  TT_ASSERT_OK_AND_ASSIGN(std::vector<DeviceBufferRef> refs_b,
+                          DeviceBufferList::CreateDeferred(
+                              OpName::kDistributedAllReduce, DummyBuilder, {},
+                              OpParamCacheKeys::Empty(), {shape}));
+  RecordDeferredOpCreated(refs_b[0].device_buffer_list());
+  refs_b[0].device_buffer_list()->IncrementLiveDataPtrs(refs_b[0].index());
+  ASSERT_TRUE(InsertGraphBreak(device_index, stream_b, {},
+                               MaterializationReason::kUnknown,
+                               GraphSplitMode::kFullGraph)
+                  .ok());
+
+  // stream_b must wait for stream_a's ragged_all_to_all via
+  // GlobalCollectivesOrder.
+  const ReadyWork blocked_b = GetReadyWork(device_index, stream_b);
+  EXPECT_THAT(blocked_b.ready_work_items, IsEmpty());
+  ASSERT_TRUE(blocked_b.blocked_after.has_value());
+  EXPECT_FALSE(blocked_b.blocked_after->IsReady());
+
+  // stream_a must still retain and execute the dead ragged_all_to_all node.
+  const ReadyWork ready_a = GetReadyWork(device_index, stream_a);
+  ASSERT_EQ(ready_a.ready_work_items.size(), 1);
+  ASSERT_TRUE(
+      std::holds_alternative<EagerExecution>(ready_a.ready_work_items[0]));
+  const auto& exec_a = std::get<EagerExecution>(ready_a.ready_work_items[0]);
+  ASSERT_EQ(exec_a.must_execute.size(), 1);
+  EXPECT_EQ(exec_a.must_execute[0].get(), dead_ragged_ptr);
+
+  exec_a.must_execute[0]->SetAsError(TT_ERROR(error::kAborted) << "done");
+  EXPECT_TRUE(blocked_b.blocked_after->IsReady());
 }
 
 }  // namespace
