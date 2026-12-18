@@ -1261,6 +1261,13 @@ void ClearExportModeDefaultDeviceGenerators() {
   DeviceGenerators::ClearExportModeDefaultGenerators();
 }
 
+ExportModeGeneratorScope::ExportModeGeneratorScope()
+    : previous_(std::exchange(GetExportModeDefaultGenerators(), {})) {}
+
+ExportModeGeneratorScope::~ExportModeGeneratorScope() {
+  GetExportModeDefaultGenerators() = std::move(previous_);
+}
+
 c10::optional<at::Generator> SwapIsolatedExportModeGenerator(
     c10::optional<at::Generator> gen) {
   if (gen.has_value()) {

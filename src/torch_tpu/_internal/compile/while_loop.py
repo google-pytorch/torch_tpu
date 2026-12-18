@@ -14,8 +14,7 @@
 
 """TPU implementation for torch.ops.higher_order.while_loop."""
 
-from collections.abc import Callable, Iterator, Sequence, Set
-import contextlib
+from collections.abc import Callable, Sequence, Set
 from typing import Any
 
 import torch
@@ -469,40 +468,6 @@ def _normalize_cond_output(cond_out: Any, device: torch.device) -> torch.Tensor:
   )
 
 
-def _get_active_export_generator(device_index: int) -> torch.Generator | None:
-  """Returns the active export-mode generator override on `device_index`.
-
-  Returns `None` when no export-mode generator override is installed for
-  `device_index`.
-  """
-  try:
-    return _device_ops_backend.get_default_generator(device_index)
-  except RuntimeError:
-    return None
-
-
-@contextlib.contextmanager
-def _isolated_export_generators(
-    device_index: int,
-) -> Iterator[torch.Generator | None]:
-  """Saves and restores active export-mode RNG generators around tracing."""
-  in_compile_fx_graph = (
-      execution_mode.eager_mode
-      == execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
-  )
-  device_count = _device_ops_backend.get_addressable_device_count()
-  prev_export_gens = (
-      [_get_active_export_generator(i) for i in range(device_count)]
-      if in_compile_fx_graph
-      else [None] * device_count
-  )
-  try:
-    yield prev_export_gens[device_index]
-  finally:
-    for idx, prev_gen in enumerate(prev_export_gens):
-      tpu_torch_compile.set_export_mode_default_device_generator(prev_gen, idx)
-
-
 class _LiftFreshConstantMode(_python_dispatch.TorchDispatchMode):
   """Lifts inline `torch.tensor(..., device=...)` literals into constants."""
 
@@ -710,7 +675,7 @@ def _handle_while_loop_impl(
   # Subgraphs are re-traced on each call so captured constants and outer
   # generator bindings match the active invocation context.
   with torch.accelerator.device_index(device_index):
-    with _isolated_export_generators(device_index) as prev_export_gen:
+    with tpu_torch_compile.ExportModeGeneratorScope():
       cond_module, body_module, body_updates_rng = _trace_while_loop_subgraphs(
           cond_fn,
           body_fn,
@@ -724,18 +689,17 @@ def _handle_while_loop_impl(
         x for x in additional_list if isinstance(x, torch.Tensor)
     ]
     if body_updates_rng:
-      if in_compile_fx_graph and prev_export_gen is None:
+      try:
+        outer_gen = _device_ops_backend.get_default_generator(device_index)
+      except RuntimeError as e:
+        if not in_compile_fx_graph:
+          raise
         raise tt_errors.tt_error(
             RuntimeError,
             "random number generation inside a nested trace without an active"
             " export generator is not supported on TPU",
             api_name=_API_NAME,
-        )
-      outer_gen = (
-          prev_export_gen
-          if prev_export_gen is not None
-          else _device_ops_backend.get_default_generator(device_index)
-      )
+        ) from e
       with tpu_torch_compile.MultiGeneratorLocker([outer_gen]):
         outer_rng_state = tpu_torch_compile.get_device_state_tensor(outer_gen)
         raw_results = tpu_torch_compile.create_while_loop_op(
@@ -824,7 +788,7 @@ def _handle_while_loop_stack_output_impl(
 
   # Subgraphs are re-traced per call so captured constants stay current.
   with torch.accelerator.device_index(device_index):
-    with _isolated_export_generators(device_index):
+    with tpu_torch_compile.ExportModeGeneratorScope():
       cond_module, body_module, body_updates_rng = _trace_while_loop_subgraphs(
           cond_fn,
           body_fn,

@@ -908,6 +908,28 @@ void PyClearExportModeDefaultDeviceGenerators() {
   ClearExportModeDefaultDeviceGenerators();
 }
 
+// Python context manager wrapping the RAII `ExportModeGeneratorScope`.
+class PyExportModeGeneratorScope {
+ public:
+  PyExportModeGeneratorScope() = default;
+  ~PyExportModeGeneratorScope() = default;
+
+  PyExportModeGeneratorScope(const PyExportModeGeneratorScope&) = delete;
+  PyExportModeGeneratorScope& operator=(const PyExportModeGeneratorScope&) =
+      delete;
+
+  void Enter() {
+    ABSL_CHECK(!scope_.has_value())  // CRASH_OK=internal context manager
+        << "cannot re-enter an active ExportModeGeneratorScope";
+    scope_.emplace();
+  }
+
+  void Exit() { scope_.reset(); }
+
+ private:
+  std::optional<ExportModeGeneratorScope> scope_;
+};
+
 // Swaps the active isolated export-mode generator guard and returns the
 // previous generator (or std::nullopt).
 c10::optional<at::Generator> PySwapIsolatedExportModeGenerator(
@@ -2487,6 +2509,16 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
                           pybind11::handle exc_val, pybind11::handle exc_tb) {
         self.Exit(exc_type, exc_val, exc_tb);
       });
+
+  PyBindClass<PyExportModeGeneratorScope>(
+      m, "ExportModeGeneratorScope",
+      "Context manager that clears the current thread's export-mode default\n"
+      "generator overrides on entry and restores the previous overrides on\n"
+      "exit.")
+      .def(py::init<>())
+      .def("__enter__", [](PyExportModeGeneratorScope& self) { self.Enter(); })
+      .def("__exit__", [](PyExportModeGeneratorScope& self, py::handle,
+                          py::handle, py::handle) { self.Exit(); });
 
   m.def("execute", PyExecuteCompiledModel,
         // Type: PjRtLoadedExecutable

@@ -19,6 +19,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 from torch._subclasses import fake_tensor
+from torch_tpu._internal import execution_mode
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.device_utils import annotations as layout_annotations
@@ -510,6 +511,65 @@ class RngTest(seed_test_utils.RepeatableTest):
     self.assertTrue(torch.equal(base_cpu[:4], torch.zeros(4)))
     self.assertTrue(torch.equal(base_cpu[4:12], torch.full((8,), 5.0)))
     self.assertTrue(torch.equal(base_cpu[12:], torch.zeros(4)))
+
+  def test_export_mode_generator_scope(self):
+    outer_gen = _device_ops_backend.make_export_mode_placeholder_generator(0)
+    inner_gen = _device_ops_backend.make_export_mode_placeholder_generator(0)
+    outer_ptr = tpu_torch_compile.get_device_state_tensor(outer_gen).data_ptr()
+    inner_ptr = tpu_torch_compile.get_device_state_tensor(inner_gen).data_ptr()
+
+    try:
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH  # pylint: disable=protected-access
+      ):
+        # Empty entry clears any override installed inside the scope on exit.
+        with tpu_torch_compile.ExportModeGeneratorScope():
+          tpu_torch_compile.set_export_mode_default_device_generator(
+              inner_gen, 0
+          )
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+            RuntimeError, "expected export mode default generator to be set"
+        ):
+          _ = _device_ops_backend.get_default_generator(0)
+
+        # Nested scopes clear on entry and restore each outer level on normal
+        # exit and on exception exit.
+        tpu_torch_compile.set_export_mode_default_device_generator(outer_gen, 0)
+        with tpu_torch_compile.ExportModeGeneratorScope():
+          with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+              RuntimeError, "expected export mode default generator to be set"
+          ):
+            _ = _device_ops_backend.get_default_generator(0)
+          tpu_torch_compile.set_export_mode_default_device_generator(
+              inner_gen, 0
+          )
+
+          with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+              ValueError, "boom"
+          ):
+            with tpu_torch_compile.ExportModeGeneratorScope():
+              with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+                  RuntimeError,
+                  "expected export mode default generator to be set",
+              ):
+                _ = _device_ops_backend.get_default_generator(0)
+              raise ValueError("boom")
+
+          self.assertEqual(
+              tpu_torch_compile.get_device_state_tensor(
+                  _device_ops_backend.get_default_generator(0)
+              ).data_ptr(),
+              inner_ptr,
+          )
+
+        self.assertEqual(
+            tpu_torch_compile.get_device_state_tensor(
+                _device_ops_backend.get_default_generator(0)
+            ).data_ptr(),
+            outer_ptr,
+        )
+    finally:
+      tpu_torch_compile.clear_export_mode_default_device_generators()
 
 
 if __name__ == "__main__":

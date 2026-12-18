@@ -55,6 +55,7 @@
 #include "ATen/core/Generator.h"
 #include "ATen/ops/tensor.h"  // IWYU pragma: keep
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "c10/core/Device.h"
@@ -395,6 +396,20 @@ absl::Status SetExportModeDefaultDeviceGenerator(
 // GetDefaultDeviceGenerator() will return FailedPrecondition if no override is
 // set.
 void ClearExportModeDefaultDeviceGenerators();
+
+// RAII guard that clears the current thread's export-mode default generator
+// overrides on construction and restores the previous overrides on destruction.
+class [[nodiscard]] ExportModeGeneratorScope {
+ public:
+  ExportModeGeneratorScope();
+  ~ExportModeGeneratorScope();
+
+  ExportModeGeneratorScope(const ExportModeGeneratorScope&) = delete;
+  ExportModeGeneratorScope& operator=(const ExportModeGeneratorScope&) = delete;
+
+ private:
+  absl::flat_hash_map<c10::DeviceIndex, at::Generator> previous_;
+};
 
 // Swaps the active isolated export-mode generator guard for the current
 // thread, returning the previous value. When set under
