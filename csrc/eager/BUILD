@@ -1025,6 +1025,9 @@ torch_tpu_cc_library(
         "//csrc/ops/xlogy:xlogy_aten_kernels",
         "@xla//xla:xla_data_proto_cc",
     ],
+    # Standalone C++ hosts rely on TORCH_LIBRARY_IMPL static initializers without
+    # calling any C++ symbols directly.
+    alwayslink = True,
 )
 
 torch_tpu_cc_library(
@@ -1040,6 +1043,8 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:absl_log",
     ],
+    # Retain TORCH_LIBRARY_IMPL AutocastPrivateUse1 static initializers.
+    alwayslink = True,
 )
 
 torch_tpu_cc_library(

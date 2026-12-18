@@ -79,6 +79,8 @@ _internal/utils/tracer_utils.py: {not_covered: 4, total: 4, infeasible: 0}
 _internal/utils/utils.py: {not_covered: 1, total: 1, infeasible: 0}
 _loader.py: {not_covered: 4, total: 4, infeasible: 0}
 _versioned_so_loader.py: {not_covered: 5, total: 5, infeasible: 0}
+csrc/api/distributed.cc: {total: 16, infeasible: 16}
+csrc/api/runtime.cc: {total: 5, infeasible: 5}
 csrc/api/tensor_buffer.cc: {total: 3, infeasible: 3}
 csrc/common/aten_utils.cc: {total: 4, infeasible: 0}
 csrc/common/aten_utils.h: {total: 6, infeasible: 1}
