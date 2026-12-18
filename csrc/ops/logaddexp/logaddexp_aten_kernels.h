@@ -27,6 +27,11 @@ namespace torch_tpu {
 at::Tensor& AtenLogaddexpOut(const at::Tensor& self, const at::Tensor& other,
                              at::Tensor& out);
 
+// aten::logaddexp2.out: log2(2^self + 2^other). The functional
+// aten::logaddexp2 is a CompositeExplicitAutograd op that calls this.
+at::Tensor& AtenLogaddexp2Out(const at::Tensor& self, const at::Tensor& other,
+                              at::Tensor& out);
+
 }  // namespace torch_tpu
 
 #endif  // TORCH_TPU_CSRC_OPS_LOGADDEXP_LOGADDEXP_ATEN_KERNELS_H_

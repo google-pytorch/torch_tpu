@@ -874,6 +874,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kLogSoftmaxBackwardDataOut>(m,
                                                  AtenLogSoftmaxBackwardDataOut);
   ImplStable<OpName::kLogSoftmaxOut>(m, AtenLogSoftmaxOut);
+  ImplStable<OpName::kLogaddexp2Out>(m, AtenLogaddexp2Out);
   ImplStable<OpName::kLogaddexpOut>(m, AtenLogaddexpOut);
   ImplStable<OpName::kLogcumsumexp>(m, AtenLogcumsumexp);
   ImplStable<OpName::kLogcumsumexpOut>(m, AtenLogcumsumexpOut);

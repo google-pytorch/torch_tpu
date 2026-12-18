@@ -5673,9 +5673,13 @@ class TestOps(op_testing.OpInfoTestBase):
         exclude_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
     )
 
-  @op_testing.unimplemented_on_tpu
   def test_logaddexp2(self):
-    self.do_test_op("logaddexp2")
+    self.do_test_op(
+        "logaddexp2",
+        # TODO(b/589910660): Eager CUDA rejects _INTEGER_DTYPES (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
+    )
 
   @op_testing.unimplemented_on_tpu
   def test_logdet(self):

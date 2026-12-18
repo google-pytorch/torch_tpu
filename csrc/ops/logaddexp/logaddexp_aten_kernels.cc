@@ -17,6 +17,7 @@
 #include "csrc/ops/logaddexp/logaddexp_aten_kernels.h"
 
 #include <limits>
+#include <numbers>
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
@@ -157,11 +158,15 @@ mlir::MlirOp BuildComplexLogaddexpShlo(mlir::MlirOp self, mlir::MlirOp other) {
   return mlir::stablehlo::Select(any_nan, complex_nan, non_nan_res);
 }
 
-// log(exp(a) + exp(b)) = max(a, b) + log1p(exp(-|a - b|)). This matches the
+enum class LogBase { kE, kTwo };
+
+// log(exp(a) + exp(b)) = max(a, b) + log1p(exp(-|a - b|)), and in base 2
+// log2(2^a + 2^b) = max(a, b) + log1p(2^-|a - b|) / ln(2). This matches the
 // ATen CPU and CUDA kernels, which also special-case a == b == +-inf: the
 // formula would give inf - inf = NaN there, and ATen returns that infinity.
 absl::StatusOr<mlir::MlirOp> BuildLogaddexpShlo(mlir::MlirOp self,
-                                                mlir::MlirOp other) {
+                                                mlir::MlirOp other,
+                                                const LogBase base) {
   const mlir::ElementType input_dtype = GetElementTypeOrDie(self);
   TT_ASSIGN_OR_RETURN(const mlir::ElementType computation_dtype,
                       InferComputationDtype(input_dtype));
@@ -174,6 +179,8 @@ absl::StatusOr<mlir::MlirOp> BuildLogaddexpShlo(mlir::MlirOp self,
   mlir::MlirOp other_ =
       mlir::stablehlo::ConvertElementType(other_bcst, computation_dtype);
 
+  // Only base e reaches here with complex inputs: AtenLogaddexp2Out rejects
+  // them, as ATen does.
   if (IsComplexType(GetTensorTypeOrDie(self_))) {
     mlir::MlirOp complex_res = BuildComplexLogaddexpShlo(self_, other_);
     return mlir::stablehlo::ConvertElementType(complex_res, input_dtype);
@@ -184,8 +191,17 @@ absl::StatusOr<mlir::MlirOp> BuildLogaddexpShlo(mlir::MlirOp self,
   mlir::MlirOp diff = mlir::stablehlo::Subtract(self_, other_);
   mlir::MlirOp abs_diff = mlir::stablehlo::Abs(diff);
   mlir::MlirOp neg_abs_diff = mlir::stablehlo::Neg(abs_diff);
+  if (base == LogBase::kTwo) {
+    // 2^x = exp(x * ln(2)).
+    mlir::MlirOp ln2 = MakeConstantLike(self_, std::numbers::ln2);
+    neg_abs_diff = mlir::stablehlo::Mul(neg_abs_diff, ln2);
+  }
   mlir::MlirOp exp_neg_abs_diff = mlir::stablehlo::Exp(neg_abs_diff);
   mlir::MlirOp log1p = mlir::stablehlo::Log1p(exp_neg_abs_diff);
+  if (base == LogBase::kTwo) {
+    mlir::MlirOp inv_ln2 = MakeConstantLike(self_, 1.0 / std::numbers::ln2);
+    log1p = mlir::stablehlo::Mul(log1p, inv_ln2);
+  }
   mlir::MlirOp result = mlir::stablehlo::Add(max, log1p);
 
   mlir::MlirOp diff_is_nan = mlir::stablehlo::Compare(
@@ -206,8 +222,29 @@ at::Tensor& AtenLogaddexpOut(const at::Tensor& self, const at::Tensor& other,
         error::kPythonNotImplementedError)
         << "not implemented for " << ToString(result_type);
     TT_THROW_IF_ERROR(
-        BinaryOpOut(self, other, out, BuildLogaddexpShlo,
+        BinaryOpOut(self, other, out,
+                    [](mlir::MlirOp self_op, mlir::MlirOp other_op) {
+                      return BuildLogaddexpShlo(self_op, other_op, LogBase::kE);
+                    },
                     {.op_param_cache_keys = OpParamCacheKeys::Empty()}));
+    return out;
+  });
+}
+
+at::Tensor& AtenLogaddexp2Out(const at::Tensor& self, const at::Tensor& other,
+                              at::Tensor& out) {
+  TT_KERNEL(OpName::kLogaddexp2Out, _, (self, other, out), {
+    // ATen implements logaddexp2 only for floating-point dtypes.
+    const at::ScalarType result_type = at::result_type(self, other);
+    TT_CHECK_THROW(c10::isFloatingType(result_type),
+                   error::kPythonNotImplementedError)
+        << "not implemented for " << ToString(result_type);
+    TT_THROW_IF_ERROR(BinaryOpOut(
+        self, other, out,
+        [](mlir::MlirOp self_op, mlir::MlirOp other_op) {
+          return BuildLogaddexpShlo(self_op, other_op, LogBase::kTwo);
+        },
+        {.op_param_cache_keys = OpParamCacheKeys::Empty()}));
     return out;
   });
 }
