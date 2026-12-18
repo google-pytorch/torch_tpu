@@ -493,12 +493,22 @@ def _make_splash_attention_fn(
 
 
 class _SplashAttentionFn(torch.autograd.Function):
-  """torch.autograd.Function bridging splash forward and direct backward."""
+  """torch.autograd.Function bridging splash forward and direct backward.
+
+  `forward` and `setup_context` are separate so that functorch transforms
+  (`torch.func.grad`, and `make_fx` tracing in SingleTraceTrainer) can use it.
+  """
 
   @staticmethod
-  def forward(ctx, q, k, v, segment_ids, torch_fwd_fn, torch_bwd_fn):
-    # torch_fwd_fn returns (out, logsumexp); both saved for the backward.
-    out, logsumexp = torch_fwd_fn(q, k, v, segment_ids)
+  def forward(q, k, v, segment_ids, torch_fwd_fn, torch_bwd_fn):
+    # torch_fwd_fn returns (out, logsumexp); both are saved for the backward.
+    del torch_bwd_fn  # Only needed in setup_context.
+    return torch_fwd_fn(q, k, v, segment_ids)
+
+  @staticmethod
+  def setup_context(ctx, inputs, output):
+    q, k, v, segment_ids, _, torch_bwd_fn = inputs
+    out, logsumexp = output
     if segment_ids is not None:
       ctx.save_for_backward(q, k, v, out, logsumexp, segment_ids)
       ctx.has_segment_ids = True
@@ -506,11 +516,17 @@ class _SplashAttentionFn(torch.autograd.Function):
       ctx.save_for_backward(q, k, v, out, logsumexp)
       ctx.has_segment_ids = False
     ctx.torch_bwd_fn = torch_bwd_fn
-    return out
+    ctx.mark_non_differentiable(logsumexp)
+    # Pass missing grads as None instead of allocating zeros on the device:
+    # grad_logsumexp is always unused, and grad_output may be None too.
+    ctx.set_materialize_grads(False)
 
   @staticmethod
   @torch.autograd.function.once_differentiable
-  def backward(ctx, grad_output):  # pyrefly: ignore[bad-override]
+  def backward(ctx, grad_output, grad_logsumexp):  # pyrefly: ignore[bad-override]
+    del grad_logsumexp  # logsumexp is not differentiable.
+    if grad_output is None:
+      return (None,) * 6
     if ctx.has_segment_ids:
       q, k, v, out, logsumexp, segment_ids = ctx.saved_tensors
     else:
@@ -812,7 +828,7 @@ def splash_sdpa(
   torch_fwd_fn = getattr(torch.ops.pallas, torch_fwd_name)
   torch_bwd_fn = getattr(torch.ops.pallas, torch_bwd_name)
 
-  result = _SplashAttentionFn.apply(
+  result, _ = _SplashAttentionFn.apply(
       q, k, v, segment_ids, torch_fwd_fn, torch_bwd_fn
   )
   return typing.cast(torch.Tensor, result)
