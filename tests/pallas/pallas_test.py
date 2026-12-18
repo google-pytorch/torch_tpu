@@ -360,6 +360,28 @@ class TestPallasKernels(seed_test_utils.RepeatableTest):
 
     self._assert_donated(x)
 
+  @parameterized.named_parameters(
+      dict(testcase_name="clone", share=lambda x, y: ((x, y), x.clone())),
+      dict(testcase_name="duplicate_argument", share=lambda x, y: ((x, x), x)),
+  )
+  def test_kernel_donation_skips_shared_buffer(self, share):
+    """A donated argument whose buffer another tensor shares isn't consumed."""
+    donating_add_vectors = pallas.jax_op(
+        "pallas::donating_add_vectors",
+        add_vectors_jax,
+        donate_argnums=(0,),
+    )
+    x = torch.randn(8, 128, device=self.device)
+    y = torch.randn(8, 128, device=self.device)
+    args, sharer = share(x, y)
+    x_cpu, second_cpu = (arg.cpu() for arg in args)
+
+    out = donating_add_vectors(*args)
+
+    test_utils.assert_close(out.cpu(), x_cpu + second_cpu)
+    test_utils.assert_close(x.cpu(), x_cpu)
+    test_utils.assert_close(sharer.cpu(), x_cpu)
+
   def test_pallas_kernel_compiled_mode(self):
 
     def add_vectors_backward_kernel(g_ref, o_x_ref, o_y_ref):
