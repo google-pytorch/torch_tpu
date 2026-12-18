@@ -629,6 +629,16 @@ def _bazel_command(
   return f"bazel {subcommand} {config_flag}{extra_bazel_flags} {target_str}"
 
 
+# Configs that run only `bazel test`, without a separate `bazel build` first.
+#
+# The TPU configs need the split: they build on RBE (`tensorflow-testing`) and
+# then switch to the `ml-oss-rbe-testing` remote cache during `test`, so locally
+# executed TPU `TestRunner` results can be cached and shared across runners.
+# `ci_cpu_presubmit` uses the same remote settings for both commands, so a
+# separate build would only make every test wait for the whole build to finish.
+_SKIP_BUILD_BEFORE_TEST = frozenset({"ci_cpu_presubmit"})
+
+
 def _run_bazel_test(
     bazel_config: str,
     extra_bazel_flags: str,
@@ -637,11 +647,8 @@ def _run_bazel_test(
 ) -> int:
   """Builds and runs Bazel tests via bash so extra_bazel_flags shell expansions are preserved.
 
-  Splitting `bazel build` and `bazel test` into two invocations allows TPU CI
-  configs (`ci_tpu_*`) to build on RBE (`tensorflow-testing`) during `build`
-  and then switch to the `ml-oss-rbe-testing` remote cache during `test` so
-  locally executed TPU `TestRunner` results can be cached and shared across
-  runners.
+  Runs `bazel build` and then `bazel test`, or only `bazel test` for configs in
+  `_SKIP_BUILD_BEFORE_TEST`.
 
   Args:
     bazel_config: Bazel --config name to pass (or empty string for none).
@@ -656,14 +663,15 @@ def _run_bazel_test(
     The exit code of the Bazel build/test commands (0 if successful, or if exit
     code 4 'no tests found' is returned and `allow_no_tests` is set).
   """
-  build_cmd = _bazel_command(
-      "build", bazel_config, extra_bazel_flags, target_args
-  )
-  sys.stdout.flush()
-  build_res = subprocess.run(["bash", "-c", build_cmd], check=False)
-  if build_res.returncode != 0:
-    print(f"Bazel build failed with exit code {build_res.returncode}.")
-    return build_res.returncode
+  if bazel_config not in _SKIP_BUILD_BEFORE_TEST:
+    build_cmd = _bazel_command(
+        "build", bazel_config, extra_bazel_flags, target_args
+    )
+    sys.stdout.flush()
+    build_res = subprocess.run(["bash", "-c", build_cmd], check=False)
+    if build_res.returncode != 0:
+      print(f"Bazel build failed with exit code {build_res.returncode}.")
+      return build_res.returncode
 
   test_cmd = _bazel_command(
       "test", bazel_config, extra_bazel_flags, target_args

@@ -272,6 +272,13 @@ class RunBazelDiffTest(unittest.TestCase):
                 ),
             ],
         )
+      with self.subTest("cpu_presubmit_only_tests"):
+        mock_run.reset_mock()
+        run_bazel_diff._run_bazel_test("ci_cpu_presubmit", "", ["//..."])
+        mock_run.assert_called_once_with(
+            ["bash", "-c", "bazel test --config=ci_cpu_presubmit  //..."],
+            check=False,
+        )
       with self.subTest("empty_config"):
         mock_run.reset_mock()
         self.assertEqual(
