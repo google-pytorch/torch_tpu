@@ -106,9 +106,6 @@ DISABLED_TEST_MODULES: Final[frozenset[str]] = frozenset({
 # test environment issues and still run in OSS.
 GOOGLE_INTERNAL_DISABLED_TEST_MODULES: Final[Mapping[str, str]] = {
     # go/keep-sorted start
-    "inductor/test_compiled_autograd": (
-        "Inductor CPU backend requires a C++ compiler."
-    ),
     "python_native/test_aot_manifest": (
         "torch_test_runner rewrites sys.argv[0] to the .py module, leaving"
         " sys.executable unexecutable for subprocess.run."
@@ -200,6 +197,7 @@ _ACCELERATOR_SPECIFIC_TEST_MODULES: Final[frozenset[str]] = frozenset({
     "inductor/test_b2b_gemm",
     "inductor/test_best_config",
     "inductor/test_ck_backend",
+    "inductor/test_compiled_autograd",
     "inductor/test_config",
     "inductor/test_cpu_flash_attention_decomposition",
     "inductor/test_cpu_select_algorithm",

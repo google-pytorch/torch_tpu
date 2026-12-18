@@ -529,12 +529,6 @@ torch_tpu_torch_test(
 )
 
 torch_tpu_torch_test(
-    name = "inductor_compiled_autograd_test",
-    notap = if_oss(None, "Inductor CPU backend requires a C++ compiler."),
-    torch_test_module = "inductor/test_compiled_autograd",
-)
-
-torch_tpu_torch_test(
     name = "inductor_compiled_optimizers_test",
     notap = "b/563402379",
     shard_count = 8,
