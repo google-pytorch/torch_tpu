@@ -875,6 +875,8 @@ enum class OpName {
   kTpuGruInput,
   kTpuGruInputBackward,
   kTpuGruInputForwardCached,
+  kTpuLinearCrossEntropy,
+  kTpuLinearCrossEntropyBackward,
   kTpuLinearCrossEntropyBatchChunkedNoReductionBackward,
   kTpuLstmInput,
   kTpuLstmInputBackward,
@@ -2656,6 +2658,10 @@ ToString(  // NOLINT(google-readability-function-size)
       return "_gru_input_backward";
     case OpName::kTpuGruInputForwardCached:
       return "_gru_input_forward_cached";
+    case OpName::kTpuLinearCrossEntropy:
+      return "_linear_cross_entropy";
+    case OpName::kTpuLinearCrossEntropyBackward:
+      return "_linear_cross_entropy_backward";
     case OpName::kTpuLinearCrossEntropyBatchChunkedNoReductionBackward:
       return "_linear_cross_entropy_batch_chunked_no_reduction_backward";
     case OpName::kTpuLstmInput:
