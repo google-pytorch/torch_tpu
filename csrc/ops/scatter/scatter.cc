@@ -32,7 +32,6 @@
 #include "csrc/ops/op_builder_utils.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
-#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
@@ -356,21 +355,32 @@ mlir::MlirOp ApplyScatterMeanCount(
     mlir::Type computation_type, mlir::RankedTensorType block_type,
     mlir::stablehlo::ScatterDimensionNumbersAttr scatter_dimension_numbers,
     ScatterIncludeSelf include_self) {
-  mlir::MlirOp one = MakeScalarConstant(builder, 1.0, computation_type);
-  mlir::MlirOp zero = MakeScalarConstant(builder, 0.0, computation_type);
+  // Complex types do not support ordered comparisons (`GT`), so accumulate the
+  // update count in the real component type and divide component-wise. This
+  // lowering is libtpu-version-independent, though executing complex128
+  // scatter on TPU requires libtpu >= 0.0.51 (earlier versions abort in
+  // XPrecisionRewriter::HandleScatter, matching other complex128 scatter ops).
+  const auto complex_type = mlir::dyn_cast<mlir::ComplexType>(computation_type);
+  const mlir::Type count_type =
+      complex_type ? complex_type.getElementType() : computation_type;
+  const mlir::RankedTensorType count_block_type =
+      complex_type ? mlir::RankedTensorType::get({}, count_type) : block_type;
 
-  auto updates_count_type = index_type.clone(computation_type);
+  mlir::MlirOp one = MakeScalarConstant(builder, 1.0, count_type);
+  mlir::MlirOp zero = MakeScalarConstant(builder, 0.0, count_type);
+
+  auto updates_count_type = index_type.clone(count_type);
   mlir::MlirOp ones_updates =
       mlir::stablehlo::BroadcastInDim(updates_count_type, one, {});
 
-  auto total_count_type = GetTensorTypeOrDie(self).clone(computation_type);
+  auto total_count_type = GetTensorTypeOrDie(self).clone(count_type);
   mlir::MlirOp initial_count = mlir::stablehlo::BroadcastInDim(
       total_count_type, include_self == ScatterIncludeSelf::kYes ? one : zero,
       {});
 
-  auto count_reducer = [block_type](mlir::RegionBuilder& rb) {
-    auto a0 = mlir::Argument(rb, block_type);
-    auto a1 = mlir::Argument(rb, block_type);
+  auto count_reducer = [count_block_type](mlir::RegionBuilder& rb) {
+    auto a0 = mlir::Argument(rb, count_block_type);
+    auto a1 = mlir::Argument(rb, count_block_type);
     mlir::stablehlo::Return(rb, {mlir::stablehlo::Add(a0, a1)});
   };
   mlir::MlirOp total_count = mlir::stablehlo::Scatter(
@@ -378,7 +388,16 @@ mlir::MlirOp ApplyScatterMeanCount(
       scatter_dimension_numbers, /*indices_are_sorted=*/false,
       /*unique_indices=*/false)[0];
 
-  mlir::MlirOp div_res = mlir::stablehlo::Div(sum_result, total_count);
+  mlir::MlirOp div_res;
+  if (complex_type) {
+    mlir::MlirOp sum_real = mlir::stablehlo::Real(sum_result);
+    mlir::MlirOp sum_imag = mlir::stablehlo::Imag(sum_result);
+    mlir::MlirOp div_real = mlir::stablehlo::Div(sum_real, total_count);
+    mlir::MlirOp div_imag = mlir::stablehlo::Div(sum_imag, total_count);
+    div_res = mlir::stablehlo::Complex(div_real, div_imag);
+  } else {
+    div_res = mlir::stablehlo::Div(sum_result, total_count);
+  }
   mlir::MlirOp zero_bcast =
       mlir::stablehlo::BroadcastInDim(total_count_type, zero, {});
   if (computation_type.isSignlessInteger() && !computation_type.isInteger(1)) {
