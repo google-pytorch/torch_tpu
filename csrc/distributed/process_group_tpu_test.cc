@@ -16,6 +16,7 @@
 
 #include "csrc/distributed/process_group_tpu.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>  // NOLINT - needed for c10d::Store timeouts
 #include <cstddef>
@@ -28,8 +29,10 @@
 #include <utility>
 #include <vector>
 
+#include "ATen/core/TensorBody.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -39,6 +42,7 @@
 #include "c10/util/Exception.h"
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/status_test_utils.h"
 #include "csrc/distributed/types.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "gmock/gmock.h"
@@ -52,6 +56,9 @@
 
 namespace torch_tpu {
 namespace {
+
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 
 // Counts calls to the world store. HashStore never calls these virtual methods
 // internally (multiGet does not call get), so each counter sees one increment
@@ -1297,6 +1304,162 @@ TEST(ProcessGroupTpuTest, P2pSendQueueTCPStorePreservesDescriptorNamespace) {
   EXPECT_EQ(*received, (std::vector<std::vector<uint8_t>>{{3, 4}, {0, 255}}));
   EXPECT_FALSE(root->check({absl::StrCat(prefix, "first")}));
   EXPECT_FALSE(root->check({absl::StrCat(prefix, "second")}));
+}
+
+TEST(ProcessGroupTpuTest, CreateForDevicelessCompilationValidAndSortedByTopo) {
+  constexpr std::array<int64_t, 4> kRankToDeviceId = {10, 11, 12, 13};
+  // Leader of {2, 3} has smaller topo order than leader of {0, 1}.
+  constexpr std::array<int64_t, 4> kRankToTopoOrder = {2, 3, 0, 1};
+  TT_ASSERT_OK_AND_ASSIGN(
+      const c10::intrusive_ptr<ProcessGroupTpu> pg,
+      ProcessGroupTpu::CreateForDevicelessCompilation(
+          /*rank=*/0, /*member_world_ranks=*/{0, 1},
+          DeviceGroupList({{0, 1}, {2, 3}}, /*normalize=*/false),
+          kRankToDeviceId, kRankToTopoOrder));
+  EXPECT_TRUE(pg->is_deviceless());
+  EXPECT_THAT(pg->device_assignment().local, testing::ElementsAre(10, 11));
+  EXPECT_THAT(pg->device_assignment().global,
+              testing::ElementsAre(12, 13, 10, 11));
+  EXPECT_EQ(pg->GetReplicaGroups(), DeviceGroupList({{0, 1}}));
+}
+
+TEST(ProcessGroupTpuTest, CreateForDevicelessCompilationRejectsBadPartitions) {
+  constexpr std::array<int64_t, 4> kRankToDeviceId = {0, 1, 2, 3};
+  constexpr std::array<int64_t, 4> kRankToTopoOrder = {0, 1, 2, 3};
+  const DeviceGroupList valid_subgroups({{0, 1}, {2, 3}}, /*normalize=*/false);
+
+  // Overlapping subgroups.
+  EXPECT_THAT(
+      ProcessGroupTpu::CreateForDevicelessCompilation(
+          0, {0, 1}, DeviceGroupList({{0, 1}, {1, 2}}, /*normalize=*/false),
+          kRankToDeviceId, kRankToTopoOrder)
+          .status(),
+      StatusIs(error::kInternal,
+               HasSubstr("overlapping subgroups are not supported in SPMD")));
+
+  // Incomplete coverage.
+  EXPECT_THAT(ProcessGroupTpu::CreateForDevicelessCompilation(
+                  0, {0, 1}, DeviceGroupList({{0, 1}}, /*normalize=*/false),
+                  kRankToDeviceId, kRankToTopoOrder)
+                  .status(),
+              StatusIs(error::kInternal,
+                       HasSubstr("incomplete or overlapping subgroups are not "
+                                 "supported in SPMD")));
+
+  // member_world_ranks not present in subgroup_member_world_ranks.
+  EXPECT_THAT(ProcessGroupTpu::CreateForDevicelessCompilation(
+                  0, {1, 2}, valid_subgroups, kRankToDeviceId, kRankToTopoOrder)
+                  .status(),
+              StatusIs(error::kInternal,
+                       HasSubstr("expected member_world_ranks to appear in "
+                                 "subgroup_member_world_ranks")));
+
+  // Empty member_world_ranks.
+  EXPECT_THAT(ProcessGroupTpu::CreateForDevicelessCompilation(
+                  0, {}, valid_subgroups, kRankToDeviceId, kRankToTopoOrder)
+                  .status(),
+              StatusIs(error::kInternal,
+                       HasSubstr("expected non-empty member_world_ranks")));
+
+  // Out-of-range local rank (negative and >= group_size).
+  EXPECT_THAT(
+      ProcessGroupTpu::CreateForDevicelessCompilation(
+          -1, {0, 1}, valid_subgroups, kRankToDeviceId, kRankToTopoOrder)
+          .status(),
+      StatusIs(error::kInternal, HasSubstr("expected rank in [0, 2)")));
+  EXPECT_THAT(ProcessGroupTpu::CreateForDevicelessCompilation(
+                  2, {0, 1}, valid_subgroups, kRankToDeviceId, kRankToTopoOrder)
+                  .status(),
+              StatusIs(error::kInternal, HasSubstr("expected rank in [0, 2)")));
+
+  // Empty global_rank_to_device_id.
+  EXPECT_THAT(
+      ProcessGroupTpu::CreateForDevicelessCompilation(
+          0, {0, 1}, valid_subgroups, /*global_rank_to_device_id=*/{},
+          kRankToTopoOrder)
+          .status(),
+      StatusIs(error::kInternal,
+               HasSubstr("expected non-empty global_rank_to_device_id")));
+
+  // Out-of-bounds world rank in member_world_ranks.
+  EXPECT_THAT(ProcessGroupTpu::CreateForDevicelessCompilation(
+                  0, {0, 4}, valid_subgroups, kRankToDeviceId, kRankToTopoOrder)
+                  .status(),
+              StatusIs(error::kInternal,
+                       HasSubstr("world rank 4 out of bounds [0, 4)")));
+
+  // world_size not divisible by group_size.
+  EXPECT_THAT(
+      ProcessGroupTpu::CreateForDevicelessCompilation(
+          0, {0, 1, 2}, DeviceGroupList({{0, 1, 2}}, /*normalize=*/false),
+          kRankToDeviceId, kRankToTopoOrder)
+          .status(),
+      StatusIs(error::kInternal,
+               HasSubstr("to be positive and divisible by group_size (3)")));
+
+  // Mismatched global_rank_to_topo_order size.
+  constexpr std::array<int64_t, 3> kShortTopoOrder = {0, 1, 2};
+  EXPECT_THAT(ProcessGroupTpu::CreateForDevicelessCompilation(
+                  0, {0, 1}, valid_subgroups, kRankToDeviceId, kShortTopoOrder)
+                  .status(),
+              StatusIs(error::kInternal,
+                       HasSubstr("world topology order not initialized")));
+
+  // Mismatched subgroup size.
+  EXPECT_THAT(
+      ProcessGroupTpu::CreateForDevicelessCompilation(
+          0, {0, 1}, DeviceGroupList({{0, 1}, {2}}, /*normalize=*/false),
+          kRankToDeviceId, kRankToTopoOrder)
+          .status(),
+      StatusIs(error::kInternal,
+               HasSubstr("expected every subgroup to have size 2, got 1")));
+
+  // Out-of-bounds subgroup world rank.
+  EXPECT_THAT(
+      ProcessGroupTpu::CreateForDevicelessCompilation(
+          0, {0, 1}, DeviceGroupList({{0, 1}, {2, 4}}, /*normalize=*/false),
+          kRankToDeviceId, kRankToTopoOrder)
+          .status(),
+      StatusIs(error::kInternal,
+               HasSubstr("subgroup world rank 4 out of bounds [0, 4)")));
+}
+
+TEST(ProcessGroupTpuTest, DevicelessProcessGroupRejectsP2pOps) {
+  constexpr std::array<int64_t, 2> kRankToDeviceId = {0, 1};
+  constexpr std::array<int64_t, 2> kRankToTopoOrder = {0, 1};
+  TT_ASSERT_OK_AND_ASSIGN(const c10::intrusive_ptr<ProcessGroupTpu> pg,
+                          ProcessGroupTpu::CreateForDevicelessCompilation(
+                              /*rank=*/0, /*member_world_ranks=*/{0, 1},
+                              DeviceGroupList({{0, 1}}, /*normalize=*/false),
+                              kRankToDeviceId, kRankToTopoOrder));
+
+  std::vector<at::Tensor> empty_tensors;
+  EXPECT_THAT(
+      [&]() { pg->experimental_send(empty_tensors, /*dst_rank=*/1, 0); },
+      testing::Throws<std::exception>(
+          testing::Property(&std::exception::what,
+                            testing::HasSubstr("deviceless process groups"))));
+  EXPECT_THAT(
+      [&]() { pg->experimental_recv(empty_tensors, /*src_rank=*/1, 0); },
+      testing::Throws<std::exception>(
+          testing::Property(&std::exception::what,
+                            testing::HasSubstr("deviceless process groups"))));
+  EXPECT_THAT([&]() { pg->send(empty_tensors, /*dstRank=*/1, 0); },
+              testing::Throws<std::exception>(testing::Property(
+                  &std::exception::what,
+                  testing::HasSubstr("deviceless process groups"))));
+  EXPECT_THAT([&]() { pg->recv(empty_tensors, /*srcRank=*/1, 0); },
+              testing::Throws<std::exception>(testing::Property(
+                  &std::exception::what,
+                  testing::HasSubstr("deviceless process groups"))));
+
+  P2pSendQueue null_store_queue(/*store=*/nullptr);
+  const absl::Status enqueue_status = null_store_queue.Enqueue(
+      /*dst_rank=*/1, {"k"}, [](std::vector<std::vector<uint8_t>>) {},
+      [](std::exception_ptr) {});
+  EXPECT_THAT(enqueue_status,
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("Store is required for P2P send")));
 }
 
 }  // namespace
