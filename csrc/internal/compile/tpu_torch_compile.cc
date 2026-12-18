@@ -77,8 +77,8 @@
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
 #include "csrc/ops/scan_builder.h"
-#include "csrc/ops/view_decomposition/contiguous_to_view.h"
 #include "csrc/ops/view_decomposition/decomposition.h"
+#include "csrc/ops/view_decomposition/force_strides.h"
 #include "csrc/ops/view_decomposition/strided_layout.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -1488,77 +1488,19 @@ bool PyIsConstantTensor(const at::Tensor& tensor) {
          deferred_op->op_name() == OpName::kTorchTpuInternalConstant;
 }
 
-// Returns whether `storage_offset` is zero and every element of a tensor with
-// the given layout maps to the same memory offset as in the standard contiguous
-// layout of `shape`, i.e. the strides differ at most along size-1 dimensions
-// (or `shape` has no elements).
-bool IsPhysicallyContiguousLayout(at::IntArrayRef shape, at::IntArrayRef stride,
-                                  int64_t storage_offset) {
-  if (storage_offset != 0 || shape.size() != stride.size()) {
-    return false;
-  }
-  if (absl::c_linear_search(shape, 0)) {
-    return true;
-  }
-  int64_t expected_stride = 1;
-  for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
-    if (shape[i] > 1 && stride[i] != expected_stride) {
-      return false;
-    }
-    expected_stride *= std::max<int64_t>(shape[i], 1);
-  }
-  return true;
-}
-
-at::Tensor ForceStrides(const at::Tensor& tensor,
-                        const Dimensions& target_strides,
-                        int64_t target_storage_offset) {
-  TT_CHECK_THROW(tensor.dim() == target_strides.size(), error::kInvalidArgument)
-      << "expected target strides to have the same number of dimensions as "
-      << "the tensor, got " << target_strides.size() << " vs "
-      << tensor.ndimension();
-  TT_CHECK_THROW(target_storage_offset >= 0, error::kInvalidArgument)
-      << "expected target_storage_offset to be >= 0, got "
-      << target_storage_offset;
-
-  const at::IntArrayRef target_strides_ref(target_strides.data(),
-                                           target_strides.size());
-  if (tensor.strides() == target_strides_ref &&
-      tensor.storage_offset() == target_storage_offset) {
-    return tensor;
-  }
-
-  // Fast path: if the tensor is already contiguous with zero storage offset and
-  // the target layout only differs in strides along size-1 dimensions (e.g.
-  // shape (1, 32, 512) with stride (512, 512, 1)), every element maps to the
-  // exact same physical memory address. Update TensorImpl stride metadata on a
-  // shallow alias without allocating a new device buffer or launching a TPU
-  // copy kernel via ContiguousToView.
-  if (target_storage_offset == 0 && tensor.storage_offset() == 0 &&
-      tensor.is_contiguous() &&
-      IsPhysicallyContiguousLayout(tensor.sizes(), target_strides_ref,
-                                   target_storage_offset)) {
-    at::Tensor view = tensor.alias();
-    view.unsafeGetTensorImpl()->set_sizes_and_strides(tensor.sizes(),
-                                                      target_strides_ref, 0);
-    return view;
-  }
-
-  TT_ASSIGN_OR_THROW(DeviceBufferRef contiguous_buffer, GetBuffer(tensor));
-
-  ScopedPythonContextCapturer capturer(OpName::kForceStrides);
-  TT_ASSIGN_OR_THROW(at::Tensor view_tensor,
-                     ContiguousToView(std::move(contiguous_buffer),
-                                      target_strides, target_storage_offset));
-  return view_tensor;
+at::Tensor ForceStridesOrThrow(const at::Tensor& tensor,
+                               absl::Span<const int64_t> target_strides,
+                               int64_t target_storage_offset) {
+  TT_ASSIGN_OR_THROW(at::Tensor result, ForceStrides(tensor, target_strides,
+                                                     target_storage_offset));
+  return result;
 }
 
 at::Tensor PyForceStrides(
     const at::Tensor& tensor,
     const std::vector<int64_t>& target_strides,  // INT_VEC_OK
     int64_t target_storage_offset) {
-  return ForceStrides(tensor, CopyIntVector(target_strides),
-                      target_storage_offset);
+  return ForceStridesOrThrow(tensor, target_strides, target_storage_offset);
 }
 
 // A context manager for locking multiple generators' mutexes.
@@ -1697,22 +1639,6 @@ class FxOutputReconstructor {
              tensor.strides() == at::IntArrayRef(stride.data(), stride.size());
     }
   };
-
-  static bool IsStandardContiguousLayout(const Dimensions& shape,
-                                         const Dimensions& stride,
-                                         int64_t storage_offset) {
-    if (storage_offset != 0 || shape.size() != stride.size()) {
-      return false;
-    }
-    int64_t expected_stride = 1;
-    for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
-      if (stride[i] != expected_stride) {
-        return false;
-      }
-      expected_stride *= std::max<int64_t>(shape[i], 1);
-    }
-    return true;
-  }
 
   // Fast-path categories for PyTree unflattening.
   enum class SpecKind : uint8_t {
@@ -2024,7 +1950,8 @@ class FxOutputReconstructor {
             at::IntArrayRef(layout.stride.data(), layout.stride.size()),
             layout.storage_offset);
       } else {
-        tensor = ForceStrides(tensor, layout.stride, layout.storage_offset);
+        tensor =
+            ForceStridesOrThrow(tensor, layout.stride, layout.storage_offset);
       }
     }
     return THPVariable_Wrap(std::move(tensor));

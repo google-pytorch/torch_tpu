@@ -45,30 +45,6 @@
 namespace torch_tpu {
 namespace {
 
-int64_t FindFp4PackedDim(const at::Tensor& tensor) {
-  const int64_t rank = tensor.dim();
-  if (rank == 0) {
-    return -1;
-  }
-  if (tensor.stride(rank - 1) != 1) {
-    for (int64_t d = 0; d < rank - 1; ++d) {
-      if (tensor.stride(d) == 1 && tensor.size(d) > 1) {
-        return d;
-      }
-    }
-    return -1;
-  }
-  if (tensor.size(rank - 1) == 1) {
-    return rank - 1;
-  }
-  for (int64_t d = 0; d < rank - 1; ++d) {
-    if (tensor.size(d) == 1 && tensor.stride(d) == 1) {
-      return d;
-    }
-  }
-  return rank - 1;
-}
-
 // Applies any overrides from `shape.layout()` onto `layout`.
 void ApplyCustomLayout(const Shape& shape, xla::Layout& layout) {
   if (!shape.layout().has_value()) {
@@ -123,7 +99,8 @@ absl::StatusOr<TpuLayout> ResolveTpuLayout(const at::Tensor& tensor) {
         !sizes.empty(), error::kInvalidArgument)
         << "expected float4_e2m1fn_x2 tensors to be at least 1D, "
            "got 0D";
-    const int64_t packed_dim = FindFp4PackedDim(tensor);
+    const int64_t packed_dim =
+        FindFp4PackedDim(tensor.sizes(), tensor.strides());
     TT_RET_CHECK(packed_dim >= 0, error::kInvalidArgument)
         << "expected packed dimension to be contiguous (stride 1) for "
            "float4_e2m1fn_x2 view, got strides "
