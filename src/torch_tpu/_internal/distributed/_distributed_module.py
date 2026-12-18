@@ -19,20 +19,11 @@
 so that e.g. `torch.tpu.distributed.window_num_stripes = 8` invokes the setter.
 """
 
-from collections.abc import Callable, Sequence
-from typing import Any
+from collections.abc import Sequence
 
 import torch
 from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.utils import annotations
-
-
-def _get_backend_fn(name: str) -> Callable[..., Any]:
-  """Returns the `_device_ops_backend` function `name`."""
-  fn = getattr(_device_ops_backend, name, None)
-  if fn is None:
-    raise RuntimeError("TorchTPU device ops backend is not initialized.")
-  return fn
 
 
 class DistributedModuleProperties:
@@ -53,7 +44,7 @@ class DistributedModuleProperties:
         This API is experimental and subject to change in future releases.
     """
     del self  # Unused.
-    return _get_backend_fn("_get_window_num_stripes")()
+    return _device_ops_backend._get_window_num_stripes()  # pylint: disable=protected-access
 
   @window_num_stripes.setter
   @annotations.experimental(
@@ -70,7 +61,7 @@ class DistributedModuleProperties:
       value: The maximum number of concurrent DMA stripes. Must be positive.
     """
     del self  # Unused.
-    _get_backend_fn("_set_window_num_stripes")(value)
+    _device_ops_backend._set_window_num_stripes(value)  # pylint: disable=protected-access
 
   @property
   @annotations.experimental(
@@ -84,7 +75,7 @@ class DistributedModuleProperties:
         This API is experimental and subject to change in future releases.
     """
     del self  # Unused.
-    return _get_backend_fn("_get_window_stripe_chunk_mb")()
+    return _device_ops_backend._get_window_stripe_chunk_mb()  # pylint: disable=protected-access
 
   @window_stripe_chunk_mb.setter
   @annotations.experimental(
@@ -101,7 +92,7 @@ class DistributedModuleProperties:
       value: The minimum payload size in MB per DMA stripe. Must be positive.
     """
     del self  # Unused.
-    _get_backend_fn("_set_window_stripe_chunk_mb")(value)
+    _device_ops_backend._set_window_stripe_chunk_mb(value)  # pylint: disable=protected-access
 
 
 @annotations.experimental(

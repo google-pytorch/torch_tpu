@@ -85,6 +85,7 @@ torch_tpu_py_library(
         "//shims/absl_py/logging",
         "//shims/torch:pytorch",
         "//src/torch_tpu/_internal:env",
+        "//src/torch_tpu/_internal:errors",
     ],
 )
 
@@ -137,6 +138,7 @@ torch_tpu_py_library(
     name = "device_utils",
     srcs = ["device_utils.py"],
     deps = [
+        "//src/torch_tpu/_internal:errors",
         "@pypi//numpy",
     ],
 )
@@ -197,6 +199,7 @@ torch_tpu_py_library(
     deps = [
         "//shims/torch:pytorch",
         "//src/torch_tpu/_internal:env",
+        "//src/torch_tpu/_internal:errors",
     ],
 )
 

@@ -18,6 +18,7 @@ from absl import logging
 import torch
 import torch.distributed as dist
 from torch_tpu._internal import env
+from torch_tpu._internal import errors as tt_errors
 
 
 def run_in_workers(worker_fn, *worker_args):
@@ -34,9 +35,10 @@ def run_in_workers(worker_fn, *worker_args):
   world_size = env.get_int_env_once("WORLD_SIZE")
   local_rank = env.get_int_env_once("LOCAL_RANK", default_value=0)
   if rank is None or world_size is None:
-    raise RuntimeError(
-        "RANK and WORLD_SIZE must be set to integers when running distributed"
-        " workers"
+    raise tt_errors.tt_error(
+        RuntimeError,
+        "expected RANK and WORLD_SIZE to be set to integers when running"
+        f" distributed workers, got RANK={rank}, WORLD_SIZE={world_size}",
     )
 
   logging.info(
@@ -45,10 +47,12 @@ def run_in_workers(worker_fn, *worker_args):
       world_size,
       local_rank,
   )
-  try:
-    if not torch.cuda.is_available():
-      raise RuntimeError(f"CUDA is not available on rank {rank}.")
+  if not torch.cuda.is_available():
+    raise tt_errors.tt_error(
+        RuntimeError, f"no CUDA device is available on rank {rank}"
+    )
 
+  try:
     # Determine the specific device for this process.
     # We use local_rank to assign devices, assuming one GPU per process.
     # If using more processes than GPUs, adjust device_id logic.
