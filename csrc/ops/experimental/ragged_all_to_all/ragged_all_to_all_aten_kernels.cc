@@ -16,6 +16,7 @@
 
 #include "csrc/ops/experimental/ragged_all_to_all/ragged_all_to_all_aten_kernels.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -48,7 +49,11 @@
 #include "csrc/distributed/process_group_tpu.h"
 #include "csrc/distributed/utils.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/eager_mode.h"
+#include "csrc/eager/graph_capture_state.h"
+#include "csrc/eager/materialize.h"
 #include "csrc/eager/op_dispatcher.h"
+#include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/experimental/ragged_all_to_all/ragged_all_to_all_builder.h"
 #include "csrc/ops/macros/kernel.h"
@@ -115,6 +120,25 @@ static absl::StatusOr<DeviceBufferRef> RaggedAllToAllCommon(
   TT_ASSIGN_OR_RETURN(ProcessGroupTpu * pg,
                       GetProcessGroupTpu(process_group_name));
 
+  // Materialize `operand` and `output` before dispatching. A pending `output`
+  // fill (e.g. `torch.empty`, or `torch.zeros` under `spmd_safe`) would
+  // otherwise be fused into the collective's program, where on SparseCore TPUs
+  // the fill can race with and overwrite slices already written by peers.
+  // The materialized buffers are dispatched directly so views aren't rebuilt
+  // over an unmaterialized base. Skipped during FX tracing and graph capture,
+  // where materializing isn't possible.
+  at::Tensor dispatch_operand = operand;
+  at::Tensor dispatch_output = output;
+  if (GetEagerMode() != EagerMode::kInternalCompileFxGraph &&
+      !IsGraphCaptureActive()) {
+    TT_ASSIGN_OR_RETURN(std::vector<DeviceBufferRef> operand_output_buffers,
+                        GetBuffers(std::array<at::Tensor, 2>{operand, output}));
+    TT_RETURN_IF_ERROR(Materialize(operand_output_buffers,
+                                   MaterializationReason::kDistributedOp));
+    dispatch_operand = MakeTensor(std::move(operand_output_buffers[0]));
+    dispatch_output = MakeTensor(std::move(operand_output_buffers[1]));
+  }
+
   auto op_builder = [device_groups = pg->GetReplicaGroups()](
                         FixedSizeSpan<mlir::MlirOp, 6> inputs)
       -> absl::StatusOr<mlir::MlirOp> {
@@ -129,13 +153,14 @@ static absl::StatusOr<DeviceBufferRef> RaggedAllToAllCommon(
                                    replica_groups_attr);
   };
 
-  return DispatchOp<6>(
-      std::move(op_builder),
-      {operand, output, input_offsets, send_sizes, output_offsets, recv_sizes},
-      {.out_dtype = out_dtype,
-       .out_dims = CopyIntVector(output.sizes()),
-       .op_param_cache_keys = std::move(param_keys),
-       .device_assignment = pg->device_assignment()});
+  return DispatchOp<6>(std::move(op_builder),
+                       {dispatch_operand, dispatch_output, input_offsets,
+                        send_sizes, output_offsets, recv_sizes},
+                       {.out_dtype = out_dtype,
+                        .out_dims = CopyIntVector(output.sizes()),
+                        .op_param_cache_keys = std::move(param_keys),
+                        .split_mode = GetCollectiveSplitMode(),
+                        .device_assignment = pg->device_assignment()});
 }
 
 // Transposes a `[pg_size * K]` offset vector across `group_name` via
