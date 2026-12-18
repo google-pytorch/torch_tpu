@@ -16,6 +16,7 @@
 
 #include "csrc/pjrt/pjrt_transfer.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -334,6 +335,25 @@ absl::StatusOr<DeviceBufferRef> HostToDeviceTransfer::RunAfter(
   return device_buffer_ref_.value();
 }
 
+void DeviceToHostTransfer::Handle::CancelOrAwait() const {
+  if (cancel_state_ == nullptr) {
+    return;
+  }
+  CancelState::State expected = CancelState::State::kPending;
+  if (cancel_state_->state.compare_exchange_strong(
+          expected, CancelState::State::kCancelled,
+          std::memory_order_acq_rel)) {
+    // Resolve with OK so the future recorded on the stream via
+    // ScheduleDeviceToHostTransfer is pruned instead of poisoning the next
+    // snapshot; the caller already returns the error that triggered unwind.
+    cancel_state_->promise.Set(absl::OkStatus());
+    return;
+  }
+  if (expected == CancelState::State::kStarted) {
+    future_.Await().IgnoreError();  // IGNORE_ERROR_OK=returning prior error
+  }
+}
+
 DeviceToHostTransfer::DeviceToHostTransfer(
     DeviceBufferRef buffer_ref, void* absl_nonnull dst_ptr,
     const void* absl_nullable dst_pinned_ptr) {
@@ -344,6 +364,8 @@ DeviceToHostTransfer::DeviceToHostTransfer(
   if (buffer_ref.size_bytes() == 0) {
     // Transferring nothing is a no-op and is effectively already complete.
     promise.Set(absl::OkStatus());
+    cancel_state_ = std::make_shared<CancelState>(CancelState::State::kStarted,
+                                                  std::move(promise));
     return;
   }
 
@@ -356,9 +378,11 @@ DeviceToHostTransfer::DeviceToHostTransfer(
     // than 1 byte per element.
     fp4_receiver.resize(buffer_ref.size_bytes());
   }
+  cancel_state_ = std::make_shared<CancelState>(CancelState::State::kPending,
+                                                std::move(promise));
   impl_ = std::make_unique<DeviceToHostTransferImpl>(
       std::move(buffer_ref), std::move(fp4_receiver), dst_ptr, dst_pinned_ptr,
-      std::move(promise));
+      cancel_state_);
 }
 
 DeviceToHostTransfer DeviceToHostTransfer::IntoTensor(
@@ -380,7 +404,7 @@ void DeviceToHostTransfer::OnToLiteralReady(
   if (to_literal_status.ok() && !impl->fp4_receiver.empty()) {
     PackFp4Vector(impl->fp4_receiver, static_cast<uint8_t*>(impl->dst_ptr));
   }
-  impl->promise.Set(
+  impl->cancel_state->promise.Set(
       WrapXlaError(to_literal_status,
                    /*context=*/"failed to copy buffer from device to host"));
   // impl is destructed here
@@ -405,12 +429,20 @@ DeviceToHostTransfer::VerifyMaterialization(
 void DeviceToHostTransfer::OnTransferReady(
     absl::Status ready_status,
     absl_nonnull std::unique_ptr<DeviceToHostTransferImpl> impl) {
+  CancelState::State expected = CancelState::State::kPending;
+  if (!impl->cancel_state->state.compare_exchange_strong(
+          expected, CancelState::State::kStarted, std::memory_order_acq_rel)) {
+    // Cancelled before DMA started; promise was already completed by
+    // CancelOrAwait().
+    return;
+  }
+
   // Verify that the materialization succeeded by retrieving the PjRtBuffer.
   // If we can't, forward the error to the promise.
   absl::StatusOr<xla::PjRtBuffer*> buffer_or =
       VerifyMaterialization(ready_status, *impl);
   if (!buffer_or.ok()) {
-    impl->promise.Set(buffer_or.status());
+    impl->cancel_state->promise.Set(buffer_or.status());
     return;  // impl is destructed here
   }
 
