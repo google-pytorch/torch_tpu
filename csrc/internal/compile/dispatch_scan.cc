@@ -120,7 +120,7 @@ std::vector<Shape> GetOutputShapes(
   return output_shapes;
 }
 
-llvm::SmallVector<mlir::MlirOp> InitZeroOutputAccumulators(
+llvm::SmallVector<mlir::MlirOp> InitOutputAccumulators(
     mlir::MlirBuilder& builder, mlir::func::FuncOp main_func,
     const int64_t num_carries, const int64_t seq_len) {
   const mlir::TypeRange output_types =
@@ -133,6 +133,14 @@ llvm::SmallVector<mlir::MlirOp> InitZeroOutputAccumulators(
         llvm::cast<mlir::RankedTensorType>(t);
     llvm::SmallVector<int64_t> outputs_shape = {seq_len};
     llvm::append_range(outputs_shape, output_type.getShape());
+    const mlir::RankedTensorType accum_type = mlir::RankedTensorType::get(
+        outputs_shape, output_type.getElementType(), output_type.getEncoding());
+    // When `seq_len > 0` and statically shaped, the scan loop overwrites every
+    // slice `[0, seq_len)` via `DynamicUpdateSlice`; when `seq_len == 0`,
+    // `BuildScanShlo` returns `output_inits` directly without running the loop.
+    if (seq_len > 0 && accum_type.hasStaticShape()) {
+      return MakeUninitializedBuffer(builder, accum_type);
+    }
     return MakeConstant(builder, 0, output_type.getElementType(),
                         outputs_shape);
   };
@@ -912,7 +920,12 @@ absl::StatusOr<DynamicMlirOpResults> EmitSliceInitScan(
     init_slices.push_back(init_slice);
     carry_inits.push_back(carry_init);
     rest_scan_inputs.push_back(rest_input);
-    output_inits.push_back(MakeConstantLike(rest_input, 0));
+    const mlir::RankedTensorType rest_type = GetTensorTypeOrDie(rest_input);
+    if (seq_len > 1 && rest_type.hasStaticShape()) {
+      output_inits.push_back(MakeUninitializedBuffer(builder, rest_type));
+    } else {
+      output_inits.push_back(MakeConstantLike(rest_input, 0));
+    }
   }
   llvm::append_range(rest_scan_inputs, scan_inputs.drop_front(num_scan_inputs));
 
@@ -1089,7 +1102,7 @@ std::vector<at::Tensor> PyCreateScanOp(
         GetTensorTypeOrDie(scanned_inputs[0]);
     const int64_t seq_len = scan_inputs0_type.getDimSize(0);
     const llvm::SmallVector<mlir::MlirOp> output_inits =
-        InitZeroOutputAccumulators(builder, main_func, num_carries, seq_len);
+        InitOutputAccumulators(builder, main_func, num_carries, seq_len);
 
     // Build the while-loop body.
     auto body_builder =

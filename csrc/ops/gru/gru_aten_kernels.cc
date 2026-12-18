@@ -75,6 +75,7 @@
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 #include "torch/csrc/autograd/custom_function.h"
+#include "torch/csrc/autograd/function_hook.h"
 #include "torch/csrc/autograd/functions/utils.h"
 #include "torch/headeronly/core/ScalarType.h"
 
@@ -1272,9 +1273,7 @@ GruLayerOutputs BuildGruLayerForward(
   const mlir::RankedTensorType y_type =
       mlir::RankedTensorType::get(y_chunk_shape, out_elem_type);
 
-  mlir::MlirOp zero_scalar = MakeScalarConstant(builder, 0.0f, out_elem_type);
-  mlir::MlirOp y_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
+  mlir::MlirOp y_init = MakeUninitializedBuffer(builder, y_type);
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
   // Step 3: Initialize activation cache buffer [chunked_steps, batch, 4*hidden]
@@ -1286,10 +1285,7 @@ GruLayerOutputs BuildGruLayerForward(
           : llvm::SmallVector<int64_t, 3>{chunked_steps, batch, 4 * hidden};
   const mlir::RankedTensorType act_type =
       mlir::RankedTensorType::get(act_chunk_shape, acc_elem_type);
-  mlir::MlirOp zero_acc_scalar =
-      MakeScalarConstant(builder, 0.0f, acc_elem_type);
-  mlir::MlirOp act_init =
-      mlir::stablehlo::BroadcastInDim(act_type, zero_acc_scalar, {});
+  mlir::MlirOp act_init = MakeUninitializedBuffer(builder, act_type);
 
   // Step 4: Assemble while loop carried types and initial operand values
   llvm::SmallVector<mlir::Type> loop_types;
@@ -1891,9 +1887,7 @@ GruLayerOutputs BuildGruPipelinedWavefrontForward(
   const mlir::RankedTensorType y_type =
       mlir::RankedTensorType::get(y_chunk_shape, out_elem_type);
 
-  mlir::MlirOp zero_scalar = MakeScalarConstant(builder, 0.0f, out_elem_type);
-  mlir::MlirOp y_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
+  mlir::MlirOp y_init = MakeUninitializedBuffer(builder, y_type);
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
   // Assemble loop carry types: step_idx, h[0]..h[L-1], y_chunked
@@ -2648,11 +2642,8 @@ GruBidirLayerOutputs BuildGruBidirChunkedForward(
   const mlir::RankedTensorType y_type =
       mlir::RankedTensorType::get(y_chunk_shape, out_elem_type);
 
-  mlir::MlirOp zero_scalar = MakeScalarConstant(builder, 0.0f, out_elem_type);
-  mlir::MlirOp y_fwd_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
-  mlir::MlirOp y_rev_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
+  mlir::MlirOp y_fwd_init = MakeUninitializedBuffer(builder, y_type);
+  mlir::MlirOp y_rev_init = MakeUninitializedBuffer(builder, y_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -2665,12 +2656,8 @@ GruBidirLayerOutputs BuildGruBidirChunkedForward(
           : llvm::SmallVector<int64_t, 3>{chunked_steps, batch, 4 * hidden};
   const mlir::RankedTensorType act_type =
       mlir::RankedTensorType::get(act_chunk_shape, acc_elem_type);
-  mlir::MlirOp zero_acc_scalar =
-      MakeScalarConstant(builder, 0.0f, acc_elem_type);
-  mlir::MlirOp act_fwd_init =
-      mlir::stablehlo::BroadcastInDim(act_type, zero_acc_scalar, {});
-  mlir::MlirOp act_rev_init =
-      mlir::stablehlo::BroadcastInDim(act_type, zero_acc_scalar, {});
+  mlir::MlirOp act_fwd_init = MakeUninitializedBuffer(builder, act_type);
+  mlir::MlirOp act_rev_init = MakeUninitializedBuffer(builder, act_type);
 
   llvm::SmallVector<mlir::Type> loop_types;
   llvm::SmallVector<mlir::Value> loop_inits;
@@ -3587,7 +3574,7 @@ GruLayerBackwardOutputs ComputeLayerBackwardChunked(
                   : mlir::RankedTensorType::get({chunked_steps, batch, in_dim},
                                                 acc_dtype);
   mlir::MlirOp grad_x_chunked_init =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -4770,9 +4757,9 @@ GruBidirLayerBackwardOutputs ComputeBidirLayerBackwardChunked(
                   : mlir::RankedTensorType::get({chunked_steps, batch, in_dim},
                                                 acc_dtype);
   mlir::MlirOp grad_x_fwd_chunked_init =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
   mlir::MlirOp grad_x_rev_chunked_init =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -5634,7 +5621,7 @@ GruMultiLayerBackwardOutputs BuildGruPipelinedWavefrontBackward(
                   : mlir::RankedTensorType::get(
                         {chunked_steps, batch, input_size}, acc_elem_type);
   mlir::MlirOp grad_x_chunked_init =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 

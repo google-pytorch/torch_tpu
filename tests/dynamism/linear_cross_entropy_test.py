@@ -564,6 +564,75 @@ class DynamicLinearCrossEntropyTest(seed_test_utils.RepeatableTest):
 
     self.assertEqual(compile_counter.frame_count, 1)
 
+  @parameterized.named_parameters(
+      ("static_mean", False, "mean"),
+      ("static_none", False, "none"),
+      ("dynamic_mean", True, "mean"),
+      ("dynamic_none", True, "none"),
+  )
+  def test_linear_cross_entropy_chunked_uninitialized_buffer_mlir(
+      self, dynamic_batch: bool, reduction: str
+  ):
+    torch._dynamo.reset()
+    n, d, c = 10, 8, 12
+    x_cpu, w_cpu, b_cpu, _, t_cpu = self._make_inputs(
+        n, d, c, is_prob=False, seed=0
+    )
+    options = torch.nn.LinearCrossEntropyOptions(
+        batch_chunk_size=4, allow_retain_graph=True
+    )
+
+    def fn(x, w, t, b):
+      return torch.nn.functional.linear_cross_entropy(
+          x,
+          w,
+          t,
+          linear_bias=b,
+          reduction=reduction,
+          options=options,
+      )
+
+    x_tpu = x_cpu.to(self.device).detach().requires_grad_(True)
+    w_tpu = w_cpu.to(self.device).detach().requires_grad_(True)
+    b_tpu = b_cpu.to(self.device).detach().requires_grad_(True)
+    t_tpu = t_cpu.to(self.device)
+    if dynamic_batch:
+      torch._dynamo.mark_dynamic(x_tpu, 0, min=2, max=16)
+      torch._dynamo.mark_dynamic(t_tpu, 0, min=2, max=16)
+
+    debugs = []
+    compiled = torch.compile(
+        fn,
+        backend="tpu",
+        fullgraph=True,
+        options={"debug_callback": debugs.append},
+    )
+    loss = compiled(x_tpu, w_tpu, t_tpu, b_tpu)
+    grad_out = (
+        torch.ones((n,), dtype=loss.dtype, device=self.device)
+        if reduction == "none"
+        else torch.tensor(1.0, dtype=loss.dtype, device=self.device)
+    )
+    loss.backward(grad_out)
+
+    fwd_mlir = "\n".join(
+        t for dbg in debugs for t in dbg.stablehlo_forward_text
+    )
+    bwd_mlir = "\n".join(
+        t for dbg in debugs for t in dbg.stablehlo_backward_text
+    )
+    self.assertIn("stablehlo.while", fwd_mlir)
+    if not dynamic_batch:
+      if reduction == "none":
+        self.assertIn("stablehlo.custom_call @AllocateBuffer", fwd_mlir)
+        self.assertIn("stablehlo.while", bwd_mlir)
+        self.assertIn("stablehlo.custom_call @AllocateBuffer", bwd_mlir)
+      else:
+        self.assertIn("stablehlo.custom_call @AllocateBuffer", fwd_mlir)
+    else:
+      self.assertNotIn("AllocateBuffer", fwd_mlir)
+      self.assertNotIn("AllocateBuffer", bwd_mlir)
+
 
 if __name__ == "__main__":
   absltest.main()
