@@ -15,7 +15,6 @@
 """Module to handle autoloading torch_tpu as torch.tpu."""
 
 import functools
-import importlib.metadata
 import os
 import sys
 import threading
@@ -158,17 +157,6 @@ def _default_tpu_compile(*args, **kwargs):
   if "dynamic" not in kwargs and _is_tpu_backend(kwargs["backend"]):
     kwargs["dynamic"] = False
   return _torch_compile(*args, **kwargs)
-
-
-def _set_libtpu_version() -> None:
-  """Passes the installed libtpu version to the C++ runtime."""
-  version = ""
-  try:
-    version = importlib.metadata.version("libtpu")
-  except importlib.metadata.PackageNotFoundError:
-    pass
-
-  env.set_libtpu_version(version)
 
 
 def _warn_if_unoptimized() -> None:
@@ -334,7 +322,7 @@ def _init_device_impl(device: str) -> torch.device:
   profiler.register_kineto_backend()
 
   # Pass installed libtpu version to C++ runtime if available.
-  _set_libtpu_version()
+  _device_module.set_libtpu_version()
 
   # Warn if running with an unoptimized build.
   _warn_if_unoptimized()
@@ -418,6 +406,11 @@ def load() -> None:
   global _LOADED
   if _LOADED:
     return
+
+  from torch_tpu._internal.distributed import collective_ops  # pylint: disable=g-import-not-at-top
+
+  collective_ops.install_p2p_export_shim()
+
   if hardware.get_tpu_device_count():
     _init_device("tpu")  # INIT_DEVICE_OK=root usage
     _LOADED = True
