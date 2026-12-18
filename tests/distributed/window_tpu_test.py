@@ -395,6 +395,110 @@ class WindowTpuTest(continuous_test_utils.TpuMultiProcContinuousTest):
     """Verifies local zero-copy Device-to-Host (D2H) DMA transfers from TPU to host windows."""
     _run_window_local_d2h_dma_test()
 
+  def test_window_local_h2d_dma_retains_freed_host_tensor(self) -> None:
+    """Verifies async H2D DMA keeps freed/resized/temporary CPU sources alive."""
+    if self.rank != 0:
+      return
+    # 128 MiB payload so the hardware DMA remains in flight while Python frees
+    # or resizes the source buffer and reallocates from TpuPinnedAllocator.
+    num_elements = 64 * 1024 * 1024
+    win_tensor = torch.zeros(
+        (num_elements,), dtype=torch.bfloat16, device="tpu:0"
+    )
+    torch.accelerator.synchronize()
+    win_tpu = dist._new_window(win_tensor)
+    try:
+      for i in range(5):
+        expected = float(42 + i)
+        src = torch.empty(
+            (num_elements,), dtype=torch.bfloat16, pin_memory=True
+        )
+        src.fill_(expected)
+        work = win_tpu.put(
+            src, dst_rank=self.rank, target_offset_nelems=0, async_op=True
+        )
+        self.assertIsNotNone(work)
+        if i % 2 == 0:
+          del src
+        else:
+          # In-place storage resize frees the tensor's DataPtr immediately
+          # unless the allocator holds an independent refcount.
+          src.untyped_storage().resize_(0)
+        clobber = torch.empty(
+            (num_elements,), dtype=torch.bfloat16, pin_memory=True
+        )
+        clobber.fill_(-1.0)
+        work.wait()
+        del clobber
+        self.assertEqual(int((win_tensor.cpu() != expected).sum()), 0)
+
+      # Verify an unpinned temporary CPU source passed inline and waited via
+      # synchronize() (which holds the GIL in PyTorch's pybind binding).
+      work = win_tpu.put(
+          torch.full((num_elements,), 13.0, dtype=torch.bfloat16, device="cpu"),
+          dst_rank=self.rank,
+          target_offset_nelems=0,
+          async_op=True,
+      )
+      self.assertIsNotNone(work)
+      clobber_cpu = torch.full(
+          (num_elements,), -2.0, dtype=torch.bfloat16, device="cpu"
+      )
+      work.synchronize()
+      del clobber_cpu
+      self.assertEqual(int((win_tensor.cpu() != 13.0).sum()), 0)
+    finally:
+      win_tpu.tensor_deregister()
+      del win_tpu
+
+  def test_window_local_d2h_dma_retains_deregistered_host_window(self) -> None:
+    """Verifies async D2H DMA keeps deregistered/resized host windows alive."""
+    if self.rank != 0:
+      return
+    num_elements = 64 * 1024 * 1024
+    tpu_src = torch.full(
+        (num_elements,), 7.0, dtype=torch.bfloat16, device="tpu:0"
+    )
+    torch.accelerator.synchronize()
+    for i in range(5):
+      host_pool = torch.empty(
+          (num_elements,), dtype=torch.bfloat16, pin_memory=True
+      )
+      win_host = dist._new_window(host_pool)
+      d2h_work = win_host.put(
+          tpu_src, dst_rank=self.rank, target_offset_nelems=0, async_op=True
+      )
+      self.assertIsNotNone(d2h_work)
+      win_host.tensor_deregister()
+      del win_host
+      if i % 2 == 0:
+        del host_pool
+      else:
+        # Exercise both untyped_storage().resize_(0) and synchronize() under GIL.
+        host_pool.untyped_storage().resize_(0)
+      canary = torch.empty(
+          (num_elements,), dtype=torch.bfloat16, pin_memory=True
+      )
+      canary.fill_(-3.0)
+      if i % 2 == 0:
+        d2h_work.wait()
+      else:
+        d2h_work.synchronize()
+      self.assertEqual(int((canary != -3.0).sum()), 0)
+      del canary
+
+    # Unpinned host windows complete synchronously so freeing right after
+    # put(..., async_op=True) is also safe.
+    unpinned_host = torch.zeros((num_elements,), dtype=torch.bfloat16)
+    win_unpinned = dist._new_window(unpinned_host)
+    d2h_work = win_unpinned.put(
+        tpu_src, dst_rank=self.rank, target_offset_nelems=0, async_op=True
+    )
+    self.assertIsNotNone(d2h_work)
+    self.assertTrue(d2h_work.is_completed())
+    self.assertEqual(int((unpinned_host != 7.0).sum()), 0)
+    win_unpinned.tensor_deregister()
+
   def test_window_sync_dma(self):
     """Verifies synchronous (blocking, async_op=False) DMA transfers."""
     _run_window_sync_dma_test()
