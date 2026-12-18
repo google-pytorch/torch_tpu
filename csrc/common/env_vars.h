@@ -190,6 +190,11 @@ inline constexpr char kTorchTpuInternalCheckErrorFormatEnvVar[] =
 // Other values are no-ops.
 inline constexpr char kTorchTpuInternalDetectRepeatedOpsEnvVar[] =
     "TORCH_TPU_INTERNAL_DETECT_REPEATED_OPS";
+// If set to "1" or "true", large random fills (e.g. `normal_` and `uniform_`)
+// generate all their random bits at once instead of in chunks, which needs a
+// temporary buffer as large as the output. Default is false (chunked).
+inline constexpr char kTorchTpuInternalDisableChunkedRngFillEnvVar[] =
+    "TORCH_TPU_INTERNAL_DISABLE_CHUNKED_RNG_FILL";
 // If set to "1" or "true", disables input buffer donation for in-place ATen
 // operations in eager mode. Default is false (buffer donation is enabled).
 inline constexpr char kTorchTpuInternalDisableInplaceBufferDonationEnvVar[] =
@@ -422,6 +427,8 @@ inline constexpr auto kEnvVarInfo = MakeConstexprMap<std::string_view,
      {SymbolStage::InternalApi(), EnvVarType::kBoolean}},
     {kTorchTpuInternalDetectRepeatedOpsEnvVar,
      {SymbolStage::InternalApi(), EnvVarType::kString}},
+    {kTorchTpuInternalDisableChunkedRngFillEnvVar,
+     {SymbolStage::InternalApi(), EnvVarType::kBoolean}},
     {kTorchTpuInternalDisableInplaceBufferDonationEnvVar,
      {SymbolStage::InternalApi(), EnvVarType::kBoolean}},
     {kTorchTpuInternalDumpMlirPassesToEnvVar,

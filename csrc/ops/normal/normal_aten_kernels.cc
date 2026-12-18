@@ -99,7 +99,7 @@ absl::StatusOr<MlirOpResults<1>> BuildStandardNormalShlo(
 // Scales and shifts the standard normal distribution to match the requested
 // mean and standard deviation for real-valued outputs:
 // Y = std * X_std + mean.
-absl::StatusOr<MlirOpResults<1>> BuildNormalRealShlo(
+absl::StatusOr<MlirOpResults<1>> BuildScaledNormalRealShlo(
     mlir::MlirOp rng_state, mlir::MlirOp mean_op, mlir::MlirOp std_op,
     const llvm::ArrayRef<int64_t> out_dims, const mlir::ElementType out_dtype) {
   TT_ASSIGN_OR_RETURN(mlir::MlirOp std_normal,
@@ -114,6 +114,34 @@ absl::StatusOr<MlirOpResults<1>> BuildNormalRealShlo(
   mlir::MlirOp normal_with_variance = mlir::stablehlo::Mul(std_normal, std);
   mlir::MlirOp normal = mlir::stablehlo::Add(normal_with_variance, mean);
   return normal;
+}
+
+// Like BuildScaledNormalRealShlo, but generates large outputs with a scalar
+// mean and std in chunks to bound the size of the random bits that are alive at
+// a time (see BuildChunkedRngFillShlo).
+absl::StatusOr<MlirOpResults<1>> BuildNormalRealShlo(
+    mlir::MlirOp rng_state, mlir::MlirOp mean_op, mlir::MlirOp std_op,
+    const llvm::ArrayRef<int64_t> out_dims, const mlir::ElementType out_dtype) {
+  if (GetTensorTypeOrDie(mean_op).getRank() == 0 &&
+      GetTensorTypeOrDie(std_op).getRank() == 0) {
+    if (const std::optional<RngFillChunking> chunking =
+            GetRngFillChunking(out_dims, out_dtype)) {
+      return BuildChunkedRngFillShlo(
+          rng_state, out_dims, out_dtype, *chunking,
+          [&](mlir::MlirOp chunk_state,  // REF_CAPTURE_OK=called synchronously
+              llvm::ArrayRef<int64_t> chunk_dims)
+              -> absl::StatusOr<mlir::MlirOp> {
+            // Use `mean_op` and `std_op`, which are defined outside the loop,
+            // with the builder of the loop body.
+            mlir::MlirBuilder& body = chunk_state.getBuilder();
+            return BuildScaledNormalRealShlo(
+                chunk_state, mlir::MlirOp(body, mean_op.getValue()),
+                mlir::MlirOp(body, std_op.getValue()), chunk_dims, out_dtype);
+          });
+    }
+  }
+  return BuildScaledNormalRealShlo(rng_state, mean_op, std_op, out_dims,
+                                   out_dtype);
 }
 
 enum class ComplexScalarMeanMode {
