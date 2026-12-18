@@ -257,6 +257,17 @@ class ApiRegistryTest(seed_test_utils.RepeatableTest):
     self.assertFalse(hasattr(torch.ops.tpu, "ragged_dot"))
     self.assertTrue(hasattr(torch.ops.tpu, "_ragged_dot"))
 
+  def test_ops_linear_cross_entropy_registry(self):
+    """Verifies exposure, identity, stage metadata, and hidden raw op."""
+    fn = torch.tpu.ops.linear_cross_entropy
+    self.assertIs(fn, internal_ops.linear_cross_entropy)
+    self.assertEqual(
+        getattr(fn, annotations.TT_API_STAGE, None),
+        annotations.Stage.EXPERIMENTAL.value,
+    )
+    self.assertFalse(hasattr(torch.ops.tpu, "linear_cross_entropy"))
+    self.assertTrue(hasattr(torch.ops.tpu, "_linear_cross_entropy"))
+
   def test_distributed_api_registry(self):
     """Verifies public exposure, identity, metadata, and proxy behavior for distributed."""
     # 1. Verify python -m torch.tpu.distributed resolves code cleanly without
