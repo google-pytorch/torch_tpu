@@ -145,8 +145,10 @@ jobs:
 
   build_and_test_wheel:
     name: "Build and Test Wheel on ${{ matrix.job_info.runner }}"
-    # Run nightly, or on PRs explicitly tagged with 'ci:local-torch'.
+    # Run on manual dispatch, scheduled runs, or PRs explicitly tagged with
+    # 'ci:local-torch'.
     if: >-
+      github.event_name == 'workflow_dispatch' ||
       github.event_name == 'schedule' ||
       contains(github.event.pull_request.labels.*.name, 'ci:local-torch')
     strategy:
