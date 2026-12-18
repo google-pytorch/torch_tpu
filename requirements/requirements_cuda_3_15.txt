@@ -3808,9 +3808,9 @@ tqdm==4.66.3 \
     #   huggingface-hub
     #   peft
     #   transformers
-transformers==5.26.0 \
-    --hash=sha256:0465a77e99685ac4770c6d5d1eb259556378f3a48ad9a59726e4dd148d65d666 \
-    --hash=sha256:2d004b7a9b721d2ce91cacdedc938215cdf5627a1cb4bf86a0e9c3d314a62dd1
+transformers==5.27.1 \
+    --hash=sha256:856be8089a0902c0f5e4fdeadd1b45ce214d91b1a4ade4fb7ad99d262e4e0c4f \
+    --hash=sha256:fa82934c056b7cbec8f5db14b2a9ed6ea80ca9e61594f35e434ce208ed5f3ca8
     # via
     #   torch-tpu (pyproject.toml)
     #   peft
