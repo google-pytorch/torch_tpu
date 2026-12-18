@@ -16,20 +16,28 @@
 
 #include "csrc/distributed/process_group_tpu.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>  // NOLINT - needed for c10d::Store timeouts
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>  // NOLINT - needed for async send test thread
 #include <utility>
 #include <vector>
 
+#include "ATen/core/TensorBody.h"
+#include "ATen/core/ivalue_inl.h"
+#include "ATen/core/jit_type.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -38,20 +46,30 @@
 #include "absl/time/time.h"
 #include "c10/util/Exception.h"
 #include "c10/util/intrusive_ptr.h"
+#include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/status_test_utils.h"
 #include "csrc/distributed/types.h"
+#include "csrc/eager/device_buffer.h"
+#include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "torch/csrc/distributed/c10d/FileStore.hpp"
 #include "torch/csrc/distributed/c10d/HashStore.hpp"
 #include "torch/csrc/distributed/c10d/PrefixStore.hpp"
 #include "torch/csrc/distributed/c10d/Store.hpp"
 #include "torch/csrc/distributed/c10d/TCPStore.hpp"
+#include "torch/csrc/distributed/c10d/Types.hpp"
+#include "torch/csrc/distributed/c10d/Work.hpp"
 #include "xla/pjrt/pjrt_client.h"
 
 namespace torch_tpu {
 namespace {
+
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 
 // Counts calls to the world store. HashStore never calls these virtual methods
 // internally (multiGet does not call get), so each counter sees one increment
@@ -1297,6 +1315,312 @@ TEST(ProcessGroupTpuTest, P2pSendQueueTCPStorePreservesDescriptorNamespace) {
   EXPECT_EQ(*received, (std::vector<std::vector<uint8_t>>{{3, 4}, {0, 255}}));
   EXPECT_FALSE(root->check({absl::StrCat(prefix, "first")}));
   EXPECT_FALSE(root->check({absl::StrCat(prefix, "second")}));
+}
+
+TEST(ProcessGroupTpuTest, CreateForDevicelessCompilationValidAndSortedByTopo) {
+  constexpr std::array<int64_t, 4> kRankToDeviceId = {10, 11, 12, 13};
+  // Leader of {2, 3} has smaller topo order than leader of {0, 1}.
+  constexpr std::array<int64_t, 4> kRankToTopoOrder = {2, 3, 0, 1};
+  const auto snapshots_before = ProcessGroupTpu::GetLiveProcessGroupSnapshots();
+  {
+    TT_ASSERT_OK_AND_ASSIGN(
+        const c10::intrusive_ptr<ProcessGroupTpu> pg,
+        ProcessGroupTpu::CreateForDevicelessCompilation(
+            /*rank=*/0, /*member_world_ranks=*/{0, 1},
+            DeviceGroupList({{0, 1}, {2, 3}}, /*normalize=*/false),
+            kRankToDeviceId, kRankToTopoOrder));
+    EXPECT_TRUE(pg->is_deviceless());
+    EXPECT_THAT(pg->device_assignment().local, testing::ElementsAre(10, 11));
+    EXPECT_THAT(pg->device_assignment().global,
+                testing::ElementsAre(12, 13, 10, 11));
+    EXPECT_EQ(pg->GetReplicaGroups(), DeviceGroupList({{0, 1}}));
+    EXPECT_EQ(ProcessGroupTpu::GetLiveProcessGroupSnapshots().size(),
+              snapshots_before.size());
+  }
+  EXPECT_EQ(ProcessGroupTpu::GetLiveProcessGroupSnapshots().size(),
+            snapshots_before.size());
+}
+
+TEST(ProcessGroupTpuDeathTest,
+     CreateForDevicelessCompilationDoesNotAttemptPjrtInit) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const auto run_child = []() {
+    const auto& backend = PjrtBackend::GetInstance();
+    if (backend.InitAttempted() ||
+        !ProcessGroupTpu::GetLiveProcessGroupSnapshots().empty()) {
+      std::_Exit(1);
+    }
+    constexpr std::array<int64_t, 4> kRankToDeviceId = {10, 11, 12, 13};
+    constexpr std::array<int64_t, 4> kRankToTopoOrder = {2, 3, 0, 1};
+    {
+      auto pg = ProcessGroupTpu::CreateForDevicelessCompilation(
+          /*rank=*/0, /*member_world_ranks=*/{0, 1},
+          DeviceGroupList({{0, 1}, {2, 3}}, /*normalize=*/false),
+          kRankToDeviceId, kRankToTopoOrder);
+      if (!pg.ok() || backend.InitAttempted() ||
+          !ProcessGroupTpu::GetLiveProcessGroupSnapshots().empty()) {
+        std::_Exit(2);
+      }
+    }
+    if (backend.InitAttempted() ||
+        !ProcessGroupTpu::GetLiveProcessGroupSnapshots().empty()) {
+      std::_Exit(3);
+    }
+    std::_Exit(0);
+  };
+  EXPECT_EXIT(run_child(), testing::ExitedWithCode(0), "");
+}
+
+TEST(ProcessGroupTpuTest, CreateForDevicelessCompilationRejectsBadPartitions) {
+  constexpr std::array<int64_t, 4> kRankToDeviceId = {0, 1, 2, 3};
+  constexpr std::array<int64_t, 4> kRankToTopoOrder = {0, 1, 2, 3};
+  const DeviceGroupList valid_subgroups({{0, 1}, {2, 3}}, /*normalize=*/false);
+
+  // Overlapping subgroups.
+  EXPECT_THAT(
+      ProcessGroupTpu::CreateForDevicelessCompilation(
+          0, {0, 1}, DeviceGroupList({{0, 1}, {1, 2}}, /*normalize=*/false),
+          kRankToDeviceId, kRankToTopoOrder)
+          .status(),
+      StatusIs(error::kInternal,
+               HasSubstr("overlapping subgroups are not supported in SPMD")));
+
+  // Incomplete coverage.
+  EXPECT_THAT(ProcessGroupTpu::CreateForDevicelessCompilation(
+                  0, {0, 1}, DeviceGroupList({{0, 1}}, /*normalize=*/false),
+                  kRankToDeviceId, kRankToTopoOrder)
+                  .status(),
+              StatusIs(error::kInternal,
+                       HasSubstr("incomplete or overlapping subgroups are not "
+                                 "supported in SPMD")));
+
+  // member_world_ranks not present in subgroup_member_world_ranks.
+  EXPECT_THAT(ProcessGroupTpu::CreateForDevicelessCompilation(
+                  0, {1, 2}, valid_subgroups, kRankToDeviceId, kRankToTopoOrder)
+                  .status(),
+              StatusIs(error::kInternal,
+                       HasSubstr("expected member_world_ranks to appear in "
+                                 "subgroup_member_world_ranks")));
+
+  // Empty member_world_ranks.
+  EXPECT_THAT(ProcessGroupTpu::CreateForDevicelessCompilation(
+                  0, {}, valid_subgroups, kRankToDeviceId, kRankToTopoOrder)
+                  .status(),
+              StatusIs(error::kInternal,
+                       HasSubstr("expected non-empty member_world_ranks")));
+
+  // Out-of-range local rank (negative and >= group_size).
+  EXPECT_THAT(
+      ProcessGroupTpu::CreateForDevicelessCompilation(
+          -1, {0, 1}, valid_subgroups, kRankToDeviceId, kRankToTopoOrder)
+          .status(),
+      StatusIs(error::kInternal, HasSubstr("expected rank in [0, 2)")));
+  EXPECT_THAT(ProcessGroupTpu::CreateForDevicelessCompilation(
+                  2, {0, 1}, valid_subgroups, kRankToDeviceId, kRankToTopoOrder)
+                  .status(),
+              StatusIs(error::kInternal, HasSubstr("expected rank in [0, 2)")));
+
+  // Empty global_rank_to_device_id.
+  EXPECT_THAT(
+      ProcessGroupTpu::CreateForDevicelessCompilation(
+          0, {0, 1}, valid_subgroups, /*global_rank_to_device_id=*/{},
+          kRankToTopoOrder)
+          .status(),
+      StatusIs(error::kInternal,
+               HasSubstr("expected non-empty global_rank_to_device_id")));
+
+  // Out-of-bounds world rank in member_world_ranks.
+  EXPECT_THAT(ProcessGroupTpu::CreateForDevicelessCompilation(
+                  0, {0, 4}, valid_subgroups, kRankToDeviceId, kRankToTopoOrder)
+                  .status(),
+              StatusIs(error::kInternal,
+                       HasSubstr("world rank 4 out of bounds [0, 4)")));
+
+  // world_size not divisible by group_size.
+  EXPECT_THAT(
+      ProcessGroupTpu::CreateForDevicelessCompilation(
+          0, {0, 1, 2}, DeviceGroupList({{0, 1, 2}}, /*normalize=*/false),
+          kRankToDeviceId, kRankToTopoOrder)
+          .status(),
+      StatusIs(error::kInternal,
+               HasSubstr("to be positive and divisible by group_size (3)")));
+
+  // Mismatched global_rank_to_topo_order size.
+  constexpr std::array<int64_t, 3> kShortTopoOrder = {0, 1, 2};
+  EXPECT_THAT(ProcessGroupTpu::CreateForDevicelessCompilation(
+                  0, {0, 1}, valid_subgroups, kRankToDeviceId, kShortTopoOrder)
+                  .status(),
+              StatusIs(error::kInternal,
+                       HasSubstr("world topology order not initialized")));
+
+  // Mismatched subgroup size.
+  EXPECT_THAT(
+      ProcessGroupTpu::CreateForDevicelessCompilation(
+          0, {0, 1}, DeviceGroupList({{0, 1}, {2}}, /*normalize=*/false),
+          kRankToDeviceId, kRankToTopoOrder)
+          .status(),
+      StatusIs(error::kInternal,
+               HasSubstr("expected every subgroup to have size 2, got 1")));
+
+  // Out-of-bounds subgroup world rank.
+  EXPECT_THAT(
+      ProcessGroupTpu::CreateForDevicelessCompilation(
+          0, {0, 1}, DeviceGroupList({{0, 1}, {2, 4}}, /*normalize=*/false),
+          kRankToDeviceId, kRankToTopoOrder)
+          .status(),
+      StatusIs(error::kInternal,
+               HasSubstr("subgroup world rank 4 out of bounds [0, 4)")));
+}
+
+TEST(ProcessGroupTpuTest, DevicelessProcessGroupRejectsP2pOps) {
+  constexpr std::array<int64_t, 2> kRankToDeviceId = {0, 1};
+  constexpr std::array<int64_t, 2> kRankToTopoOrder = {0, 1};
+  TT_ASSERT_OK_AND_ASSIGN(const c10::intrusive_ptr<ProcessGroupTpu> pg,
+                          ProcessGroupTpu::CreateForDevicelessCompilation(
+                              /*rank=*/0, /*member_world_ranks=*/{0, 1},
+                              DeviceGroupList({{0, 1}}, /*normalize=*/false),
+                              kRankToDeviceId, kRankToTopoOrder));
+
+  std::vector<at::Tensor> empty_tensors;
+  EXPECT_THAT(
+      [&]() { pg->experimental_send(empty_tensors, /*dst_rank=*/1, 0); },
+      testing::Throws<std::exception>(
+          testing::Property(&std::exception::what,
+                            testing::HasSubstr("deviceless process groups"))));
+  EXPECT_THAT(
+      [&]() { pg->experimental_recv(empty_tensors, /*src_rank=*/1, 0); },
+      testing::Throws<std::exception>(
+          testing::Property(&std::exception::what,
+                            testing::HasSubstr("deviceless process groups"))));
+  EXPECT_THAT([&]() { pg->send(empty_tensors, /*dstRank=*/1, 0); },
+              testing::Throws<std::exception>(testing::Property(
+                  &std::exception::what,
+                  testing::HasSubstr("deviceless process groups"))));
+  EXPECT_THAT([&]() { pg->recv(empty_tensors, /*srcRank=*/1, 0); },
+              testing::Throws<std::exception>(testing::Property(
+                  &std::exception::what,
+                  testing::HasSubstr("deviceless process groups"))));
+
+  P2pSendQueue null_store_queue(/*store=*/nullptr);
+  const absl::Status enqueue_status = null_store_queue.Enqueue(
+      /*dst_rank=*/1, {"k"}, [](std::vector<std::vector<uint8_t>>) {},
+      [](std::exception_ptr) {});
+  EXPECT_THAT(enqueue_status,
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("Store is required for P2P send")));
+}
+
+// Timed wait on an external-future TpuWork observes completion directly instead
+// of queuing behind a blocked user callback registered via getFuture().
+TEST(ProcessGroupTpuTest, TpuWorkTimedWaitNotBlockedByUserCallbackAndRetries) {
+  auto external_future =
+      c10::make_intrusive<c10::ivalue::Future>(c10::NoneType::get());
+  c10::intrusive_ptr<c10d::Work> work = CreateExternalFutureWorkForTesting(
+      /*result_tensors=*/{}, external_future);
+
+  // True timeout while incomplete, followed by a successful retry after
+  // completion.
+  EXPECT_THROW(work->wait(std::chrono::milliseconds(10)), c10::Error);
+  EXPECT_FALSE(work->isCompleted());
+
+  // Attach a user callback that blocks on a latch until released by this test.
+  absl::Notification callback_entered;
+  absl::Notification release_callback;
+  work->getFuture()->addCallback(
+      [&callback_entered, &release_callback](c10::ivalue::Future& /*unused*/) {
+        callback_entered.Notify();
+        release_callback.WaitForNotification();
+      });
+
+  std::thread completer(
+      [external_future]() { external_future->markCompleted(c10::IValue()); });
+  const absl::Cleanup join_completer = [&]() {
+    if (!release_callback.HasBeenNotified()) {
+      release_callback.Notify();
+    }
+    if (completer.joinable()) {
+      completer.join();
+    }
+  };
+
+  // Wait until the user callback is actively blocking inside markCompleted().
+  callback_entered.WaitForNotification();
+  // Timed wait must succeed immediately without waiting for release_callback.
+  EXPECT_TRUE(work->wait(std::chrono::milliseconds(50)));
+  EXPECT_TRUE(work->isCompleted());
+  EXPECT_TRUE(work->isSuccess());
+  EXPECT_FALSE(release_callback.HasBeenNotified());
+}
+
+TEST(ProcessGroupTpuTest, TpuWorkTimedWaitRethrowsErrorBehindBlockedCallback) {
+  auto external_future =
+      c10::make_intrusive<c10::ivalue::Future>(c10::NoneType::get());
+  c10::intrusive_ptr<c10d::Work> work = CreateExternalFutureWorkForTesting(
+      /*result_tensors=*/{}, external_future);
+
+  absl::Notification callback_entered;
+  absl::Notification release_callback;
+  work->getFuture()->addCallback(
+      [&callback_entered, &release_callback](c10::ivalue::Future& /*unused*/) {
+        callback_entered.Notify();
+        release_callback.WaitForNotification();
+      });
+
+  std::thread failer([external_future]() {
+    external_future->setError(
+        std::make_exception_ptr(std::runtime_error("injected p2p failure")));
+  });
+  const absl::Cleanup join_failer = [&]() {
+    if (!release_callback.HasBeenNotified()) {
+      release_callback.Notify();
+    }
+    if (failer.joinable()) {
+      failer.join();
+    }
+  };
+
+  callback_entered.WaitForNotification();
+  EXPECT_THAT([&]() { work->wait(std::chrono::milliseconds(50)); },
+              testing::ThrowsMessage<std::runtime_error>(
+                  testing::HasSubstr("injected p2p failure")));
+  EXPECT_FALSE(release_callback.HasBeenNotified());
+}
+
+TEST(ProcessGroupTpuTest,
+     DevicelessProcessGroupRejectsBarrierAndUnevenAllToAll) {
+  constexpr std::array<int64_t, 2> kRankToDeviceId = {0, 1};
+  constexpr std::array<int64_t, 2> kRankToTopoOrder = {0, 1};
+  TT_ASSERT_OK_AND_ASSIGN(const c10::intrusive_ptr<ProcessGroupTpu> pg,
+                          ProcessGroupTpu::CreateForDevicelessCompilation(
+                              /*rank=*/0, /*member_world_ranks=*/{0, 1},
+                              DeviceGroupList({{0, 1}}, /*normalize=*/false),
+                              kRankToDeviceId, kRankToTopoOrder));
+
+  EXPECT_THAT([&]() { pg->barrier(c10d::BarrierOptions{}); },
+              testing::Throws<std::exception>(testing::Property(
+                  &std::exception::what,
+                  HasSubstr("distributed.barrier(): not supported during "
+                            "deviceless compilation"))));
+
+  TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef in_buf,
+                          DeviceBufferList::CreatePlaceholder(
+                              Dimensions{3, 2}, mlir::ElementType::F32));
+  TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef out_buf,
+                          DeviceBufferList::CreatePlaceholder(
+                              Dimensions{3, 2}, mlir::ElementType::F32));
+  at::Tensor input = MakeTensor(std::move(in_buf));
+  at::Tensor output = MakeTensor(std::move(out_buf));
+  std::vector<int64_t> input_splits = {1, 2};   // INT_VEC_OK
+  std::vector<int64_t> output_splits = {2, 1};  // INT_VEC_OK
+  EXPECT_THAT(
+      [&]() {
+        pg->alltoall_base(output, input, output_splits, input_splits,
+                          c10d::AllToAllOptions{});
+      },
+      testing::Throws<std::exception>(testing::Property(
+          &std::exception::what,
+          HasSubstr("distributed.all_to_all_single(): uneven splits are not "
+                    "supported during deviceless compilation"))));
 }
 
 }  // namespace

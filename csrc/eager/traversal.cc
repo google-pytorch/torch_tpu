@@ -950,16 +950,8 @@ absl::Status Traversal::ApplyDeviceAssignmentToCompileSpec(
   // A non-empty resolved device assignment (collectives, Pallas, SparseCore)
   // pins compilation to those devices, in order, with a distinct options key.
   if (!resolved_da.empty()) {
-    const int num_partitions = resolved_da.size();
-    xla::ExecutableBuildOptions& exec_options =
-        spec.xla_compile_options->executable_build_options;
-    exec_options.set_num_replicas(1);
-    exec_options.set_num_partitions(num_partitions);
-    xla::DeviceAssignment da(1, num_partitions);
-    for (int p = 0; p < num_partitions; ++p) {
-      da(0, p) = resolved_da[p];
-    }
-    exec_options.set_device_assignment(da);
+    TT_RETURN_IF_ERROR(SetDeviceAssignmentOnCompileOptions(
+        resolved_da, *spec.xla_compile_options));
     spec.compile_options_key = MakeCompileOptionsKey(*spec.xla_compile_options);
   }
   return absl::OkStatus();
