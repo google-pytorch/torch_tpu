@@ -29,18 +29,18 @@ from perflab import batch_sweep_benchmarks
 from perflab import cases
 from perflab import common
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import flags as flags_lib
 from perflab import known_failures
 from perflab import mode as mode_lib
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import target as target_lib
 from perflab import workload as workload_lib
 from tests import seed_test_utils
 
 
-def _factory() -> tuple[Any, ...]:
-  return ("model", (), {}, None)
+def _factory() -> descriptors.ModelInputs:
+  return descriptors.ModelInputs(model="model")
 
 
 _RUN = registry_lib.PresubmitPolicy.RUN
@@ -49,14 +49,14 @@ _RUN = registry_lib.PresubmitPolicy.RUN
 def _make_spec(
     name: str,
     skipped_run_modes: frozenset[str] = frozenset(),
-    stepper: step_lib.StepperType = step_lib.StepperType.FORWARD,
+    step: descriptors.StepKind = descriptors.Forward(),
     presubmit: registry_lib.PresubmitPolicy = _RUN,
     presubmit_reason: str | None = None,
 ) -> registry_lib.BenchmarkSpec:
   return registry_lib.BenchmarkSpec(
       name=name,
       factory=_factory,
-      stepper=stepper,
+      step=step,
       skipped_run_modes=skipped_run_modes,
       presubmit=presubmit,
       presubmit_reason=presubmit_reason,
@@ -91,16 +91,15 @@ class PresubmitPolicyTest(seed_test_utils.RepeatableTest):
   def _case_benchmarks(
       self, run_scope: context_lib.RunScope, fake_tensor_mode: bool
   ) -> Set[str]:
-    with (
-        mock.patch.dict(registry_lib.REGISTRY, _PRESUBMIT_REGISTRY, clear=True),
-        flagsaver.flagsaver(
-            run_scope=run_scope, fake_tensor_mode=fake_tensor_mode
-        ),
+    with flagsaver.flagsaver(
+        run_scope=run_scope, fake_tensor_mode=fake_tensor_mode
     ):
       return {
           spec.name
           for _, spec, _ in cases.get_cases(
-              target_lib.Platform.CPU, mode_lib.Framework.TORCH
+              target_lib.Platform.CPU,
+              mode_lib.Framework.TORCH,
+              registry=_PRESUBMIT_REGISTRY,
           )
       }
 
@@ -247,58 +246,133 @@ class GetSkipReasonTest(seed_test_utils.RepeatableTest):
         "Benchmark healthy explicitly skips run mode compiled",
     )
 
+  def test_fake_tensor_smoke_skip_reason_filters_only_in_fake_tensor_mode(self):
+    registry = {
+        "in_tree": _make_spec("in_tree"),
+        "gcs_only": registry_lib.BenchmarkSpec(
+            name="gcs_only",
+            factory=_factory,
+            step=descriptors.Forward(),
+            presubmit=_RUN,
+            fake_tensor_smoke_skip_reason=lambda: "config is not in-tree",
+        ),
+    }
+    self.assertEqual(
+        {
+            spec.name
+            for _, spec, _ in cases.get_cases(
+                target_lib.Platform.CPU,
+                mode_lib.Framework.TORCH,
+                registry=registry,
+                run_scope=context_lib.RunScope.FULL,
+                fake_tensor_mode=False,
+            )
+        },
+        {"in_tree", "gcs_only"},
+    )
+    self.assertEqual(
+        {
+            spec.name
+            for _, spec, _ in cases.get_cases(
+                target_lib.Platform.CPU,
+                mode_lib.Framework.TORCH,
+                registry=registry,
+                run_scope=context_lib.RunScope.FULL,
+                fake_tensor_mode=True,
+            )
+        },
+        {"in_tree"},
+    )
+    self.assertIn(
+        "config is not in-tree",
+        cases.get_skip_reason(
+            registry["gcs_only"],
+            common.RunMode.EAGER_DEFAULT,
+            framework=mode_lib.Framework.TORCH,
+            device_kind=target_lib.DeviceKind.CPU,
+            run_scope=context_lib.RunScope.FULL,
+            fake_tensor_mode=True,
+        ),
+    )
+
+  def test_get_skip_reason_applies_smoke_skipped_run_modes(self):
+    compiled_only = _make_spec(
+        "compiled_only",
+        skipped_run_modes=frozenset({"eager_default", "eager_optimized"}),
+    )
+    self.assertIsNotNone(
+        cases.get_skip_reason(
+            compiled_only,
+            common.RunMode.EAGER_DEFAULT,
+            framework=mode_lib.Framework.TORCH,
+            device_kind=target_lib.DeviceKind.CPU,
+            run_scope=context_lib.RunScope.FULL,
+            fake_tensor_mode=False,
+        )
+    )
+    self.assertIsNone(
+        cases.get_skip_reason(
+            compiled_only,
+            common.RunMode.EAGER_DEFAULT,
+            framework=mode_lib.Framework.TORCH,
+            device_kind=target_lib.DeviceKind.CPU,
+            run_scope=context_lib.RunScope.FULL,
+            fake_tensor_mode=True,
+        )
+    )
+
   def test_get_cases_deterministic_across_shards_and_permuted_by_seed(self):
     fake_registry = {
         name: _make_spec(name)
         for name in ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot")
     }
-    with mock.patch.dict(registry_lib.REGISTRY, fake_registry, clear=True):
-      seed_a_first = [
-          name
-          for name, _, _ in cases.get_cases(
-              target_lib.Platform.CPU,
-              mode_lib.Framework.TORCH,
-              order_seed="cl_1001",
-          )
-      ]
-      seed_a_second = [
-          name
-          for name, _, _ in cases.get_cases(
-              target_lib.Platform.CPU,
-              mode_lib.Framework.TORCH,
-              order_seed="cl_1001",
-          )
-      ]
-      seed_b = [
-          name
-          for name, _, _ in cases.get_cases(
-              target_lib.Platform.CPU,
-              mode_lib.Framework.TORCH,
-              order_seed="cl_1002",
-          )
-      ]
-      self.assertEqual(seed_a_first, seed_a_second)
-      self.assertCountEqual(seed_a_first, seed_b)
-      self.assertNotEqual(seed_a_first, seed_b)
+    seed_a_first = [
+        name
+        for name, _, _ in cases.get_cases(
+            target_lib.Platform.CPU,
+            mode_lib.Framework.TORCH,
+            registry=fake_registry,
+            order_seed="cl_1001",
+        )
+    ]
+    seed_a_second = [
+        name
+        for name, _, _ in cases.get_cases(
+            target_lib.Platform.CPU,
+            mode_lib.Framework.TORCH,
+            registry=fake_registry,
+            order_seed="cl_1001",
+        )
+    ]
+    seed_b = [
+        name
+        for name, _, _ in cases.get_cases(
+            target_lib.Platform.CPU,
+            mode_lib.Framework.TORCH,
+            registry=fake_registry,
+            order_seed="cl_1002",
+        )
+    ]
+    self.assertEqual(seed_a_first, seed_a_second)
+    self.assertCountEqual(seed_a_first, seed_b)
+    self.assertNotEqual(seed_a_first, seed_b)
 
   def test_get_cases_uses_env_seed_when_order_seed_omitted(self):
     fake_registry = {
         name: _make_spec(name)
         for name in ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot")
     }
-    with (
-        mock.patch.dict(registry_lib.REGISTRY, fake_registry, clear=True),
-        mock.patch.dict(
-            os.environ,  # PY_ENVIRON_OK=test
-            {"TORCH_TPU_BENCHMARK_ORDER_SEED": "cl_1001"},
-            clear=False,
-        ),
+    with mock.patch.dict(
+        os.environ,  # PY_ENVIRON_OK=test
+        {"TORCH_TPU_BENCHMARK_ORDER_SEED": "cl_1001"},
+        clear=False,
     ):
       from_env = [
           name
           for name, _, _ in cases.get_cases(
               target_lib.Platform.CPU,
               mode_lib.Framework.TORCH,
+              registry=fake_registry,
           )
       ]
       explicit = [
@@ -306,6 +380,7 @@ class GetSkipReasonTest(seed_test_utils.RepeatableTest):
           for name, _, _ in cases.get_cases(
               target_lib.Platform.CPU,
               mode_lib.Framework.TORCH,
+              registry=fake_registry,
               order_seed="cl_1001",
           )
       ]
@@ -333,7 +408,7 @@ class GetSkipReasonTest(seed_test_utils.RepeatableTest):
       loader = cases.BenchmarkTestLoader()
       self.assertEqual(
           os.environ["TEST_RANDOMIZE_ORDERING_SEED"],  # PY_ENVIRON_OK=test
-          str(sha_seed),
+          hex_sha,
       )
       self.assertEqual(loader._randomize_ordering_seed, sha_seed)
 
@@ -352,11 +427,9 @@ class GetSkipReasonTest(seed_test_utils.RepeatableTest):
         self.assertEqual(loader._randomize_ordering_seed, sha_seed)
         self.assertEqual(
             os.environ["TEST_RANDOMIZE_ORDERING_SEED"],  # PY_ENVIRON_OK=test
-            str(sha_seed),
+            "",
         )
-        self.assertEqual(
-            flags.FLAGS.test_randomize_ordering_seed, str(sha_seed)
-        )
+        self.assertEqual(flags.FLAGS.test_randomize_ordering_seed, hex_sha)
     finally:
       flags.FLAGS.test_randomize_ordering_seed = ""
       flags.FLAGS["test_randomize_ordering_seed"].present = False
@@ -513,14 +586,14 @@ _SWEEP_DEFAULT_WORKLOAD = registry_lib.scoped_workload(
 
 def _make_sweep_spec(
     name: str,
-    stepper: step_lib.StepperType = step_lib.StepperType.FORWARD,
+    step: descriptors.StepKind = descriptors.Forward(),
     batch_sweep: registry_lib.BatchSweep | None = None,
     workload: registry_lib.WorkloadFn | None = _SWEEP_DEFAULT_WORKLOAD,
 ) -> registry_lib.BenchmarkSpec:
   return registry_lib.BenchmarkSpec(
       name=name,
       factory=_factory,
-      stepper=stepper,
+      step=step,
       presubmit=_RUN,
       workload=workload,
       batch_sweep=batch_sweep or registry_lib.BatchSweep(),
@@ -548,9 +621,7 @@ _SWEEP_REGISTRY = {
     "charlie": _make_sweep_spec(
         "charlie", batch_sweep=registry_lib.BatchSweep.disabled("packed")
     ),
-    "delta": _make_sweep_spec(
-        "delta", stepper=step_lib.StepperType.DECODER_ONLY_DECODE
-    ),
+    "delta": _make_sweep_spec("delta", step=descriptors.Decode()),
     "echo": _make_sweep_spec("echo", workload=None),
 }
 
@@ -574,16 +645,16 @@ class BatchSweepCasesTest(seed_test_utils.RepeatableTest):
       order_seed: str = "",
       run_modes: frozenset[common.RunMode] = frozenset(common.RunMode),
   ) -> list[tuple[str, registry_lib.BenchmarkSpec, common.RunMode, int]]:
-    with mock.patch.dict(registry_lib.REGISTRY, _SWEEP_REGISTRY, clear=True):
-      return list(
-          cases.get_batch_sweep_cases(
-              platform,
-              mode_lib.Framework.TORCH,
-              batch_sizes=(4, 1),
-              run_modes=run_modes,
-              order_seed=order_seed,
-          )
-      )
+    return list(
+        cases.get_batch_sweep_cases(
+            platform,
+            mode_lib.Framework.TORCH,
+            registry=_SWEEP_REGISTRY,
+            batch_sizes=(4, 1),
+            run_modes=run_modes,
+            order_seed=order_seed,
+        )
+    )
 
   def _batch_sizes_by_mode(
       self,
@@ -593,13 +664,13 @@ class BatchSweepCasesTest(seed_test_utils.RepeatableTest):
       **flag_values: Any,
   ) -> dict[common.RunMode, list[int]]:
     """Returns the swept batch sizes by run mode, with the sweep's flags."""
-    with (
-        mock.patch.dict(registry_lib.REGISTRY, registry, clear=True),
-        flagsaver.flagsaver(**flag_values),
-    ):
+    with flagsaver.flagsaver(**flag_values):
       sweep_cases = list(
           cases.get_batch_sweep_cases(
-              platform, mode_lib.Framework.TORCH, batch_sizes=batch_sizes
+              platform,
+              mode_lib.Framework.TORCH,
+              registry=registry,
+              batch_sizes=batch_sizes,
           )
       )
     by_mode = {}

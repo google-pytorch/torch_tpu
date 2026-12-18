@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for harness/discovery.py."""
+"""Tests for perflab/discovery.py and perflab/loader.py."""
 
 from collections.abc import Mapping
 import importlib
@@ -23,6 +23,7 @@ import textwrap
 
 from absl.testing import absltest
 from perflab import discovery as discovery_lib
+from perflab import loader as loader_lib
 from perflab import registry as registry_lib
 from tests import seed_test_utils
 
@@ -74,31 +75,148 @@ class DiscoveryTest(seed_test_utils.RepeatableTest):
     discovery_lib.import_submodules(pkg)
     self.assertIn(f"{pkg.__name__}.good", sys.modules)
 
-  def test_registration_happens_via_import(self):
-    saved = dict(registry_lib.REGISTRY)
-    registry_lib.REGISTRY.clear()
-    try:
-      pkg = self._make_pkg({
-          "m": (
-              """
-              from perflab import registry as registry_lib
-              from perflab import step_lib
+  def test_load_registry_collects_decorated_and_procedural_specs(self):
+    pkg = self._make_pkg({
+        "decorated": (
+            """
+            from perflab import descriptors
+            from perflab import registry as registry_lib
 
-              @registry_lib.register_benchmark(
-                  stepper=step_lib.StepperType.FORWARD,
-                  presubmit=registry_lib.PresubmitPolicy.RUN,
-                  workload=None,
+            @registry_lib.benchmark(
+                step=descriptors.Forward(),
+                presubmit=registry_lib.PresubmitPolicy.RUN,
+                workload=None,
+            )
+            def discovered_probe():
+              return descriptors.ModelInputs(model="m")
+
+            ALIAS = discovered_probe
+            """
+        ),
+        "procedural": (
+            """
+            from perflab import descriptors
+            from perflab import registry as registry_lib
+
+            SPECS = (
+                registry_lib.make_spec(
+                    factory=lambda: descriptors.ModelInputs(model="p"),
+                    step=descriptors.Forward(),
+                    name="proc_probe",
+                    presubmit=registry_lib.PresubmitPolicy.RUN,
+                    workload=None,
+                ),
+            )
+            """
+        ),
+        "reexporter": (
+            """
+            import importlib
+
+            discovered_probe = importlib.import_module(
+                f"{__package__}.decorated"
+            ).discovered_probe
+            SPECS = importlib.import_module(f"{__package__}.procedural").SPECS
+            """
+        ),
+    })
+    registry, failures = loader_lib.load_registry(pkg)
+    self.assertIsInstance(registry, registry_lib.Registry)
+    self.assertEqual(failures, ())
+    self.assertEqual(set(registry), {"discovered_probe", "proc_probe"})
+
+  def test_load_registry_keeps_helper_built_specs(self):
+    helper_pkg = self._make_pkg({
+        "helper": (
+            """
+            from perflab import descriptors
+            from perflab import registry as registry_lib
+
+            def build(name):
+              def factory():
+                return descriptors.ModelInputs(model=name)
+              return (
+                  registry_lib.make_spec(
+                      factory=factory,
+                      step=descriptors.Forward(),
+                      name=name,
+                      presubmit=registry_lib.PresubmitPolicy.RUN,
+                      workload=None,
+                  ),
               )
-              def discovered_probe():
-                return ("m", (), {}, None)
-              """
-          ),
-      })
-      self.assertEqual(discovery_lib.import_submodules(pkg), [])
-      self.assertIn("discovered_probe", registry_lib.REGISTRY)
-    finally:
-      registry_lib.REGISTRY.clear()
-      registry_lib.REGISTRY.update(saved)
+            """
+        ),
+    })
+    suite_pkg = self._make_pkg({
+        "suite": (
+            f"""
+            from {helper_pkg.__name__} import helper
+
+            SPECS = helper.build("helper_probe")
+            """
+        ),
+    })
+    registry, failures = loader_lib.load_registry(suite_pkg)
+    self.assertEqual(failures, ())
+    self.assertEqual(set(registry), {"helper_probe"})
+
+  def test_load_registry_rejects_duplicate_names_and_surfaces_import_errors(
+      self,
+  ):
+    dup_pkg = self._make_pkg({
+        "a": (
+            """
+            from perflab import descriptors
+            from perflab import registry as registry_lib
+
+            @registry_lib.benchmark(
+                step=descriptors.Forward(),
+                presubmit=registry_lib.PresubmitPolicy.RUN,
+                workload=None,
+            )
+            def shared_name():
+              return descriptors.ModelInputs(model="a")
+            """
+        ),
+        "b": (
+            """
+            from perflab import descriptors
+            from perflab import registry as registry_lib
+
+            @registry_lib.benchmark(
+                step=descriptors.Forward(),
+                presubmit=registry_lib.PresubmitPolicy.RUN,
+                workload=None,
+            )
+            def shared_name():
+              return descriptors.ModelInputs(model="b")
+            """
+        ),
+    })
+    with self.assertRaisesRegex(ValueError, "duplicate benchmark name"):
+      loader_lib.load_registry(dup_pkg)
+
+    partial_pkg = self._make_pkg({
+        "broken": "raise RuntimeError('kaboom')",
+        "healthy": (
+            """
+            from perflab import descriptors
+            from perflab import registry as registry_lib
+
+            @registry_lib.benchmark(
+                step=descriptors.Forward(),
+                presubmit=registry_lib.PresubmitPolicy.RUN,
+                workload=None,
+            )
+            def ok_probe():
+              return descriptors.ModelInputs(model="ok")
+            """
+        ),
+    })
+    registry, failures = loader_lib.load_registry(partial_pkg)
+    self.assertEqual(set(registry), {"ok_probe"})
+    self.assertLen(failures, 1)
+    self.assertIn("kaboom", str(failures[0]))
 
 
 if __name__ == "__main__":

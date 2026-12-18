@@ -29,13 +29,13 @@ from tests import seed_test_utils
 class DistributedLlamaBenchmarkTest(seed_test_utils.RepeatableTest):
 
   def test_meta_llama_8b_registered(self):
-    self.assertIn("meta_llama_8b_forward", registry_lib.REGISTRY)
-    spec = registry_lib.REGISTRY["meta_llama_8b_forward"]
+    spec = llama.meta_llama_8b_forward
+    self.assertIsInstance(spec, registry_lib.BenchmarkSpec)
     self.assertEqual(spec.name, "meta_llama_8b_forward")
 
   def test_meta_llama_8b_replica_spans_up_to_its_kv_heads(self):
     # The model is split across gcd(world size, 8 KV heads) devices.
-    spec = registry_lib.REGISTRY["meta_llama_8b_forward"]
+    spec = llama.meta_llama_8b_forward
     for world_size, devices_per_replica in ((4, 4), (8, 8), (16, 8), (12, 4)):
       with self.subTest(world_size=world_size):
         self.assertEqual(
@@ -54,10 +54,10 @@ class DistributedLlamaBenchmarkTest(seed_test_utils.RepeatableTest):
           target=target_lib.make_target(platform),
           run_scope=context_lib.RunScope.PRESUBMIT,
       )
-      model, inputs, kwargs = llama.meta_llama_8b_forward(ctx)
-      self.assertEqual(model, "model")
-      self.assertEqual(inputs, ("x",))
-      self.assertEqual(kwargs, {})
+      result = llama.meta_llama_8b_forward.factory(ctx)
+      self.assertEqual(result.model, "model")
+      self.assertEqual(result.args, ("x",))
+      self.assertEqual(result.kwargs, {})
     self.assertEqual(mock_load.call_count, 4)
 
   def test_meta_llama_8b_rejects_single_device_platforms(self):
@@ -69,7 +69,7 @@ class DistributedLlamaBenchmarkTest(seed_test_utils.RepeatableTest):
       with self.assertRaises(  # ASSERT_RAISES_OK=Unsupported platform check.
           target_lib.UnsupportedBenchmark
       ):
-        llama.meta_llama_8b_forward(ctx)
+        llama.meta_llama_8b_forward.factory(ctx)
 
   def test_load_meta_llama_avoids_inference_mode_for_compile(self):
     self.assertIs(

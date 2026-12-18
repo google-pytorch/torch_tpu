@@ -28,6 +28,7 @@ from absl.testing import flagsaver
 from absl.testing import parameterized
 from perflab import base_test
 from perflab import common
+from perflab import descriptors
 from perflab import device_ops as device_ops_lib
 from perflab import discovery as discovery_lib
 from perflab import export as export_lib
@@ -294,8 +295,8 @@ def _run_case_spec(
 ) -> registry_lib.BenchmarkSpec:
   return registry_lib.BenchmarkSpec(
       name=name,
-      factory=lambda ctx: None,
-      stepper=step_lib.StepperType.FORWARD,
+      factory=lambda ctx: descriptors.ModelInputs(model=None),
+      step=descriptors.Forward(),
       presubmit=registry_lib.PresubmitPolicy.RUN,
       dtype=target_lib.DType.FP32,
       skipped_run_modes=skipped_run_modes,
@@ -347,7 +348,11 @@ def _fake_run_case_test_class(
       calls.append("make_device_ops")
       if failing_hook == "make_device_ops":
         raise RuntimeError("simulated make_device_ops failure")
-      return mock.create_autospec(device_ops_lib.DeviceOps, instance=True)
+      return object()
+
+    def make_backend(self, device_ops):
+      del device_ops
+      return mock.create_autospec(device_ops_lib.Backend, instance=True)
 
     def reset_state(self, target, device_ops, mode):
       calls.append("reset_state")
@@ -355,8 +360,15 @@ def _fake_run_case_test_class(
         raise RuntimeError("simulated reset_state failure")
 
     @contextlib.contextmanager
-    def run_context(self, mode, target):
-      calls.append("enter_run_context")
+    def run_context(
+        self, mode, target, *, allow_data_dependent_fake_outputs=False
+    ):
+      del mode, target
+      calls.append(
+          "enter_run_context:data_dependent"
+          if allow_data_dependent_fake_outputs
+          else "enter_run_context"
+      )
       yield
       calls.append("exit_run_context")
 
@@ -366,10 +378,11 @@ def _fake_run_case_test_class(
         raise RuntimeError("simulated build failure")
       if spec.name == "unsupported":
         raise target_lib.UnsupportedBenchmark("simulated unsupported target")
-      return mock.create_autospec(step_lib.Stepper, instance=True), None
+      return mock.create_autospec(step_lib.Step, instance=True), None
 
     def after_measure(self, spec, ctx, target, case_name, metrics):
       calls.append(f"after_measure:{case_name}")
+      return metrics
 
     def measured_case(self):
       self.run_case(_MEASURED_SPEC, common.RunMode.EAGER_DEFAULT)
@@ -399,7 +412,7 @@ class BaseBenchmarkTestRunCaseTest(seed_test_utils.RepeatableTest):
             (flags_lib.RUN_IN_SUBPROCESS, False),
             (flags_lib.SKIP_BEHAVIOR, "skip"),
             (flags_lib.DRY_RUN, False),
-            (measure_lib.POST_WARMUP_STEPS, 0),
+            (flags_lib.POST_WARMUP_STEPS, 0),
         )
     )
     self.exported = []
@@ -586,11 +599,43 @@ class BaseBenchmarkTestRunCaseTest(seed_test_utils.RepeatableTest):
 
     self.assertTrue(result.wasSuccessful())
 
+  def test_forwards_allow_data_dependent_fake_outputs_and_smoke_flag(self):
+    seen_smoke = []
+    dd_spec = registry_lib.BenchmarkSpec(
+        name="data_dependent",
+        factory=lambda ctx: descriptors.ModelInputs(model=None),
+        step=descriptors.Forward(),
+        presubmit=registry_lib.PresubmitPolicy.RUN,
+        dtype=target_lib.DType.FP32,
+        allow_data_dependent_fake_outputs=True,
+    )
+    base_cls = _fake_run_case_test_class(self.calls)
+
+    class _DataDependentTest(base_cls):
+
+      def make_run_step(self, spec, ctx, mode):
+        seen_smoke.append(ctx.fake_tensor_smoke)
+        return super().make_run_step(spec, ctx, mode)
+
+      def dd_case(self):
+        self.run_case(dd_spec, common.RunMode.EAGER_DEFAULT)
+
+    with (
+        mock.patch.dict(os.environ, {target_lib.PLATFORM_ENV_VAR: "cpu"}),
+        flagsaver.flagsaver(fake_tensor_mode=True),
+    ):
+      result = unittest.TestResult()  # UNITTEST_OK=result of a fake test case
+      _DataDependentTest("dd_case").run(result)
+
+    self.assertTrue(result.wasSuccessful())
+    self.assertIn("enter_run_context:data_dependent", self.calls)
+    self.assertEqual(seen_smoke, [True])
+
 
 _SWEPT = types.SimpleNamespace(
     name="swept",
     skipped_run_modes=frozenset(),
-    stepper=step_lib.StepperType.FORWARD,
+    step=descriptors.Forward(),
     batch_sweep=registry_lib.BatchSweep(),
     microbenchmark_name=None,
 )
@@ -726,13 +771,9 @@ class BaseBenchmarkTestBatchSweepTest(seed_test_utils.RepeatableTest):
             (flags_lib.BATCH_SWEEP_PATIENCE_MIN_BS, 1),
         )
     )
-    for state in (
-        base_test._out_of_memory_batch_sizes,  # pylint: disable=protected-access
-        base_test._failed_batch_sizes,  # pylint: disable=protected-access
-        base_test._throughputs,  # pylint: disable=protected-access
-        base_test._stopped_batch_sizes,  # pylint: disable=protected-access
-    ):
-      self.enter_context(mock.patch.dict(state, {}, clear=True))
+    _FakeBatchSweepTest.sweep_controller.clear()
+    self.addCleanup(_FakeBatchSweepTest.sweep_controller.clear)
+    self.controller = _FakeBatchSweepTest.sweep_controller
     self.exported = []
     self.enter_context(
         mock.patch.object(export_lib, "export", new=self.exported.append)
@@ -824,13 +865,13 @@ class BaseBenchmarkTestBatchSweepTest(seed_test_utils.RepeatableTest):
 
   def test_patience_of_one_stops_after_one_batch_size(self):
     with flagsaver.flagsaver((flags_lib.BATCH_SWEEP_PATIENCE, 1)):
-      base_test.note_throughput("swept", _COMPILED, 2, 100.0)
-      base_test.note_throughput("swept", _COMPILED, 4, 102.0)
+      self.controller.note_throughput("swept", _COMPILED, 2, 100.0)
+      self.controller.note_throughput("swept", _COMPILED, 4, 102.0)
 
       self.assertIn(
           "batch size 4 improved on the best throughput of the smaller batch"
           " sizes by less than 3%",
-          base_test.get_stop_reason("swept", _COMPILED, 8),
+          self.controller.get_stop_reason("swept", _COMPILED, 8),
       )
 
   def test_small_batch_sizes_do_not_count_towards_the_patience(self):
@@ -838,20 +879,24 @@ class BaseBenchmarkTestBatchSweepTest(seed_test_utils.RepeatableTest):
     # dispatch, and bs2 and bs3 dip below it.
     with flagsaver.flagsaver((flags_lib.BATCH_SWEEP_PATIENCE_MIN_BS, 8)):
       for batch_size, throughput in ((1, 1716.0), (2, 1419.0), (3, 1511.0)):
-        base_test.note_throughput("swept", _COMPILED, batch_size, throughput)
+        self.controller.note_throughput(
+            "swept", _COMPILED, batch_size, throughput
+        )
 
-      self.assertIsNone(base_test.get_stop_reason("swept", _COMPILED, 4))
+      self.assertIsNone(self.controller.get_stop_reason("swept", _COMPILED, 4))
 
   def test_batch_sizes_from_the_patience_min_bs_count(self):
     with flagsaver.flagsaver((flags_lib.BATCH_SWEEP_PATIENCE_MIN_BS, 8)):
       for batch_size, throughput in ((1, 100.0), (8, 101.0), (16, 100.5)):
-        base_test.note_throughput("swept", _COMPILED, batch_size, throughput)
+        self.controller.note_throughput(
+            "swept", _COMPILED, batch_size, throughput
+        )
 
       self.assertIn(
           "batch sizes 8, 16 each improved on the best throughput of the"
           " smaller batch sizes by less than 3% (the best is at batch size 8),"
           " so batch size 32 is not run",
-          base_test.get_stop_reason("swept", _COMPILED, 32),
+          self.controller.get_stop_reason("swept", _COMPILED, 32),
       )
 
   def test_small_batch_size_does_not_add_to_larger_ones(self):
@@ -859,36 +904,40 @@ class BaseBenchmarkTestBatchSweepTest(seed_test_utils.RepeatableTest):
       # Batch sizes 4, 8 and 16 each improve by less than 3%, but batch size 4
       # does not count.
       for batch_size, throughput in ((2, 100.0), (4, 101.0), (8, 101.5)):
-        base_test.note_throughput("swept", _COMPILED, batch_size, throughput)
-      self.assertIsNone(base_test.get_stop_reason("swept", _COMPILED, 16))
+        self.controller.note_throughput(
+            "swept", _COMPILED, batch_size, throughput
+        )
+      self.assertIsNone(self.controller.get_stop_reason("swept", _COMPILED, 16))
 
-      base_test.note_throughput("swept", _COMPILED, 16, 101.0)
+      self.controller.note_throughput("swept", _COMPILED, 16, 101.0)
 
-      self.assertIsNone(base_test.get_stop_reason("swept", _COMPILED, 16))
+      self.assertIsNone(self.controller.get_stop_reason("swept", _COMPILED, 16))
       self.assertIn(
           "batch sizes 8, 16 each improved",
-          base_test.get_stop_reason("swept", _COMPILED, 32),
+          self.controller.get_stop_reason("swept", _COMPILED, 32),
       )
 
   def test_patience_min_bs_of_one_counts_every_batch_size(self):
     with flagsaver.flagsaver((flags_lib.BATCH_SWEEP_PATIENCE_MIN_BS, 1)):
       for batch_size, throughput in ((1, 1716.0), (2, 1419.0), (3, 1511.0)):
-        base_test.note_throughput("swept", _COMPILED, batch_size, throughput)
+        self.controller.note_throughput(
+            "swept", _COMPILED, batch_size, throughput
+        )
 
       self.assertIn(
           "batch sizes 2, 3 each improved on the best throughput of the"
           " smaller batch sizes by less than 3% (the best is at batch size 1)",
-          base_test.get_stop_reason("swept", _COMPILED, 4),
+          self.controller.get_stop_reason("swept", _COMPILED, 4),
       )
 
   def test_reported_best_includes_the_last_batch_size(self):
-    base_test.note_throughput("swept", _COMPILED, 2, 100.0)
-    base_test.note_throughput("swept", _COMPILED, 4, 101.0)
-    base_test.note_throughput("swept", _COMPILED, 8, 102.0)
+    self.controller.note_throughput("swept", _COMPILED, 2, 100.0)
+    self.controller.note_throughput("swept", _COMPILED, 4, 101.0)
+    self.controller.note_throughput("swept", _COMPILED, 8, 102.0)
 
     self.assertIn(
         "(the best is at batch size 8)",
-        base_test.get_stop_reason("swept", _COMPILED, 16),
+        self.controller.get_stop_reason("swept", _COMPILED, 16),
     )
 
   def test_sweep_continues_while_throughput_improves(self):
@@ -913,21 +962,25 @@ class BaseBenchmarkTestBatchSweepTest(seed_test_utils.RepeatableTest):
     self.assertIn(
         "batch sizes 4, 8 each improved on the best throughput of the smaller"
         " batch sizes by less than 3% (the best is at batch size 4)",
-        base_test.get_stop_reason("swept", _COMPILED, 16),
+        self.controller.get_stop_reason("swept", _COMPILED, 16),
     )
 
   def test_later_improvement_undoes_a_stop_from_the_default_case(self):
     # The default case runs first, at its default batch size 16, and completes
     # the patience with batch size 4 before batch size 8 has run.
     for batch_size, throughput in ((16, 100.0), (2, 100.0), (4, 101.0)):
-      base_test.note_throughput("swept", _COMPILED, batch_size, throughput)
-    self.assertIsNotNone(base_test.get_stop_reason("swept", _COMPILED, 32))
+      self.controller.note_throughput(
+          "swept", _COMPILED, batch_size, throughput
+      )
+    self.assertIsNotNone(
+        self.controller.get_stop_reason("swept", _COMPILED, 32)
+    )
 
     # Batch size 8 then improves the throughput by more than 3%, so batch size
     # 16 is the only one without improvement since and the sweep goes on.
-    base_test.note_throughput("swept", _COMPILED, 8, 120.0)
+    self.controller.note_throughput("swept", _COMPILED, 8, 120.0)
 
-    self.assertIsNone(base_test.get_stop_reason("swept", _COMPILED, 32))
+    self.assertIsNone(self.controller.get_stop_reason("swept", _COMPILED, 32))
 
   def test_case_without_throughput_does_not_count(self):
     self._run_measured("bs2_case", _measured_payload(2, 100.0))
@@ -943,7 +996,7 @@ class BaseBenchmarkTestBatchSweepTest(seed_test_utils.RepeatableTest):
 
   def test_stopping_is_per_run_mode(self):
     for batch_size in (2, 4, 8):
-      base_test.note_throughput("swept", _COMPILED, batch_size, 100.0)
+      self.controller.note_throughput("swept", _COMPILED, batch_size, 100.0)
     self.run_isolated.return_value = (base_test.Outcome.SUCCESS, None, None)
 
     self._run("eager_bs8_case")
@@ -953,20 +1006,22 @@ class BaseBenchmarkTestBatchSweepTest(seed_test_utils.RepeatableTest):
   def test_zero_min_improvement_measures_every_batch_size(self):
     with flagsaver.flagsaver((flags_lib.BATCH_SWEEP_MIN_IMPROVEMENT, 0.0)):
       for batch_size, throughput in ((2, 100.0), (4, 90.0), (8, 80.0)):
-        base_test.note_throughput("swept", _COMPILED, batch_size, throughput)
-      self.assertIsNone(base_test.get_stop_reason("swept", _COMPILED, 16))
+        self.controller.note_throughput(
+            "swept", _COMPILED, batch_size, throughput
+        )
+      self.assertIsNone(self.controller.get_stop_reason("swept", _COMPILED, 16))
 
   def test_stop_after_a_drop_keeps_the_best_batch_size(self):
-    base_test.note_throughput("swept", _COMPILED, 2, 100.0)
-    base_test.note_throughput("swept", _COMPILED, 4, 80.0)
-    base_test.note_throughput("swept", _COMPILED, 8, 90.0)
+    self.controller.note_throughput("swept", _COMPILED, 2, 100.0)
+    self.controller.note_throughput("swept", _COMPILED, 4, 80.0)
+    self.controller.note_throughput("swept", _COMPILED, 8, 90.0)
 
-    reason = base_test.get_stop_reason("swept", _COMPILED, 16)
+    reason = self.controller.get_stop_reason("swept", _COMPILED, 16)
 
     self.assertIn("batch sizes 4, 8 each improved", reason)
     self.assertIn("(the best is at batch size 2)", reason)
-    self.assertIsNone(base_test.get_stop_reason("swept", _COMPILED, 8))
-    self.assertIsNone(base_test.get_stop_reason("swept", _COMPILED, None))
+    self.assertIsNone(self.controller.get_stop_reason("swept", _COMPILED, 8))
+    self.assertIsNone(self.controller.get_stop_reason("swept", _COMPILED, None))
 
   def test_failed_case_stops_the_sweep(self):
     self.run_isolated.return_value = (
@@ -993,7 +1048,7 @@ class BaseBenchmarkTestBatchSweepTest(seed_test_utils.RepeatableTest):
   def test_crashed_or_timed_out_case_stops_the_sweep(self):
     for outcome in (base_test.Outcome.CRASHED, base_test.Outcome.TIMED_OUT):
       with self.subTest(outcome=outcome):
-        base_test._failed_batch_sizes.clear()  # pylint: disable=protected-access
+        self.controller.clear()
         self.run_isolated.reset_mock()
         self.run_isolated.return_value = (outcome, "child died", None)
         self._run("bs4_case")
@@ -1021,7 +1076,7 @@ class BaseBenchmarkTestBatchSweepTest(seed_test_utils.RepeatableTest):
     self.assertLen(result.skipped, 1)
 
   def test_failure_stops_only_larger_batch_sizes_of_its_run_mode(self):
-    base_test.note_failure("swept", _COMPILED, 4)
+    self.controller.note_failure("swept", _COMPILED, 4)
     self.run_isolated.return_value = (base_test.Outcome.SUCCESS, None, None)
 
     self._run("bs2_case")
@@ -1030,7 +1085,7 @@ class BaseBenchmarkTestBatchSweepTest(seed_test_utils.RepeatableTest):
     self.assertEqual(self.run_isolated.call_count, 2)
 
   def test_smaller_batch_sizes_still_run_after_out_of_memory(self):
-    base_test.note_out_of_memory("swept", _COMPILED, 4)
+    self.controller.note_out_of_memory("swept", _COMPILED, 4)
     self.run_isolated.return_value = (base_test.Outcome.SUCCESS, None, None)
 
     self._run("bs2_case")
@@ -1038,7 +1093,7 @@ class BaseBenchmarkTestBatchSweepTest(seed_test_utils.RepeatableTest):
     self.run_isolated.assert_called_once()
 
   def test_other_run_modes_still_run_after_out_of_memory(self):
-    base_test.note_out_of_memory("swept", _COMPILED, 4)
+    self.controller.note_out_of_memory("swept", _COMPILED, 4)
     self.run_isolated.return_value = (base_test.Outcome.SUCCESS, None, None)
 
     self._run("eager_bs8_case")
@@ -1073,14 +1128,20 @@ class BaseBenchmarkTestBatchSweepTest(seed_test_utils.RepeatableTest):
     )
 
   def test_get_out_of_memory_skip_reason(self):
-    reason = base_test.get_out_of_memory_skip_reason
+    reason = self.controller.get_out_of_memory_skip_reason
     self.assertIsNone(reason("swept", _COMPILED, 8))
-    base_test.note_out_of_memory("swept", _COMPILED, 8)
-    base_test.note_out_of_memory("swept", _COMPILED, 16)
+    self.controller.note_out_of_memory("swept", _COMPILED, 8)
+    self.controller.note_out_of_memory("swept", _COMPILED, 16)
     self.assertIsNone(reason("swept", _COMPILED, 4))
     self.assertIsNone(reason("swept", _COMPILED, None))
     self.assertIsNone(reason("swept", _EAGER, 16))
     self.assertIn("batch size 8", reason("swept", _COMPILED, 16))
+
+  def test_subclasses_get_isolated_sweep_controllers(self):
+    self.assertIsNot(
+        _FakeBenchmarkTest.sweep_controller,
+        _FakeBatchSweepTest.sweep_controller,
+    )
 
 
 if __name__ == "__main__":

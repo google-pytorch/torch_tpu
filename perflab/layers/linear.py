@@ -31,7 +31,7 @@ def _to_layer_args(config: configs.LinearConfig) -> builders.LayerArgs:
   )
 
 
-registration.add_layer_sweep(
+SPECS = registration.layer_sweep_specs(
     "linear",
     configs.LINEAR_CONFIGS,
     _to_layer_args,

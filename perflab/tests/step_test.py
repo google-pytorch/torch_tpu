@@ -19,21 +19,32 @@ import types
 from unittest import mock
 
 from absl.testing import absltest
-from absl.testing import flagsaver
 import torch
 import torch.nn as nn
-from torch_tpu._internal.optimizers import sgd
 from torch_tpu._internal.utils import test_utils
 from perflab import compile as compile_lib
-from perflab import discovery as discovery_lib
+from perflab import config as config_lib
+from perflab import descriptors
+from perflab import device_ops as device_ops_lib
 from perflab import measure as measure_lib
+from perflab import single_trace_trainer_adapter
 from perflab import step_lib
-from perflab import steps
 from perflab import target as target_lib
+from perflab import torch_compile
 from perflab import torch_device_ops
 from perflab.steps import decode
+from perflab.steps import resolve as step_resolve
+from perflab.steps import train as train_step
 from tests import seed_test_utils
 import transformers
+
+
+def _compile(stepper, compile_config, target):
+  stepper.compile(
+      compile_config,
+      target,
+      functools.partial(torch_compile.apply, compile_config, target=target),
+  )
 
 
 def mock_grad_probe(model, args, kwargs):
@@ -97,36 +108,33 @@ def _tied_logits(hidden: torch.Tensor, embed: nn.Embedding) -> torch.Tensor:
   return torch.nn.functional.linear(hidden, embed.weight)
 
 
-discovery_lib.import_submodules(steps)
+class StepperResolveTest(seed_test_utils.RepeatableTest):
 
-
-class StepperTypeTest(seed_test_utils.RepeatableTest):
-
-  def test_all_steps_registered(self):
-    self.assertEqual(
-        set(step_lib.STEPPERS),
-        {
-            step_lib.StepperType.FORWARD,
-            step_lib.StepperType.TRAINING,
-            step_lib.StepperType.SINGLE_TRACE_TRAINING,
-            step_lib.StepperType.DECODER_ONLY_DECODE,
-        },
-    )
-
-  def test_uniform_factory_shape(self):
-    """Every entry is a factory that returns a callable."""
-    for name in step_lib.StepperType:
-      self.assertTrue(callable(step_lib.STEPPERS[name]))
+  def test_resolve_stepper_dispatches_all_step_kinds_and_rejects_unknown(self):
+    self.assertFalse(hasattr(step_lib, "STEPPERS"))
+    self.assertFalse(hasattr(step_lib, "StepperType"))
+    for step in (
+        descriptors.Forward(),
+        descriptors.Training(),
+        descriptors.Training(single_trace=False),
+        descriptors.Decode(output_tokens=4, dynamism=True),
+    ):
+      with self.subTest(step=step):
+        self.assertIsInstance(step_resolve.resolve_stepper(step), step_lib.Step)
+    with self.assertRaisesRegex(TypeError, "Unsupported step descriptor"):
+      step_resolve.resolve_stepper(object())  # type: ignore[arg-type]
 
   def test_training_bad_accum_steps_rejected(self):
     with self.assertRaises(ValueError):  # ASSERT_RAISES_OK=benchmark
-      step_lib.resolve_stepper(step_lib.StepperType.TRAINING, accum_steps=0)
+      descriptors.Training(accum_steps=0)
 
   def test_forward_runs_under_no_grad(self):
     model = _mlp()
-    stepper = step_lib.resolve_stepper(step_lib.StepperType.FORWARD)
-    stepper.init_with_benchmark_args(model, (torch.randn(2, 4),), {})
-    out = stepper.get_step_fn()()
+    stepper = step_resolve.resolve_stepper(descriptors.Forward())
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(torch.randn(2, 4),))
+    )
+    out = stepper.run()
     self.assertFalse(
         out.requires_grad, "Expected forward to run under inference_mode"
     )
@@ -134,39 +142,46 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
   def test_forward_splats_args_and_kwargs(self):
     model = mock.MagicMock()
     model.return_value = torch.tensor(1.0)
-    stepper = step_lib.resolve_stepper(step_lib.StepperType.FORWARD)
+    stepper = step_resolve.resolve_stepper(descriptors.Forward())
     x, y = torch.randn(2, 4), torch.tensor([0, 1])
-    stepper.init_with_benchmark_args(model, (x,), {"labels": y})
-    out = stepper.get_step_fn()()
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,), kwargs={"labels": y})
+    )
+    out = stepper.run()
     self.assertEqual(out, torch.tensor(1.0))
     model.assert_called_once_with(x, labels=y)
 
   def test_forward_leaves_params_unchanged(self):
     model = _mlp()
-    stepper = step_lib.resolve_stepper(step_lib.StepperType.FORWARD)
+    stepper = step_resolve.resolve_stepper(descriptors.Forward())
     before = [p.clone() for p in model.parameters()]
-    stepper.init_with_benchmark_args(model, (torch.randn(2, 4),), {})
-    stepper.get_step_fn()()
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(torch.randn(2, 4),))
+    )
+    stepper.run()
     for b, p in zip(before, model.parameters()):
       self.assertTrue(torch.equal(b, p))
 
   def _grads_after_training_step(self, accum_steps, batches, lr=0.0):
-    """Run one training step and return the grads that were computed"""
+    """Run one training step and return the grads that were computed."""
     model = _mlp(seed=1234)
-    opt = torch.optim.SGD(model.parameters(), lr=lr)
 
     def compute_loss(m, args, kwargs):  # pylint: disable=unused-argument
       # Deterministic per-call: pull the next micro-batch off the closure list.
       inputs, labels = kwargs["batches"].pop(0)
       return nn.functional.cross_entropy(m(inputs), labels)
 
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING,
-        accum_steps=accum_steps,
-        compute_loss=compute_loss,
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(
+            optimizer=descriptors.AdamW(lr=lr),
+            accum_steps=accum_steps,
+            loss=compute_loss,
+        )
     )
-    stepper.init_with_benchmark_args(model, (), {"batches": list(batches)}, opt)
-    stepper.get_step_fn()()
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"batches": list(batches)})
+    )
+    stepper.run()
     return [p.grad.clone() for p in model.parameters()]
 
   def test_accum_b_matches_accum_1_on_full_batch(self):
@@ -192,13 +207,16 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
   def test_training_updates_params(self):
     """Catches when the optimizer is bound to stale tensors."""
     model = _mlp(seed=99)
-    opt = torch.optim.SGD(model.parameters(), lr=0.1)
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING, compute_loss=mock_grad_probe
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(
+            optimizer=descriptors.AdamW(lr=0.1), loss=mock_grad_probe
+        )
     )
     before = [p.clone() for p in model.parameters()]
-    stepper.init_with_benchmark_args(model, (torch.randn(4, 4),), {}, opt)
-    stepper.get_step_fn()()
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(torch.randn(4, 4),))
+    )
+    stepper.run()
     changed = [
         not torch.equal(b, p) for b, p in zip(before, model.parameters())
     ]
@@ -208,61 +226,73 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
 
   def test_training_one_step_is_one_optimizer_update(self):
     model = _mlp()
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING,
-        accum_steps=3,
-        compute_loss=mock_grad_probe,
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(
+            optimizer=descriptors.AdamW(lr=0.01),
+            accum_steps=3,
+            loss=mock_grad_probe,
+        )
     )
+    steps_taken = 0
+    orig_step = torch.optim.AdamW.step
 
-    class CountingSGD(torch.optim.SGD):
-      steps = 0
+    def counting_step(opt_self, *a, **kw):
+      nonlocal steps_taken
+      steps_taken += 1
+      return orig_step(opt_self, *a, **kw)
 
-      def step(self, *a, **kw):
-        CountingSGD.steps += 1
-        return super().step(*a, **kw)
-
-    opt = CountingSGD(model.parameters(), lr=0.01)
-    stepper.init_with_benchmark_args(model, (torch.randn(2, 4),), {}, opt)
-    stepper.get_step_fn()()
+    with mock.patch.object(torch.optim.AdamW, "step", new=counting_step):
+      stepper.init_with_benchmark_args(
+          descriptors.ModelInputs(model=model, args=(torch.randn(2, 4),))
+      )
+      stepper.run()
     self.assertEqual(
-        CountingSGD.steps,
+        steps_taken,
         1,
-        (
-            "Expected one optimizer step per training step, got "
-            f"{CountingSGD.steps}"
-        ),
+        f"Expected one optimizer step per training step, got {steps_taken}",
     )
 
   def test_training_grads_zeroed_each_step(self):
     """Without zero_grad, gradients accumulate across timed steps."""
     model = _mlp()
     # Learning rate is set to 0.0 to prevent the model parameters from updating.
-    opt = torch.optim.SGD(model.parameters(), lr=0.0)
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING, compute_loss=mock_grad_probe
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(
+            optimizer=descriptors.AdamW(lr=0.0), loss=mock_grad_probe
+        )
     )
     x = torch.randn(4, 4)
-    stepper.init_with_benchmark_args(model, (x,), {}, opt)
-    stepper.get_step_fn()()
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,))
+    )
+    stepper.run()
     first = [p.grad.clone() for p in model.parameters()]
-    stepper.get_step_fn()()
+    stepper.run()
     second = [p.grad.clone() for p in model.parameters()]
     for a, b in zip(first, second):
       test_utils.assert_close(a, b, rtol=1e-5, atol=1e-6)
 
-  def test_training_requires_optimizer(self):
-    stepper = step_lib.resolve_stepper(step_lib.StepperType.TRAINING)
-    with self.assertRaises(TypeError):  # ASSERT_RAISES_OK=benchmark
-      stepper.init_with_benchmark_args(_mlp(), (torch.randn(2, 4),), {})
+  def test_training_rejects_unsupported_optimizer_descriptor(self):
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(optimizer=object())  # pytype: disable=wrong-arg-types
+    )
+    with self.assertRaisesRegex(TypeError, "Unsupported optimizer descriptor"):
+      stepper.init_with_benchmark_args(
+          descriptors.ModelInputs(model=_mlp(), args=(torch.randn(2, 4),))
+      )
 
   def test_training_get_params_strips_torch_compile_prefix(self):
     model = _mlp()
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING, use_single_trace=False
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(
+            optimizer=descriptors.AdamW(lr=0.0), single_trace=False
+        )
     )
-    opt = torch.optim.SGD(model.parameters(), lr=0.0)
     stepper.init_with_benchmark_args(
-        torch.compile(model, backend="eager"), (torch.randn(2, 4),), {}, opt
+        descriptors.ModelInputs(
+            model=torch.compile(model, backend="eager"),
+            args=(torch.randn(2, 4),),
+        )
     )
     params = stepper.get_params()
     self.assertEqual(list(params), [n for n, _ in model.named_parameters()])
@@ -273,14 +303,15 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     my_loss = mock.MagicMock(return_value=torch.tensor(1.0, requires_grad=True))
 
     model = _mlp()
-    opt = torch.optim.SGD(model.parameters(), lr=0.0)
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING, compute_loss=my_loss
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(optimizer=descriptors.AdamW(lr=0.0), loss=my_loss)
     )
     args = (torch.randn(2, 4),)
     kwargs = {}
-    stepper.init_with_benchmark_args(model, args, kwargs, opt)
-    stepper.get_step_fn()()
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=args, kwargs=kwargs)
+    )
+    stepper.run()
     my_loss.assert_called_once_with(model, args, kwargs)
 
   def test_standard_training_returns_last_micro_batch_loss(self):
@@ -292,15 +323,18 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
       return next(losses)
 
     model = _mlp()
-    opt = torch.optim.SGD(model.parameters(), lr=0.0)
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING,
-        accum_steps=2,
-        compute_loss=compute_loss,
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(
+            optimizer=descriptors.AdamW(lr=0.0),
+            accum_steps=2,
+            loss=compute_loss,
+        )
     )
-    stepper.init_with_benchmark_args(model, (torch.randn(2, 4),), {}, opt)
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(torch.randn(2, 4),))
+    )
 
-    loss = stepper.get_step_fn()()
+    loss = stepper.run()
 
     test_utils.assert_close(loss, torch.tensor(3.0))  # 6 / accum_steps
 
@@ -312,37 +346,48 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
   def test_inference_through_measure(self):
     ops = self._ops()
     model, x = _mlp().to(ops.device), torch.randn(4, 4, device=ops.device)
-    stepper = step_lib.resolve_stepper(step_lib.StepperType.FORWARD)
-    stepper.init_with_benchmark_args(model, (x,), {})
-    with flagsaver.flagsaver(
-        min_warmup_steps=1, max_warmup_steps=5, post_warmup_steps=3
-    ):
-      m = measure_lib.measure(
-          stepper,
-          ops,
-          name="mlp_inference",
-      )
+    stepper = step_resolve.resolve_stepper(descriptors.Forward())
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,))
+    )
+    m = measure_lib.measure(
+        stepper,
+        ops.to_backend(device_ops_lib.SingleProcessCoordinator()),
+        config_lib.MeasureConfig(
+            min_warmup_steps=1,
+            max_warmup_steps=5,
+            post_warmup_steps=3,
+            device_time_steps=0,
+        ),
+        name="mlp_inference",
+    )
     self.assertGreaterEqual(m.post_warmup_step_time_seconds, 0.0)
 
   def test_training_through_measure(self):
     ops = self._ops()
     model = _mlp().to(ops.device)
-    opt = torch.optim.SGD(model.parameters(), lr=1e-3)
     x = torch.randn(4, 4, device=ops.device)
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING,
-        accum_steps=2,
-        compute_loss=mock_grad_probe,
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(
+            optimizer=descriptors.AdamW(lr=1e-3),
+            accum_steps=2,
+            loss=mock_grad_probe,
+        )
     )
-    stepper.init_with_benchmark_args(model, (x,), {}, opt)
-    with flagsaver.flagsaver(
-        min_warmup_steps=1, max_warmup_steps=5, post_warmup_steps=3
-    ):
-      m = measure_lib.measure(
-          stepper,
-          ops,
-          name="mlp_training",
-      )
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,))
+    )
+    m = measure_lib.measure(
+        stepper,
+        ops.to_backend(device_ops_lib.SingleProcessCoordinator()),
+        config_lib.MeasureConfig(
+            min_warmup_steps=1,
+            max_warmup_steps=5,
+            post_warmup_steps=3,
+            device_time_steps=0,
+        ),
+        name="mlp_training",
+    )
     self.assertGreaterEqual(m.post_warmup_step_time_seconds, 0.0)
     self.assertGreater(m.e2e_wall_time_seconds, 0.0)
 
@@ -367,7 +412,9 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     x = torch.randint(0, 16, (1, prompt_len), device=ops.device)
 
     stepper = decode.decode()
-    stepper.init_with_benchmark_args(model, (), {"input_ids": x})
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"input_ids": x})
+    )
 
     cache = stepper.get_cache()
 
@@ -376,7 +423,7 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     self.assertEqual(cache.get_seq_length(), 0)
     cache_state_pre = cache.layers[0].keys.clone()
 
-    stepper.pre_warmup_init()
+    stepper.prepare()
     torch.accelerator.synchronize()
     self.assertEqual(cache.get_seq_length(), prompt_len)
     self.assertIsNotNone(stepper.next_token)
@@ -384,8 +431,8 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     cache_state_post_prefill = cache.layers[0].keys.clone()
     self.assertFalse(torch.equal(cache_state_pre, cache_state_post_prefill))
 
-    step_fn = stepper.get_step_fn()
-    _ = step_fn()
+    stepper.materialize()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     self.assertEqual(cache.get_seq_length(), prompt_len + stepper.output_tokens)
 
@@ -394,8 +441,8 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
         torch.equal(cache_state_post_prefill, cache_state_post_step1)
     )
 
-    stepper.post_warmup_hook()
-    _ = step_fn()
+    stepper.reset()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     self.assertEqual(cache.get_seq_length(), prompt_len + stepper.output_tokens)
 
@@ -420,29 +467,31 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     x = torch.randint(0, 16, (1, prompt_len), device=ops.device)
 
     stepper = decode.decode(output_tokens=8, dynamism=True)
-    stepper.init_with_benchmark_args(model, (), {"input_ids": x})
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"input_ids": x})
+    )
 
     cache = stepper.get_cache()
     self.assertIsInstance(cache, transformers.cache_utils.DynamicCache)
     self.assertEqual(cache.get_seq_length(), 0)
 
-    stepper.pre_warmup_init()
+    stepper.prepare()
     torch.accelerator.synchronize()
     cache = stepper.get_cache()
     self.assertEqual(cache.get_seq_length(), prompt_len)
     self.assertIsNotNone(stepper.next_token)
 
-    step_fn = stepper.get_step_fn()
-    _ = step_fn()
+    stepper.materialize()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     cache = stepper.get_cache()
     self.assertEqual(cache.get_seq_length(), prompt_len + stepper.output_tokens)
 
-    stepper.post_warmup_hook()
+    stepper.reset()
     cache = stepper.get_cache()
     self.assertEqual(cache.get_seq_length(), prompt_len)
 
-    _ = step_fn()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     cache = stepper.get_cache()
     self.assertEqual(cache.get_seq_length(), prompt_len + stepper.output_tokens)
@@ -523,27 +572,29 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     x = torch.randint(0, 16, (1, prompt_len), device=ops.device)
 
     stepper = decode.decode(output_tokens=4, dynamism=True)
-    stepper.init_with_benchmark_args(model, (), {"input_ids": x})
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"input_ids": x})
+    )
 
     cache = stepper.get_cache()
     self.assertIsInstance(cache, transformers.cache_utils.DynamicCache)
 
-    stepper.pre_warmup_init()
+    stepper.prepare()
     torch.accelerator.synchronize()
     self.assertIsNotNone(stepper.next_token)
 
-    step_fn = stepper.get_step_fn()
-    _ = step_fn()
+    stepper.materialize()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     self.assertEqual(stepper.current_pos, prompt_len + stepper.output_tokens)
 
     # post_warmup_hook on hybrid dynamic cache should succeed w/o crop error
-    stepper.post_warmup_hook()
+    stepper.reset()
     torch.accelerator.synchronize()
     self.assertEqual(stepper.current_pos, prompt_len)
     self.assertTrue(torch.equal(stepper.next_token, stepper.prefill_next_token))
 
-    _ = step_fn()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     self.assertEqual(stepper.current_pos, prompt_len + stepper.output_tokens)
 
@@ -569,18 +620,20 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
       x = torch.randint(0, 16, (1, prompt_len), device=ops.device)
 
       stepper = decode.decode(output_tokens=8)
-      stepper.init_with_benchmark_args(model, (), {"input_ids": x})
+      stepper.init_with_benchmark_args(
+          descriptors.ModelInputs(model=model, kwargs={"input_ids": x})
+      )
       target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
       compile_config = compile_lib.CompileConfig(
           scope=compile_lib.Scope.MODEL, dynamic=False
       )
-      stepper.compile(compile_config, target)
+      _compile(stepper, compile_config, target)
 
       cache = stepper.get_cache()
       cache_state_pre = cache.layers[0].keys.clone()
       prompt_len = stepper.prompt_len
 
-      stepper.pre_warmup_init()
+      stepper.prepare()
       torch.accelerator.synchronize()
 
       self.assertEqual(cache.get_seq_length(), prompt_len)
@@ -589,21 +642,21 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
       cache_state_post_prefill = cache.layers[0].keys.clone()
       self.assertFalse(torch.equal(cache_state_pre, cache_state_post_prefill))
 
-      step_fn = stepper.get_step_fn()
+      stepper.materialize()
       torch.accelerator.synchronize()
 
       for _ in range(3):
-        _ = step_fn()
+        _ = stepper.run()
         torch.accelerator.synchronize()
         self.assertEqual(cache.get_seq_length(), prompt_len + 8)
 
-        stepper.post_warmup_hook()
+        stepper.reset()
         torch.accelerator.synchronize()
         self.assertEqual(cache.get_seq_length(), prompt_len)
 
       post_warmup_comp_cache_miss = getattr(torch, "tpu")._get_cache_misses()
 
-      _ = step_fn()
+      _ = stepper.run()
 
       torch.accelerator.synchronize()
       self.assertEqual(
@@ -631,15 +684,20 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     x = torch.randint(0, 16, (1, 4), device=ops.device)
 
     stepper = decode.decode(output_tokens=8)
-    stepper.init_with_benchmark_args(model, (), {"input_ids": x})
-    with flagsaver.flagsaver(
-        min_warmup_steps=1, max_warmup_steps=5, post_warmup_steps=3
-    ):
-      m = measure_lib.measure(
-          stepper,
-          ops,
-          name="llama_decode",
-      )
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"input_ids": x})
+    )
+    m = measure_lib.measure(
+        stepper,
+        ops.to_backend(device_ops_lib.SingleProcessCoordinator()),
+        config_lib.MeasureConfig(
+            min_warmup_steps=1,
+            max_warmup_steps=5,
+            post_warmup_steps=3,
+            device_time_steps=0,
+        ),
+        name="llama_decode",
+    )
     self.assertLessEqual(m.num_warmup_steps, 5)
     self.assertGreaterEqual(m.post_warmup_step_time_seconds, 0.0)
     self.assertGreater(m.e2e_wall_time_seconds, 0.0)
@@ -647,16 +705,17 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
   def test_single_trace_training_updates_params(self):
     ops = self._ops()
     model = _mlp(seed=99).to(ops.device)
-    opt = sgd.ReferenceSgd(lr=0.1)
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.SINGLE_TRACE_TRAINING
+    stepper = train_step.SingleTraceTrainingStepper(
+        optimizer=descriptors.AdamW(lr=0.1)
     )
     before = {
         name: p.detach().cpu().clone() for name, p in model.named_parameters()
     }
     x = torch.randn(4, 4, device=ops.device)
-    stepper.init_with_benchmark_args(model, (x,), {}, opt)
-    stepper.get_step_fn()()
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,))
+    )
+    stepper.run()
     after = stepper.get_params()
     changed = [
         not torch.equal(before[name], after[name].cpu()) for name in before
@@ -666,17 +725,56 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
         "Expected training params to change after single trace training step.",
     )
 
+  def test_single_trace_infers_bfloat16_moments_from_adamw_descriptor(self):
+    desc = descriptors.AdamW(
+        lr=3e-4, weight_decay=0.05, betas=(0.85, 0.95), eps=1e-6
+    )
+    bf16_model = nn.Linear(4, 3, dtype=torch.bfloat16)
+    fp32_model = nn.Linear(4, 3, dtype=torch.float32)
+    mixed_model = nn.Sequential(
+        nn.Linear(4, 3, dtype=torch.bfloat16),
+        nn.Linear(3, 2, dtype=torch.float32),
+    )
+    for label, model, expected_bf16 in (
+        ("all_bf16", bf16_model, True),
+        ("all_fp32", fp32_model, False),
+        ("mixed", mixed_model, False),
+    ):
+      with self.subTest(label):
+        stepper = train_step.SingleTraceTrainingStepper(optimizer=desc)
+        stepper.init_with_benchmark_args(
+            descriptors.ModelInputs(
+                model=model, args=(torch.randn(2, 4, dtype=torch.bfloat16),)
+            )
+        )
+        trainer = stepper._trainer  # pylint: disable=protected-access
+        self.assertIsNotNone(trainer)
+        built_opt = trainer._optimizer  # pylint: disable=protected-access
+        self.assertIsInstance(
+            built_opt, single_trace_trainer_adapter.ReferenceAdamW
+        )
+        self.assertIs(built_opt._use_bfloat16_moments, expected_bf16)  # pylint: disable=protected-access
+        self.assertEqual(built_opt._beta1, 0.85)  # pylint: disable=protected-access
+        self.assertEqual(built_opt._beta2, 0.95)  # pylint: disable=protected-access
+        self.assertEqual(built_opt._eps, 1e-6)  # pylint: disable=protected-access
+        param_group = trainer._param_group  # pylint: disable=protected-access
+        for name, param in model.named_parameters():
+          key = name.replace(".", "_")
+          expected_dtype = torch.bfloat16 if expected_bf16 else param.dtype
+          self.assertEqual(param_group.opt_state_m[key].dtype, expected_dtype)
+          self.assertEqual(param_group.opt_state_v[key].dtype, expected_dtype)
+
   def _assert_gradient_only_step(self, stepper, model):
     """Steps twice and checks that grads are set and params are unchanged."""
     before = {
         name: p.detach().cpu().clone() for name, p in model.named_parameters()
     }
-    stepper.get_step_fn()()
+    stepper.run()
     first = {
         name: p.grad.detach().cpu().clone()
         for name, p in model.named_parameters()
     }
-    stepper.get_step_fn()()
+    stepper.run()
     after = stepper.get_params()
     for name, p in model.named_parameters():
       self.assertTrue(torch.equal(before[name], after[name].cpu()), name)
@@ -687,36 +785,40 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
   def test_single_trace_training_without_optimizer_is_gradient_only(self):
     ops = self._ops()
     model = _mlp(seed=99).to(ops.device)
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.SINGLE_TRACE_TRAINING
-    )
+    stepper = train_step.SingleTraceTrainingStepper(optimizer=None)
     x = torch.randn(4, 4, device=ops.device)
-    stepper.init_with_benchmark_args(model, (x,), {}, None)
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,))
+    )
     self.assertIsNone(stepper._trainer._optimizer)
     self._assert_gradient_only_step(stepper, model)
 
   def test_training_stepper_without_optimizer_dispatch_eager(self):
     ops = self._ops()
     model = _mlp(seed=42).to(ops.device)
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING, compute_loss=mock_grad_probe
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(optimizer=None, loss=mock_grad_probe)
     )
     x = torch.randn(4, 4, device=ops.device)
-    stepper.init_with_benchmark_args(model, (x,), {}, None)
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,))
+    )
     self._assert_gradient_only_step(stepper, model)
     self.assertIsNone(stepper._trainer)
 
   def test_training_stepper_without_optimizer_dispatch_compiled(self):
     ops = self._ops()
     model = _mlp(seed=42).to(ops.device)
-    stepper = step_lib.resolve_stepper(step_lib.StepperType.TRAINING)
+    stepper = step_resolve.resolve_stepper(descriptors.Training(optimizer=None))
     x = torch.randn(4, 4, device=ops.device)
-    stepper.init_with_benchmark_args(model, (x,), {}, None)
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,))
+    )
     target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
     compile_config = compile_lib.CompileConfig(
         scope=compile_lib.Scope.STEP, dynamic=False
     )
-    stepper.compile(compile_config, target)
+    _compile(stepper, compile_config, target)
     # The single-trace path is kept (no fallback) and runs without an
     # optimizer.
     self.assertIsNotNone(stepper._trainer)
@@ -727,15 +829,18 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
   def test_training_stepper_composite_dispatch_eager(self):
     ops = self._ops()
     model = _mlp(seed=42).to(ops.device)
-    opt = torch.optim.SGD(model.parameters(), lr=0.1)
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING, compute_loss=mock_grad_probe
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(
+            optimizer=descriptors.AdamW(lr=0.1), loss=mock_grad_probe
+        )
     )
     x = torch.randn(4, 4, device=ops.device)
-    stepper.init_with_benchmark_args(model, (x,), {}, opt)
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,))
+    )
     self.assertIsNone(stepper._trainer)
     before = [p.clone() for p in model.parameters()]
-    loss = stepper.get_step_fn()()
+    loss = stepper.run()
     self.assertIsNone(stepper._trainer)
     changed = [
         not torch.equal(b, p) for b, p in zip(before, model.parameters())
@@ -748,24 +853,27 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
   def test_training_stepper_composite_dispatch_compiled(self):
     ops = self._ops()
     model = _mlp(seed=42).to(ops.device)
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING, compute_loss=mock_grad_probe
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(
+            optimizer=descriptors.AdamW(lr=1e-3), loss=mock_grad_probe
+        )
     )
     x = torch.randn(4, 4, device=ops.device)
     with torch.no_grad():
       expected_loss = mock_grad_probe(model, (x,), {})
-    stepper.init_with_benchmark_args(model, (x,), {}, opt)
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,))
+    )
     target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
     compile_config = compile_lib.CompileConfig(
         scope=compile_lib.Scope.STEP, dynamic=False
     )
-    stepper.compile(compile_config, target)
+    _compile(stepper, compile_config, target)
     self.assertIsNotNone(stepper._trainer)
     before = {
         name: p.detach().cpu().clone() for name, p in model.named_parameters()
     }
-    loss = stepper.get_step_fn()()
+    loss = stepper.run()
     # The loss must come from `compute_loss` (a sum) rather than the built-in
     # loss (a mean).
     test_utils.assert_close(loss, expected_loss)
@@ -778,95 +886,90 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
   def test_training_stepper_composite_dispatch_compiled_disabled(self):
     ops = self._ops()
     model = _mlp(seed=42).to(ops.device)
-    opt = torch.optim.SGD(model.parameters(), lr=0.1)
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING,
-        compute_loss=mock_grad_probe,
-        use_single_trace=False,
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(
+            optimizer=descriptors.AdamW(lr=0.1),
+            loss=mock_grad_probe,
+            single_trace=False,
+        )
     )
     x = torch.randn(4, 4, device=ops.device)
-    stepper.init_with_benchmark_args(model, (x,), {}, opt)
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,))
+    )
     target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
     compile_config = compile_lib.CompileConfig(
         scope=compile_lib.Scope.STEP, dynamic=False
     )
-    stepper.compile(compile_config, target)
+    _compile(stepper, compile_config, target)
     self.assertIsNone(stepper._trainer)
 
   def test_training_stepper_uses_standard_stepper_on_gpu(self):
     ops = self._ops()
     model = _mlp(seed=42).to(ops.device)
-    opt = torch.optim.SGD(model.parameters(), lr=0.1)
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING, compute_loss=mock_grad_probe
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(
+            optimizer=descriptors.AdamW(lr=0.1), loss=mock_grad_probe
+        )
     )
     x = torch.randn(4, 4, device=ops.device)
-    stepper.init_with_benchmark_args(model, (x,), {}, opt)
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,))
+    )
     target = target_lib.make_target(platform=target_lib.Platform.B200_1)
     compile_config = compile_lib.CompileConfig(
         scope=compile_lib.Scope.STEP, dynamic=False
     )
-    stepper.compile(compile_config, target)
+    _compile(stepper, compile_config, target)
     self.assertIsNone(stepper._trainer)
 
   def test_training_stepper_composite_dispatch_accum_steps(self):
     ops = self._ops()
     model = _mlp(seed=42).to(ops.device)
-    opt = torch.optim.SGD(model.parameters(), lr=0.1)
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING,
-        accum_steps=2,
-        compute_loss=mock_grad_probe,
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(
+            optimizer=descriptors.AdamW(lr=0.1),
+            accum_steps=2,
+            loss=mock_grad_probe,
+        )
     )
     x = torch.randn(4, 4, device=ops.device)
-    stepper.init_with_benchmark_args(model, (x,), {}, opt)
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,))
+    )
     target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
     compile_config = compile_lib.CompileConfig(
         scope=compile_lib.Scope.STEP, dynamic=False
     )
-    stepper.compile(compile_config, target)
+    _compile(stepper, compile_config, target)
     self.assertIsNone(stepper._trainer)
 
-  def test_training_stepper_falls_back_on_unsupported_optimizer(self):
+  def test_training_stepper_falls_back_on_single_trace_init_error(self):
     ops = self._ops()
     model = _mlp(seed=42).to(ops.device)
-    opt = torch.optim.RMSprop(model.parameters(), lr=1e-3)
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING,
-        compute_loss=mock_grad_probe,
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(
+            optimizer=descriptors.AdamW(lr=1e-3), loss=mock_grad_probe
+        )
     )
     x = torch.randn(4, 4, device=ops.device)
-    stepper.init_with_benchmark_args(model, (x,), {}, opt)
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,))
+    )
     target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
     compile_config = compile_lib.CompileConfig(
         scope=compile_lib.Scope.STEP, dynamic=False
     )
-    stepper.compile(compile_config, target)
-    self.assertIsNone(stepper._trainer)
-    loss = stepper.get_step_fn()()
-    self.assertIsNotNone(loss)
-
-  def test_training_stepper_falls_back_on_adam_with_weight_decay(self):
-    ops = self._ops()
-    model = _mlp(seed=42).to(ops.device)
-    for opt in (
-        torch.optim.Adam(model.parameters(), lr=1e-3, weight_decay=1e-2),
-        torch.optim.AdamW(model.parameters(), lr=1e-3, amsgrad=True),
+    with mock.patch.object(
+        single_trace_trainer_adapter,
+        "SingleTraceTrainerAdapter",
+        side_effect=RuntimeError("unsupported"),
+        autospec=True,
     ):
-      stepper = step_lib.resolve_stepper(
-          step_lib.StepperType.TRAINING,
-          compute_loss=mock_grad_probe,
-      )
-      x = torch.randn(4, 4, device=ops.device)
-      stepper.init_with_benchmark_args(model, (x,), {}, opt)
-      target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
-      compile_config = compile_lib.CompileConfig(
-          scope=compile_lib.Scope.STEP, dynamic=False
-      )
-      stepper.compile(compile_config, target)
-      self.assertIsNone(stepper._trainer)
-      loss = stepper.get_step_fn()()
-      self.assertIsNotNone(loss)
+      _compile(stepper, compile_config, target)
+    self.assertIsNone(stepper._trainer)
+    loss = stepper.run()
+    self.assertIsNotNone(loss)
 
   def test_single_trace_training_handles_none_dict_loss_with_sample(self):
     ops = self._ops()
@@ -882,46 +985,52 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
         return {"loss": None, "sample": self.inner(x)}
 
     model = SampleDictModel(base_mlp)
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
     x = torch.randn(4, 4, device=ops.device)
     with torch.no_grad():
       expected_loss = base_mlp(x).mean()
 
-    stepper = step_lib.resolve_stepper(step_lib.StepperType.TRAINING)
-    stepper.init_with_benchmark_args(model, (x,), {}, opt)
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(optimizer=descriptors.AdamW(lr=1e-3))
+    )
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,))
+    )
     target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
     compile_config = compile_lib.CompileConfig(
         scope=compile_lib.Scope.STEP, dynamic=False
     )
-    stepper.compile(compile_config, target)
+    _compile(stepper, compile_config, target)
     self.assertIsNotNone(stepper._trainer)
-    loss = stepper.get_step_fn()()
+    loss = stepper.run()
     test_utils.assert_close(loss, expected_loss)
 
   def test_single_trace_training_supports_positional_and_keyword_inputs(self):
     ops = self._ops()
     model = _mlp(seed=42).to(ops.device)
-    opt = torch.optim.Adam(model.parameters(), lr=1e-3, weight_decay=0.0)
     x = torch.randn(4, 4, device=ops.device)
     scale = torch.tensor(2.0, device=ops.device)
 
     def compute_loss(m, args, kwargs):
       return (m(*args) * kwargs["scale"]).sum()
 
-    stepper = step_lib.resolve_stepper(
-        step_lib.StepperType.TRAINING,
-        compute_loss=compute_loss,
+    stepper = step_resolve.resolve_stepper(
+        descriptors.Training(
+            optimizer=descriptors.AdamW(lr=1e-3, weight_decay=0.0),
+            loss=compute_loss,
+        )
     )
     with torch.no_grad():
       expected_loss = compute_loss(model, (x,), {"scale": scale})
-    stepper.init_with_benchmark_args(model, (x,), {"scale": scale}, opt)
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, args=(x,), kwargs={"scale": scale})
+    )
     target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
     compile_config = compile_lib.CompileConfig(
         scope=compile_lib.Scope.STEP, dynamic=False
     )
-    stepper.compile(compile_config, target)
+    _compile(stepper, compile_config, target)
     self.assertIsNotNone(stepper._trainer)
-    loss = stepper.get_step_fn()()
+    loss = stepper.run()
     test_utils.assert_close(loss, expected_loss)
 
   def test_decode_safe_get_helper(self):
@@ -1000,7 +1109,9 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     x = torch.randint(0, 16, (2, 8), device=ops.device)
 
     stepper_gpt2 = decode.DecodeStepper(output_tokens=4, dynamism=True)
-    stepper_gpt2.init_with_benchmark_args(model_gpt2, (), {"input_ids": x})
+    stepper_gpt2.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model_gpt2, kwargs={"input_ids": x})
+    )
     self.assertEqual(stepper_gpt2.num_heads, 4)
     self.assertEqual(stepper_gpt2.head_dim, 16)  # 64 // 4
 
@@ -1014,7 +1125,9 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     )
     model_t5 = mock.MagicMock(config=cfg_t5, dtype=torch.float32)
     stepper_t5 = decode.DecodeStepper(output_tokens=4, dynamism=True)
-    stepper_t5.init_with_benchmark_args(model_t5, (), {"input_ids": x})
+    stepper_t5.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model_t5, kwargs={"input_ids": x})
+    )
     self.assertEqual(stepper_t5.num_heads, 8)
     self.assertEqual(stepper_t5.head_dim, 32)
 
@@ -1031,7 +1144,9 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     root_cfg.get_text_config = mock.MagicMock(return_value=nested_text_cfg)
     model_multimodal = mock.MagicMock(config=root_cfg, dtype=torch.bfloat16)
     stepper_mm = decode.DecodeStepper(output_tokens=4, dynamism=True)
-    stepper_mm.init_with_benchmark_args(model_multimodal, (), {"input_ids": x})
+    stepper_mm.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model_multimodal, kwargs={"input_ids": x})
+    )
     self.assertEqual(stepper_mm.num_heads, 4)
     self.assertEqual(stepper_mm.head_dim, 64)
 
@@ -1049,7 +1164,9 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     )
     model_dict = mock.MagicMock(config=root_dict_cfg, dtype=torch.bfloat16)
     stepper_dict = decode.DecodeStepper(output_tokens=4, dynamism=True)
-    stepper_dict.init_with_benchmark_args(model_dict, (), {"input_ids": x})
+    stepper_dict.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model_dict, kwargs={"input_ids": x})
+    )
     self.assertEqual(stepper_dict.num_heads, 2)
     self.assertEqual(stepper_dict.head_dim, 32)
 
@@ -1057,7 +1174,9 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     empty_cfg = transformers.PretrainedConfig(num_hidden_layers=1)
     model_empty = mock.MagicMock(config=empty_cfg, dtype=torch.bfloat16)
     stepper_empty = decode.DecodeStepper(output_tokens=4, dynamism=True)
-    stepper_empty.init_with_benchmark_args(model_empty, (), {"input_ids": x})
+    stepper_empty.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model_empty, kwargs={"input_ids": x})
+    )
     self.assertEqual(stepper_empty.num_heads, 1)
     self.assertEqual(stepper_empty.head_dim, 1)
 
@@ -1083,20 +1202,22 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     x = torch.randint(0, 16, (1, prompt_len), device=ops.device)
 
     stepper = decode.decode(output_tokens=4, dynamism=True)
-    stepper.init_with_benchmark_args(model, (), {"input_ids": x})
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"input_ids": x})
+    )
 
     cache = stepper.get_cache()
     self.assertIsInstance(cache, transformers.cache_utils.DynamicCache)
     self.assertEqual(cache.get_seq_length(), 0)
 
-    stepper.pre_warmup_init()
+    stepper.prepare()
     torch.accelerator.synchronize()
     cache = stepper.get_cache()
     self.assertEqual(cache.get_seq_length(), prompt_len)
     self.assertIsNotNone(stepper.next_token)
 
-    step_fn = stepper.get_step_fn()
-    _ = step_fn()
+    stepper.materialize()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     cache = stepper.get_cache()
     self.assertEqual(cache.get_seq_length(), prompt_len + stepper.output_tokens)
@@ -1337,9 +1458,12 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     model_static = transformers.GPT2LMHeadModel(config_static).to(ops.device)
     stepper_static = decode.decode(output_tokens=4, dynamism=False)
     stepper_static.init_with_benchmark_args(
-        model_static,
-        (),
-        {"input_ids": torch.randint(0, 16, (1, 4), device=ops.device)},
+        descriptors.ModelInputs(
+            model=model_static,
+            kwargs={
+                "input_ids": torch.randint(0, 16, (1, 4), device=ops.device)
+            },
+        )
     )
     self.assertIsInstance(
         stepper_static.get_cache(), transformers.cache_utils.StaticCache
@@ -1348,9 +1472,12 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     # Model with dynamism=True -> DynamicCache
     stepper_dynamic = decode.decode(output_tokens=4, dynamism=True)
     stepper_dynamic.init_with_benchmark_args(
-        model_static,
-        (),
-        {"input_ids": torch.randint(0, 16, (1, 4), device=ops.device)},
+        descriptors.ModelInputs(
+            model=model_static,
+            kwargs={
+                "input_ids": torch.randint(0, 16, (1, 4), device=ops.device)
+            },
+        )
     )
     self.assertIsInstance(
         stepper_dynamic.get_cache(), transformers.cache_utils.DynamicCache
@@ -1366,9 +1493,12 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     model_mamba = transformers.MambaForCausalLM(config_mamba).to(ops.device)
     stepper_mamba = decode.decode(output_tokens=4, dynamism=False)
     stepper_mamba.init_with_benchmark_args(
-        model_mamba,
-        (),
-        {"input_ids": torch.randint(0, 16, (1, 4), device=ops.device)},
+        descriptors.ModelInputs(
+            model=model_mamba,
+            kwargs={
+                "input_ids": torch.randint(0, 16, (1, 4), device=ops.device)
+            },
+        )
     )
     self.assertIsInstance(
         stepper_mamba.get_cache(), transformers.cache_utils.DynamicCache
@@ -1389,7 +1519,9 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     stepper = decode.decode(output_tokens=output_tokens, dynamism=False)
     torch.manual_seed(1)
     input_ids = torch.randint(0, 16, (1, 4)).to(ops.device)
-    stepper.init_with_benchmark_args(model, (), {"input_ids": input_ids})
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"input_ids": input_ids})
+    )
     return stepper
 
   def test_decode_stepper_static_cache_drops_unreachable_sliding_window(self):
@@ -1442,7 +1574,9 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     stepper = decode.decode(output_tokens=output_tokens, dynamism=False)
     torch.manual_seed(1)
     input_ids = torch.randint(0, 16, (1, 4)).to(ops.device)
-    stepper.init_with_benchmark_args(model, (), {"input_ids": input_ids})
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"input_ids": input_ids})
+    )
     return stepper
 
   def _run_static_decode(self, num_steps, compile_model, make_stepper=None):
@@ -1460,21 +1594,22 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
           self._mistral_static_stepper, sliding_window=4096
       )
     stepper = make_stepper(ops, output_tokens=num_steps)
-    stepper.pre_warmup_init()
+    stepper.prepare()
     stepper.output_tokens = 1
     if compile_model:
-      stepper.compile(
+      _compile(
+          stepper,
           compile_lib.CompileConfig(
               scope=compile_lib.Scope.MODEL, dynamic=False
           ),
           ops.target,
       )
-    step_fn = stepper.get_step_fn()
+    stepper.materialize()
     graphs_after_step = []
     logits = []
     with torch.inference_mode():
       for _ in range(num_steps):
-        logits.append(step_fn().logits.detach().clone())
+        logits.append(stepper.run().logits.detach().clone())
         graphs_after_step.append(
             torch._dynamo.utils.counters["stats"]["unique_graphs"]
         )
@@ -1562,9 +1697,12 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     )
     stepper_mq = decode.decode(output_tokens=4, dynamism=False)
     stepper_mq.init_with_benchmark_args(
-        model_falcon_mq,
-        (),
-        {"input_ids": torch.randint(0, 16, (1, 4), device=ops.device)},
+        descriptors.ModelInputs(
+            model=model_falcon_mq,
+            kwargs={
+                "input_ids": torch.randint(0, 16, (1, 4), device=ops.device)
+            },
+        )
     )
     self.assertEqual(stepper_mq.num_heads, 1)
 
@@ -1602,23 +1740,26 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     model = DummySSMModel().to(ops.device)
     stepper = decode.decode(output_tokens=4, dynamism=False)
     stepper.init_with_benchmark_args(
-        model,
-        (),
-        {"input_ids": torch.randint(0, 16, (1, 4), device=ops.device)},
+        descriptors.ModelInputs(
+            model=model,
+            kwargs={
+                "input_ids": torch.randint(0, 16, (1, 4), device=ops.device)
+            },
+        )
     )
     custom_cache = CustomSSMCache(state_val=10)
     stepper.cache = custom_cache
 
-    stepper.pre_warmup_init()
+    stepper.prepare()
     self.assertEqual(stepper.cache.state_val, 11)
     self.assertIsNotNone(stepper._prefill_cache_snapshot)
     self.assertEqual(stepper._prefill_cache_snapshot.state_val, 11)
 
-    step_fn = stepper.get_step_fn()
-    _ = step_fn()
+    stepper.materialize()
+    _ = stepper.run()
     self.assertEqual(stepper.cache.state_val, 15)
 
-    stepper.post_warmup_hook()
+    stepper.reset()
     self.assertEqual(stepper.cache.state_val, 11)
 
   def test_decode_stepper_mamba_warmup_lifecycle(self):
@@ -1647,13 +1788,15 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     x = torch.randint(0, 16, (1, prompt_len), device=ops.device)
 
     stepper = decode.decode(output_tokens=4, dynamism=False)
-    stepper.init_with_benchmark_args(model, (), {"input_ids": x})
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"input_ids": x})
+    )
     # Mamba has no attention KV cache, so it must never get a StaticCache.
     self.assertIsInstance(
         stepper.get_cache(), transformers.cache_utils.DynamicCache
     )
 
-    stepper.pre_warmup_init()
+    stepper.prepare()
     torch.accelerator.synchronize()
     self.assertIsNotNone(stepper.next_token)
     # `crop()` cannot roll back recurrent state, so it must be snapshotted.
@@ -1669,8 +1812,8 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
         if "recurrent_states" in entry
     }
 
-    step_fn = stepper.get_step_fn()
-    _ = step_fn()
+    stepper.materialize()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     self.assertEqual(stepper.current_pos, prompt_len + stepper.output_tokens)
     # Guard against a vacuous restore assertion below: warmup decode steps must
@@ -1688,7 +1831,7 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
         "warmup decode did not mutate any recurrent state",
     )
 
-    stepper.post_warmup_hook()
+    stepper.reset()
     torch.accelerator.synchronize()
     self.assertEqual(stepper.current_pos, prompt_len)
     self.assertTrue(torch.equal(stepper.next_token, stepper.prefill_next_token))
@@ -1702,7 +1845,7 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
         )
 
     # Decoding must still work after the rollback.
-    _ = step_fn()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     self.assertEqual(stepper.current_pos, prompt_len + stepper.output_tokens)
 
@@ -1833,12 +1976,14 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     x = torch.randint(0, 16, (1, prompt_len), device=ops.device)
 
     stepper = decode.decode(output_tokens=4, dynamism=False)
-    stepper.init_with_benchmark_args(model, (), {"input_ids": x})
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"input_ids": x})
+    )
     self.assertIsInstance(
         stepper.get_cache(), transformers.cache_utils.StaticCache
     )
 
-    stepper.pre_warmup_init()
+    stepper.prepare()
     torch.accelerator.synchronize()
     # The linear-attention layers mutate conv/recurrent buffers in place, so
     # they must be snapshotted for a static cache.
@@ -1854,12 +1999,12 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
         for layer_idx, entry in stepper._prefill_linear_states.items()
     }
 
-    step_fn = stepper.get_step_fn()
-    _ = step_fn()
+    stepper.materialize()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     self.assertEqual(stepper.current_pos, prompt_len + stepper.output_tokens)
 
-    stepper.post_warmup_hook()
+    stepper.reset()
     torch.accelerator.synchronize()
     self.assertEqual(stepper.current_pos, prompt_len)
     layers = stepper.get_cache().layers
@@ -1878,7 +2023,7 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
       if hasattr(layer, "cumulative_length_int"):
         self.assertEqual(layer.cumulative_length_int, prompt_len)
 
-    _ = step_fn()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     self.assertEqual(stepper.current_pos, prompt_len + stepper.output_tokens)
 
@@ -1951,8 +2096,10 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     x = torch.randint(0, 16, (1, 4), device=ops.device)
 
     stepper = decode.decode(output_tokens=3, dynamism=False)
-    stepper.init_with_benchmark_args(model, (), {"input_ids": x})
-    stepper.pre_warmup_init()
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"input_ids": x})
+    )
+    stepper.prepare()
     torch.accelerator.synchronize()
 
     self.assertIsInstance(stepper.get_cache(), list)
@@ -1964,8 +2111,8 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     prefill_conv = model.conv1d_state.clone()
     prefill_rec = model.recurrent_states.clone()
 
-    step_fn = stepper.get_step_fn()
-    _ = step_fn()
+    stepper.materialize()
+    _ = stepper.run()
     torch.accelerator.synchronize()
     conv_buf = model.conv1d_state
     rec_buf = model.recurrent_states
@@ -1977,7 +2124,7 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     self.assertFalse(torch.equal(model.conv1d_state, prefill_conv))
     self.assertFalse(torch.equal(model.recurrent_states, prefill_rec))
 
-    stepper.post_warmup_hook()
+    stepper.reset()
     torch.accelerator.synchronize()
     self.assertTrue(
         torch.equal(
@@ -2015,7 +2162,9 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
 
     # Static decode mode
     stepper_static = decode.DecodeStepper(output_tokens=4, dynamism=False)
-    stepper_static.init_with_benchmark_args(model, (), {"input_ids": x})
+    stepper_static.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"input_ids": x})
+    )
     self.assertEqual(stepper_static.head_dim, 16)
     self.assertEqual(stepper_static.num_heads, 4)
     if hasattr(config, "allow_global_per_layer_attribute_access"):
@@ -2025,7 +2174,9 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     if hasattr(config, "allow_global_per_layer_attribute_access"):
       config.allow_global_per_layer_attribute_access = False
     stepper_dynamic = decode.DecodeStepper(output_tokens=4, dynamism=True)
-    stepper_dynamic.init_with_benchmark_args(model, (), {"input_ids": x})
+    stepper_dynamic.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"input_ids": x})
+    )
     self.assertEqual(stepper_dynamic.head_dim, 16)
     self.assertEqual(stepper_dynamic.num_heads, 4)
     if hasattr(config, "allow_global_per_layer_attribute_access"):
@@ -2048,21 +2199,23 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     x = torch.randint(0, 16, (1, 4), device=ops.device)
 
     stepper = decode.decode(output_tokens=4, dynamism=False)
-    stepper.init_with_benchmark_args(model, (), {"input_ids": x})
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"input_ids": x})
+    )
 
     with mock.patch.object(
         torch.accelerator,
         "synchronize",
         wraps=torch.accelerator.synchronize,
     ) as mock_sync:
-      stepper.pre_warmup_init()
+      stepper.prepare()
       mock_sync.assert_called_once()
 
-      step_fn = stepper.get_step_fn()
-      _ = step_fn()
+      stepper.materialize()
+      _ = stepper.run()
       mock_sync.reset_mock()
 
-      stepper.post_warmup_hook()
+      stepper.reset()
       mock_sync.assert_called_once()
 
   def test_decode_stepper_reuses_preallocated_position_tensors(self):
@@ -2084,8 +2237,10 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     x = torch.randint(0, 16, (2, prompt_len), device=ops.device)
 
     stepper = decode.decode(output_tokens=output_tokens, dynamism=False)
-    stepper.init_with_benchmark_args(model, (), {"input_ids": x})
-    stepper.pre_warmup_init()
+    stepper.init_with_benchmark_args(
+        descriptors.ModelInputs(model=model, kwargs={"input_ids": x})
+    )
+    stepper.prepare()
 
     expected_positions = list(range(prompt_len, prompt_len + output_tokens))
     self.assertCountEqual(
@@ -2105,8 +2260,8 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
       return orig_inner_stepper(m, next_token, step_kwargs, cache)
 
     stepper._inner_stepper = recording_inner_stepper
-    step_fn = stepper.get_step_fn()
-    _ = step_fn()
+    stepper.materialize()
+    _ = stepper.run()
 
     self.assertLen(seen_cache_positions, output_tokens)
     self.assertLen(seen_position_ids, output_tokens)
@@ -2120,8 +2275,8 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     # reused across step resets.
     seen_cache_positions.clear()
     seen_position_ids.clear()
-    stepper.post_warmup_hook()
-    _ = step_fn()
+    stepper.reset()
+    _ = stepper.run()
 
     self.assertLen(seen_cache_positions, output_tokens)
     self.assertLen(seen_position_ids, output_tokens)

@@ -17,9 +17,9 @@
 from typing import Any
 import torch
 from perflab import context as context_lib
+from perflab import descriptors
 from perflab import model_helpers
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import torch_device_ops
 from perflab import workload as workload_lib
 from perflab.model_utils import ragged_moe
@@ -69,14 +69,15 @@ def _load_hf_gemma(
       seq_len=seq_len,
       batch_size=batch_size,
       modify_config_hook=_modify_config_hook,
+      use_weights_cache=not ctx.fake_tensor_smoke,
   )
 
 
 # --- Gemma 3 270M ---
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(16, 2048),
@@ -101,11 +102,11 @@ def gemma_3_270m_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+@registry_lib.benchmark(
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(4, 2048),
@@ -130,17 +131,11 @@ def gemma_3_270m_training(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+@registry_lib.benchmark(
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(16, 2048),
@@ -165,14 +160,14 @@ def gemma_3_270m_decode(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 # --- Gemma 2 2B ---
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(2, 2048),
@@ -197,11 +192,11 @@ def gemma_2_2b_forward(ctx: context_lib.Context):
       seq_len=seq_len,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+@registry_lib.benchmark(
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(2, 2048),
@@ -226,17 +221,11 @@ def gemma_2_2b_training(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+@registry_lib.benchmark(
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(2, 2048),
@@ -261,14 +250,14 @@ def gemma_2_2b_decode(ctx: context_lib.Context):
       seq_len=seq_len,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 # --- Gemma 4 31B (6 Layers) ---
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(2, 1024),
@@ -288,11 +277,11 @@ def gemma_4_31b_6_layers_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=6,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+@registry_lib.benchmark(
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
     presubmit_reason=(
         "Gemma 4 31B training uses too much memory to run on TPUs with"
@@ -318,17 +307,11 @@ def gemma_4_31b_6_layers_training(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=6,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+@registry_lib.benchmark(
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(2, 1024),
@@ -348,14 +331,14 @@ def gemma_4_31b_6_layers_decode(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=6,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 # --- Gemma 4 E2B ---
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(2, 1024),
@@ -380,11 +363,11 @@ def gemma_4_e2b_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+@registry_lib.benchmark(
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
     presubmit_reason=(
         "Gemma 4 E2B training uses too much memory to run on TPUs with"
@@ -416,17 +399,11 @@ def gemma_4_e2b_training(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+@registry_lib.benchmark(
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(2, 1024),
@@ -451,14 +428,14 @@ def gemma_4_e2b_decode(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 # --- Gemma 4 26B A4B Ragged MoE ---
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(2, 2048),
@@ -478,11 +455,11 @@ def gemma_4_26b_a4b_6_layers_forward(ctx: context_lib.Context):
       seq_len=seq_len,
       num_layers=6,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.TRAINING,
+@registry_lib.benchmark(
+    step=descriptors.Training(),
     presubmit=registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY,
     presubmit_reason=(
         "Gemma 4 26B-A4B training uses too much memory to run on TPUs with"
@@ -508,17 +485,11 @@ def gemma_4_26b_a4b_6_layers_training(ctx: context_lib.Context):
       seq_len=seq_len,
       num_layers=6,
   )
-  opt = torch.optim.AdamW(
-      model.parameters(),
-      lr=1e-4,
-      capturable=True,
-      fused=True,
-  )
-  return model, (), inputs, opt
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+@registry_lib.benchmark(
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(2, 2048),
@@ -538,7 +509,7 @@ def gemma_4_26b_a4b_6_layers_decode(ctx: context_lib.Context):
       seq_len=seq_len,
       num_layers=6,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
 # --- Gemma 4 26B A4B with ragged-dot experts (12 Layers) ---
@@ -589,8 +560,8 @@ def _load_hf_gemma_ragged_moe(
   return model, inputs
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.FORWARD,
+@registry_lib.benchmark(
+    step=descriptors.Forward(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(2, 2048),
@@ -613,11 +584,11 @@ def gemma_4_26b_a4b_ragged_moe_12_layers_forward(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)
 
 
-@registry_lib.register_benchmark(
-    stepper=step_lib.StepperType.DECODER_ONLY_DECODE,
+@registry_lib.benchmark(
+    step=descriptors.Decode(),
     presubmit=registry_lib.PresubmitPolicy.RUN,
     workload=registry_lib.scoped_workload(
         full=workload_lib.Workload(2, 2048),
@@ -640,4 +611,4 @@ def gemma_4_26b_a4b_ragged_moe_12_layers_decode(ctx: context_lib.Context):
       batch_size=batch_size,
       num_layers=num_layers,
   )
-  return model, (), inputs
+  return descriptors.ModelInputs(model=model, kwargs=inputs)

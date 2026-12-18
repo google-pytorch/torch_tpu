@@ -23,10 +23,8 @@ from torch.nn import attention
 from perflab import common
 from perflab import compile as compile_lib
 from perflab import context as context_lib
-from perflab import flags as flags_lib
-from perflab import mode as mode_lib
+from perflab import descriptors
 from perflab import registry as registry_lib
-from perflab import step_lib
 from perflab import target as target_lib
 from perflab.layer_utils import builders
 from perflab.layer_utils import configs
@@ -86,28 +84,19 @@ class _MathSdpEnabledRecorder(torch.nn.Module):
     return self.linear(x)
 
 
-class AddLayerSweepTest(seed_test_utils.RepeatableTest):
+class LayerSweepSpecsTest(seed_test_utils.RepeatableTest):
 
-  def setUp(self):
-    super().setUp()
-    self.enter_context(mock.patch.dict(registry_lib.REGISTRY, clear=True))
-    self.collection_flag_values = self.enter_context(
-        mock.patch.object(
-            flags_lib,
-            "collection_flag_values",
-            autospec=True,
-            return_value=(context_lib.RunScope.FULL, False),
-        )
+  def _sweep(self, **kwargs) -> dict[str, registry_lib.BenchmarkSpec]:
+    specs = registration.layer_sweep_specs(
+        "linear", _CONFIGS, _linear_args, **kwargs
     )
-
-  def _sweep(self, **kwargs):
-    registration.add_layer_sweep("linear", _CONFIGS, _linear_args, **kwargs)
+    return {spec.name: spec for spec in specs}
 
   def test_spec_names_and_microbenchmark_names(self):
-    self._sweep()
+    specs = self._sweep()
 
     self.assertCountEqual(
-        registry_lib.REGISTRY,
+        specs,
         [
             f"layer_linear_train_{_NAME_0}",
             f"layer_linear_eval_{_NAME_0}",
@@ -116,37 +105,33 @@ class AddLayerSweepTest(seed_test_utils.RepeatableTest):
         ],
     )
     self.assertEqual(
-        registry_lib.REGISTRY[
-            f"layer_linear_eval_{_NAME_1}"
-        ].microbenchmark_name,
+        specs[f"layer_linear_eval_{_NAME_1}"].microbenchmark_name,
         _NAME_1,
     )
     self.assertEqual(
-        registry_lib.REGISTRY[
-            f"layer_linear_train_{_NAME_0}"
-        ].microbenchmark_name,
+        specs[f"layer_linear_train_{_NAME_0}"].microbenchmark_name,
         _NAME_0,
     )
 
   def test_steps_select_train_or_eval(self):
-    self._sweep(steps=frozenset({_Step.EVAL}))
+    specs = self._sweep(steps=frozenset({_Step.EVAL}))
 
     self.assertCountEqual(
-        registry_lib.REGISTRY,
+        specs,
         [f"layer_linear_eval_{_NAME_0}", f"layer_linear_eval_{_NAME_1}"],
     )
 
   def test_name_is_sanitized_but_microbenchmark_name_is_not(self):
-    registration.add_layer_sweep(
+    (spec,) = registration.layer_sweep_specs(
         "sdpa",
         [_NamedConfig(name="SDPBackend.FLASH_ATTENTION x-1")],
         lambda c: builders.LayerArgs(model_name=c.name, batch_size=1),
         steps=frozenset({_Step.EVAL}),
     )
 
-    spec = registry_lib.REGISTRY[
-        "layer_sdpa_eval_name_sdpbackend_flash_attention_x_1"
-    ]
+    self.assertEqual(
+        spec.name, "layer_sdpa_eval_name_sdpbackend_flash_attention_x_1"
+    )
     self.assertEqual(
         spec.microbenchmark_name, "name_SDPBackend.FLASH_ATTENTION x-1"
     )
@@ -172,13 +157,13 @@ class AddLayerSweepTest(seed_test_utils.RepeatableTest):
     )
 
   def test_train_and_eval_steppers_and_compile_configs(self):
-    self._sweep()
+    specs = self._sweep()
 
-    train = registry_lib.REGISTRY[f"layer_linear_train_{_NAME_0}"]
-    evaluation = registry_lib.REGISTRY[f"layer_linear_eval_{_NAME_0}"]
-    self.assertEqual(train.stepper, step_lib.StepperType.TRAINING)
+    train = specs[f"layer_linear_train_{_NAME_0}"]
+    evaluation = specs[f"layer_linear_eval_{_NAME_0}"]
+    self.assertEqual(train.step, descriptors.Training(optimizer=None))
     self.assertIsNone(train.compile_config)
-    self.assertEqual(evaluation.stepper, step_lib.StepperType.FORWARD)
+    self.assertEqual(evaluation.step, descriptors.Forward())
     self.assertEqual(
         evaluation.compile_config,
         compile_lib.CompileConfig(scope=compile_lib.Scope.MODEL),
@@ -187,40 +172,18 @@ class AddLayerSweepTest(seed_test_utils.RepeatableTest):
     self.assertEqual(evaluation.dtype, target_lib.DType.BF16)
 
   def test_all_run_modes_skip_nothing(self):
-    self._sweep()
-
-    for spec in registry_lib.REGISTRY.values():
+    for spec in self._sweep().values():
       self.assertEqual(spec.skipped_run_modes, frozenset())
 
-  def test_skipped_run_modes_are_the_complement_of_run_modes(self):
-    self._sweep(run_modes=frozenset({_RunMode.COMPILED}))
-
-    for spec in registry_lib.REGISTRY.values():
+  def test_skipped_run_modes_are_raw_complement_of_run_modes(self):
+    for spec in self._sweep(run_modes=frozenset({_RunMode.COMPILED})).values():
       self.assertEqual(
           spec.skipped_run_modes,
           frozenset({"eager_default", "eager_optimized"}),
       )
-
-  def test_fake_tensor_mode_runs_eager_default_for_accelerator_modes(self):
-    self.collection_flag_values.return_value = (
-        context_lib.RunScope.FULL,
-        True,
-    )
-
-    self._sweep(run_modes=frozenset({_RunMode.COMPILED}))
-
-    for spec in registry_lib.REGISTRY.values():
-      self.assertEqual(spec.skipped_run_modes, frozenset({"eager_optimized"}))
-
-  def test_fake_tensor_mode_eager_default_only_layer_unchanged(self):
-    self.collection_flag_values.return_value = (
-        context_lib.RunScope.FULL,
-        True,
-    )
-
-    self._sweep(run_modes=frozenset({_RunMode.EAGER_DEFAULT}))
-
-    for spec in registry_lib.REGISTRY.values():
+    for spec in self._sweep(
+        run_modes=frozenset({_RunMode.EAGER_DEFAULT})
+    ).values():
       self.assertEqual(
           spec.skipped_run_modes,
           frozenset({"eager_optimized", "compiled"}),
@@ -233,89 +196,74 @@ class AddLayerSweepTest(seed_test_utils.RepeatableTest):
       self._sweep(
           run_modes=frozenset({_RunMode.EAGER_DEFER_NEVER_AND_LAUNCH_BLOCKING})
       )
-    self.assertEmpty(registry_lib.REGISTRY)
 
   def test_rejects_empty_steps(self):
     with self.assertRaisesRegex(ValueError, "steps"):
       self._sweep(steps=frozenset())
-    self.assertEmpty(registry_lib.REGISTRY)
 
   def test_rejects_cpu_or_empty_device_kinds(self):
     with self.assertRaisesRegex(ValueError, "device_kinds"):
       self._sweep(device_kinds=frozenset())
     with self.assertRaisesRegex(ValueError, "device_kinds"):
       self._sweep(device_kinds=frozenset({_DeviceKind.CPU}))
-    self.assertEmpty(registry_lib.REGISTRY)
 
   def test_every_spec_is_cpu_smoke_only(self):
-    self._sweep()
-
-    for spec in registry_lib.REGISTRY.values():
+    for spec in self._sweep().values():
       self.assertEqual(
           spec.presubmit, registry_lib.PresubmitPolicy.CPU_SMOKE_ONLY
       )
       self.assertTrue(spec.presubmit_reason)
 
   def test_presubmit_skip_reason_skips_every_spec(self):
-    self._sweep(presubmit_skip_reason="No CPU kernel.")
+    specs = self._sweep(presubmit_skip_reason="No CPU kernel.")
 
-    self.assertNotEmpty(registry_lib.REGISTRY)
-    for spec in registry_lib.REGISTRY.values():
+    self.assertNotEmpty(specs)
+    for spec in specs.values():
       self.assertEqual(spec.presubmit, registry_lib.PresubmitPolicy.SKIP)
       self.assertEqual(spec.presubmit_reason, "No CPU kernel.")
 
-  def test_duplicate_registration_raises(self):
-    self._sweep()
-
+  def test_duplicate_config_raises(self):
     with self.assertRaisesRegex(ValueError, "duplicate benchmark name"):
-      self._sweep()
+      registration.layer_sweep_specs(
+          "linear", (_CONFIGS[0], _CONFIGS[0]), _linear_args
+      )
+
+  def test_data_dependent_sets_spec_field_declaratively(self):
+    for spec in self._sweep(data_dependent=True).values():
+      self.assertTrue(spec.allow_data_dependent_fake_outputs)
+    for spec in self._sweep().values():
+      self.assertFalse(spec.allow_data_dependent_fake_outputs)
 
 
 class FactoryTest(seed_test_utils.RepeatableTest):
 
-  def setUp(self):
-    super().setUp()
-    self.enter_context(mock.patch.dict(registry_lib.REGISTRY, clear=True))
-    self.enter_context(
-        mock.patch.object(
-            flags_lib,
-            "collection_flag_values",
-            autospec=True,
-            return_value=(context_lib.RunScope.FULL, False),
-        )
-    )
-
   def _factory(self, training: bool, **kwargs):
     step = _Step.TRAIN if training else _Step.EVAL
-    registration.add_layer_sweep(
+    (spec,) = registration.layer_sweep_specs(
         "linear", _CONFIGS[:1], _linear_args, steps=frozenset({step}), **kwargs
     )
-    mode = "train" if training else "eval"
-    return registry_lib.REGISTRY[f"layer_linear_{mode}_{_NAME_0}"].factory
+    return spec.factory
 
   def test_train_factory_on_cpu(self):
-    model, args, kwargs, opt = self._factory(training=True)(
-        _ctx(target_lib.Platform.CPU)
-    )
+    outputs = self._factory(training=True)(_ctx(target_lib.Platform.CPU))
 
-    self.assertIsInstance(model, torch.nn.Module)
-    self.assertTrue(model.training)
-    self.assertLen(args, 1)
-    self.assertEqual(args[0].shape, (2, 4, 8))
-    self.assertEqual(args[0].dtype, torch.bfloat16)
-    self.assertEqual(kwargs, {})
-    self.assertIsNone(opt)
-    self.assertEqual(model(*args).shape, (2, 4, 16))
+    self.assertIsInstance(outputs, descriptors.ModelInputs)
+    self.assertIsInstance(outputs.model, torch.nn.Module)
+    self.assertTrue(outputs.model.training)
+    self.assertLen(outputs.args, 1)
+    self.assertEqual(outputs.args[0].shape, (2, 4, 8))
+    self.assertEqual(outputs.args[0].dtype, torch.bfloat16)
+    self.assertEqual(outputs.kwargs, {})
+    self.assertEqual(outputs.model(*outputs.args).shape, (2, 4, 16))
 
   def test_eval_factory_on_cpu(self):
     outputs = self._factory(training=False)(_ctx(target_lib.Platform.CPU))
 
-    self.assertLen(outputs, 3)
-    model, args, kwargs = outputs
-    self.assertFalse(model.training)
-    self.assertLen(args, 1)
-    self.assertEqual(args[0].shape, (2, 4, 8))
-    self.assertEqual(kwargs, {})
+    self.assertIsInstance(outputs, descriptors.ModelInputs)
+    self.assertFalse(outputs.model.training)
+    self.assertLen(outputs.args, 1)
+    self.assertEqual(outputs.args[0].shape, (2, 4, 8))
+    self.assertEqual(outputs.kwargs, {})
 
   def test_tuple_inputs_become_args(self):
     inputs = (torch.ones(2), torch.zeros(2))
@@ -327,18 +275,18 @@ class FactoryTest(seed_test_utils.RepeatableTest):
             model=torch.nn.Identity(), example_inputs=inputs
         ),
     ):
-      _, args, _ = self._factory(training=False)(_ctx(target_lib.Platform.CPU))
+      outputs = self._factory(training=False)(_ctx(target_lib.Platform.CPU))
 
-    self.assertEqual(args, inputs)
+    self.assertEqual(outputs.args, inputs)
 
   def test_cpu_is_always_allowed(self):
     factory = self._factory(
         training=False, device_kinds=frozenset({_DeviceKind.TPU})
     )
 
-    model, _, _ = factory(_ctx(target_lib.Platform.CPU))
+    outputs = factory(_ctx(target_lib.Platform.CPU))
 
-    self.assertIsInstance(model, torch.nn.Module)
+    self.assertIsInstance(outputs.model, torch.nn.Module)
 
   def test_excluded_accelerator_raises_unsupported_benchmark(self):
     factory = self._factory(
@@ -351,22 +299,6 @@ class FactoryTest(seed_test_utils.RepeatableTest):
       with self.assertRaises(target_lib.UnsupportedBenchmark):
         factory(_ctx(target_lib.Platform.B200_1))
     builder.assert_not_called()
-
-  def test_data_dependent_allows_data_dependent_fake_outputs(self):
-    with mock.patch.object(
-        mode_lib, "allow_data_dependent_fake_outputs", autospec=True
-    ) as allow:
-      self._factory(training=False, data_dependent=True)(
-          _ctx(target_lib.Platform.CPU)
-      )
-    allow.assert_called_once_with()
-
-  def test_not_data_dependent_by_default(self):
-    with mock.patch.object(
-        mode_lib, "allow_data_dependent_fake_outputs", autospec=True
-    ) as allow:
-      self._factory(training=False)(_ctx(target_lib.Platform.CPU))
-    allow.assert_not_called()
 
   def _run_with_inner(
       self,
@@ -392,14 +324,14 @@ class FactoryTest(seed_test_utils.RepeatableTest):
       with self.subTest(platform=platform):
         inner = _MathSdpEnabledRecorder()
 
-        (model, _, _), _ = self._run_with_inner(factory, platform, inner)
+        outputs, _ = self._run_with_inner(factory, platform, inner)
 
-        self.assertIs(model, inner)
+        self.assertIs(outputs.model, inner)
 
   def test_sdpa_wrapper_on_tpu(self):
     inner = _MathSdpEnabledRecorder()
 
-    (model, args, _, opt), builder = self._run_with_inner(
+    outputs, builder = self._run_with_inner(
         self._factory(training=True), target_lib.Platform.V7_1X1X1, inner
     )
 
@@ -409,11 +341,10 @@ class FactoryTest(seed_test_utils.RepeatableTest):
         torch.bfloat16,
         True,
     )
-    self.assertIsNone(opt)
-    self.assertIsNot(model, inner)
-    self.assertTrue(model.training)
+    self.assertIsNot(outputs.model, inner)
+    self.assertTrue(outputs.model.training)
     self.assertTrue(inner.training)
-    model(*args)
+    outputs.model(*outputs.args)
     # The math backend is disabled inside the wrapper's forward only.
     self.assertEqual(inner.math_sdp_enabled, [False])
     self.assertTrue(torch.backends.cuda.math_sdp_enabled())
@@ -427,13 +358,13 @@ class FactoryTest(seed_test_utils.RepeatableTest):
 
     inner = _Echo()
 
-    (model, _, _), _ = self._run_with_inner(
+    outputs, _ = self._run_with_inner(
         self._factory(training=False), target_lib.Platform.V7_1X1X1, inner
     )
 
-    self.assertFalse(model.training)
+    self.assertFalse(outputs.model.training)
     self.assertFalse(inner.training)
-    self.assertEqual(model(1, 2, k=3), ((1, 2), {"k": 3}))
+    self.assertEqual(outputs.model(1, 2, k=3), ((1, 2), {"k": 3}))
 
   def test_inner_sdpa_backend_context_wins(self):
 
@@ -443,13 +374,13 @@ class FactoryTest(seed_test_utils.RepeatableTest):
         with attention.sdpa_kernel([attention.SDPBackend.MATH]):
           return x, torch.backends.cuda.math_sdp_enabled()
 
-    (model, args, _), _ = self._run_with_inner(
+    outputs, _ = self._run_with_inner(
         self._factory(training=False),
         target_lib.Platform.V7_1X1X1,
         _InnerMath(),
     )
 
-    _, math_enabled = model(*args)
+    _, math_enabled = outputs.model(*outputs.args)
     self.assertTrue(math_enabled)
 
 
