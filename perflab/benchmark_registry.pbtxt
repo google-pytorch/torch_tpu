@@ -1659,7 +1659,7 @@ benchmarks {
 #   oss_batch_sweep_config.pbtxt instead.
 # * GPU only: nightly_benchmarks.yml runs them on gpu-b200 in their own daily
 #   slot, and the TPU curves come from the internal TPU sweep.
-# * One shard per curve, i.e. per swept benchmark and run mode (9 x 2 = 18):
+# * One shard per curve, i.e. per swept benchmark and run mode (25 x 2 = 50):
 #   perflab deals the curves round-robin over the shards
 #   (cases.BenchmarkTestLoader.shardTestCaseNames), so each shard runs exactly
 #   one curve. Keep TEST_TOTAL_SHARDS at the number of benchmarks in
@@ -1677,15 +1677,15 @@ benchmarks {
 #   peak_device_memory_mb.
 
 benchmarks {
-  name: "batch_sweep_shard_00_of_18"
-  description: "B200 batch sweep shard 00 of 18"
+  name: "batch_sweep_shard_00_of_50"
+  description: "B200 batch sweep shard 00 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=0" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=0" }
   }
 
   environment_configs {
@@ -1730,15 +1730,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_01_of_18"
-  description: "B200 batch sweep shard 01 of 18"
+  name: "batch_sweep_shard_01_of_50"
+  description: "B200 batch sweep shard 01 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=1" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=1" }
   }
 
   environment_configs {
@@ -1783,15 +1783,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_02_of_18"
-  description: "B200 batch sweep shard 02 of 18"
+  name: "batch_sweep_shard_02_of_50"
+  description: "B200 batch sweep shard 02 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=2" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=2" }
   }
 
   environment_configs {
@@ -1836,15 +1836,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_03_of_18"
-  description: "B200 batch sweep shard 03 of 18"
+  name: "batch_sweep_shard_03_of_50"
+  description: "B200 batch sweep shard 03 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=3" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=3" }
   }
 
   environment_configs {
@@ -1889,15 +1889,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_04_of_18"
-  description: "B200 batch sweep shard 04 of 18"
+  name: "batch_sweep_shard_04_of_50"
+  description: "B200 batch sweep shard 04 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=4" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=4" }
   }
 
   environment_configs {
@@ -1942,15 +1942,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_05_of_18"
-  description: "B200 batch sweep shard 05 of 18"
+  name: "batch_sweep_shard_05_of_50"
+  description: "B200 batch sweep shard 05 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=5" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=5" }
   }
 
   environment_configs {
@@ -1995,15 +1995,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_06_of_18"
-  description: "B200 batch sweep shard 06 of 18"
+  name: "batch_sweep_shard_06_of_50"
+  description: "B200 batch sweep shard 06 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=6" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=6" }
   }
 
   environment_configs {
@@ -2048,15 +2048,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_07_of_18"
-  description: "B200 batch sweep shard 07 of 18"
+  name: "batch_sweep_shard_07_of_50"
+  description: "B200 batch sweep shard 07 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=7" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=7" }
   }
 
   environment_configs {
@@ -2101,15 +2101,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_08_of_18"
-  description: "B200 batch sweep shard 08 of 18"
+  name: "batch_sweep_shard_08_of_50"
+  description: "B200 batch sweep shard 08 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=8" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=8" }
   }
 
   environment_configs {
@@ -2154,15 +2154,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_09_of_18"
-  description: "B200 batch sweep shard 09 of 18"
+  name: "batch_sweep_shard_09_of_50"
+  description: "B200 batch sweep shard 09 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=9" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=9" }
   }
 
   environment_configs {
@@ -2207,15 +2207,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_10_of_18"
-  description: "B200 batch sweep shard 10 of 18"
+  name: "batch_sweep_shard_10_of_50"
+  description: "B200 batch sweep shard 10 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=10" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=10" }
   }
 
   environment_configs {
@@ -2260,15 +2260,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_11_of_18"
-  description: "B200 batch sweep shard 11 of 18"
+  name: "batch_sweep_shard_11_of_50"
+  description: "B200 batch sweep shard 11 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=11" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=11" }
   }
 
   environment_configs {
@@ -2313,15 +2313,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_12_of_18"
-  description: "B200 batch sweep shard 12 of 18"
+  name: "batch_sweep_shard_12_of_50"
+  description: "B200 batch sweep shard 12 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=12" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=12" }
   }
 
   environment_configs {
@@ -2366,15 +2366,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_13_of_18"
-  description: "B200 batch sweep shard 13 of 18"
+  name: "batch_sweep_shard_13_of_50"
+  description: "B200 batch sweep shard 13 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=13" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=13" }
   }
 
   environment_configs {
@@ -2419,15 +2419,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_14_of_18"
-  description: "B200 batch sweep shard 14 of 18"
+  name: "batch_sweep_shard_14_of_50"
+  description: "B200 batch sweep shard 14 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=14" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=14" }
   }
 
   environment_configs {
@@ -2472,15 +2472,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_15_of_18"
-  description: "B200 batch sweep shard 15 of 18"
+  name: "batch_sweep_shard_15_of_50"
+  description: "B200 batch sweep shard 15 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=15" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=15" }
   }
 
   environment_configs {
@@ -2525,15 +2525,15 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_16_of_18"
-  description: "B200 batch sweep shard 16 of 18"
+  name: "batch_sweep_shard_16_of_50"
+  description: "B200 batch sweep shard 16 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=16" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=16" }
   }
 
   environment_configs {
@@ -2578,15 +2578,1711 @@ benchmarks {
 }
 
 benchmarks {
-  name: "batch_sweep_shard_17_of_18"
-  description: "B200 batch sweep shard 17 of 18"
+  name: "batch_sweep_shard_17_of_50"
+  description: "B200 batch sweep shard 17 of 50"
   owner: "TorchTPU"
 
   workload {
     action: "./user_repo/.github/actions/run-benchmark"
     action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
     action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
-    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=18,TEST_SHARD_INDEX=17" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=17" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_18_of_50"
+  description: "B200 batch sweep shard 18 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=18" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_19_of_50"
+  description: "B200 batch sweep shard 19 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=19" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_20_of_50"
+  description: "B200 batch sweep shard 20 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=20" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_21_of_50"
+  description: "B200 batch sweep shard 21 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=21" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_22_of_50"
+  description: "B200 batch sweep shard 22 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=22" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_23_of_50"
+  description: "B200 batch sweep shard 23 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=23" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_24_of_50"
+  description: "B200 batch sweep shard 24 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=24" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_25_of_50"
+  description: "B200 batch sweep shard 25 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=25" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_26_of_50"
+  description: "B200 batch sweep shard 26 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=26" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_27_of_50"
+  description: "B200 batch sweep shard 27 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=27" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_28_of_50"
+  description: "B200 batch sweep shard 28 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=28" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_29_of_50"
+  description: "B200 batch sweep shard 29 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=29" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_30_of_50"
+  description: "B200 batch sweep shard 30 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=30" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_31_of_50"
+  description: "B200 batch sweep shard 31 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=31" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_32_of_50"
+  description: "B200 batch sweep shard 32 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=32" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_33_of_50"
+  description: "B200 batch sweep shard 33 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=33" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_34_of_50"
+  description: "B200 batch sweep shard 34 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=34" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_35_of_50"
+  description: "B200 batch sweep shard 35 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=35" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_36_of_50"
+  description: "B200 batch sweep shard 36 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=36" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_37_of_50"
+  description: "B200 batch sweep shard 37 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=37" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_38_of_50"
+  description: "B200 batch sweep shard 38 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=38" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_39_of_50"
+  description: "B200 batch sweep shard 39 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=39" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_40_of_50"
+  description: "B200 batch sweep shard 40 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=40" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_41_of_50"
+  description: "B200 batch sweep shard 41 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=41" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_42_of_50"
+  description: "B200 batch sweep shard 42 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=42" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_43_of_50"
+  description: "B200 batch sweep shard 43 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=43" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_44_of_50"
+  description: "B200 batch sweep shard 44 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=44" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_45_of_50"
+  description: "B200 batch sweep shard 45 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=45" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_46_of_50"
+  description: "B200 batch sweep shard 46 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=46" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_47_of_50"
+  description: "B200 batch sweep shard 47 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=47" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_48_of_50"
+  description: "B200 batch sweep shard 48 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=48" }
+  }
+
+  environment_configs {
+    id: "gpu-b200"
+    runner_label: "linux-x86-a4-224-b200-8gpu"
+    container_image: "us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build-cuda13.2-cudnn9.15@sha256:11c5a9c443ad3c33f000e7c6a33217354effc0be014a0b96cca62072b57c1d0b"
+    workload_action_inputs { key: "torch_spec" value: "torch==2.15.0" }
+    workload_action_inputs { key: "env_vars_hw" value: "BENCHMARK_PLATFORM=b200_1,TORCH_DEVICE_BACKEND_AUTOLOAD=0,TPU_SKIP_MDS_QUERY=1" }
+  }
+
+  metrics { pattern: ".*/post_warmup_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/post_warmup_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/average_post_warmup_device_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/first_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/warmup_overhead_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/wall_time$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/peak_device_memory_mb$" unit: "MB" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_post_warmup_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_seconds$" unit: "s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/pipelined_step_time_ms$" unit: "ms" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/num_pipelined_steps$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/succeeded$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/skipped$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/out_of_memory$" unit: "bool" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/batch_size$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/seq_len$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_step$" unit: "count" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_samples_per_second$" unit: "samples_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_tokens_per_second$" unit: "tokens_per_s" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_mfu$" unit: "ratio" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/model_flops_per_step$" unit: "flops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+  metrics { pattern: ".*/device_achieved_tflops_per_second$" unit: "tflops" stats { stat: LAST_VALUE } }
+}
+
+benchmarks {
+  name: "batch_sweep_shard_49_of_50"
+  description: "B200 batch sweep shard 49 of 50"
+  owner: "TorchTPU"
+
+  workload {
+    action: "./user_repo/.github/actions/run-benchmark"
+    action_inputs { key: "script" value: "perflab/torch_benchmark_test.py" }
+    action_inputs { key: "runtime_flags" value: "--run_scope=full --count_flops --batch_sweep --batch_sweep_only --batch_sweep_min_improvement=0 --batch_sweep_run_modes=compiled,eager_default --norun_in_subprocess" }
+    action_inputs { key: "env_vars" value: "TEST_TOTAL_SHARDS=50,TEST_SHARD_INDEX=49" }
   }
 
   environment_configs {

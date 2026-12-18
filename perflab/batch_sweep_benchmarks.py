@@ -66,13 +66,29 @@ class BatchSweepOptIn:
 # tests/batch_sweep_benchmarks_test.py checks that each is registered and can
 # be swept.
 BATCH_SWEEP_BENCHMARKS: Mapping[str, BatchSweepOptIn] = types.MappingProxyType({
+    "bge_m3_forward_gen": BatchSweepOptIn(),
+    "convnextv2_base_22k_384_forward_gen": BatchSweepOptIn(),
+    "dinov2_base_forward": BatchSweepOptIn(),
+    "gemma_2_2b_forward": BatchSweepOptIn(),
     "gemma_4_26b_a4b_6_layers_forward": BatchSweepOptIn(),
     "gemma_4_31b_6_layers_forward": BatchSweepOptIn(),
+    "gemma_4_e2b_forward": BatchSweepOptIn(),
     "gpt_oss_120b_4_layers_forward": BatchSweepOptIn(),
+    "gpt_oss_20b_forward": BatchSweepOptIn(),
     "llama_3_1_8b_forward": BatchSweepOptIn(),
+    "llama_3_2_3b_forward": BatchSweepOptIn(),
+    "llava_1_5_7b_forward": BatchSweepOptIn(),
+    "mllama_11b_forward": BatchSweepOptIn(),
     "modernbert_base_forward_gen": BatchSweepOptIn(),
+    "phi_3_mini_4k_instruct_forward": BatchSweepOptIn(),
+    "qwen2_audio_7b_instruct_forward_gen": BatchSweepOptIn(),
+    "qwen3_4b_forward": BatchSweepOptIn(),
+    "qwen3_5_397b_4_layers_forward": BatchSweepOptIn(),
     "qwen3_8b_forward": BatchSweepOptIn(),
+    "qwen3_coder_30b_moe_forward": BatchSweepOptIn(),
     "siglip_so400m_patch14_384_forward_gen": BatchSweepOptIn(),
+    "starcoder2_3b_forward": BatchSweepOptIn(),
+    "vjepa2_vitg_forward": BatchSweepOptIn(),
     # Video diffusion serves a few videos per request, and each sample of this
     # workload (5 frames of 704x1280) is already 1760 video tokens (2 latent
     # frames x 22 x 40 patches) that attend to 512 text tokens, so throughput
