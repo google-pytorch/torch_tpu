@@ -80,7 +80,7 @@ class TorchaxDeviceOpsTest(seed_test_utils.RepeatableTest):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ops = torchax_device_ops.TorchaxDeviceOps(target)
     self.assertEqual(ops.target, target)
-    self.assertEqual(ops.compile_count(), 0)
+    self.assertEqual(ops.count(), 0)
 
   def test_init_device_count_mismatch(self):
     actual_devices = jax.device_count()
@@ -124,10 +124,10 @@ class TorchaxDeviceOpsTest(seed_test_utils.RepeatableTest):
   def test_memory_stats_on_cpu(self):
     ops = _cpu_ops()
 
-    ops.reset_peak_memory()  # Should complete without error on CPU.
+    ops.reset_peak()  # Should complete without error on CPU.
 
-    self.assertIsNone(ops.peak_memory_mb())
-    self.assertIsNone(ops.allocated_memory_mb())
+    self.assertIsNone(ops.peak_mb())
+    self.assertIsNone(ops.allocated_mb())
 
   def test_reset_peak_memory_resets_device_peak(self):
     ops = _cpu_ops()
@@ -136,9 +136,9 @@ class TorchaxDeviceOpsTest(seed_test_utils.RepeatableTest):
     )
 
     with mock.patch.object(jax, "local_devices", return_value=[device]):
-      self.assertEqual(ops.peak_memory_mb(), 128.0)
-      ops.reset_peak_memory()
-      self.assertEqual(ops.peak_memory_mb(), 64.0)
+      self.assertEqual(ops.peak_mb(), 128.0)
+      ops.reset_peak()
+      self.assertEqual(ops.peak_mb(), 64.0)
 
   def test_peak_memory_mb(self):
     ops = _cpu_ops()
@@ -151,7 +151,7 @@ class TorchaxDeviceOpsTest(seed_test_utils.RepeatableTest):
           "peak_bytes_in_use": 128 * _MB,
           "peak_bytes_reserved": 256 * _MB,
       }
-      self.assertEqual(ops.peak_memory_mb(), 384.0)
+      self.assertEqual(ops.peak_mb(), 384.0)
 
       device.stats = {
           "peak_bytes_in_use": -1,
@@ -159,14 +159,14 @@ class TorchaxDeviceOpsTest(seed_test_utils.RepeatableTest):
           "peak_bytes_reserved": -1,
           "bytes_reserved": 32 * _MB,
       }
-      self.assertEqual(ops.peak_memory_mb(), 96.0)
+      self.assertEqual(ops.peak_mb(), 96.0)
 
       device.stats = {
           "peak_allocated_bytes": 512 * _MB,
           "peak_bytes_in_use": 128 * _MB,
           "peak_bytes_reserved": 256 * _MB,
       }
-      self.assertEqual(ops.peak_memory_mb(), 512.0)
+      self.assertEqual(ops.peak_mb(), 512.0)
 
       # Verify negative sentinel values (-1) return None rather than -1.
       device.stats = {
@@ -174,17 +174,17 @@ class TorchaxDeviceOpsTest(seed_test_utils.RepeatableTest):
           "bytes_in_use": -1,
           "peak_bytes_reserved": 256 * _MB,
       }
-      self.assertIsNone(ops.peak_memory_mb())
+      self.assertIsNone(ops.peak_mb())
 
       # Verify None stats or exceptions return None rather than -1.
       device.stats = None
-      self.assertIsNone(ops.peak_memory_mb())
+      self.assertIsNone(ops.peak_mb())
 
       device.stats = RuntimeError("memory stats unavailable")
-      self.assertIsNone(ops.peak_memory_mb())
+      self.assertIsNone(ops.peak_mb())
 
     with mock.patch.object(jax, "local_devices", return_value=[]):
-      self.assertIsNone(ops.peak_memory_mb())
+      self.assertIsNone(ops.peak_mb())
 
   def test_allocated_memory_mb(self):
     ops = _cpu_ops()
@@ -195,52 +195,38 @@ class TorchaxDeviceOpsTest(seed_test_utils.RepeatableTest):
           "bytes_in_use": 128 * _MB,
           "bytes_reserved": 256 * _MB,
       }
-      self.assertEqual(ops.allocated_memory_mb(), 384.0)
+      self.assertEqual(ops.allocated_mb(), 384.0)
 
       device.stats = {
           "bytes_in_use": 64 * _MB,
           "bytes_reserved": -1,
       }
-      self.assertEqual(ops.allocated_memory_mb(), 64.0)
+      self.assertEqual(ops.allocated_mb(), 64.0)
 
       device.stats = {
           "bytes_in_use": -1,
           "bytes_reserved": 256 * _MB,
       }
-      self.assertIsNone(ops.allocated_memory_mb())
+      self.assertIsNone(ops.allocated_mb())
 
       device.stats = None
-      self.assertIsNone(ops.allocated_memory_mb())
+      self.assertIsNone(ops.allocated_mb())
 
       device.stats = RuntimeError("memory stats unavailable")
-      self.assertIsNone(ops.allocated_memory_mb())
+      self.assertIsNone(ops.allocated_mb())
 
     with mock.patch.object(jax, "local_devices", return_value=[]):
-      self.assertIsNone(ops.allocated_memory_mb())
+      self.assertIsNone(ops.allocated_mb())
 
   def test_compile_count(self):
     ops = _cpu_ops()
-    self.assertEqual(ops.compile_count(), 0)
-
-  def test_host_barrier_is_noop(self):
-    ops = _cpu_ops()
-    ops.host_barrier()
+    self.assertEqual(ops.count(), 0)
 
   def test_event_device_time_unsupported(self):
-    class _FakeLeaf:
-
-      def __init__(self):
-        self.called = False
-
-      def block_until_ready(self):
-        self.called = True
-
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ops = torchax_device_ops.TorchaxDeviceOps(target)
     self.assertFalse(ops.supports_event_device_time())
-    leaf = _FakeLeaf()
-    self.assertEqual(ops.measure_step_device_time(lambda: leaf), -1.0)
-    self.assertTrue(leaf.called)
+    self.assertIsNone(ops.to_backend(enable_xprof=False).device_time)
 
 
 if __name__ == "__main__":

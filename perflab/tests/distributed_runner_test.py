@@ -44,6 +44,7 @@ from perflab import known_failures
 from perflab import measure as measure_lib
 from perflab import metrics as metrics_lib
 from perflab import mode as mode_lib
+from perflab import probes as probes_lib
 from perflab import registry as registry_lib
 from perflab import steps
 from perflab import target as target_lib
@@ -192,10 +193,10 @@ def _gloo_run_single_target_worker(
   with (
       mock.patch.dict(registry_lib.REGISTRY, {spec.name: spec}, clear=True),
       mock.patch.object(
-          measure_lib.xprof_adapter, "XprofSession", xprof_sessions
+          probes_lib.xprof_adapter, "XprofSession", xprof_sessions
       ),
       mock.patch.object(
-          measure_lib.xprof_adapter, "TraceMe", _recording_traceme
+          probes_lib.xprof_adapter, "TraceMe", _recording_traceme
       ),
       mock.patch.object(export_lib, "export", exporter),
       flagsaver.flagsaver(

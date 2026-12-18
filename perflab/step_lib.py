@@ -22,6 +22,78 @@ from typing import Any, Protocol, TypeAlias, TypeVar, runtime_checkable
 StepFn: TypeAlias = Callable[[], Any]
 
 
+class Step(Protocol):
+  """Minimal lifecycle protocol driven by `measure()`.
+
+  `measure()` invokes the lifecycle hooks in a strict order:
+    1. `prepare()` once before `gc.freeze()` and before the step-0 timer starts.
+    2. `materialize()` once inside the step-0 timing window, immediately before
+       the first `run()`.
+    3. `run()` repeatedly across warmup, synchronized, peak-memory, pipelined,
+       and device-time windows, with `reset()` called after each step to restore
+       per-step state.
+  """
+
+  @property
+  def supports_pipelining(self) -> bool:
+    """Whether `measure()` may dispatch back-to-back steps without syncing."""
+    ...
+
+  def prepare(self) -> None:
+    """Runs one-time pre-warmup setup (e.g.
+
+    decode prefill) before `gc.freeze()`.
+    """
+    ...
+
+  def materialize(self) -> None:
+    """Constructs or traces the runnable step inside the step-0 wall clock."""
+    ...
+
+  def run(self) -> Any:
+    """Executes one benchmark step and returns output tensor(s) on the target device."""
+    ...
+
+  def reset(self) -> None:
+    """Resets mutable per-step state (e.g.
+
+    KV caches) without triggering recompilation.
+    """
+    ...
+
+
+class StepperAdapter:
+  """Adapts a legacy `Stepper` onto the `Step` protocol."""
+
+  def __init__(self, stepper: "Stepper") -> None:
+    """Wraps a legacy `Stepper` instance behind the `Step` protocol.
+
+    Args:
+      stepper: Legacy stepper providing `pre_warmup_init`, `get_step_fn`, and
+        `reset`.
+    """
+    self._stepper = stepper
+    self._step_fn: StepFn | None = None
+
+  @property
+  def supports_pipelining(self) -> bool:
+    return self._stepper.supports_pipelined_steps
+
+  def prepare(self) -> None:
+    self._stepper.pre_warmup_init()
+
+  def materialize(self) -> None:
+    self._step_fn = self._stepper.get_step_fn()
+
+  def run(self) -> Any:
+    if self._step_fn is None:
+      self._step_fn = self._stepper.get_step_fn()
+    return self._step_fn()
+
+  def reset(self) -> None:
+    self._stepper.post_warmup_hook()
+
+
 # Relates one-to-one with the actual stepper implementations registered in steps/....
 # Individual benchmarks specify desired stepper via this enum upon registration.
 class StepperType(enum.Enum):

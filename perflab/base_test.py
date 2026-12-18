@@ -181,7 +181,9 @@ def note_failure(spec_name: str, mode: common.RunMode, batch_size: int) -> None:
     _failed_batch_sizes[key] = batch_size
 
 
-def _throughput(metrics: metrics_lib.MetricsInterface) -> float | None:
+def _throughput(
+    metrics: metrics_lib.MetricsInterface | metrics_lib.PerformanceMetrics,
+) -> float | None:
   """Returns the samples, or else tokens, per second of a case, if known."""
   metric_map = metrics.metric_map()
   for key in ("samples_per_second", "tokens_per_second"):
@@ -689,7 +691,9 @@ class BaseBenchmarkTest(
       mode: common.RunMode,
       *,
       succeeded: bool,
-      metrics: metrics_lib.MetricsInterface | None = None,
+      metrics: (
+          metrics_lib.MetricsInterface | metrics_lib.PerformanceMetrics | None
+      ) = None,
       batch_size: int | None = None,
       failure_reason: str | None = None,
   ) -> None:
@@ -819,11 +823,18 @@ class BaseBenchmarkTest(
     with open(txt_path, mode="a", encoding="utf-8") as f:
       f.write(self._testMethodName + "\n")
 
-  def make_device_ops(
-      self, target: target_lib.Target
-  ) -> device_ops_lib.DeviceOps:
+  def make_device_ops(self, target: target_lib.Target) -> Any:
     """Returns the device operations that measure the cases on `target`."""
     raise NotImplementedError
+
+  def make_backend(self, device_ops: Any) -> device_ops_lib.Backend:
+    """Builds the capability `Backend` for `device_ops`."""
+    raise NotImplementedError
+
+  def uses_xprof_device_time(self, device_ops: Any) -> bool:
+    """Returns whether device-time stepping is gated on `--enable_xprof`."""
+    del device_ops  # Unused.
+    return True
 
   def make_run_step(
       self,
@@ -849,7 +860,7 @@ class BaseBenchmarkTest(
   def reset_state(
       self,
       target: target_lib.Target,
-      device_ops: device_ops_lib.DeviceOps,
+      device_ops: Any,
       mode: common.RunMode,
   ) -> None:
     """Resets framework and hardware compilation/runtime state before a case."""
@@ -869,9 +880,10 @@ class BaseBenchmarkTest(
       target: target_lib.Target,
       case_name: str,
       metrics: metrics_lib.PerformanceMetrics,
-  ) -> None:
-    """Adds to the metrics of a measured case, outside `run_context`."""
-    del spec, ctx, target, case_name, metrics  # Unused.
+  ) -> metrics_lib.PerformanceMetrics:
+    """Returns updated metrics for a measured case, outside `run_context`."""
+    del spec, ctx, target, case_name  # Unused.
+    return metrics
 
   def run_case(
       self,
@@ -959,7 +971,7 @@ class BaseBenchmarkTest(
 
   def _set_up_case(
       self, spec, mode, batch_size
-  ) -> tuple[target_lib.Target, device_ops_lib.DeviceOps, context_lib.Context]:
+  ) -> tuple[target_lib.Target, Any, context_lib.Context]:
     """Returns the target, device ops, and context of a case, set up to run."""
     try:
       target = target_lib.make_target(self.platform, dtype=spec.dtype)
@@ -967,7 +979,7 @@ class BaseBenchmarkTest(
       ctx = registry_lib.resolve_context(
           spec,
           context_lib.Context(
-              target=target, run_scope=context_lib.RUN_SCOPE.value
+              target=target, run_scope=flags_lib.RUN_SCOPE.value
           ),
           batch_size,
       )
@@ -988,18 +1000,20 @@ class BaseBenchmarkTest(
       with self.run_context(mode, target):
         run_step, step_work = self.make_run_step(spec, ctx, mode)
         metrics = measure_lib.measure(
-            run_step,
-            device_ops,
+            step_lib.StepperAdapter(run_step),
+            self.make_backend(device_ops),
+            flags_lib.measure_config_from_flags(
+                uses_xprof_device_time=self.uses_xprof_device_time(device_ops)
+            ),
             name=case_name,
-            enable_xprof=flags_lib.ENABLE_XPROF.value,
         )
     except target_lib.UnsupportedBenchmark as e:
       self.skipTest(f"{spec.name}: {e}")
-    metrics.step_work = step_work
+    metrics = dataclasses.replace(metrics, step_work=step_work)
 
     # After measuring and outside the run context, so that it changes neither
     # the measured times nor the state of the measured device.
-    self.after_measure(spec, ctx, target, case_name, metrics)
+    metrics = self.after_measure(spec, ctx, target, case_name, metrics)
 
     logging.info("Metrics for %s:\n%s", case_name, metrics)
     self._assert_measured(metrics)
@@ -1008,5 +1022,5 @@ class BaseBenchmarkTest(
   def _assert_measured(self, metrics: metrics_lib.PerformanceMetrics) -> None:
     self.assertGreater(metrics.e2e_wall_time_seconds, 0.0)
     self.assertGreater(metrics.first_step_time_seconds, 0.0)
-    if measure_lib.POST_WARMUP_STEPS.value > 0:
+    if flags_lib.POST_WARMUP_STEPS.value > 0:
       self.assertGreater(metrics.post_warmup_step_time_seconds, 0.0)

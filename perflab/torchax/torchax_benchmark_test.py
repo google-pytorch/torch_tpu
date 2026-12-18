@@ -35,6 +35,7 @@ from perflab import compile as compile_lib
 from perflab import context as context_lib
 from perflab import device_ops as device_ops_lib
 from perflab import discovery as discovery_lib
+from perflab import flags as flags_lib
 from perflab import mode as mode_lib
 from perflab import models
 from perflab import registry as registry_lib
@@ -109,7 +110,13 @@ class TorchaxBenchmarkTest(
   def make_device_ops(
       self, target: target_lib.Target
   ) -> torchax_device_ops.TorchaxDeviceOps:
-    return torchax_device_ops.TorchaxDeviceOps(target)
+    return torchax_device_ops.TorchaxDeviceOps(
+        target, coordinator=device_ops_lib.SingleProcessCoordinator()
+    )
+
+  def make_backend(self, device_ops: Any) -> device_ops_lib.Backend:
+    assert isinstance(device_ops, torchax_device_ops.TorchaxDeviceOps)
+    return device_ops.to_backend(enable_xprof=flags_lib.ENABLE_XPROF.value)
 
   def make_run_step(
       self,
@@ -122,7 +129,7 @@ class TorchaxBenchmarkTest(
   def reset_state(
       self,
       target: target_lib.Target,
-      device_ops: device_ops_lib.DeviceOps,
+      device_ops: Any,
       mode: common.RunMode,
   ) -> None:
     del target, device_ops, mode  # Unused.

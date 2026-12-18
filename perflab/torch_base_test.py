@@ -28,6 +28,8 @@ modules it runs, collects its cases, and parameterizes a subclass of
 
 from collections.abc import Iterator
 import contextlib
+import dataclasses
+from typing import Any
 import torch
 from perflab import base_test
 from perflab import common
@@ -139,7 +141,17 @@ class BaseTorchBenchmarkTest(base_test.BaseBenchmarkTest):
   def make_device_ops(
       self, target: target_lib.Target
   ) -> torch_device_ops.TorchDeviceOps:
-    return torch_device_ops.TorchDeviceOps(target)
+    return torch_device_ops.TorchDeviceOps(
+        target, coordinator=device_ops_lib.SingleProcessCoordinator()
+    )
+
+  def make_backend(self, device_ops: Any) -> device_ops_lib.Backend:
+    assert isinstance(device_ops, torch_device_ops.TorchDeviceOps)
+    return device_ops.to_backend(enable_xprof=flags_lib.ENABLE_XPROF.value)
+
+  def uses_xprof_device_time(self, device_ops: Any) -> bool:
+    assert isinstance(device_ops, torch_device_ops.TorchDeviceOps)
+    return not device_ops.supports_event_device_time()
 
   def make_run_step(
       self,
@@ -152,7 +164,7 @@ class BaseTorchBenchmarkTest(base_test.BaseBenchmarkTest):
   def reset_state(
       self,
       target: target_lib.Target,
-      device_ops: device_ops_lib.DeviceOps,
+      device_ops: Any,
       mode: common.RunMode,
   ) -> None:
     assert isinstance(device_ops, torch_device_ops.TorchDeviceOps)
@@ -179,15 +191,19 @@ class BaseTorchBenchmarkTest(base_test.BaseBenchmarkTest):
       target: target_lib.Target,
       case_name: str,
       metrics: metrics_lib.PerformanceMetrics,
-  ) -> None:
+  ) -> metrics_lib.PerformanceMetrics:
     if not flags_lib.COUNT_FLOPS.value:
-      return
+      return metrics
     # After measuring and outside the run mode, so that counting changes
     # neither the measured times nor the state of the measured device.
     flop_count = flops_lib.count_step_flops(
         spec, ctx.run_scope, workload=ctx.workload
     )
     if flop_count is not None:
-      metrics.model_flops_per_step = float(flop_count.total)
-      metrics.peak_flops_per_second = target_lib.peak_flops_per_device(target)
+      metrics = dataclasses.replace(
+          metrics,
+          model_flops_per_step=float(flop_count.total),
+          peak_flops_per_second=target_lib.peak_flops_per_device(target),
+      )
       flops_lib.check_utilization(case_name, metrics.metric_map())
+    return metrics

@@ -347,7 +347,11 @@ def _fake_run_case_test_class(
       calls.append("make_device_ops")
       if failing_hook == "make_device_ops":
         raise RuntimeError("simulated make_device_ops failure")
-      return mock.create_autospec(device_ops_lib.DeviceOps, instance=True)
+      return object()
+
+    def make_backend(self, device_ops):
+      del device_ops
+      return mock.create_autospec(device_ops_lib.Backend, instance=True)
 
     def reset_state(self, target, device_ops, mode):
       calls.append("reset_state")
@@ -370,6 +374,7 @@ def _fake_run_case_test_class(
 
     def after_measure(self, spec, ctx, target, case_name, metrics):
       calls.append(f"after_measure:{case_name}")
+      return metrics
 
     def measured_case(self):
       self.run_case(_MEASURED_SPEC, common.RunMode.EAGER_DEFAULT)
@@ -399,7 +404,7 @@ class BaseBenchmarkTestRunCaseTest(seed_test_utils.RepeatableTest):
             (flags_lib.RUN_IN_SUBPROCESS, False),
             (flags_lib.SKIP_BEHAVIOR, "skip"),
             (flags_lib.DRY_RUN, False),
-            (measure_lib.POST_WARMUP_STEPS, 0),
+            (flags_lib.POST_WARMUP_STEPS, 0),
         )
     )
     self.exported = []

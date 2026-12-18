@@ -30,9 +30,10 @@ torch_tpu_py_library(
     name = "torchax_device_ops",
     srcs = ["torchax_device_ops.py"],
     deps = [
+        "//perflab:device_ops",
         "//perflab:device_utils",
+        "//perflab:probes",
         "//perflab:target",
-        "//src/torch_tpu/_internal/benchmarks:xprof_adapter",
         "@pypi//jax",
     ],
 )
@@ -105,6 +106,7 @@ torch_tpu_py_test(
         "//perflab:context",
         "//perflab:device_ops",
         "//perflab:discovery",
+        "//perflab:flags",
         "//perflab:mode",
         "//perflab:registry",
         "//perflab:step_lib",
@@ -159,6 +161,7 @@ torch_tpu_py_test(
         "//perflab:context",
         "//perflab:device_ops",
         "//perflab:discovery",
+        "//perflab:flags",
         "//perflab:mode",
         "//perflab:registry",
         "//perflab:step_lib",

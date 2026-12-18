@@ -204,7 +204,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_device_kind_proxy_and_factory_context(self):
     target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
     orig_ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     factory_ctx = torchax_step._TorchaxFactoryContext(orig_ctx)
@@ -215,7 +215,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_torchax_forward_stepper(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     def forward_factory(factory_ctx):
@@ -254,7 +254,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_torchax_backward_stepper(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     class DummyTrainModule(nn.Module):
@@ -306,7 +306,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_resolve_torchax_stepper(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     forward_spec = registry_lib.BenchmarkSpec(
@@ -361,7 +361,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_factory_legacy_tensor_constructor(self, stepper_type):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     class LegacyTensorConstructorModule(nn.Module):
@@ -412,7 +412,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_factory_restores_torchax_on_exception(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     def failing_factory(factory_ctx):
@@ -433,7 +433,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_parametrized_module_forward(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     class ParametrizedModule(nn.Module):
@@ -475,7 +475,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_parametrized_module_training(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     class ParametrizedModule(nn.Module):
@@ -523,7 +523,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_unregistered_tensor_attribute_forward(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     class UnregisteredTensorModule(nn.Module):
@@ -566,7 +566,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   def test_backward_stepper_custom_compute_loss(self):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     def factory(factory_ctx):
@@ -631,7 +631,7 @@ class TorchaxStepTest(seed_test_utils.RepeatableTest):
   ):
     target = target_lib.make_target(platform=target_lib.Platform.CPU)
     ctx = context_lib.Context(
-        target=target, run_scope=context_lib.RUN_SCOPE.value
+        target=target, run_scope=context_lib.RunScope.FULL
     )
 
     class ConditionalPredictorModule(nn.Module):

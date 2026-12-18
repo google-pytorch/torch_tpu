@@ -95,7 +95,7 @@ class GenBenchmarksPresubmitScopeTest(seed_test_utils.RepeatableTest):
   def _registered_names_at_import_time(self, argv: list[str]) -> set[str]:
     # Unparsed flags, as when production imports gen_benchmarks.
     import_time_flags = flags.FlagValues()
-    for flag in (context_lib.RUN_SCOPE, flags_lib.FAKE_TENSOR_MODE):
+    for flag in (flags_lib.RUN_SCOPE, flags_lib.FAKE_TENSOR_MODE):
       import_time_flags[flag.name] = copy.deepcopy(flags.FLAGS[flag.name])
     with (
         mock.patch.object(flags, "FLAGS", import_time_flags),

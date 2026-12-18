@@ -14,11 +14,14 @@
 
 """Common definitions for benchmarks."""
 
-import enum
 import random
 from typing import Any
 import torch
 from torch.utils import _pytree as pytree
+from perflab import run_mode as run_mode_lib
+
+RunMode = run_mode_lib.RunMode
+is_torch_compile = run_mode_lib.is_torch_compile
 
 _RANDOM_SEED = 0
 
@@ -56,34 +59,6 @@ def prepare_inputs(model: Any, inputs: Any) -> None:
   pytree.tree_map(_prepare_tensor, inputs)
   if torch.accelerator.is_available():
     torch.accelerator.synchronize()
-
-
-class RunMode(enum.Enum):
-  """The mode to run the benchmark in.
-
-  Make sure that no entry is a prefix of the other. Run mode name is appended
-  to test names, and MLCompass runs tests based on a prefix match, it can lead
-  to duplicate entries. For e.g., test_model_eager will match both
-  test_model_eager and test_model_eager_optimized. Hence, we use
-  eager_default and eager_optimized.
-  """
-
-  EAGER_DEFAULT = (  # Run the model in eager mode with DeferNever.
-      "eager_default"
-  )
-  EAGER_OPTIMIZED = (  # Run the model in eager mode with DeferAndFuse.
-      "eager_optimized"
-  )
-  # Run the model in eager mode with DeferNeverAndLaunchBlocking.
-  EAGER_DEFER_NEVER_AND_LAUNCH_BLOCKING = (
-      "eager_defer_never_and_launch_blocking"
-  )
-  COMPILED = "compiled"  # Run the model with torch.compile.
-
-
-def is_torch_compile(run_mode: RunMode) -> bool:
-  """Returns whether the given run mode uses torch.compile."""
-  return run_mode == RunMode.COMPILED
 
 
 # Messages of the errors that a device raises when it runs out of memory, e.g.

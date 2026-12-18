@@ -19,12 +19,13 @@ import types
 from unittest import mock
 
 from absl.testing import absltest
-from absl.testing import flagsaver
 import torch
 import torch.nn as nn
 from torch_tpu._internal.optimizers import sgd
 from torch_tpu._internal.utils import test_utils
 from perflab import compile as compile_lib
+from perflab import config as config_lib
+from perflab import device_ops as device_ops_lib
 from perflab import discovery as discovery_lib
 from perflab import measure as measure_lib
 from perflab import step_lib
@@ -314,14 +315,17 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
     model, x = _mlp().to(ops.device), torch.randn(4, 4, device=ops.device)
     stepper = step_lib.resolve_stepper(step_lib.StepperType.FORWARD)
     stepper.init_with_benchmark_args(model, (x,), {})
-    with flagsaver.flagsaver(
-        min_warmup_steps=1, max_warmup_steps=5, post_warmup_steps=3
-    ):
-      m = measure_lib.measure(
-          stepper,
-          ops,
-          name="mlp_inference",
-      )
+    m = measure_lib.measure(
+        step_lib.StepperAdapter(stepper),
+        ops.to_backend(device_ops_lib.SingleProcessCoordinator()),
+        config_lib.MeasureConfig(
+            min_warmup_steps=1,
+            max_warmup_steps=5,
+            post_warmup_steps=3,
+            device_time_steps=0,
+        ),
+        name="mlp_inference",
+    )
     self.assertGreaterEqual(m.post_warmup_step_time_seconds, 0.0)
 
   def test_training_through_measure(self):
@@ -335,14 +339,17 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
         compute_loss=mock_grad_probe,
     )
     stepper.init_with_benchmark_args(model, (x,), {}, opt)
-    with flagsaver.flagsaver(
-        min_warmup_steps=1, max_warmup_steps=5, post_warmup_steps=3
-    ):
-      m = measure_lib.measure(
-          stepper,
-          ops,
-          name="mlp_training",
-      )
+    m = measure_lib.measure(
+        step_lib.StepperAdapter(stepper),
+        ops.to_backend(device_ops_lib.SingleProcessCoordinator()),
+        config_lib.MeasureConfig(
+            min_warmup_steps=1,
+            max_warmup_steps=5,
+            post_warmup_steps=3,
+            device_time_steps=0,
+        ),
+        name="mlp_training",
+    )
     self.assertGreaterEqual(m.post_warmup_step_time_seconds, 0.0)
     self.assertGreater(m.e2e_wall_time_seconds, 0.0)
 
@@ -632,14 +639,17 @@ class StepperTypeTest(seed_test_utils.RepeatableTest):
 
     stepper = decode.decode(output_tokens=8)
     stepper.init_with_benchmark_args(model, (), {"input_ids": x})
-    with flagsaver.flagsaver(
-        min_warmup_steps=1, max_warmup_steps=5, post_warmup_steps=3
-    ):
-      m = measure_lib.measure(
-          stepper,
-          ops,
-          name="llama_decode",
-      )
+    m = measure_lib.measure(
+        step_lib.StepperAdapter(stepper),
+        ops.to_backend(device_ops_lib.SingleProcessCoordinator()),
+        config_lib.MeasureConfig(
+            min_warmup_steps=1,
+            max_warmup_steps=5,
+            post_warmup_steps=3,
+            device_time_steps=0,
+        ),
+        name="llama_decode",
+    )
     self.assertLessEqual(m.num_warmup_steps, 5)
     self.assertGreaterEqual(m.post_warmup_step_time_seconds, 0.0)
     self.assertGreater(m.e2e_wall_time_seconds, 0.0)

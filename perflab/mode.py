@@ -14,9 +14,8 @@
 
 """Execution modes for each framework and target kind."""
 
-from collections.abc import Callable, Iterator, Mapping, Sequence, Set
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
-import enum
 import functools
 import itertools
 import math
@@ -26,8 +25,8 @@ import torch
 from torch._subclasses import fake_tensor
 from torch.jit import _builtins as jit_builtins
 from torch.utils import _pytree as pytree
-from perflab import common
 from perflab import flags as flags_lib
+from perflab import run_mode as run_mode_lib
 from perflab import target as target_lib
 
 _aten = torch.ops.aten
@@ -112,101 +111,14 @@ _UNINITIALIZED_OUTPUT_OPS = frozenset({
 })
 
 
-class Framework(enum.Enum):
-  """Execution framework (torch vs. torchax).
-
-  This is not a runtime command-line flag. It is decided by which test binary
-  runs and passed in as that binary's module-level constant. It appears only in
-  the test execution matrix.
-  """
-
-  TORCH = "torch"
-  TORCHAX = "torchax"
-
-
-# TODO: b/534438865 - Move RunMode defn to harness/mode.py
-def modes_for(
-    framework: Framework | str,
-    device_kind: target_lib.DeviceKind | str,
-) -> Sequence[common.RunMode]:
-  """Execution modes for the given framework and device kind.
-
-  |          | torch                                            | torchax  |
-  |----------|--------------------------------------------------|----------|
-  | tpu      | eager_default, eager_optimized, compiled         | compiled |
-  | cuda     | eager_default, compiled                          |    N/A   |
-  | cpu      | eager_default                                    |    N/A   |
-
-  The debug mode eager_defer_never_and_launch_blocking never runs by default.
-
-  Args:
-    framework: The execution framework (Framework enum or string representation
-      such as "torch" or "torchax").
-    device_kind: The hardware device kind (DeviceKind enum or string
-      representation such as "tpu", "cuda", or "cpu").
-
-  Returns:
-    A list of supported RunMode instances for this framework and device kind.
-
-  Raises:
-    ValueError: If an unknown framework or device kind string is provided.
-  """
-  # The passed values can be strings. Explicitly coerce them into enums to
-  # catch invalid values.
-  framework = Framework(framework)
-  device_kind = target_lib.DeviceKind(device_kind)
-
-  if framework is Framework.TORCHAX:
-    # torchax runs compiled only on TPU.
-    if device_kind is not target_lib.DeviceKind.TPU:
-      raise ValueError("torchax only runs on TPU")
-    return [common.RunMode.COMPILED]
-  if device_kind is target_lib.DeviceKind.TPU:
-    return [
-        common.RunMode.EAGER_DEFAULT,
-        common.RunMode.EAGER_OPTIMIZED,
-        common.RunMode.COMPILED,
-    ]
-  if device_kind is target_lib.DeviceKind.CPU:
-    return [common.RunMode.EAGER_DEFAULT]
-  # torch on cuda.
-  return [
-      common.RunMode.EAGER_DEFAULT,
-      common.RunMode.COMPILED,
-  ]
-
-
-# The run modes that only TPUs and GPUs run. CPU targets, including the
-# FakeTensorMode CPU smoke test, run only `eager_default` (`modes_for`).
-_ACCELERATOR_ONLY_RUN_MODES = frozenset({
-    common.RunMode.EAGER_OPTIMIZED.value,
-    common.RunMode.COMPILED.value,
-})
-
-
-def smoke_skipped_run_modes(
-    skipped_run_modes: Set[str], *, fake_tensor_mode: bool
-) -> frozenset[str]:
-  """Returns the run modes that a benchmark skips in this run.
-
-  The FakeTensorMode CPU smoke test only builds a benchmark and takes a step,
-  in `eager_default`. So under `--fake_tensor_mode`, a benchmark that skips
-  `eager_default` but runs on accelerators in another mode does not skip
-  `eager_default`, and the smoke test checks it too.
-
-  Args:
-    skipped_run_modes: The run modes that the benchmark skips on accelerators.
-    fake_tensor_mode: Whether this run is the FakeTensorMode CPU smoke test.
-  """
-  skipped = frozenset(skipped_run_modes)
-  if fake_tensor_mode and _ACCELERATOR_ONLY_RUN_MODES - skipped:
-    return skipped - {common.RunMode.EAGER_DEFAULT.value}
-  return skipped
+Framework = run_mode_lib.Framework
+modes_for = run_mode_lib.modes_for
+smoke_skipped_run_modes = run_mode_lib.smoke_skipped_run_modes
 
 
 @contextlib.contextmanager
 def run_mode_context(
-    run_mode: common.RunMode | str,
+    run_mode: run_mode_lib.RunMode | str,
     target: target_lib.Target,
 ) -> Iterator[None]:
   """Configures the execution environment for different run modes.
@@ -223,7 +135,7 @@ def run_mode_context(
   """
   # The passed values can be strings. Explicitly coerce them into enums to
   # catch invalid values.
-  run_mode = common.RunMode(run_mode)
+  run_mode = run_mode_lib.RunMode(run_mode)
   if target.device_kind is not target_lib.DeviceKind.TPU:
     if target.device_kind is target_lib.DeviceKind.CUDA:
       torch.set_float32_matmul_precision("high")
@@ -236,13 +148,13 @@ def run_mode_context(
   new_eager_mode = None
 
   match run_mode:
-    case common.RunMode.EAGER_DEFAULT:
+    case run_mode_lib.RunMode.EAGER_DEFAULT:
       new_eager_mode = execution_mode.EagerMode.DEFER_NEVER
-    case common.RunMode.EAGER_OPTIMIZED:
+    case run_mode_lib.RunMode.EAGER_OPTIMIZED:
       new_eager_mode = execution_mode.EagerMode.DEFER_AND_FUSE
-    case common.RunMode.EAGER_DEFER_NEVER_AND_LAUNCH_BLOCKING:
+    case run_mode_lib.RunMode.EAGER_DEFER_NEVER_AND_LAUNCH_BLOCKING:
       new_eager_mode = execution_mode.EagerMode.DEFER_NEVER_AND_LAUNCH_BLOCKING
-    case common.RunMode.COMPILED:
+    case run_mode_lib.RunMode.COMPILED:
       pass  # Explicitly do nothing.
 
   if new_eager_mode is not None:
