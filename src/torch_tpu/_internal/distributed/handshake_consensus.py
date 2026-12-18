@@ -168,9 +168,10 @@ class _ProcessGroupState:
         become pending.
     """
     if self.mismatch_rule_applies(claim):
-      raise ValueError(
+      raise tt_errors.tt_error(
+          ValueError,
           f"cannot claim {claim} of {self.process_group!r}"
-          " because R1 Mismatch applies."
+          " because R1 Mismatch applies",
       )
     self._expected_claim = claim
     self._pending_part = pending_part
@@ -1060,24 +1061,28 @@ class CollectiveHandshakeConsensus:
     """Raises ValueError if `request` is not valid (see `submit`)."""
     rank = request.rank
     if self._pending.has_request_of(rank):
-      raise ValueError(f"rank {rank} already has a pending request.")
+      raise tt_errors.tt_error(
+          ValueError, f"rank {rank} already has a pending request"
+      )
     if not handshake_messages.is_torch_tpu_debug_mode():
       return
     for process_group, count in request.pg_collective_counts.items():
       if not count.num_collectives_in_graph:
         continue
       if rank not in process_group:
-        raise ValueError(
+        raise tt_errors.tt_error(
+            ValueError,
             f"rank {rank} claims collectives of {process_group!r}, which it is"
-            " not a member of."
+            " not a member of",
         )
       state = self._states.get(process_group)
       decided = 0 if state is None else state.num_decided(rank)
       start = count.collective_count_before
       if start != decided:
-        raise ValueError(
+        raise tt_errors.tt_error(
+            ValueError,
             f"rank {rank} claims collectives of {process_group!r} from"
-            f" {start}, but its earlier requests end at {decided}."
+            f" {start}, but its earlier requests end at {decided}",
         )
 
   def _with_process_group_claims(

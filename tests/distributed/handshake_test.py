@@ -16,7 +16,9 @@
 
 import asyncio
 from collections.abc import Callable
+import dataclasses
 import os
+import re
 import select
 import threading
 import time
@@ -613,6 +615,51 @@ class CollectiveHandshakeResponseTest(seed_test_utils.RepeatableTest):
     self.assertEqual(serialized_f, b"\x00")
     deserialized_f = CollectiveHandshakeResponse.from_bytes(serialized_f)
     self.assertFalse(deserialized_f.success)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="empty",
+          data=b"",
+          expected_prefix="b''",
+          expected_len=0,
+      ),
+      dict(
+          testcase_name="invalid_byte",
+          data=b"\x02",
+          expected_prefix=r"b'\x02'",
+          expected_len=1,
+      ),
+      dict(
+          testcase_name="long_payload",
+          data=b"x" * 20,
+          expected_prefix="b'xxxxxxxxxxxxxxxx'",
+          expected_len=20,
+      ),
+  )
+  def test_from_bytes_invalid_payloads(
+      self,
+      data: bytes,
+      expected_prefix: str,
+      expected_len: int,
+  ) -> None:
+    expected = (
+        f"Invalid CollectiveHandshakeResponse bytes: {expected_prefix}"
+        f" (length {expected_len}); expected"
+        r" b'\x01' or b'\x00'. This is a TorchTPU bug."
+    )
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Internal check.
+        AssertionError,
+        f"^{re.escape(expected)}$",
+    ):
+      CollectiveHandshakeResponse.from_bytes(data)
+
+  def test_response_is_immutable(self) -> None:
+    resp = CollectiveHandshakeResponse(success=True)
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Dataclass immutability.
+        dataclasses.FrozenInstanceError,
+        "cannot assign to field 'success'",
+    ):
+      setattr(resp, "success", False)
 
 
 class GetHandshakeTimeoutMsTest(seed_test_utils.RepeatableTest):

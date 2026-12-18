@@ -16,7 +16,6 @@
 
 import asyncio
 from collections.abc import Mapping
-import dataclasses
 import json
 import socket
 from typing import Any
@@ -30,6 +29,7 @@ from torch_tpu._internal import env
 from torch_tpu._internal.distributed import handshake
 from torch_tpu._internal.distributed import handshake_consensus
 from torch_tpu._internal.distributed import handshake_messages
+from tests import error_testing as et
 from tests import seed_test_utils
 import zmq
 
@@ -112,12 +112,13 @@ class ProcessGroupIdWireErrorsTest(seed_test_utils.RepeatableTest):
       ProcessGroupId.from_wire(wire)
 
 
-class ProcessGroupCollectiveCountTest(seed_test_utils.RepeatableTest):
+class ProcessGroupCollectiveCountTest(et.TpuOnlyDistributedErrorTestBase):
   """Unit tests for ProcessGroupCollectiveCount error handling."""
 
   def test_invalid_collective_count_before(self) -> None:
-    with self.assertRaisesRegex(
-        ValueError, "collective_count_before must be non-negative"
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""ProcessGroupCollectiveCount(): expected collective_count_before to be >= 0, got -1""",
     ):
       ProcessGroupCollectiveCount(
           collective_count_before=-1,
@@ -125,8 +126,9 @@ class ProcessGroupCollectiveCountTest(seed_test_utils.RepeatableTest):
       )
 
   def test_invalid_num_collectives_in_graph(self) -> None:
-    with self.assertRaisesRegex(
-        ValueError, "num_collectives_in_graph must be non-negative"
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""ProcessGroupCollectiveCount(): expected num_collectives_in_graph to be >= 0, got -2""",
     ):
       ProcessGroupCollectiveCount(
           collective_count_before=0,
@@ -138,8 +140,9 @@ class ProcessGroupCollectiveCountTest(seed_test_utils.RepeatableTest):
         collective_count_before=0,
         num_collectives_in_graph=2,
     )
-    with self.assertRaisesRegex(
-        ValueError, "number_of_collectives must be greater or equal to 0"
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""ProcessGroupCollectiveCount.increment_num_collectives_in_graph(): expected number_of_collectives to be >= 0, got -1""",
     ):
       count.increment_num_collectives_in_graph(-1)
 
@@ -168,7 +171,7 @@ class RankCollectiveCountsTest(seed_test_utils.RepeatableTest):
       counts.collective_count(ProcessGroupId([0, 1, 2, 3]))
 
 
-class CollectiveHandshakeRequestTest(seed_test_utils.RepeatableTest):
+class CollectiveHandshakeRequestTest(et.TpuOnlyDistributedErrorTestBase):
   """Unit tests for CollectiveHandshakeRequest error handling."""
 
   def setUp(self) -> None:
@@ -181,11 +184,13 @@ class CollectiveHandshakeRequestTest(seed_test_utils.RepeatableTest):
     )
 
   def test_invalid_participating_ranks_empty(self) -> None:
-    with self.assertRaisesRegex(
-        ValueError, "participating_ranks cannot be empty"
+    pg_counts = RankCollectiveCounts()
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""CollectiveHandshakeRequest(): participating_ranks cannot be empty""",
     ):
       CollectiveHandshakeRequest(
-          pg_collective_counts=RankCollectiveCounts(),
+          pg_collective_counts=pg_counts,
           executable_unique_identifier="fp",
           rank=0,
       )
@@ -195,15 +200,19 @@ class CollectiveHandshakeRequestTest(seed_test_utils.RepeatableTest):
     pg_counts.increment_pg_collective_counts({
         ProcessGroupId([0, 1, 2, 3]): 1,
     })
-    with self.assertRaisesRegex(
-        ValueError, r"rank \(4\) must be present in participating_ranks"
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""CollectiveHandshakeRequest(): expected rank to be in participating_ranks [0, 1, 2, 3], got 4""",
     ):
       CollectiveHandshakeRequest(
           pg_collective_counts=pg_counts,
           executable_unique_identifier="fp",
           rank=4,
       )
-    with self.assertRaisesRegex(ValueError, "rank must be non-negative"):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""CollectiveHandshakeRequest(): expected rank to be >= 0, got -1""",
+    ):
       CollectiveHandshakeRequest(
           pg_collective_counts=pg_counts,
           executable_unique_identifier="fp",
@@ -217,19 +226,6 @@ class CollectiveHandshakeRequestTest(seed_test_utils.RepeatableTest):
       CollectiveHandshakeRequest.from_bytes(b"\xff\xfe")
     with self.assertRaises(KeyError):
       CollectiveHandshakeRequest.from_bytes(b"{}")
-
-
-class CollectiveHandshakeResponseTest(seed_test_utils.RepeatableTest):
-  """Unit tests for CollectiveHandshakeResponse error handling."""
-
-  def test_from_bytes_invalid_payloads(self) -> None:
-    with self.assertRaises(ValueError):
-      CollectiveHandshakeResponse.from_bytes(b"invalid")
-
-  def test_response_is_immutable(self) -> None:
-    resp = CollectiveHandshakeResponse(success=True)
-    with self.assertRaises(dataclasses.FrozenInstanceError):
-      setattr(resp, "success", False)
 
 
 class GetHandshakeTimeoutMsTest(seed_test_utils.RepeatableTest):
@@ -288,7 +284,7 @@ class CollectiveHandshakeConsensusTest(seed_test_utils.RepeatableTest):
     asyncio.run(_test())
 
 
-class HandshakeConsensusSubmitTest(seed_test_utils.RepeatableTest):
+class HandshakeConsensusSubmitTest(et.TpuOnlyDistributedErrorTestBase):
   """Unit tests for requests that the consensus for arbitrary groups refuses.
 
   The consensus is `handshake_consensus.CollectiveHandshakeConsensus`.
@@ -325,7 +321,10 @@ class HandshakeConsensusSubmitTest(seed_test_utils.RepeatableTest):
   def test_second_request_of_a_rank_before_the_response(self) -> None:
     self.submit(0, 0, 1)
 
-    with self.assertRaisesRegex(ValueError, "already has a pending request"):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""CollectiveHandshakeConsensus.submit(): rank 0 already has a pending request""",
+    ):
       self.submit(0, 1, 2)
 
   def test_debug_mode_rejects_requests_that_restart_or_skip(self) -> None:
@@ -340,9 +339,15 @@ class HandshakeConsensusSubmitTest(seed_test_utils.RepeatableTest):
     self.submit(0, 0, 2)
     self.submit(1, 0, 2)
 
-    with self.assertRaisesRegex(ValueError, "earlier requests end at 2"):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""CollectiveHandshakeConsensus.submit(): rank 0 claims collectives of ProcessGroupId(ranks=range(0, 2)) from 1, but its earlier requests end at 2""",
+    ):
       self.submit(0, 1, 3)
-    with self.assertRaisesRegex(ValueError, "earlier requests end at 2"):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""CollectiveHandshakeConsensus.submit(): rank 0 claims collectives of ProcessGroupId(ranks=range(0, 2)) from 3, but its earlier requests end at 2""",
+    ):
       self.submit(0, 3, 4)
     # The refused requests are ignored.
     self.assertEmpty(self.submit(0, 2, 3))
@@ -372,24 +377,39 @@ class HandshakeConsensusSubmitTest(seed_test_utils.RepeatableTest):
         rank=0,
     )
 
-    with self.assertRaisesRegex(ValueError, "not a member"):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""CollectiveHandshakeConsensus.submit(): rank 0 claims collectives of ProcessGroupId(ranks=range(1, 3)), which it is not a member of""",
+    ):
       self.consensus.submit(request)
 
     self.assertEmpty(self.submit(0, 0, 1))
     self.assertEqual(self.submit(1, 0, 1), {0: True, 1: True})
 
 
-class HandshakeConsensusProcessGroupStateTest(seed_test_utils.RepeatableTest):
+class HandshakeConsensusProcessGroupStateTest(
+    et.TpuOnlyDistributedErrorTestBase
+):
   """Unit tests for `handshake_consensus._ProcessGroupState` error handling."""
 
   def test_claimants_have_to_make_the_same_claim(self) -> None:
+    # `_ProcessGroupState.set_claim()` cannot be triggered from
+    # `CollectiveHandshakeConsensus.submit()` or any public API because
+    # `submit()` rejects mismatching claims via `_mismatch_rule_applies()`
+    # before calling `set_claim()`.
     state = _ProcessGroupState(ProcessGroupId([0, 1, 2]))
     part = _PendingClusterPart([])
     state.set_claim(_ExpectedHandshakeClaim(0, 2, "a"), part)
 
-    with self.assertRaisesRegex(ValueError, "cannot claim"):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""_ProcessGroupState.set_claim(): cannot claim _ExpectedHandshakeClaim(start=0, end=2, fingerprint='b') of ProcessGroupId(ranks=range(0, 3)) because R1 Mismatch applies""",
+    ):
       state.set_claim(_ExpectedHandshakeClaim(0, 2, "b"), part)
-    with self.assertRaisesRegex(ValueError, "cannot claim"):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""_ProcessGroupState.set_claim(): cannot claim _ExpectedHandshakeClaim(start=0, end=1, fingerprint='a') of ProcessGroupId(ranks=range(0, 3)) because R1 Mismatch applies""",
+    ):
       state.set_claim(_ExpectedHandshakeClaim(0, 1, "a"), part)
     self.assertFalse(
         state.mismatch_rule_applies(_ExpectedHandshakeClaim(0, 2, "a"))

@@ -2253,6 +2253,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/compile:trace_context",
         "//src/torch_tpu/_internal/device:_device_ops_backend",
         "//src/torch_tpu/_internal/distributed",
+        "//src/torch_tpu/_internal/distributed:device_mesh",
         "//src/torch_tpu/_internal/distributed:device_utils",
         "//src/torch_tpu/_internal/distributed:gpu_env",
         "//src/torch_tpu/_internal/distributed:largest_common_spanning_subgraph",
@@ -2266,6 +2267,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/sync",
         "//src/torch_tpu/_internal/utils:hardware",
         "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests/distributed:device_mesh_test_utils",
         "//tests/distributed:distributed_utils",
     ],
 )
@@ -2336,6 +2338,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/compile:trace_context",
         "//src/torch_tpu/_internal/device:_device_ops_backend",
         "//src/torch_tpu/_internal/distributed",
+        "//src/torch_tpu/_internal/distributed:device_mesh",
         "//src/torch_tpu/_internal/distributed:device_utils",
         "//src/torch_tpu/_internal/distributed:gpu_env",
         "//src/torch_tpu/_internal/distributed:largest_common_spanning_subgraph",
@@ -2349,6 +2352,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/sync",
         "//src/torch_tpu/_internal/utils:hardware",
         "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests/distributed:device_mesh_test_utils",
         "//tests/distributed:distributed_utils",
     ],
 )
@@ -3639,6 +3643,7 @@ torch_tpu_py_test(
         "//src/torch_tpu:all_py_files",
         "//src/torch_tpu/_internal:wheel_test_site_packages_recursive",
         "//tests/distributed:collective_errors_test_cov",
+        "//tests/distributed:handshake_errors_test_cov",
     ] + if_oss(
         [],
         [

@@ -49,9 +49,14 @@ import yaml
 
 # The error tests to run in coverage mode, relative to the repository root.
 # They must be data dependencies of the target that runs them.
-# TODO(wan): Add *_cov versions of tests/distributed:device_mesh_errors_test and
-# tests/distributed:handshake_errors_test, and run them in error_coverage_test.
 _COLLECTIVE_COV_TEST_BINARY = "tests/distributed/collective_errors_test_cov"
+# Fast/CPU-only coverage suites kept out of `_SINGLE_CHIP_COV_TEST_BINARIES`
+# so sharding for the heavy single-chip TPU suites stays at 2 shards each.
+_UNSHARDED_COV_TEST_BINARIES = (
+    # go/keep-sorted start
+    "tests/distributed/handshake_errors_test_cov",
+    # go/keep-sorted end
+)
 _SINGLE_CHIP_COV_TEST_BINARIES = (
     # go/keep-sorted start
     "tests/errors_test_cov",
@@ -65,6 +70,7 @@ _MAX_SINGLE_CHIP_WORKERS = 4
 
 COV_TEST_BINARIES = (
     _COLLECTIVE_COV_TEST_BINARY,
+    *_UNSHARDED_COV_TEST_BINARIES,
     *_SINGLE_CHIP_COV_TEST_BINARIES,
 )
 
@@ -820,9 +826,9 @@ def run_cov_tests(
   """Runs the error tests in coverage mode and returns their stdout.
 
   When `visible_tpu_chips` provides at least one chip per single-chip suite,
-  the multi-chip collective suite runs first with full visibility and the
-  single-chip suites are then run concurrently (and sharded when 4+ chips are
-  available) across distinct chips.
+  the multi-chip collective suite and unsharded suites run first with full
+  visibility, and the single-chip suites are then run concurrently (and
+  sharded when 4+ chips are available) across distinct chips.
 
   Args:
     repo_root: The repository root in the runfiles, which contains
@@ -864,7 +870,11 @@ def run_cov_tests(
   outputs = [
       _run_cov_binary(
           test_paths[_COLLECTIVE_COV_TEST_BINARY], base_env, "collective"
-      )
+      ),
+      *(
+          _run_cov_binary(test_paths[binary], base_env, "unsharded")
+          for binary in _UNSHARDED_COV_TEST_BINARIES
+      ),
   ]
 
   shards_per_binary = max_parallel // len(_SINGLE_CHIP_COV_TEST_BINARIES)
