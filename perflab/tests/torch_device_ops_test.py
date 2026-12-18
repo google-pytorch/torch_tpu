@@ -15,6 +15,7 @@
 """Tests for torch_device_ops."""
 
 import datetime
+import os
 import sys
 import threading
 import time
@@ -620,10 +621,208 @@ class TorchDeviceOpsTest(seed_test_utils.RepeatableTest):
     ops = torch_device_ops.TorchDeviceOps(target)
 
     self.assertFalse(ops.supports_event_device_time())
+    self.assertFalse(ops.prefers_xprof_device_time())
     with mock.patch.object(ops, "check_result") as mock_check:
       elapsed_s = ops.measure_step_device_time(lambda: "out")
     self.assertEqual(elapsed_s, -1.0)
     mock_check.assert_called_once_with("out")
+
+  def test_prefers_xprof_device_time_false_for_noop_oss_adapter(self):
+    ops = _tpu_ops()
+    self.assertTrue(ops.supports_event_device_time())
+
+    class _NoopXprofSession:
+
+      def start_session(self, *args, **kwargs):
+        pass
+
+    with mock.patch.object(
+        torch_device_ops.xprof_adapter, "XprofSession", _NoopXprofSession
+    ):
+      self.assertFalse(ops.prefers_xprof_device_time())
+
+    class _RealXprofSession:
+
+      def end_session_and_get_xspace_and_url(self):
+        return None, ""
+
+    with mock.patch.object(
+        torch_device_ops.xprof_adapter, "XprofSession", _RealXprofSession
+    ):
+      self.assertTrue(ops.prefers_xprof_device_time())
+
+  @mock.patch("torch.accelerator")
+  def test_measure_step_device_time_tpu_uses_trimmed_config_and_cleans_run_dir(
+      self, mock_accelerator
+  ):
+    mock_accelerator.device_count.return_value = 1
+    target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
+    ops = torch_device_ops.TorchDeviceOps(target)
+
+    class _FakeKinetoEvent:
+
+      def __init__(
+          self,
+          start_ns,
+          end_ns,
+          *,
+          device_type=torch.autograd.DeviceType.PrivateUse1,
+          device_index=0,
+          name="xla_module",
+      ):
+        self._start_ns = start_ns
+        self._end_ns = end_ns
+        self._device_type = device_type
+        self._device_index = device_index
+        self._name = name
+
+      def start_ns(self):
+        return self._start_ns
+
+      def end_ns(self):
+        return self._end_ns
+
+      def device_type(self):
+        return self._device_type
+
+      def device_index(self):
+        return self._device_index
+
+      def name(self):
+        return self._name
+
+      def activity_type(self):
+        return "kernel"
+
+      def is_user_annotation(self):
+        return False
+
+      def is_hidden_event(self):
+        return False
+
+    class _FakeKinetoResults:
+
+      def __init__(self, kineto_events):
+        self._events = kineto_events
+
+      def events(self):
+        return self._events
+
+    class _FakeProfilerInner:
+
+      def __init__(self, kineto_events):
+        self.kineto_results = _FakeKinetoResults(kineto_events)
+
+    class _FakeProfilerContext:
+
+      def __init__(self, kineto_events):
+        self.profiler = _FakeProfilerInner(kineto_events)
+
+      def __enter__(self):
+        return self
+
+      def __exit__(self, exc_type, exc_val, exc_tb):
+        return False
+
+    # Module 1: [1ms, 4ms] (3ms), Host gap: [4ms, 20ms] (excluded),
+    # Module 2: [20ms, 25ms] (5ms) -> 8ms total active TPU time.
+    events = [
+        _FakeKinetoEvent(1_000_000, 4_000_000),
+        _FakeKinetoEvent(20_000_000, 25_000_000),
+        _FakeKinetoEvent(
+            0, 50_000_000, device_type=torch.autograd.DeviceType.CPU
+        ),
+    ]
+    fake_prof = _FakeProfilerContext(events)
+    captured_config_kwargs = {}
+
+    class _FakeTpuProfilerConfig:
+
+      def __init__(self, **kwargs):
+        captured_config_kwargs.update(kwargs)
+
+    with (
+        mock.patch.object(
+            torch_device_ops,
+            "_tpu_profiler_config_cls",
+            return_value=_FakeTpuProfilerConfig,
+        ),
+        mock.patch.object(ops, "check_result") as mock_check,
+        mock.patch(
+            "torch.profiler.profile", return_value=fake_prof
+        ) as mock_profile,
+    ):
+      elapsed_s = ops.measure_step_device_time(lambda: "tpu_out")
+
+    self.assertAlmostEqual(elapsed_s, 0.008)
+    mock_check.assert_called_once_with("tpu_out")
+    mock_profile.assert_called_once()
+    call_kwargs = mock_profile.call_args.kwargs
+    self.assertEqual(
+        call_kwargs["activities"], [torch.profiler.ProfilerActivity.TPU]
+    )
+    self.assertFalse(call_kwargs["record_shapes"])
+    self.assertEqual(captured_config_kwargs["host_tracer_level"], 0)
+    self.assertEqual(captured_config_kwargs["device_tracer_level"], 1)
+    self.assertEqual(captured_config_kwargs["python_tracer_level"], 0)
+    self.assertEqual(
+        captured_config_kwargs["experimental_options"],
+        {
+            "tpu_trace_mode": "TRACE_ONLY_XLA",
+            "tpu_num_sparse_cores_to_trace": 0,
+            "tpu_num_sparse_core_tiles_to_trace": 0,
+            "tpu_perf_counters": False,
+        },
+    )
+    # Temporary run_dir must be cleaned up after profiling exits.
+    self.assertFalse(os.path.exists(captured_config_kwargs["run_dir"]))
+
+  @mock.patch("torch.accelerator")
+  def test_measure_step_device_time_tpu_distributed_only_rank_0_profiles(
+      self, mock_accelerator
+  ):
+    mock_accelerator.device_count.return_value = 1
+    target = target_lib.make_target(platform=target_lib.Platform.V5E_1X1)
+    ops = torch_device_ops.TorchDeviceOps(target)
+
+    with (
+        mock.patch.object(
+            torch.distributed, "is_initialized", return_value=True
+        ),
+        mock.patch.object(torch.distributed, "get_world_size", return_value=4),
+        mock.patch.object(torch.distributed, "get_rank", return_value=1),
+        mock.patch.object(ops, "host_barrier") as mock_barrier,
+        mock.patch.object(ops, "check_result") as mock_check,
+        mock.patch("torch.profiler.profile") as mock_profile,
+    ):
+      elapsed_s = ops.measure_step_device_time(lambda: "tpu_out")
+
+    self.assertEqual(elapsed_s, -1.0)
+    mock_profile.assert_not_called()
+    self.assertEqual(mock_barrier.call_count, 2)
+    mock_check.assert_called_once_with("tpu_out")
+
+  def test_measure_step_device_time_tpu_real_excludes_host_gap(self):
+    ops = _tpu_ops()
+    a = torch.randn(512, 512, device=ops.device, dtype=torch.bfloat16)
+    b = torch.randn(512, 512, device=ops.device, dtype=torch.bfloat16)
+
+    # Warm up so the profiled step compiles nothing.
+    for _ in range(3):
+      c = a @ b
+      ops.await_result(c)
+
+    def _step_with_host_gap():
+      y = a @ b
+      ops.await_result(y)
+      # Inject a 30ms host idle gap between two tiny device ops. Active TPU
+      # device time must exclude this gap (unlike host-clock event timers).
+      time.sleep(0.03)
+      return y @ b
+
+    device_s = ops.measure_step_device_time(_step_with_host_gap)
+    self.assertGreater(device_s, 0.0)
+    self.assertLess(device_s, 0.020)
 
 
 if __name__ == "__main__":

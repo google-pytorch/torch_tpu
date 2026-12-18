@@ -17,6 +17,7 @@
 import collections
 from collections.abc import Callable, Sequence
 import datetime
+import tempfile
 from typing import Any
 
 import torch
@@ -31,6 +32,26 @@ _NS_PER_SECOND = 1e9
 # (measure._XPROF_START_RETRY_DELAY_SECONDS) while failing fast well below the
 # 1800s target timeout (perflab/flags.py).
 _HOST_BARRIER_TIMEOUT = datetime.timedelta(seconds=300)
+# Trimmed TPU profiler options for per-step Kineto device-time capture: collect
+# only TensorCore XLA timelines without SparseCore planes or hardware counters.
+_TPU_PROFILER_EXPERIMENTAL_OPTIONS: dict[str, int | bool | str] = {
+    "tpu_trace_mode": "TRACE_ONLY_XLA",
+    "tpu_num_sparse_cores_to_trace": 0,
+    "tpu_num_sparse_core_tiles_to_trace": 0,
+    "tpu_perf_counters": False,
+}
+
+
+def _tpu_profiler_activity() -> Any | None:
+  """Returns PyTorch's TPU ProfilerActivity when TorchTPU registers Kineto."""
+  return getattr(torch.profiler.ProfilerActivity, "TPU", None)
+
+
+def _tpu_profiler_config_cls() -> Any | None:
+  """Returns `torch.tpu.profiler.TpuProfilerConfig` if exposed at runtime."""
+  tpu_mod = getattr(torch, "tpu", None)
+  tpu_profiler = getattr(tpu_mod, "profiler", None)
+  return getattr(tpu_profiler, "TpuProfilerConfig", None)
 
 
 def _host_barrier_key(seq: int) -> str:
@@ -83,18 +104,23 @@ def _merge_intervals(intervals: Sequence[tuple[int, int]]) -> int:
   return total
 
 
-def _cuda_device_time_from_profile(prof: Any) -> float:
-  """Computes active CUDA device time in seconds from a torch.profiler run.
+def _device_time_from_profile(
+    prof: Any,
+    expected_device_type: Any,
+) -> float:
+  """Computes active device time in seconds from a torch.profiler run.
 
-  Sums the union of CUDA device execution intervals (excluding pre-launch CPU
-  overhead and inter-kernel host idle gaps) per GPU device and returns the max
-  across devices, or -1.0 if no CUDA execution events were captured.
+  Sums the union of device execution intervals (excluding pre-launch CPU
+  overhead and inter-kernel host idle gaps) per device and returns the max
+  across devices, or -1.0 if no matching device execution events were captured.
 
   Args:
     prof: A completed `torch.profiler.profile` context.
+    expected_device_type: `torch.autograd.DeviceType` to aggregate (e.g. `CUDA`
+      for GPUs or `PrivateUse1` for TorchTPU).
 
   Returns:
-    Active CUDA device execution time in seconds, or -1.0 if unavailable.
+    Active device execution time in seconds, or -1.0 if unavailable.
   """
   kineto_results = getattr(
       getattr(prof, "profiler", None), "kineto_results", None
@@ -106,7 +132,7 @@ def _cuda_device_time_from_profile(prof: Any) -> float:
       collections.defaultdict(list)
   )
   for event in kineto_results.events():
-    if event.device_type() != torch.autograd.DeviceType.CUDA:
+    if event.device_type() != expected_device_type:
       continue
     if getattr(event, "activity_type", lambda: "")() == "gpu_user_annotation":
       continue
@@ -128,6 +154,16 @@ def _cuda_device_time_from_profile(prof: Any) -> float:
       _merge_intervals(intervals) for intervals in intervals_by_device.values()
   )
   return float(max_ns) / _NS_PER_SECOND if max_ns > 0 else -1.0
+
+
+def _cuda_device_time_from_profile(prof: Any) -> float:
+  """Computes active CUDA device time in seconds from a torch.profiler run."""
+  return _device_time_from_profile(prof, torch.autograd.DeviceType.CUDA)
+
+
+def _tpu_device_time_from_profile(prof: Any) -> float:
+  """Computes active TPU device time in seconds from a torch.profiler run."""
+  return _device_time_from_profile(prof, torch.autograd.DeviceType.PrivateUse1)
 
 
 class DeviceCountMismatch(RuntimeError):
@@ -294,8 +330,76 @@ class TorchDeviceOps:
     )
 
   def supports_event_device_time(self) -> bool:
-    """Returns whether this backend can measure per-step device time via device events."""
-    return self.target.device_kind == target_lib.DeviceKind.CUDA
+    """Returns whether this backend can measure per-step device time via Kineto."""
+    if self.target.device_kind == target_lib.DeviceKind.CUDA:
+      return True
+    if self.target.device_kind == target_lib.DeviceKind.TPU:
+      return _tpu_profiler_activity() is not None
+    return False
+
+  def prefers_xprof_device_time(self) -> bool:
+    """Returns whether XProf should be used for device time when enabled.
+
+    TPU runs with `--enable_xprof=true` when XProf is available keep using XProf
+    so they emit XProf trace URLs and XSpace device time. OSS runs (whose
+    `xprof_adapter` is a no-op stub without
+    `end_session_and_get_xspace_and_url`)
+    and `--noenable_xprof` runs fall back to Kineto TPU profiling. CUDA always
+    uses Kineto.
+    """
+    return self.target.device_kind == target_lib.DeviceKind.TPU and hasattr(
+        xprof_adapter.XprofSession,
+        "end_session_and_get_xspace_and_url",
+    )
+
+  def _measure_tpu_step_device_time(self, step_fn: Callable[[], Any]) -> float:
+    """Measures active TPU device time for one step via Kineto TPU profiler."""
+    tpu_activity = _tpu_profiler_activity()
+    if tpu_activity is None:
+      out = step_fn()
+      self.await_result(out)
+      self.check_result(out)
+      return -1.0
+
+    is_distributed = (
+        torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+    )
+    capture_profile = not is_distributed or torch.distributed.get_rank() == 0
+
+    self.await_result(None)
+    if not capture_profile:
+      # Only rank 0 opens a TPU profiler session to avoid ProfilerLock races
+      # across processes sharing a multi-core chip. Non-zero ranks stay aligned
+      # with host barriers around rank 0's capture window.
+      self.host_barrier()
+      out = step_fn()
+      self.await_result(out)
+      self.host_barrier()
+      self.check_result(out)
+      return -1.0
+
+    config_cls = _tpu_profiler_config_cls()
+    with tempfile.TemporaryDirectory(prefix="perflab_tpu_prof_") as run_dir:
+      profile_kwargs: dict[str, Any] = {
+          "activities": [tpu_activity],
+          "record_shapes": False,
+      }
+      if config_cls is not None:
+        profile_kwargs["experimental_config"] = config_cls(
+            host_tracer_level=0,
+            device_tracer_level=1,
+            python_tracer_level=0,
+            run_dir=run_dir,
+            experimental_options=_TPU_PROFILER_EXPERIMENTAL_OPTIONS,
+        )
+      with torch.profiler.profile(**profile_kwargs) as prof:
+        self.host_barrier()
+        out = step_fn()
+        self.await_result(out)
+        self.host_barrier()
+    self.check_result(out)
+    return _tpu_device_time_from_profile(prof)
 
   def measure_step_device_time(self, step_fn: Callable[[], Any]) -> float:
     """Executes one step and returns its active device time in seconds, or -1.0."""
@@ -304,6 +408,8 @@ class TorchDeviceOps:
       self.await_result(out)
       self.check_result(out)
       return -1.0
+    if self.target.device_kind == target_lib.DeviceKind.TPU:
+      return self._measure_tpu_step_device_time(step_fn)
     self.await_result(None)
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CUDA],
