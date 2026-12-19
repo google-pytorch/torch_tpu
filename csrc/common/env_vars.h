@@ -301,9 +301,10 @@ inline constexpr char kTpuProcessPortEnvVar[] =
     "TPU_PROCESS_PORT";  // Read by Google Cloud.
 // Specifies which TPU chips are visible to this process. Read by libtpu.
 // Note: TPU_VISIBLE_DEVICES is the source of truth for device visibility in
-// TorchTPU. TPU_VISIBLE_CHIPS is overwritten to match TPU_VISIBLE_DEVICES
-// because libtpu prioritizes non-empty TPU_VISIBLE_CHIPS over
-// TPU_VISIBLE_DEVICES.
+// TorchTPU. Because libtpu prioritizes non-empty TPU_VISIBLE_CHIPS over
+// TPU_VISIBLE_DEVICES, TPU_VISIBLE_CHIPS is set from TPU_VISIBLE_DEVICES
+// (matching it in 4D mode, and mapped to device_id / devices_per_chip in OSS
+// single-device 3D chip mode on multi-device chips).
 inline constexpr char kTpuVisibleChipsEnvVar[] = "TPU_VISIBLE_CHIPS";
 // Comma-separated device paths of the TPUs that are visible to this process.
 // Read by libtpu.

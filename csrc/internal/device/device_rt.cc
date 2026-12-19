@@ -160,9 +160,9 @@ void RegisterForkHandler() {
 void OnTpuRuntimeInitialized() { RegisterForkHandler(); }
 
 int PyGetAddressableDeviceCount() {
-  TT_ASSIGN_OR_THROW(xla::PjRtClient* const client,
-                     PjrtBackend::GetInstance().GetClient());
-  return client->addressable_device_count();
+  TT_ASSIGN_OR_THROW(const int count,
+                     PjrtBackend::GetInstance().GetAddressableDeviceCount());
+  return count;
 }
 
 void InitRuntimeOptions(const std::string& device_type) {
