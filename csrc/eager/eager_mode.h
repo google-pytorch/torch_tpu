@@ -82,6 +82,14 @@ void EnableInplaceBufferDonation(bool enabled);
 // `EnableInplaceBufferDonation`.
 [[nodiscard]] bool IsInplaceBufferDonationEnabled();
 
+// Returns whether the current thread is actively tracing an FX graph for
+// offline deviceless compilation (without acquiring live TPU hardware).
+[[nodiscard]] bool IsDevicelessTracing();
+
+// Sets whether the current thread is actively tracing for offline deviceless
+// compilation and returns the previous value.
+bool SetDevicelessTracing(bool enabled);
+
 }  // namespace torch_tpu
 
 #endif  // TORCH_TPU_CSRC_EAGER_EAGER_MODE_H_
