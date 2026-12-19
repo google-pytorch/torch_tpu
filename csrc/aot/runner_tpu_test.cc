@@ -1,0 +1,1195 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Pure-C++ end-to-end tests for AOTIModelContainerRunnerTpu behind PyTorch's
+// unmodified `torch::inductor::AOTIModelPackageLoader` with zero Python
+// runtime.
+
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <string>
+#include <string_view>
+#include <thread>  // NOLINT(build/c++11)
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "ATen/core/Generator.h"
+#include "ATen/core/TensorBody.h"
+#include "ATen/ops/allclose.h"
+#include "ATen/ops/empty.h"
+#include "ATen/ops/full.h"
+#include "ATen/ops/tensor.h"
+#include "ATen/ops/zeros.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/types/span.h"
+#include "c10/core/Device.h"
+#include "c10/core/ScalarType.h"
+#include "c10/core/TensorOptions.h"
+#include "csrc/aot/aot_test_utils.h"
+#include "csrc/aot/compatibility.h"
+#include "csrc/aot/manifest.h"
+#include "csrc/aot/output_reconstructor.h"
+#include "csrc/aot/runner.h"  // IWYU pragma: keep
+#include "csrc/api/runtime.h"
+#include "csrc/common/dimension_types.h"
+#include "csrc/common/error_utils.h"
+#include "csrc/common/macro_utils.h"
+#include "csrc/common/status_test_utils.h"
+#include "csrc/eager/device_gen_impl.h"
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
+#include "torch/csrc/inductor/aoti_package/model_package_loader.h"
+#include "torch/csrc/inductor/aoti_runner/model_container_runner.h"
+#include "torch/headeronly/core/ScalarType.h"
+#include "tsl/platform/path.h"
+
+namespace torch_tpu::aot {
+namespace {
+
+using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
+using ::testing::HasSubstr;
+using ::testing::ThrowsMessage;
+using ::testing::UnorderedElementsAre;
+
+constexpr const char* kWeightAndBufMlir = R"mlir(
+  module @weight_and_buf {
+    func.func @main(%x: tensor<4xf32>, %w: tensor<4xf32>, %buf: tensor<4xf32>)
+        -> (tensor<4xf32>, tensor<4xf32>) {
+      %0 = stablehlo.add %x, %w : tensor<4xf32>
+      %one = stablehlo.constant dense<1.0> : tensor<4xf32>
+      %1 = stablehlo.add %buf, %one : tensor<4xf32>
+      return %0, %1 : tensor<4xf32>, tensor<4xf32>
+    }
+  }
+)mlir";
+
+constexpr const char* kWrapperMeta =
+    R"json({"AOTI_DEVICE_KEY": "tpu", "AOTI_MODEL_NAME": "model"})json";
+
+struct WeightAndBufPackageArtifacts {
+  CompiledTestModule compiled;
+  std::string blob;
+  std::string manifest;
+};
+
+absl::StatusOr<WeightAndBufPackageArtifacts> BuildWeightAndBufArtifacts() {
+  WeightAndBufPackageArtifacts out;
+  TT_ASSIGN_OR_RETURN(out.compiled, CompileMlirForTest(kWeightAndBufMlir));
+  TT_ASSIGN_OR_RETURN(const RuntimeCompatibilityInfo compat,
+                      CollectRuntimeCompatibilityInfo());
+  out.blob =
+      FloatVectorBlob({1.0f, 2.0f, 3.0f, 4.0f, 10.0f, 20.0f, 30.0f, 40.0f});
+
+  out.manifest = absl::StrCat(
+      R"json({
+  "schema_version": 1,
+  "model_name": "model",
+  "executable_file": "model.pjrt",
+  "stablehlo_file": "model.stablehlo.mlirbc",
+  "compat_policy": "fail_closed",
+  "weights_blob_file": "model_weights.blob",
+  "weights_blob_size": 64,
+  "compatibility": )json",
+      BuildCompatJson(compat),
+      R"json(,
+  "in_spec": "IN_SPEC",
+  "out_spec": "OUT_SPEC",
+  "updates_default_generator_state": false,
+  "mlir_output_count": 2,
+  "constants": [
+    {
+      "name": "p_weight",
+      "original_fqn": "weight",
+      "kind": "parameter",
+      "dtype": "float32",
+      "shape": [4],
+      "blob_offset": 0,
+      "blob_nbytes": 16
+    },
+    {
+      "name": "b_counter",
+      "original_fqn": "counter",
+      "kind": "buffer",
+      "dtype": "float32",
+      "shape": [4],
+      "blob_offset": 16,
+      "blob_nbytes": 16
+    }
+  ],
+  "user_inputs": [
+    {"name": "x", "dtype": "float32", "shape": [4]}
+  ],
+  "pjrt_inputs": [
+    {"kind": "user_input", "index": 0},
+    {"kind": "constant", "index": 0},
+    {"kind": "constant", "index": 1}
+  ],
+  "buffer_mutations": [
+    {"mlir_output_idx": 1, "constant_idx": 1}
+  ],
+  "user_input_mutations": [],
+  "user_outputs": [
+    {
+      "mlir_output_idx": 0,
+      "dtype": "float32",
+      "shape": [4],
+      "stride": [1],
+      "storage_offset": 0
+    },
+    {
+      "mlir_output_idx": 1,
+      "dtype": "float32",
+      "shape": [4],
+      "stride": [1],
+      "storage_offset": 0
+    }
+  ]
+})json");
+  return out;
+}
+
+class RunnerTpuTest : public testing::Test {
+ protected:
+  static void SetUpTestSuite() {
+    ASSERT_EQ(torch_tpu::Init(), absl::OkStatus());
+  }
+
+  static void TearDownTestSuite() { torch_tpu::Shutdown(); }
+
+  absl::StatusOr<std::string> UniqueTempDir(std::string_view suffix) {
+    return CreateUniqueTempDir(testing::TempDir(), "aot_runner_test", suffix);
+  }
+
+  absl::StatusOr<std::string> WriteWeightAndBufZip(
+      const WeightAndBufPackageArtifacts& art, std::string_view suffix) {
+    TT_ASSIGN_OR_RETURN(const std::string dir, UniqueTempDir(suffix));
+    const std::string zip_path = tsl::io::JoinPath(dir, "package.pt2");
+    const std::vector<ZipEntry> entries = {
+        {"tmp/archive_format", "pt2"},
+        {"tmp/version", "0"},
+        {"tmp/data/aotinductor/model/model.wrapper.so", ""},
+        {"tmp/data/aotinductor/model/model.wrapper_metadata.json",
+         kWrapperMeta},
+        {"tmp/data/aotinductor/model/model.pjrt", art.compiled.pjrt_bytes},
+        {"tmp/data/aotinductor/model/model.stablehlo.mlirbc",
+         art.compiled.stablehlo_bytecode},
+        {"tmp/data/aotinductor/model/model_weights.blob", art.blob},
+        {"tmp/data/aotinductor/model/tpu_manifest.json", art.manifest},
+    };
+    TT_RETURN_IF_ERROR(WriteUncompressedZip(zip_path, entries));
+    return zip_path;
+  }
+};
+
+TEST_F(RunnerTpuTest, LoadPt2ZipRunBufferMutationCpuUpdateAndExtractRoundTrip) {
+  TT_ASSERT_OK_AND_ASSIGN(const WeightAndBufPackageArtifacts art,
+                          BuildWeightAndBufArtifacts());
+  TT_ASSERT_OK_AND_ASSIGN(const std::string zip_path,
+                          WriteWeightAndBufZip(art, "zip_basic"));
+
+  torch::inductor::AOTIModelPackageLoader zip_loader(zip_path);
+  EXPECT_EQ(zip_loader.get_metadata()["AOTI_DEVICE_KEY"], "tpu");
+  EXPECT_THAT(zip_loader.get_call_spec(), ElementsAre("IN_SPEC", "OUT_SPEC"));
+  EXPECT_THAT(zip_loader.get_constant_fqns(),
+              UnorderedElementsAre("weight", "counter"));
+
+  const c10::Device tpu("tpu:0");
+  at::Tensor x = at::tensor({0.5f, 1.5f, 2.5f, 3.5f}, at::kFloat).to(tpu);
+  std::vector<at::Tensor> out1 = zip_loader.run({x});
+  ASSERT_EQ(out1.size(), 2);
+  EXPECT_TRUE(at::allclose(out1[0].cpu(),
+                           at::tensor({1.5f, 3.5f, 5.5f, 7.5f}, at::kFloat)));
+  EXPECT_TRUE(at::allclose(
+      out1[1].cpu(), at::tensor({11.0f, 21.0f, 31.0f, 41.0f}, at::kFloat)));
+
+  // Second run observes persisted buffer mutation.
+  std::vector<at::Tensor> boxed_inputs = {x};
+  std::vector<at::Tensor> out2 = zip_loader.boxed_run(std::move(boxed_inputs));
+  EXPECT_TRUE(at::allclose(
+      out2[1].cpu(), at::tensor({12.0f, 22.0f, 32.0f, 42.0f}, at::kFloat)));
+
+  // Extract constants map must be keyed by original_fqn and round-trip into
+  // `load_constants`.
+  auto* runner = zip_loader.get_runner();
+  ASSERT_NE(runner, nullptr);
+  std::unordered_map<std::string, at::Tensor> extracted =
+      runner->extract_constants_map(/*use_inactive=*/false);
+  ASSERT_EQ(extracted.size(), 2);
+  ASSERT_EQ(extracted.count("weight"), 1);
+  ASSERT_EQ(extracted.count("counter"), 1);
+  EXPECT_TRUE(at::allclose(extracted.at("weight").cpu(),
+                           at::tensor({1.0f, 2.0f, 3.0f, 4.0f}, at::kFloat)));
+  EXPECT_TRUE(
+      at::allclose(extracted.at("counter").cpu(),
+                   at::tensor({12.0f, 22.0f, 32.0f, 42.0f}, at::kFloat)));
+  // Reload extracted constants directly back through `load_constants`.
+  zip_loader.load_constants(extracted, /*use_inactive=*/false,
+                            /*check_full_update=*/true);
+
+#if TT_TORCH_VERSION_GE(2, 12)
+  // In-place update from CPU (`allow_h2d_copy=true`).
+  std::unordered_map<std::string, at::Tensor> cpu_update = {
+      {"weight", at::full({4}, 10.0f, at::kFloat)},
+      {"counter", at::full({4}, 0.0f, at::kFloat)},
+  };
+  zip_loader.load_constants(cpu_update, /*use_inactive=*/false,
+                            /*check_full_update=*/true,
+                            /*user_managed=*/false, /*allow_h2d_copy=*/true);
+  std::vector<at::Tensor> out3 = zip_loader.run({x});
+  EXPECT_TRUE(at::allclose(
+      out3[0].cpu(), at::tensor({10.5f, 11.5f, 12.5f, 13.5f}, at::kFloat)));
+  EXPECT_TRUE(at::allclose(out3[1].cpu(),
+                           at::tensor({1.0f, 1.0f, 1.0f, 1.0f}, at::kFloat)));
+#endif  // TT_TORCH_VERSION_GE(2, 12)
+}
+
+TEST_F(RunnerTpuTest, InactiveDoubleBufferingSwapErrorsAndPartialParamUpdate) {
+  TT_ASSERT_OK_AND_ASSIGN(const WeightAndBufPackageArtifacts art,
+                          BuildWeightAndBufArtifacts());
+  TT_ASSERT_OK_AND_ASSIGN(const std::string zip_path,
+                          WriteWeightAndBufZip(art, "zip_inactive"));
+
+  torch::inductor::AOTIModelPackageLoader loader(zip_path);
+  auto* runner = loader.get_runner();
+  ASSERT_NE(runner, nullptr);
+  const c10::Device tpu("tpu:0");
+  at::Tensor x = at::tensor({0.5f, 1.5f, 2.5f, 3.5f}, at::kFloat).to(tpu);
+
+  // Swapping before populating inactive constants fails closed.
+#if TT_TORCH_VERSION_GE(2, 12)
+  EXPECT_THAT(
+      [&]() { runner->swap_constant_buffer(); },
+      ThrowsMessage<std::exception>(HasSubstr("is not populated before swap")));
+#else   // !TT_TORCH_VERSION_GE(2, 12)
+  EXPECT_THROW(runner->swap_constant_buffer(), std::exception);
+#endif  // TT_TORCH_VERSION_GE(2, 12)
+
+  // Updating only the buffer (leaving parameter unpopulated) makes swap fail.
+  std::unordered_map<std::string, at::Tensor> only_buffer = {
+      {"counter", at::full({4}, 50.0f, at::kFloat).to(tpu)},
+  };
+  loader.load_constants(only_buffer, /*use_inactive=*/true,
+                        /*check_full_update=*/false);
+#if TT_TORCH_VERSION_GE(2, 12)
+  EXPECT_THAT([&]() { runner->swap_constant_buffer(); },
+              ThrowsMessage<std::exception>(
+                  HasSubstr("inactive constant 'weight' is not populated")));
+#else   // !TT_TORCH_VERSION_GE(2, 12)
+  EXPECT_THROW(runner->swap_constant_buffer(), std::exception);
+#endif  // TT_TORCH_VERSION_GE(2, 12)
+
+  // A follow-up parameter-only inactive update must preserve the already-staged
+  // inactive buffer instead of clobbering it with the active buffer.
+  std::unordered_map<std::string, at::Tensor> staged_param = {
+      {"weight", at::full({4}, 200.0f, at::kFloat).to(tpu)},
+  };
+  loader.load_constants(staged_param, /*use_inactive=*/true,
+                        /*check_full_update=*/true);
+  runner->swap_constant_buffer();
+  std::vector<at::Tensor> staged_out = loader.run({x});
+  EXPECT_TRUE(
+      at::allclose(staged_out[0].cpu(),
+                   at::tensor({200.5f, 201.5f, 202.5f, 203.5f}, at::kFloat)));
+  EXPECT_TRUE(
+      at::allclose(staged_out[1].cpu(), at::full({4}, 51.0f, at::kFloat)));
+
+  // Carrying over a runner-owned active mutable buffer during a
+  // user_managed=true inactive update must clone the buffer and preserve
+  // runner ownership so post-swap mutations do not alias the inactive buffer.
+  runner->free_inactive_constant_buffer();
+  EXPECT_TRUE(runner->extract_constants_map(/*use_inactive=*/true).empty());
+  at::Tensor um_weight = at::full({4}, 300.0f, at::kFloat).to(tpu);
+  std::unordered_map<std::string, at::Tensor> um_param_only = {
+      {"weight", um_weight},
+  };
+  loader.load_constants(um_param_only, /*use_inactive=*/true,
+                        /*check_full_update=*/true,
+                        /*user_managed=*/true);
+  runner->swap_constant_buffer();
+  std::vector<at::Tensor> um_carry_out = loader.run({x});
+  EXPECT_TRUE(
+      at::allclose(um_carry_out[0].cpu(),
+                   at::tensor({300.5f, 301.5f, 302.5f, 303.5f}, at::kFloat)));
+  EXPECT_TRUE(
+      at::allclose(um_carry_out[1].cpu(), at::full({4}, 52.0f, at::kFloat)));
+  auto inactive_after_mut =
+      runner->extract_constants_map(/*use_inactive=*/true);
+  ASSERT_TRUE(inactive_after_mut.contains("counter"));
+  EXPECT_TRUE(at::allclose(inactive_after_mut.at("counter").cpu(),
+                           at::full({4}, 51.0f, at::kFloat)));
+  runner->free_inactive_constant_buffer();
+  EXPECT_TRUE(runner->extract_constants_map(/*use_inactive=*/true).empty());
+
+  // Upstream AOTI parity: parameter-only full inactive update carries over the
+  // omitted buffer from active_constants_ so swap_constant_buffer() succeeds.
+  std::unordered_map<std::string, at::Tensor> param_only = {
+      {"weight", at::full({4}, 100.0f, at::kFloat).to(tpu)},
+  };
+  loader.load_constants(param_only, /*use_inactive=*/true,
+                        /*check_full_update=*/true);
+  runner->swap_constant_buffer();
+#if TT_TORCH_VERSION_GE(2, 13)
+  EXPECT_TRUE(runner->did_call_load_constants());
+#endif
+  std::vector<at::Tensor> out = loader.run({x});
+  EXPECT_TRUE(at::allclose(
+      out[0].cpu(), at::tensor({100.5f, 101.5f, 102.5f, 103.5f}, at::kFloat)));
+  EXPECT_TRUE(at::allclose(out[1].cpu(), at::full({4}, 53.0f, at::kFloat)));
+
+  // Back-to-back parameter-only inactive reload + swap WITHOUT calling
+  // free_inactive_constant_buffer() in between must refresh omitted buffer
+  // slots from the latest active_constants_ (53.0f -> 54.0f) instead of
+  // rolling back to the stale pre-swap tensor left in inactive_constants_.
+  std::unordered_map<std::string, at::Tensor> param_only_second = {
+      {"weight", at::full({4}, 200.0f, at::kFloat).to(tpu)},
+  };
+  loader.load_constants(param_only_second, /*use_inactive=*/true,
+                        /*check_full_update=*/true);
+  runner->swap_constant_buffer();
+  std::vector<at::Tensor> out_second = loader.run({x});
+  EXPECT_TRUE(
+      at::allclose(out_second[0].cpu(),
+                   at::tensor({200.5f, 201.5f, 202.5f, 203.5f}, at::kFloat)));
+  EXPECT_TRUE(
+      at::allclose(out_second[1].cpu(), at::full({4}, 54.0f, at::kFloat)));
+
+  // Also verify active ownership change (runner-owned -> user-managed) is
+  // preserved across a subsequent parameter-only inactive reload + swap without
+  // freeing inactive buffers first.
+  at::Tensor live_um_counter = at::full({4}, 70.0f, at::kFloat).to(tpu);
+  std::unordered_map<std::string, at::Tensor> active_um_buf = {
+      {"counter", live_um_counter},
+  };
+  loader.load_constants(active_um_buf, /*use_inactive=*/false,
+                        /*check_full_update=*/false,
+                        /*user_managed=*/true);
+  std::unordered_map<std::string, at::Tensor> param_only_third = {
+      {"weight", at::full({4}, 400.0f, at::kFloat).to(tpu)},
+  };
+  loader.load_constants(param_only_third, /*use_inactive=*/true,
+                        /*check_full_update=*/true);
+  runner->swap_constant_buffer();
+  std::vector<at::Tensor> out_third = loader.run({x});
+  EXPECT_TRUE(
+      at::allclose(out_third[0].cpu(),
+                   at::tensor({400.5f, 401.5f, 402.5f, 403.5f}, at::kFloat)));
+  EXPECT_TRUE(
+      at::allclose(out_third[1].cpu(), at::full({4}, 71.0f, at::kFloat)));
+  EXPECT_TRUE(
+      at::allclose(live_um_counter.cpu(), at::full({4}, 71.0f, at::kFloat)));
+
+  runner->free_inactive_constant_buffer();
+  EXPECT_TRUE(runner->extract_constants_map(/*use_inactive=*/true).empty());
+}
+
+TEST_F(RunnerTpuTest, UserManagedBufferMutationAndConcurrentSwapSafety) {
+  TT_ASSERT_OK_AND_ASSIGN(const WeightAndBufPackageArtifacts art,
+                          BuildWeightAndBufArtifacts());
+  TT_ASSERT_OK_AND_ASSIGN(const std::string zip_path,
+                          WriteWeightAndBufZip(art, "zip_um_conc"));
+
+  torch::inductor::AOTIModelPackageLoader loader(zip_path);
+  auto* runner = loader.get_runner();
+  ASSERT_NE(runner, nullptr);
+  const c10::Device tpu("tpu:0");
+  at::Tensor x = at::tensor({0.5f, 1.5f, 2.5f, 3.5f}, at::kFloat).to(tpu);
+
+  at::Tensor um_weight = at::full({4}, 5.0f, at::kFloat).to(tpu);
+  at::Tensor um_counter = at::full({4}, 1.0f, at::kFloat).to(tpu);
+  std::unordered_map<std::string, at::Tensor> um_update = {
+      {"weight", um_weight},
+      {"counter", um_counter},
+  };
+  loader.load_constants(um_update, /*use_inactive=*/false,
+                        /*check_full_update=*/true,
+                        /*user_managed=*/true);
+  std::vector<at::Tensor> um_out = loader.run({x});
+  ASSERT_EQ(um_out.size(), 2);
+  EXPECT_TRUE(at::allclose(um_counter.cpu(), at::full({4}, 2.0f, at::kFloat)));
+
+  std::thread swap_thread([&]() {
+    for (int iter = 0; iter < 3; ++iter) {
+      std::unordered_map<std::string, at::Tensor> next_inactive = {
+          {"weight", at::full({4}, 5.0f, at::kFloat).to(tpu)},
+          {"counter", at::full({4}, 1.0f, at::kFloat).to(tpu)},
+      };
+      loader.load_constants(next_inactive, /*use_inactive=*/true,
+                            /*check_full_update=*/true,
+                            /*user_managed=*/false);
+      runner->swap_constant_buffer();
+      // Concurrent extract_constants_map must remain safe against swap/update.
+      auto extracted = runner->extract_constants_map(/*use_inactive=*/false);
+      EXPECT_EQ(extracted.size(), 2);
+    }
+  });
+  const at::Tensor expected_y =
+      at::tensor({5.5f, 6.5f, 7.5f, 8.5f}, at::kFloat);
+  for (int iter = 0; iter < 4; ++iter) {
+    std::vector<at::Tensor> conc_out = loader.run({x});
+    ASSERT_EQ(conc_out.size(), 2);
+    EXPECT_TRUE(at::allclose(conc_out[0].cpu(), expected_y));
+  }
+  swap_thread.join();
+
+  // Ephemeral worker threads calling extract_constants_map must release
+  // extracted constant snapshots on thread exit so swapped/freed TPU weights
+  // are reclaimed promptly instead of remaining pinned until runner
+  // destruction.
+  at::Tensor held_weight = at::full({4}, 9.0f, at::kFloat).to(tpu);
+  at::Tensor held_counter = at::full({4}, 1.0f, at::kFloat).to(tpu);
+  {
+    std::unordered_map<std::string, at::Tensor> held_map = {
+        {"weight", held_weight},
+        {"counter", held_counter},
+    };
+    loader.load_constants(held_map, /*use_inactive=*/false,
+                          /*check_full_update=*/true,
+                          /*user_managed=*/true);
+  }
+  EXPECT_EQ(held_weight.use_count(), 2);
+  std::thread ephemeral_extract([&]() {
+    auto extracted = runner->extract_constants_map(/*use_inactive=*/false);
+    EXPECT_EQ(extracted.size(), 2);
+    EXPECT_GE(held_weight.use_count(), 3);
+  });
+  ephemeral_extract.join();
+  EXPECT_EQ(held_weight.use_count(), 2);
+  {
+    std::unordered_map<std::string, at::Tensor> next_map = {
+        {"weight", at::full({4}, 10.0f, at::kFloat).to(tpu)},
+        {"counter", at::full({4}, 2.0f, at::kFloat).to(tpu)},
+    };
+    loader.load_constants(next_map, /*use_inactive=*/true,
+                          /*check_full_update=*/true,
+                          /*user_managed=*/false);
+  }
+  runner->swap_constant_buffer();
+  runner->free_inactive_constant_buffer();
+  EXPECT_EQ(held_weight.use_count(), 1);
+}
+
+TEST_F(RunnerTpuTest, LoadFromUnpackedDirectoryAndExternalWeightsSwap) {
+  TT_ASSERT_OK_AND_ASSIGN(const WeightAndBufPackageArtifacts art,
+                          BuildWeightAndBufArtifacts());
+  const c10::Device tpu("tpu:0");
+  at::Tensor x = at::tensor({0.5f, 1.5f, 2.5f, 3.5f}, at::kFloat).to(tpu);
+
+  // 1. Load from unpacked directory mode.
+  TT_ASSERT_OK_AND_ASSIGN(const std::string dir_pkg, UniqueTempDir("dir"));
+  const std::string model_dir =
+      tsl::io::JoinPath(dir_pkg, "data", "aotinductor", "model");
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(model_dir, "model.wrapper.so"), ""),
+              IsOk());
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(model_dir, "model.wrapper_metadata.json"),
+                kWrapperMeta),
+      IsOk());
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(model_dir, "model.pjrt"),
+                        art.compiled.pjrt_bytes),
+              IsOk());
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(model_dir, "model_weights.blob"), art.blob),
+      IsOk());
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(model_dir, "tpu_manifest.json"),
+                        art.manifest),
+              IsOk());
+
+  torch::inductor::AOTIModelPackageLoader dir_loader(dir_pkg);
+  std::vector<at::Tensor> dir_out = dir_loader.run({x});
+  EXPECT_TRUE(at::allclose(dir_out[0].cpu(),
+                           at::tensor({1.5f, 3.5f, 5.5f, 7.5f}, at::kFloat)));
+
+  // 2. External-weights did_call_load_constants() transition via swap.
+  TT_ASSERT_OK_AND_ASSIGN(const std::string ext_pkg, UniqueTempDir("ext_swap"));
+  const std::string ext_model_dir =
+      tsl::io::JoinPath(ext_pkg, "data", "aotinductor", "model");
+  std::string ext_manifest = art.manifest;
+  const size_t blob_key_pos = ext_manifest.find("\"model_weights.blob\"");
+  ASSERT_NE(blob_key_pos, std::string::npos);
+  ext_manifest.replace(blob_key_pos, sizeof("\"model_weights.blob\"") - 1,
+                       "\"\"");
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(ext_model_dir, "model.wrapper.so"), ""),
+      IsOk());
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(ext_model_dir, "model.wrapper_metadata.json"),
+                kWrapperMeta),
+      IsOk());
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(ext_model_dir, "model.pjrt"),
+                        art.compiled.pjrt_bytes),
+              IsOk());
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(ext_model_dir, "tpu_manifest.json"),
+                        ext_manifest),
+              IsOk());
+  torch::inductor::AOTIModelPackageLoader ext_loader(ext_pkg);
+  auto* ext_runner = ext_loader.get_runner();
+  ASSERT_NE(ext_runner, nullptr);
+#if TT_TORCH_VERSION_GE(2, 13)
+  EXPECT_FALSE(ext_runner->did_call_load_constants());
+#endif
+  std::unordered_map<std::string, at::Tensor> full_update = {
+      {"weight", at::full({4}, 100.0f, at::kFloat).to(tpu)},
+      {"counter", at::full({4}, 50.0f, at::kFloat).to(tpu)},
+  };
+  ext_loader.load_constants(full_update, /*use_inactive=*/true,
+                            /*check_full_update=*/true);
+  EXPECT_FALSE(
+      ext_runner->extract_constants_map(/*use_inactive=*/true).empty());
+#if TT_TORCH_VERSION_GE(2, 13)
+  EXPECT_FALSE(ext_runner->did_call_load_constants());
+#endif
+  ext_runner->swap_constant_buffer();
+#if TT_TORCH_VERSION_GE(2, 13)
+  EXPECT_TRUE(ext_runner->did_call_load_constants());
+#endif
+  EXPECT_TRUE(
+      at::allclose(ext_loader.run({x})[0].cpu(),
+                   at::tensor({100.5f, 101.5f, 102.5f, 103.5f}, at::kFloat)));
+}
+
+TEST_F(RunnerTpuTest, ZeroConstantModelInputMutationAliasesAndRng) {
+  // Computes: mut_in = x + 1, transposed = transpose(x), plus RNG += 1.
+  constexpr const char* kMlir = R"mlir(
+    module @no_const_mut_rng {
+      func.func @main(%x: tensor<2x3xf32>, %rng: tensor<2xui64>)
+          -> (tensor<2x3xf32>, tensor<3x2xf32>, tensor<2xui64>) {
+        %one = stablehlo.constant dense<1.0> : tensor<2x3xf32>
+        %mut = stablehlo.add %x, %one : tensor<2x3xf32>
+        %t = stablehlo.transpose %x, dims = [1, 0] : (tensor<2x3xf32>) -> tensor<3x2xf32>
+        %c1 = stablehlo.constant dense<1> : tensor<2xui64>
+        %next_rng = stablehlo.add %rng, %c1 : tensor<2xui64>
+        return %mut, %t, %next_rng : tensor<2x3xf32>, tensor<3x2xf32>, tensor<2xui64>
+      }
+    }
+  )mlir";
+  TT_ASSERT_OK_AND_ASSIGN(const CompiledTestModule compiled,
+                          CompileMlirForTest(kMlir));
+  TT_ASSERT_OK_AND_ASSIGN(const RuntimeCompatibilityInfo compat,
+                          CollectRuntimeCompatibilityInfo());
+
+  const std::string manifest = absl::StrCat(
+      R"json({
+  "schema_version": 1,
+  "model_name": "model",
+  "executable_file": "model.pjrt",
+  "compat_policy": "fail_closed",
+  "weights_blob_size": 0,
+  "compatibility": )json",
+      BuildCompatJson(compat),
+      R"json(,
+  "in_spec": "IN",
+  "out_spec": "OUT",
+  "updates_default_generator_state": true,
+  "mlir_output_count": 2,
+  "constants": [],
+  "user_inputs": [
+    {"name": "x", "dtype": "float32", "shape": [2, 3]}
+  ],
+  "pjrt_inputs": [
+    {"kind": "user_input", "index": 0}
+  ],
+  "buffer_mutations": [],
+  "user_input_mutations": [
+    {"mlir_output_idx": 0, "user_input_idx": 0}
+  ],
+  "user_outputs": [
+    {
+      "mlir_output_idx": 1,
+      "dtype": "float32",
+      "shape": [3, 2],
+      "stride": [1, 3],
+      "storage_offset": 0
+    },
+    {
+      "mlir_output_idx": 1,
+      "dtype": "float32",
+      "shape": [3, 2],
+      "stride": [1, 3],
+      "storage_offset": 0
+    }
+  ]
+})json");
+
+  TT_ASSERT_OK_AND_ASSIGN(const std::string dir_pkg,
+                          UniqueTempDir("zero_const"));
+  const std::string model_dir =
+      tsl::io::JoinPath(dir_pkg, "data", "aotinductor", "model");
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(model_dir, "model.wrapper.so"), ""),
+              IsOk());
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(model_dir, "model.wrapper_metadata.json"),
+                R"json({"AOTI_DEVICE_KEY": "tpu"})json"),
+      IsOk());
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(model_dir, "model.pjrt"),
+                        compiled.pjrt_bytes),
+              IsOk());
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(model_dir, "tpu_manifest.json"), manifest),
+      IsOk());
+
+  TT_ASSERT_OK_AND_ASSIGN(at::Generator * gen, GetDefaultDeviceGenerator(0));
+  auto* device_gen = at::check_generator<DeviceGeneratorImplBase>(*gen);
+  at::Tensor initial_rng = device_gen->DeviceStateTensor().cpu();
+
+  torch::inductor::AOTIModelPackageLoader loader(dir_pkg);
+  // Passing a leaf tensor with requires_grad=true verifies RunImpl runs under
+  // c10::NoGradGuard (matching upstream AOTI).
+  at::Tensor x = at::tensor({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, at::kFloat)
+                     .reshape({2, 3})
+                     .to(c10::Device("tpu:0"))
+                     .set_requires_grad(true);
+  std::vector<at::Tensor> outputs = loader.run({x});
+  ASSERT_EQ(outputs.size(), 2);
+  // Input x was mutated in place (+1).
+  EXPECT_TRUE(at::allclose(
+      x.cpu(), at::tensor({2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f}, at::kFloat)
+                   .reshape({2, 3})));
+  // Duplicate non-mutated outputs share storage (matching upstream AOTI) while
+  // preserving transposed stride [1, 3].
+  EXPECT_THAT(outputs[0].sizes(), ElementsAre(3, 2));
+  EXPECT_THAT(outputs[0].strides(), ElementsAre(1, 3));
+  EXPECT_THAT(outputs[1].strides(), ElementsAre(1, 3));
+  EXPECT_EQ(outputs[0].storage().data_ptr().get(),
+            outputs[1].storage().data_ptr().get());
+  at::Tensor expected_after_add = outputs[1].cpu().add(100.0f);
+  outputs[0].add_(100.0f);
+  EXPECT_TRUE(at::allclose(outputs[1].cpu(), expected_after_add));
+
+  at::Tensor updated_rng = device_gen->DeviceStateTensor().cpu();
+  EXPECT_TRUE(at::allclose(initial_rng.to(at::kLong).add(1),
+                           updated_rng.to(at::kLong)));
+}
+
+TEST_F(RunnerTpuTest, CompatibilityFailClosedRecompileAndCorruptStableHlo) {
+  constexpr const char* kMlir = R"mlir(
+    module @compat_probe {
+      func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> {
+        %c = stablehlo.constant dense<2.0> : tensor<2xf32>
+        %0 = stablehlo.multiply %x, %c : tensor<2xf32>
+        return %0 : tensor<2xf32>
+      }
+    }
+  )mlir";
+  TT_ASSERT_OK_AND_ASSIGN(const CompiledTestModule compiled,
+                          CompileMlirForTest(kMlir));
+  TT_ASSERT_OK_AND_ASSIGN(RuntimeCompatibilityInfo tampered,
+                          CollectRuntimeCompatibilityInfo());
+  tampered.pjrt_version = "MISMATCHED_PJRT_VERSION";
+
+  auto make_manifest = [&](std::string_view policy) {
+    return absl::StrCat(
+        R"json({
+  "schema_version": 1,
+  "model_name": "model",
+  "executable_file": "corrupt_unused.pjrt",
+  "stablehlo_file": "model.stablehlo.mlirbc",
+  "compat_policy": ")json",
+        policy,
+        R"json(",
+  "weights_blob_size": 0,
+  "compatibility": )json",
+        BuildCompatJson(tampered),
+        R"json(,
+  "in_spec": "IN",
+  "out_spec": "OUT",
+  "updates_default_generator_state": false,
+  "mlir_output_count": 1,
+  "constants": [],
+  "user_inputs": [{"name": "x", "dtype": "float32", "shape": [2]}],
+  "pjrt_inputs": [{"kind": "user_input", "index": 0}],
+  "buffer_mutations": [],
+  "user_input_mutations": [],
+  "user_outputs": [
+    {"mlir_output_idx": 0, "dtype": "float32", "shape": [2], "stride": [1], "storage_offset": 0}
+  ]
+})json");
+  };
+
+  // 1. fail_closed rejects BEFORE attempting to load corrupt_unused.pjrt.
+  TT_ASSERT_OK_AND_ASSIGN(const std::string fail_dir,
+                          UniqueTempDir("fail_closed"));
+  const std::string fail_model_dir =
+      tsl::io::JoinPath(fail_dir, "data", "aotinductor", "model");
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(fail_model_dir, "model.wrapper.so"), ""),
+      IsOk());
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(fail_model_dir,
+                                          "model.wrapper_metadata.json"),
+                        R"json({"AOTI_DEVICE_KEY": "tpu"})json"),
+              IsOk());
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(fail_model_dir, "corrupt_unused.pjrt"),
+                "NOT_A_PJRT_EXECUTABLE"),
+      IsOk());
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(fail_model_dir, "model.stablehlo.mlirbc"),
+                compiled.stablehlo_bytecode),
+      IsOk());
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(fail_model_dir, "tpu_manifest.json"),
+                        make_manifest("fail_closed")),
+              IsOk());
+
+  EXPECT_THAT(
+      [&]() { torch::inductor::AOTIModelPackageLoader loader(fail_dir); },
+      ThrowsMessage<std::exception>(HasSubstr("pjrt_version")));
+
+  // 2. recompile_from_stablehlo recovers cleanly without touching the bogus
+  // .pjrt file.
+  TT_ASSERT_OK_AND_ASSIGN(const std::string recompile_dir,
+                          UniqueTempDir("recompile"));
+  const std::string recompile_model_dir =
+      tsl::io::JoinPath(recompile_dir, "data", "aotinductor", "model");
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(recompile_model_dir, "model.wrapper.so"), ""),
+      IsOk());
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(recompile_model_dir,
+                                          "model.wrapper_metadata.json"),
+                        R"json({"AOTI_DEVICE_KEY": "tpu"})json"),
+              IsOk());
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(recompile_model_dir, "corrupt_unused.pjrt"),
+                "NOT_A_PJRT_EXECUTABLE"),
+      IsOk());
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(recompile_model_dir,
+                                          "model.stablehlo.mlirbc"),
+                        compiled.stablehlo_bytecode),
+              IsOk());
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(recompile_model_dir, "tpu_manifest.json"),
+                make_manifest("recompile_from_stablehlo")),
+      IsOk());
+
+  torch::inductor::AOTIModelPackageLoader recompile_loader(recompile_dir);
+  at::Tensor x = at::tensor({3.0f, 4.0f}, at::kFloat).to(c10::Device("tpu:0"));
+  std::vector<at::Tensor> out = recompile_loader.run({x});
+  EXPECT_TRUE(at::allclose(out[0].cpu(), at::tensor({6.0f, 8.0f}, at::kFloat)));
+
+  // 3. Corrupt .stablehlo.mlirbc returns a clean error rather than crashing.
+  TT_ASSERT_OK_AND_ASSIGN(const std::string corrupt_dir,
+                          UniqueTempDir("corrupt_stablehlo"));
+  const std::string corrupt_model_dir =
+      tsl::io::JoinPath(corrupt_dir, "data", "aotinductor", "model");
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(corrupt_model_dir, "model.wrapper.so"), ""),
+      IsOk());
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(corrupt_model_dir,
+                                          "model.wrapper_metadata.json"),
+                        R"json({"AOTI_DEVICE_KEY": "tpu"})json"),
+              IsOk());
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(corrupt_model_dir, "model.stablehlo.mlirbc"),
+                "NOT_VALID_MLIR_BYTECODE"),
+      IsOk());
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(corrupt_model_dir, "tpu_manifest.json"),
+                make_manifest("recompile_from_stablehlo")),
+      IsOk());
+
+  EXPECT_THAT(
+      [&]() { torch::inductor::AOTIModelPackageLoader loader(corrupt_dir); },
+      ThrowsMessage<std::exception>(
+          HasSubstr("failed to deserialize StableHLO module")));
+}
+
+TEST_F(RunnerTpuTest, OutputReconstructorLayoutsCloningAndValidation) {
+  const c10::Device tpu("tpu:0");
+
+  // 1. Physically contiguous fast path (differs only in stride of size-1 dim).
+  UserOutputSpec phys_spec;
+  phys_spec.mlir_output_idx = 0;
+  phys_spec.dtype = at::kFloat;
+  phys_spec.shape = {1, 2, 3};
+  phys_spec.stride = {12, 3, 1};
+  phys_spec.storage_offset = 0;
+
+  // 2. storage_offset > 0 path via ForceStrides -> ContiguousToView.
+  UserOutputSpec offset_spec;
+  offset_spec.mlir_output_idx = 1;
+  offset_spec.dtype = at::kFloat;
+  offset_spec.shape = {2, 2};
+  offset_spec.stride = {2, 1};
+  offset_spec.storage_offset = 1;
+
+  AotOutputReconstructor reconstructor({phys_spec, offset_spec},
+                                       /*buffer_mutations=*/{});
+  std::vector<at::Tensor> inputs = {
+      at::tensor({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, at::kFloat)
+          .reshape({1, 2, 3})
+          .to(tpu),
+      at::tensor({10.0f, 20.0f, 30.0f, 40.0f}, at::kFloat)
+          .reshape({2, 2})
+          .to(tpu),
+  };
+  TT_ASSERT_OK_AND_ASSIGN(std::vector<at::Tensor> outputs,
+                          reconstructor.Reconstruct(absl::MakeSpan(inputs)));
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_THAT(outputs[0].sizes(), ElementsAre(1, 2, 3));
+  EXPECT_THAT(outputs[0].strides(), ElementsAre(12, 3, 1));
+  EXPECT_EQ(outputs[0].storage_offset(), 0);
+  EXPECT_THAT(outputs[1].sizes(), ElementsAre(2, 2));
+  EXPECT_THAT(outputs[1].strides(), ElementsAre(2, 1));
+  EXPECT_EQ(outputs[1].storage_offset(), 1);
+  EXPECT_TRUE(at::allclose(
+      outputs[1].cpu(),
+      at::tensor({10.0f, 20.0f, 30.0f, 40.0f}, at::kFloat).reshape({2, 2})));
+
+  // Aliased physically-contiguous outputs must not mutate shared TensorImpl.
+  at::Tensor aliased_owner =
+      at::tensor({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, at::kFloat)
+          .reshape({1, 2, 3})
+          .to(tpu);
+  at::Tensor aliased_offset =
+      at::tensor({10.0f, 20.0f, 30.0f, 40.0f}, at::kFloat)
+          .reshape({2, 2})
+          .to(tpu);
+  std::vector<at::Tensor> aliased_inputs = {aliased_owner, aliased_offset};
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<at::Tensor> aliased_outputs,
+      reconstructor.Reconstruct(absl::MakeSpan(aliased_inputs)));
+  EXPECT_THAT(aliased_outputs[0].strides(), ElementsAre(12, 3, 1));
+  EXPECT_THAT(aliased_owner.strides(), ElementsAre(6, 3, 1));
+
+  // Physically contiguous float4_e2m1fn_x2 output (differs only along size-1
+  // dim) succeeds via the fast path, while non-contiguous/offset layouts fail
+  // cleanly with kUnimplemented instead of corrupting packed shapes.
+  UserOutputSpec fp4_phys_spec;
+  fp4_phys_spec.mlir_output_idx = 0;
+  fp4_phys_spec.dtype = at::ScalarType::Float4_e2m1fn_x2;
+  fp4_phys_spec.shape = {1, 2};
+  fp4_phys_spec.stride = {4, 1};
+  fp4_phys_spec.storage_offset = 0;
+  AotOutputReconstructor fp4_phys_reconstructor({fp4_phys_spec},
+                                                /*buffer_mutations=*/{});
+  std::vector<at::Tensor> fp4_inputs = {
+      at::empty({1, 2}, at::TensorOptions()
+                            .dtype(at::ScalarType::Float4_e2m1fn_x2)
+                            .device(tpu)),
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<at::Tensor> fp4_outputs,
+      fp4_phys_reconstructor.Reconstruct(absl::MakeSpan(fp4_inputs)));
+  ASSERT_EQ(fp4_outputs.size(), 1);
+  EXPECT_THAT(fp4_outputs[0].sizes(), ElementsAre(1, 2));
+  EXPECT_THAT(fp4_outputs[0].strides(), ElementsAre(4, 1));
+  EXPECT_EQ(fp4_outputs[0].storage_offset(), 0);
+
+  struct Fp4LayoutCase {
+    Dimensions shape;
+    Dimensions stride;
+    int64_t offset;
+  };
+  for (const Fp4LayoutCase& layout : {
+           Fp4LayoutCase{.shape = {3, 2}, .stride = {2, 1}, .offset = 2},
+           Fp4LayoutCase{.shape = {0, 2}, .stride = {2, 1}, .offset = 1},
+       }) {
+    UserOutputSpec fp4_offset_spec;
+    fp4_offset_spec.mlir_output_idx = 0;
+    fp4_offset_spec.dtype = at::ScalarType::Float4_e2m1fn_x2;
+    fp4_offset_spec.shape = layout.shape;
+    fp4_offset_spec.stride = layout.stride;
+    fp4_offset_spec.storage_offset = layout.offset;
+    AotOutputReconstructor fp4_offset_reconstructor({fp4_offset_spec},
+                                                    /*buffer_mutations=*/{});
+    std::vector<at::Tensor> offset_inputs = {
+        at::empty({layout.shape.data(), layout.shape.size()},
+                  at::TensorOptions()
+                      .dtype(at::ScalarType::Float4_e2m1fn_x2)
+                      .device(tpu)),
+    };
+    EXPECT_THAT(
+        fp4_offset_reconstructor.Reconstruct(absl::MakeSpan(offset_inputs)),
+        StatusIs(error::kPythonNotImplementedError,
+                 HasSubstr("not supported for float4_e2m1fn_x2")));
+  }
+
+  // Buffer-mutated outputs are cloned so caller mutations never corrupt state.
+  BufferMutationSpec buf_mut{.mlir_output_idx = 0, .constant_idx = 0};
+  AotOutputReconstructor mutated_reconstructor({phys_spec}, {buf_mut});
+  at::Tensor state_tensor =
+      at::tensor({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, at::kFloat)
+          .reshape({1, 2, 3})
+          .to(tpu);
+  std::vector<at::Tensor> mut_inputs = {state_tensor};
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<at::Tensor> mut_outputs,
+      mutated_reconstructor.Reconstruct(absl::MakeSpan(mut_inputs)));
+  mut_outputs[0].add_(50.0f);
+  EXPECT_TRUE(
+      at::allclose(state_tensor.cpu(),
+                   at::tensor({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, at::kFloat)
+                       .reshape({1, 2, 3})));
+
+  // 3. Rejects too-few outputs, dtype, or shape mismatches against spec.
+  AotOutputReconstructor dtype_mismatch({phys_spec}, /*buffer_mutations=*/{});
+  std::vector<at::Tensor> empty_outputs;
+  EXPECT_THAT(
+      dtype_mismatch.Reconstruct(absl::MakeSpan(empty_outputs)),
+      StatusIs(error::kInvalidArgument, HasSubstr("expected at least")));
+
+  std::vector<at::Tensor> wrong_dtype = {
+      at::zeros({1, 2, 3}, at::kInt).to(tpu),
+  };
+  EXPECT_THAT(
+      dtype_mismatch.Reconstruct(absl::MakeSpan(wrong_dtype)),
+      StatusIs(error::kInvalidArgument, HasSubstr("expected output dtype")));
+
+  std::vector<at::Tensor> wrong_shape = {
+      at::zeros({2, 3}, at::kFloat).to(tpu),
+  };
+  EXPECT_THAT(
+      dtype_mismatch.Reconstruct(absl::MakeSpan(wrong_shape)),
+      StatusIs(error::kInvalidArgument, HasSubstr("expected output shape")));
+
+  // 4. Rejects negative strides on size-1 and size-0 shapes rather than taking
+  // the zero-copy fast path or silently overwriting TensorImpl strides.
+  for (const Dimensions& shape : {Dimensions{1, 2}, Dimensions{0, 2}}) {
+    UserOutputSpec neg_stride_spec;
+    neg_stride_spec.mlir_output_idx = 0;
+    neg_stride_spec.dtype = at::kFloat;
+    neg_stride_spec.shape = shape;
+    neg_stride_spec.stride = {-2, 1};
+    neg_stride_spec.storage_offset = 0;
+    AotOutputReconstructor neg_reconstructor({neg_stride_spec},
+                                             /*buffer_mutations=*/{});
+    std::vector<at::Tensor> neg_inputs = {
+        at::zeros(at::IntArrayRef(shape.data(), shape.size()), at::kFloat)
+            .to(tpu),
+    };
+    EXPECT_THAT(neg_reconstructor.Reconstruct(absl::MakeSpan(neg_inputs)),
+                StatusIs(error::kInvalidArgument,
+                         HasSubstr("expected target_strides to be >= 0")));
+  }
+}
+
+TEST_F(RunnerTpuTest, ValidatesArtifactPathsBlobFilesAndDeviceIndex) {
+  constexpr const char* kMlir = R"mlir(
+    module @blob_and_path_probe {
+      func.func @main(%x: tensor<4xf32>, %w: tensor<4xf32>) -> tensor<4xf32> {
+        %0 = stablehlo.add %x, %w : tensor<4xf32>
+        return %0 : tensor<4xf32>
+      }
+    }
+  )mlir";
+  TT_ASSERT_OK_AND_ASSIGN(const CompiledTestModule compiled,
+                          CompileMlirForTest(kMlir));
+  TT_ASSERT_OK_AND_ASSIGN(const RuntimeCompatibilityInfo compat,
+                          CollectRuntimeCompatibilityInfo());
+
+  auto build_manifest = [&](std::string_view exe_file,
+                            std::string_view blob_file, uint64_t blob_size) {
+    return absl::StrCat(
+        R"json({
+  "schema_version": 1,
+  "model_name": "model",
+  "executable_file": ")json",
+        exe_file,
+        R"json(",
+  "compat_policy": "fail_closed",
+  "weights_blob_file": ")json",
+        blob_file,
+        R"json(",
+  "weights_blob_size": )json",
+        blob_size,
+        R"json(,
+  "compatibility": )json",
+        BuildCompatJson(compat),
+        R"json(,
+  "in_spec": "IN",
+  "out_spec": "OUT",
+  "updates_default_generator_state": false,
+  "mlir_output_count": 1,
+  "constants": [{
+    "name": "w",
+    "original_fqn": "w",
+    "kind": "parameter",
+    "dtype": "float32",
+    "shape": [4],
+    "blob_offset": 0,
+    "blob_nbytes": 16
+  }],
+  "user_inputs": [{"name": "x", "dtype": "float32", "shape": [4]}],
+  "pjrt_inputs": [{"kind": "user_input", "index": 0}, {"kind": "constant", "index": 0}],
+  "buffer_mutations": [],
+  "user_input_mutations": [],
+  "user_outputs": [
+    {"mlir_output_idx": 0, "dtype": "float32", "shape": [4], "stride": [1], "storage_offset": 0}
+  ]
+})json");
+  };
+
+  auto write_base_pkg = [&](std::string_view suffix, std::string_view exe_file,
+                            std::string_view blob_file,
+                            uint64_t blob_size) -> absl::StatusOr<std::string> {
+    TT_ASSIGN_OR_RETURN(const std::string dir, UniqueTempDir(suffix));
+    const std::string model_dir =
+        tsl::io::JoinPath(dir, "data", "aotinductor", "model");
+    TT_RETURN_IF_ERROR(
+        WriteFile(tsl::io::JoinPath(model_dir, "model.wrapper.so"), ""));
+    TT_RETURN_IF_ERROR(
+        WriteFile(tsl::io::JoinPath(model_dir, "model.wrapper_metadata.json"),
+                  R"json({"AOTI_DEVICE_KEY": "tpu"})json"));
+    TT_RETURN_IF_ERROR(WriteFile(tsl::io::JoinPath(model_dir, "model.pjrt"),
+                                 compiled.pjrt_bytes));
+    TT_RETURN_IF_ERROR(
+        WriteFile(tsl::io::JoinPath(model_dir, "tpu_manifest.json"),
+                  build_manifest(exe_file, blob_file, blob_size)));
+    return dir;
+  };
+
+  // Trailing slash in package path works cleanly.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::string slash_dir,
+      write_base_pkg("trailing_slash", "model.pjrt", "model_weights.blob", 16));
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(slash_dir, "data", "aotinductor",
+                                          "model", "model_weights.blob"),
+                        std::string(16, '\0')),
+              IsOk());
+  {
+    torch::inductor::AOTIModelPackageLoader slash_loader(slash_dir + "/");
+    at::Tensor x = at::full({4}, 1.0f, at::kFloat).to(c10::Device("tpu:0"));
+    EXPECT_EQ(slash_loader.run({x}).size(), 1);
+  }
+
+  // Rejects non-zero device_index (TorchTPU binds single active device tpu:0).
+  EXPECT_THAT(
+      [&]() {
+        torch::inductor::AOTIModelPackageLoader loader(
+            slash_dir, "model", /*run_single_threaded=*/false,
+            /*num_runners=*/1, /*device_index=*/1);
+      },
+      ThrowsMessage<std::exception>(
+          HasSubstr("expected TPU device index 0, got 1")));
+
+  // Rejects escaping relative artifact path without UB.
+  TT_ASSERT_OK_AND_ASSIGN(const std::string esc_dir,
+                          write_base_pkg("escape_path", "../../../escape.pjrt",
+                                         "model_weights.blob", 16));
+  EXPECT_THAT(
+      [&]() { torch::inductor::AOTIModelPackageLoader loader(esc_dir); },
+      ThrowsMessage<std::exception>(HasSubstr("escapes package directory")));
+
+  // Rejects missing .blob file cleanly (no uppercase strerror abort).
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::string missing_blob_dir,
+      write_base_pkg("missing_blob", "model.pjrt", "model_weights.blob", 16));
+  EXPECT_THAT(
+      [&]() {
+        torch::inductor::AOTIModelPackageLoader loader(missing_blob_dir);
+      },
+      ThrowsMessage<std::exception>(HasSubstr("not found or unreadable")));
+
+  // Rejects truncated .blob file before mmap.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::string trunc_dir,
+      write_base_pkg("trunc_blob", "model.pjrt", "model_weights.blob", 16));
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(trunc_dir, "data", "aotinductor",
+                                          "model", "model_weights.blob"),
+                        std::string(4, '\0')),
+              IsOk());
+  EXPECT_THAT(
+      [&]() { torch::inductor::AOTIModelPackageLoader loader(trunc_dir); },
+      ThrowsMessage<std::exception>(HasSubstr("to have at least")));
+
+  // Rejects second shadowing .blob file before mmap.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::string shadow_dir,
+      write_base_pkg("shadow_blob", "model.pjrt", "model_weights.blob", 16));
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(shadow_dir, "data", "aotinductor",
+                                          "model", "model_weights.blob"),
+                        std::string(16, '\0')),
+              IsOk());
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(shadow_dir, "data", "constants",
+                                          "zzz_tiny.blob"),
+                        std::string(2, '\0')),
+              IsOk());
+  EXPECT_THAT(
+      [&]() { torch::inductor::AOTIModelPackageLoader loader(shadow_dir); },
+      ThrowsMessage<std::exception>(
+          HasSubstr("expected at most 1 weights blob file")));
+
+  // Rejects stray .blob file when manifest weights_blob_file is empty.
+  TT_ASSERT_OK_AND_ASSIGN(const std::string stray_blob_dir,
+                          write_base_pkg("stray_blob", "model.pjrt", "", 16));
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(stray_blob_dir, "data", "aotinductor",
+                                          "model", "stray.blob"),
+                        std::string(2, '\0')),
+              IsOk());
+  EXPECT_THAT(
+      [&]() { torch::inductor::AOTIModelPackageLoader loader(stray_blob_dir); },
+      ThrowsMessage<std::exception>(
+          HasSubstr("unexpected weights blob file in package")));
+
+  // Rejects escaping weights_blob_file path.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::string esc_blob_dir,
+      write_base_pkg("escape_blob", "model.pjrt", "../escape.blob", 16));
+  EXPECT_THAT(
+      [&]() { torch::inductor::AOTIModelPackageLoader loader(esc_blob_dir); },
+      ThrowsMessage<std::exception>(HasSubstr("escapes package directory")));
+
+  // Rejects a 0-input PJRT executable paired with a manifest expecting inputs
+  // rather than silently accepting it when parameter metadata is present.
+  constexpr const char* kZeroInputMlir = R"mlir(
+    module @zero_input_probe {
+      func.func @main() -> tensor<4xf32> {
+        %0 = stablehlo.constant dense<1.0> : tensor<4xf32>
+        return %0 : tensor<4xf32>
+      }
+    }
+  )mlir";
+  TT_ASSERT_OK_AND_ASSIGN(const CompiledTestModule zero_compiled,
+                          CompileMlirForTest(kZeroInputMlir));
+  TT_ASSERT_OK_AND_ASSIGN(const std::string zero_mismatch_dir,
+                          UniqueTempDir("zero_input_mismatch"));
+  const std::string zero_mismatch_model_dir =
+      tsl::io::JoinPath(zero_mismatch_dir, "data", "aotinductor", "model");
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(zero_mismatch_model_dir, "model.wrapper.so"),
+                ""),
+      IsOk());
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(zero_mismatch_model_dir,
+                                          "model.wrapper_metadata.json"),
+                        R"json({"AOTI_DEVICE_KEY": "tpu"})json"),
+              IsOk());
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(zero_mismatch_model_dir, "model.pjrt"),
+                zero_compiled.pjrt_bytes),
+      IsOk());
+  ASSERT_THAT(WriteFile(tsl::io::JoinPath(zero_mismatch_model_dir,
+                                          "model_weights.blob"),
+                        std::string(16, '\0')),
+              IsOk());
+  ASSERT_THAT(
+      WriteFile(tsl::io::JoinPath(zero_mismatch_model_dir, "tpu_manifest.json"),
+                build_manifest("model.pjrt", "model_weights.blob", 16)),
+      IsOk());
+  EXPECT_THAT(
+      [&]() {
+        torch::inductor::AOTIModelPackageLoader loader(zero_mismatch_dir);
+      },
+      ThrowsMessage<std::exception>(
+          HasSubstr("expected 2 executable inputs, got 0")));
+}
+
+}  // namespace
+}  // namespace torch_tpu::aot

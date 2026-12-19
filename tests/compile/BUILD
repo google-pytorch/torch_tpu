@@ -212,6 +212,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/compile:debug",
         "//src/torch_tpu/_internal/compile:split_compiler",
         "//src/torch_tpu/_internal/compile:tpu_torch_compile",  # buildcleaner: keep
+        "//src/torch_tpu/_internal/compile/fx_passes:mark_embedded_constants",
         "//src/torch_tpu/_internal/distributed:collective_ops",
         "//src/torch_tpu/_internal/distributed:handshake",
         "//src/torch_tpu/_internal/distributed:spmd_util",
