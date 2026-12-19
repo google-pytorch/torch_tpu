@@ -206,6 +206,30 @@ def _get_collective_op(node: torch.fx.Node) -> Any | None:
   return None
 
 
+def extract_collective_group_arg(
+    node: torch.fx.Node, collective_op: Any
+) -> Any:
+  """Extracts the raw process group argument from a collective FX node."""
+  if "group_name" in node.kwargs:
+    return node.kwargs["group_name"]
+  if "group" in node.kwargs:
+    return node.kwargs["group"]
+  # When arguments are passed positionally in node.args, their position
+  # differs per collective op (e.g. index 2 for all_reduce, index 3 for
+  # reduce_scatter_tensor). Inspecting schema.arguments allows dynamically
+  # locating the 'group_name' or 'group' parameter for any collective op
+  # overload.
+  schema = getattr(node.target, "_schema", None)
+  if schema is None and hasattr(collective_op, "default"):
+    schema = getattr(collective_op.default, "_schema", None)
+
+  if schema is not None:
+    for idx, arg in enumerate(schema.arguments):
+      if arg.name in ("group_name", "group") and idx < len(node.args):
+        return node.args[idx]
+  return None
+
+
 def _extract_process_group_id_from_node(
     node: torch.fx.Node,
 ) -> ProcessGroupId:
@@ -230,27 +254,7 @@ def _extract_process_group_id_from_node(
         " This is a torch_tpu bug."
     )
 
-  group: Any = None
-  if "group_name" in node.kwargs:
-    group = node.kwargs["group_name"]
-  elif "group" in node.kwargs:
-    group = node.kwargs["group"]
-  else:
-    # When arguments are passed positionally in node.args, their position
-    # differs per collective op (e.g. index 2 for all_reduce, index 3 for
-    # reduce_scatter_tensor). Inspecting schema.arguments allows dynamically
-    # locating the 'group_name' or 'group' parameter for any collective op
-    # overload.
-    schema = getattr(node.target, "_schema", None)
-    if schema is None and hasattr(collective_op, "default"):
-      schema = getattr(collective_op.default, "_schema", None)
-
-    if schema is not None:
-      for idx, arg in enumerate(schema.arguments):
-        if arg.name in ("group_name", "group") and idx < len(node.args):
-          group = node.args[idx]
-          break
-
+  group = extract_collective_group_arg(node, collective_op)
   if group is None:
     raise ValueError(
         f"Could not infer process group argument from collective node {node}."

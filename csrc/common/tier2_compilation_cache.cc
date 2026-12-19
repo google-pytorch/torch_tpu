@@ -22,12 +22,14 @@
 #include <sys/stat.h>
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "absl/base/no_destructor.h"
 #include "absl/log/absl_check.h"
@@ -212,7 +214,10 @@ class MappedCacheEntry {
 absl::StatusOr<SharedLoadedExecutableWithMetadata> GetFromTier2Cache(
     const CompilationCacheKey& key, absl::Time request_start,
     Tier2CacheEntryStats& stats,
-    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin) {
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin,
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_bounds,
+    const std::optional<std::vector<int64_t>>&  // INT_VEC_OK
+        resolved_device_assignment) {
   const absl::Time read_start = absl::Now();
 
   // Use mmap() to load the cache file into memory. This avoids making a copy of
@@ -224,7 +229,8 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> GetFromTier2Cache(
   TT_ASSIGN_OR_RETURN(
       SharedLoadedExecutableWithMetadata executable,
       LoadSerializedExecutable(CacheTier::kTier2, key, mapped_entry.data(),
-                               subslice_origin));
+                               subslice_origin, subslice_bounds,
+                               resolved_device_assignment));
 
   stats.pre_read_duration = read_start - request_start;
   stats.read_duration = absl::Now() - read_start;

@@ -24,6 +24,9 @@ load(
 def add_internal_filesystem_dependencies():
     return []
 
+def add_internal_init_google_dependencies():
+    return []
+
 def get_target_placements(compatible_accelerators, run_on):
     """Returns the target placements that OSS CI needs for a test's accelerator specification.
 

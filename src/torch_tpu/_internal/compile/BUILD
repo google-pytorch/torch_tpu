@@ -65,6 +65,7 @@ torch_tpu_py_library(
         "//src/torch_tpu/_internal/distributed:handshake",
         "//src/torch_tpu/_internal/distributed:process_group_utils",
         "//src/torch_tpu/_internal/distributed:spmd_util",
+        "//src/torch_tpu/_internal/distributed:tpu_distributed",
         "//src/torch_tpu/_internal/utils:fx_utils",
     ],
 )
@@ -230,6 +231,7 @@ pybind_extension(
     ],
     wrap_py_init = True,
     deps = [
+        "//csrc/aot:compatibility",
         "//csrc/common:cache_key",
         "//csrc/common:compilation",
         "//csrc/common:compilation_cache",
@@ -251,6 +253,7 @@ pybind_extension(
         "//csrc/distributed:handshake",
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_gen_impl",
+        "//csrc/eager:eager_mode",
         "//csrc/eager:graph_capture_state",
         "//csrc/eager:graph_capture_storage",
         "//csrc/eager:tensor_to_buffer",
@@ -263,8 +266,8 @@ pybind_extension(
         "//csrc/ops:op_names",
         "//csrc/ops:python_context",
         "//csrc/ops:scan_builder",
-        "//csrc/ops/view_decomposition:contiguous_to_view",
         "//csrc/ops/view_decomposition:decomposition",
+        "//csrc/ops/view_decomposition:force_strides",
         "//csrc/ops/view_decomposition:strided_layout",
         "//csrc/pjrt:pjrt_state",
         "//shims/torch",

@@ -49,13 +49,14 @@ static std::atomic<EagerMode>& GetMutableGlobalEagerMode() {
 }
 
 EagerMode GetEagerMode() {
-  return GetContextState<EagerModeContextState>(
-      [] { return GetMutableGlobalEagerMode().load(); });
+  return GetContextState<EagerModeContextState>([] {
+    return GetMutableGlobalEagerMode().load(std::memory_order_relaxed);
+  });
 }
 
 void SetEagerMode(EagerMode mode) {
   ABSL_VLOG(1) << "SetEagerMode " << static_cast<int>(mode);
-  GetMutableGlobalEagerMode() = mode;
+  GetMutableGlobalEagerMode().store(mode, std::memory_order_relaxed);
 }
 
 [[nodiscard]] static bool GetDefaultInplaceBufferDonation() {
@@ -75,12 +76,27 @@ static std::atomic<bool>& GetMutableGlobalInplaceBufferDonation() {
 }
 
 bool IsInplaceBufferDonationEnabled() {
-  return GetMutableGlobalInplaceBufferDonation().load();
+  return GetMutableGlobalInplaceBufferDonation().load(
+      std::memory_order_relaxed);
 }
 
 void EnableInplaceBufferDonation(bool enabled) {
   ABSL_VLOG(1) << "EnableInplaceBufferDonation " << enabled;
-  GetMutableGlobalInplaceBufferDonation().store(enabled);
+  GetMutableGlobalInplaceBufferDonation().store(enabled,
+                                                std::memory_order_relaxed);
+}
+
+namespace {
+thread_local bool  // CPP_THREAD_LOCAL_OK=per-thread deviceless tracing flag
+    g_deviceless_tracing = false;
+}  // namespace
+
+bool IsDevicelessTracing() { return g_deviceless_tracing; }
+
+bool SetDevicelessTracing(bool enabled) {
+  const bool prev = g_deviceless_tracing;
+  g_deviceless_tracing = enabled;
+  return prev;
 }
 
 }  // namespace torch_tpu

@@ -29,8 +29,10 @@ import torch
 from torch._dynamo.backends import common as dynamo_common
 from torch._subclasses import fake_tensor
 from torch.fx.experimental import symbolic_shapes
+from torch_tpu._internal import execution_mode
 from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import meta_registration_overrides
+from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.dynamic import dynamic_compiler
 from torch_tpu._internal.compile.dynamic import dynamic_executable
 from torch_tpu._internal.compile.dynamic import sym_bounds_manager
@@ -830,6 +832,132 @@ class DynamicCompilerTest(seed_test_utils.RepeatableTest):
               schema.name, schema.overload_name
           )
     # pylint: enable=protected-access
+
+  def test_dynamic_compiler_captures_and_restores_context_state(self):
+    observed: list[tuple[execution_mode.EagerMode, Any]] = []
+
+    class _RecordingStaticCompiler(compiler.StaticCompiler):
+
+      def __init__(self, should_fail: bool = False):
+        super().__init__(async_compile=False)
+        self._should_fail = should_fail
+
+      def __call__(
+          self,
+          graph_module: torch.fx.GraphModule,
+          example_inputs: Sequence[Any],
+          **kwargs: Any,
+      ) -> compiler.CompiledArtifact:
+        del graph_module, example_inputs, kwargs
+        observed.append((
+            execution_mode.eager_mode,
+            tpu_torch_compile.capture_context_state(),
+        ))
+        if self._should_fail:
+          raise RuntimeError("boom")
+        return _FakeCompiledArtifact()
+
+    holder: dict[str, Any] = {}
+
+    self.assertIsNone(tpu_torch_compile.capture_context_state())
+    baseline_mode = execution_mode.eager_mode
+    captured_mode = (
+        execution_mode.EagerMode.DEFER_AND_FUSE
+        if baseline_mode != execution_mode.EagerMode.DEFER_AND_FUSE
+        else execution_mode.EagerMode.DEFER_NEVER
+    )
+    outer_mode = execution_mode.EagerMode.DEFER_NEVER_AND_LAUNCH_BLOCKING
+
+    def fw_compiler(graph_module, example_inputs):
+      with execution_mode.set_eager_mode(captured_mode):
+        dc = dynamic_compiler.DynamicCompiler()
+        dc.static_compiler = _RecordingStaticCompiler()
+        holder["ok_exe"] = dc(graph_module, list(example_inputs))
+        dc_fail = dynamic_compiler.DynamicCompiler()
+        dc_fail.static_compiler = _RecordingStaticCompiler(should_fail=True)
+        holder["fail_exe"] = dc_fail(graph_module, list(example_inputs))
+
+      # Capture when the C++ context stack is empty (`capture_context_state()`
+      # returns None) so lazy compilation must still reset outer context state.
+      self.assertIsNone(tpu_torch_compile.capture_context_state())
+      dc_empty = dynamic_compiler.DynamicCompiler()
+      dc_empty.static_compiler = _RecordingStaticCompiler()
+      holder["empty_exe"] = dc_empty(graph_module, list(example_inputs))
+      dc_empty_fail = dynamic_compiler.DynamicCompiler()
+      dc_empty_fail.static_compiler = _RecordingStaticCompiler(should_fail=True)
+      holder["empty_fail_exe"] = dc_empty_fail(
+          graph_module, list(example_inputs)
+      )
+      return graph_module
+
+    @torch.compile(
+        backend=dynamo_common.aot_autograd(fw_compiler=fw_compiler),
+        dynamic=None,
+    )
+    def fn(x):
+      return x + 1
+
+    x = torch.ones((4, 3), dtype=torch.float32)
+    torch._dynamo.mark_dynamic(x, 0, min=2, max=8)  # pylint: disable=protected-access
+    fn(x)
+
+    self.assertIsNotNone(holder["ok_exe"]._context_state)  # pylint: disable=protected-access
+    self.assertIsNotNone(holder["fail_exe"]._context_state)  # pylint: disable=protected-access
+    self.assertIsNone(holder["empty_exe"]._context_state)  # pylint: disable=protected-access
+
+    # Non-empty captured snapshot installs `captured_mode` over `outer_mode`
+    # and restores `outer_mode` on return and exception.
+    with execution_mode.set_eager_mode(outer_mode):
+      observed.clear()
+      holder["ok_exe"]._compile_bucket(0)  # pylint: disable=protected-access
+      self.assertLen(observed, 1)
+      self.assertEqual(observed[0][0], captured_mode)
+      self.assertIsNotNone(observed[0][1])
+      self.assertEqual(execution_mode.eager_mode, outer_mode)
+
+      observed.clear()
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=test.
+          RuntimeError, "boom"
+      ):
+        holder["fail_exe"]._compile_bucket(0)  # pylint: disable=protected-access
+      self.assertLen(observed, 1)
+      self.assertEqual(observed[0][0], captured_mode)
+      self.assertIsNotNone(observed[0][1])
+      self.assertEqual(execution_mode.eager_mode, outer_mode)
+
+      # Empty captured snapshot (`None`) still overrides `outer_mode` during
+      # lazy bucket compilation and restores `outer_mode` afterwards.
+      observed.clear()
+      holder["empty_exe"]._compile_bucket(0)  # pylint: disable=protected-access
+      self.assertLen(observed, 1)
+      self.assertIsNone(observed[0][1])
+      self.assertEqual(observed[0][0], baseline_mode)
+      self.assertEqual(execution_mode.eager_mode, outer_mode)
+
+      observed.clear()
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=test.
+          RuntimeError, "boom"
+      ):
+        holder["empty_fail_exe"]._compile_bucket(0)  # pylint: disable=protected-access
+      self.assertLen(observed, 1)
+      self.assertIsNone(observed[0][1])
+      self.assertEqual(observed[0][0], baseline_mode)
+      self.assertEqual(execution_mode.eager_mode, outer_mode)
+
+      # Omitting `context_state` leaves the ambient context state untouched.
+      unset_exe = dynamic_executable.DynamicTpuCompiledExecutable(
+          static_compiler=_RecordingStaticCompiler(),
+          example_inputs=holder["ok_exe"]._example_inputs,  # pylint: disable=protected-access
+          bucket_specs=holder["ok_exe"]._bucket_specs,  # pylint: disable=protected-access
+          output_sym_shapes=holder["ok_exe"]._output_sym_shapes,  # pylint: disable=protected-access
+          is_fwd=True,
+          view_arg_indices=set(),
+      )
+      observed.clear()
+      unset_exe._compile_bucket(0)  # pylint: disable=protected-access
+      self.assertLen(observed, 1)
+      self.assertEqual(observed[0][0], outer_mode)
+      self.assertEqual(execution_mode.eager_mode, outer_mode)
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@
 #include "ATen/core/TensorBody.h"
 #include "absl/algorithm/container.h"
 #include "absl/types/span.h"
+#include "c10/util/ArrayRef.h"
 #include "c10/util/DimVector.h"
 #include "csrc/common/dimension_types.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -92,6 +93,44 @@ Indices FilterIndices(size_t until, const Predicate& predicate) {
 
 // Does the given tensor have a trivial and standard layout in memory.
 bool TensorHasTrivialLayout(const at::Tensor& tensor);
+
+// Returns whether the tensor layout matches standard row-major contiguous
+// strides with zero storage offset.
+[[nodiscard]] bool IsStandardContiguousLayout(at::IntArrayRef shape,
+                                              at::IntArrayRef stride,
+                                              int64_t storage_offset);
+[[nodiscard]] inline bool IsStandardContiguousLayout(const Dimensions& shape,
+                                                     const Dimensions& stride,
+                                                     int64_t storage_offset) {
+  return IsStandardContiguousLayout(
+      at::IntArrayRef(shape.data(), shape.size()),
+      at::IntArrayRef(stride.data(), stride.size()), storage_offset);
+}
+
+// Returns whether `storage_offset` is zero and every element of a tensor with
+// the given layout maps to the same memory offset as in the standard contiguous
+// layout of `shape`, i.e. the strides differ at most along size-1 dimensions
+// (or `shape` has no elements).
+[[nodiscard]] bool IsPhysicallyContiguousLayout(at::IntArrayRef shape,
+                                                at::IntArrayRef stride,
+                                                int64_t storage_offset);
+[[nodiscard]] inline bool IsPhysicallyContiguousLayout(const Dimensions& shape,
+                                                       const Dimensions& stride,
+                                                       int64_t storage_offset) {
+  return IsPhysicallyContiguousLayout(
+      at::IntArrayRef(shape.data(), shape.size()),
+      at::IntArrayRef(stride.data(), stride.size()), storage_offset);
+}
+
+// Returns the packed (stride-1) dimension index for a `float4_e2m1fn_x2`
+// tensor layout, or -1 if no valid packed dimension exists.
+[[nodiscard]] int64_t FindFp4PackedDim(at::IntArrayRef sizes,
+                                       at::IntArrayRef strides);
+[[nodiscard]] inline int64_t FindFp4PackedDim(const Dimensions& sizes,
+                                              const Dimensions& strides) {
+  return FindFp4PackedDim(at::IntArrayRef(sizes.data(), sizes.size()),
+                          at::IntArrayRef(strides.data(), strides.size()));
+}
 
 }  // namespace torch_tpu
 

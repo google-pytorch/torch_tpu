@@ -24,6 +24,7 @@
 #include <type_traits>
 
 #include "absl/base/no_destructor.h"
+#include "absl/functional/function_ref.h"
 #include "absl/strings/numbers.h"
 #include "csrc/common/constexpr_map.h"
 #include "csrc/common/symbol_stage.h"
@@ -299,6 +300,9 @@ inline constexpr char kTpuProcessAddressesEnvVar[] =
 inline constexpr char kTpuProcessBoundsEnvVar[] = "TPU_PROCESS_BOUNDS";
 inline constexpr char kTpuProcessPortEnvVar[] =
     "TPU_PROCESS_PORT";  // Read by Google Cloud.
+// Bypasses GCE metadata server queries during libtpu initialization. Read by
+// libtpu.
+inline constexpr char kTpuSkipMdsQueryEnvVar[] = "TPU_SKIP_MDS_QUERY";
 // Specifies which TPU chips are visible to this process. Read by libtpu.
 // Note: TPU_VISIBLE_DEVICES is the source of truth for device visibility in
 // TorchTPU. TPU_VISIBLE_CHIPS is overwritten to match TPU_VISIBLE_DEVICES
@@ -478,6 +482,8 @@ inline constexpr auto kEnvVarInfo = MakeConstexprMap<std::string_view,
      {SymbolStage::InternalImplementation(), EnvVarType::kString}},
     {kTpuProcessPortEnvVar,
      {SymbolStage::InternalImplementation(), EnvVarType::kInt}},
+    {kTpuSkipMdsQueryEnvVar,
+     {SymbolStage::InternalImplementation(), EnvVarType::kString}},
     {kTpuVisibleChipsEnvVar,
      {SymbolStage::InternalImplementation(), EnvVarType::kString}},
     {kTpuVisibleDevicePathsEnvVar,
@@ -626,9 +632,38 @@ template <const char* name>
   return value;
 }
 
+// Replaces every "${RANK}" placeholder in `value` with `rank`.
+[[nodiscard]] std::string ExpandRankPlaceholder(std::string_view value,
+                                                int rank);
+
+// Removes whitespace-separated flag tokens containing "${RANK}" from `flags`,
+// preserving all other tokens in order.
+[[nodiscard]] std::string StripRankPlaceholderTokens(std::string_view flags);
+
+// Reads `XLA_FLAGS` without memoizing it, synchronized with deviceless
+// `XLA_FLAGS` sanitization and rank expansion.
+[[nodiscard]] std::optional<std::string> ReadXlaFlagsWithoutMemoizing();
+
+// Runs `fn` while temporarily stripping any `${RANK}`-containing flag tokens
+// from `XLA_FLAGS` and synchronizing with `EnsureRankIsExpandedInEnvVars()` and
+// `GetEnvOnce<kXlaFlagsEnvVar>()`, restoring the original `XLA_FLAGS` on exit.
+// Re-entrant calls to `RunWithSanitizedDevicelessXlaFlags()` and
+// `ReadXlaFlagsWithoutMemoizing()` inside `fn` run without deadlocking; `fn`
+// must not synchronously call `EnsureRankIsExpandedInEnvVars()`,
+// `ExpandAndGetXlaFlagsEnvVarOnce()`, or `GetEnvOnce<kXlaFlagsEnvVar>()`.
+// Other threads calling those functions block until `fn` finishes and restores
+// `XLA_FLAGS`.
+void RunWithSanitizedDevicelessXlaFlags(absl::FunctionRef<void()> fn);
+
 // Ensures that the rank is expanded in environment variables that depend on it.
 // It may overwrite the env vars when called for the first time, and has no
 // effect on subsequent calls.
+//
+// Concurrency contract: if a prior deviceless compile parsed `XLA_FLAGS` before
+// expansion, the first call invokes `xla::ResetFlagValues()` and
+// `xla::ParseDebugOptionFlagsFromEnv(/*reset_envvar=*/true)`. Callers must
+// ensure no other thread concurrently accesses
+// `xla::GetDebugOptionsFromFlags()` while that reset-and-reparse step runs.
 void EnsureRankIsExpandedInEnvVars();
 
 // Returns the value of the XLA_FLAGS env var, with the "${RANK}" placeholder
