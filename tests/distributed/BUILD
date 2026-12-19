@@ -515,6 +515,8 @@ torch_tpu_py_test(
         "//src/torch_tpu",
         "//src/torch_tpu/_internal:testing",
         "//src/torch_tpu/_internal/distributed:multiprocessing",
+        "//src/torch_tpu/_internal/distributed:tpu_distributed",
+        "//src/torch_tpu/_internal/dynamism",
         "//src/torch_tpu/_internal/execution_mode",
         "//src/torch_tpu/_internal/pallas",
         "//src/torch_tpu/_internal/utils:test_utils",
@@ -548,6 +550,8 @@ torch_tpu_py_test(
         "//src/torch_tpu",
         "//src/torch_tpu/_internal:testing",
         "//src/torch_tpu/_internal/distributed:multiprocessing",
+        "//src/torch_tpu/_internal/distributed:tpu_distributed",
+        "//src/torch_tpu/_internal/dynamism",
         "//src/torch_tpu/_internal/execution_mode",
         "//src/torch_tpu/_internal/pallas",
         "//src/torch_tpu/_internal/utils:test_utils",
@@ -1010,6 +1014,32 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "aot_spmd_package_test",
+    timeout = "long",
+    srcs = ["aot_spmd_package_test.py"],
+    shard_count = 4,
+    tags = if_oss(
+        ["exclusive"],
+        [],
+    ) + [
+        REQUIRES_V5_MULTI_DEVICE,
+        "noasan",  # Multi-rank TPU test exceeds Forge memory/timeout limits under sanitizers.
+        "nomsan",  # Multi-rank TPU test exceeds Forge memory/timeout limits under sanitizers.
+        "notsan",  # Multi-rank TPU test exceeds Forge memory/timeout limits under sanitizers.
+    ],
+    deps = [
+        ":continuous_test_utils",
+        ":distributed_utils",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/distributed:multiprocessing",
+        "//src/torch_tpu/_internal/distributed:tpu_distributed",
+        "//src/torch_tpu/_internal/utils:test_utils",
+    ],
+)
+
+torch_tpu_py_test(
     name = "spmd_util_collective_test",
     srcs = ["spmd_util_collective_test.py"],
     env = {
@@ -1068,6 +1098,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/compile:torch_tpu_compiled_executable",
         "//src/torch_tpu/_internal/distributed:collective_ops",
         "//src/torch_tpu/_internal/distributed:multiprocessing",
+        "//src/torch_tpu/_internal/distributed:spmd_util",
         "//src/torch_tpu/_internal/utils:test_utils",
     ],
 )

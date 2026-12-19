@@ -49,6 +49,7 @@ torch_tpu_cc_library(
         ":allgather",
         ":allreduce",
         ":alltoall",
+        ":broadcast",
         ":reduce_scatter",
         ":types",
         ":utils",
@@ -64,6 +65,7 @@ torch_tpu_cc_library(
         "//csrc/common:fingerprint_utils",
         "//csrc/common:fixed_size_span",
         "//csrc/common:flags",
+        "//csrc/common:layout_utils",
         "//csrc/common:macro_utils",
         "//csrc/common:shape",
         "//csrc/common:to_string",
@@ -82,6 +84,7 @@ torch_tpu_cc_library(
         "//csrc/ops:op_builder_utils",
         "//csrc/ops:op_names",
         "//csrc/ops/macros:kernel",
+        "//csrc/ops/stride:stride_helper",
         "//csrc/pjrt:pjrt_state",
         "//shims/torch",
         "//shims/torch:aten_headers",
@@ -129,18 +132,38 @@ torch_tpu_cc_test(
         ":types",
         "//csrc/common:error_utils",
         "//csrc/common:oss_test_main",
+        "//csrc/common:status_test_utils",
         "//csrc/pjrt:pjrt_state",
         "//shims/torch",
+        "//shims/torch:aten_headers",
         "//shims/torch:torch_headers",
         "//shims/torch/c10/util:base_headers",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@xla//xla/pjrt:pjrt_client",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "process_group_tpu_tpu_test",
+    srcs = ["process_group_tpu_tpu_test.cc"],
+    exec_properties = {
+        "cpp_link.mem": "16g",
+    },
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":process_group_tpu",
+        "//csrc/common:oss_test_main",
+        "//csrc/pjrt:pjrt_state",
+        "//shims/torch",
+        "//shims/torch:torch_headers",
+        "//shims/torch/c10/util:base_headers",
     ],
 )
 
@@ -241,6 +264,27 @@ torch_tpu_cc_library(
         "//shims/torch:torch_headers",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status:statusor",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+        "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
+        "@stablehlo//stablehlo/integrations/cpp/builder:stablehlo_builder",
+    ],
+)
+
+torch_tpu_cc_library(
+    name = "broadcast",
+    srcs = [
+        "broadcast.cc",
+    ],
+    hdrs = [
+        "broadcast.h",
+    ],
+    deps = [
+        ":allgather",
+        ":types",
+        "//csrc/common:error_utils",
+        "//csrc/ops:op_builder_utils",
         "@com_google_absl//absl/status:statusor",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
