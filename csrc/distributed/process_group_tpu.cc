@@ -2362,15 +2362,15 @@ absl::Status ProcessGroupTpu::DispatchAllReduceInplace(
   };
   TT_ASSIGN_OR_RETURN(const mlir::ElementType output_dtype,
                       ConvertTo<mlir::ElementType>(tensor.scalar_type()));
-  TT_ASSIGN_OR_RETURN(
-      DeviceBufferRef result_buffer,
-      DispatchOp<1>(std::move(op_builder), tensor,
-                    {.out_dtype = output_dtype,
-                     .out_dims = tensor.sizes(),
-                     .op_param_cache_keys = std::move(param_keys),
-                     .split_mode = GetCollectiveSplitMode(),
-                     .device_assignment = device_assignment()}));
-  return AssignBufferToAtTensor(std::move(result_buffer), tensor);
+  // All-reduce is in place: DispatchOpOut donates the tensor's buffer to the
+  // result when it can (see AutoDonateInPlaceBuffers), so the reduction doesn't
+  // hold a second buffer of the tensor's size.
+  return DispatchOpOut<1>(std::move(op_builder), tensor, tensor,
+                          {.out_dtype = output_dtype,
+                           .out_dims = tensor.sizes(),
+                           .op_param_cache_keys = std::move(param_keys),
+                           .split_mode = GetCollectiveSplitMode(),
+                           .device_assignment = device_assignment()});
 }
 
 c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::allreduce(

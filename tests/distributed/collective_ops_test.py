@@ -1359,6 +1359,24 @@ class CollectiveOpsTest(continuous_test_utils.TpuMultiProcContinuousTest):
         dtype=torch.float32,
     )
 
+  def test_all_reduce_reuses_the_tensor_buffer(self) -> None:
+    num_elements = 4 * 1024 * 1024  # 16 MiB of float32.
+    x = torch.ones(num_elements, device="tpu")
+    dist.all_reduce(x)  # Compiles and materializes x.
+    torch.accelerator.synchronize()
+    torch.accelerator.reset_peak_memory_stats()
+    base_mem = torch.accelerator.memory_allocated()
+
+    dist.all_reduce(x)
+    torch.accelerator.synchronize()
+
+    # In place, the result takes x's buffer; otherwise it is a second 16 MiB.
+    self.assertLess(
+        torch.accelerator.max_memory_allocated() - base_mem, 4 * 1024 * 1024
+    )
+    expected = float(self.world_size**2)
+    self.assertTrue(torch.equal(x.cpu(), torch.full((num_elements,), expected)))
+
   def test_all_reduce_product(self) -> None:
     _run_all_reduce(
         input_fn=_all_reduce_input_fn_rank,
