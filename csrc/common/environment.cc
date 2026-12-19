@@ -17,6 +17,7 @@
 #include "csrc/common/environment.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -312,9 +313,38 @@ absl::Status InitializeDistributedEnvironment(
 
 absl::Status InitializeSingleDeviceEnvironment(
     std::string_view pci_devices_dir) {
-  SelectVisibleDevice("0");
-  const std::string bounds(GetSingleDeviceTpuBoundsString(pci_devices_dir));
-  SetTpuBoundsEnv(bounds, bounds);
+  const TpuSpec* const spec = TpuSpec::Get(pci_devices_dir);
+  const int64_t devices_per_chip = spec != nullptr ? spec->devices_per_chip : 1;
+  const char* const visible_devices =
+      std::getenv(kTpuVisibleDevicesEnvVar);  // GETENV_OK=env var is set below.
+  const std::string target_dev = GetSingleDeviceOrDefault(
+      visible_devices != nullptr ? visible_devices : "", "0");
+  std::string chip_id = target_dev;
+  if (spec != nullptr && devices_per_chip > 1) {
+    int64_t device_id = 0;
+    if (!absl::SimpleAtoi(target_dev, &device_id)) {
+      device_id = 0;
+    }
+    if (device_id % devices_per_chip != 0) {
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=OSS-only path; covered in C++
+                        // environment_test.
+                 error::kInvalidArgument)
+             << "expected a primary " << kTpuVisibleDevicesEnvVar
+             << " index (multiple of " << devices_per_chip
+             << ") for single-device mode on " << spec->name() << ", got "
+             << device_id
+             << "; use distributed mode with 4D bounds (e.g. 1,1,1,"
+             << devices_per_chip << ") to use all TensorCores on a chip";
+    }
+    chip_id = absl::StrCat(device_id / devices_per_chip);
+  }
+  // Keep TPU_VISIBLE_DEVICES logical so repeated initialization is idempotent;
+  // under 3D chip bounds ("1,1,1"), libtpu prioritizes TPU_VISIBLE_CHIPS.
+  SafeSetEnv<kTpuVisibleDevicesEnvVar>(target_dev);
+  SafeSetEnv<kTpuVisibleChipsEnvVar>(chip_id);
+  // Use 3D chip bounds ("1,1,1") on all TPU generations: libtpu rejects 4D
+  // single-TensorCore slices ("1,1,1,1") on multi-core chips (e.g. TPU v7).
+  SetTpuBoundsEnv("1,1,1", "1,1,1");
   return absl::OkStatus();
 }
 

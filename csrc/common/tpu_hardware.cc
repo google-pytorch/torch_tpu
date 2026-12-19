@@ -541,10 +541,6 @@ absl::StatusOr<std::optional<std::string>> GetTpuTopology(
   return absl::StrJoin(topology, ",");
 }
 
-std::string GetSingleDeviceTpuBoundsString(std::string_view pci_devices_dir) {
-  return absl::StrJoin(GetSingleDeviceTpuBounds(pci_devices_dir), ",");
-}
-
 const std::string_view kTpuDeviceNodePathsDescription =
     "/dev/vfio/<group>, /dev/vfio/devices/*, /dev/accel*, /dev/accel/*, "
     "/dev_borg/accel* and /dev_borg/accel/*, counting accel nodes only if "
