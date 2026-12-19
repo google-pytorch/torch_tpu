@@ -152,5 +152,24 @@ TEST(ApplyCompilerOptionOverrides, HandlesExistingAndNewOptions) {
                   Pair("xla_def", std::string("SAFE"))));
 }
 
+TEST(ApplyCompilerOptionOverrides, AppendsEarlyNewKeyBeforeUpdatingLaterKey) {
+  xla::CompileOptions options;
+  options.env_option_overrides = {
+      {"xla_b", true},
+      {"xla_tpu_enable_flash_attention", std::string("AUTO")},
+  };
+  CompilerOptionOverrides overrides = {
+      {"a_early_override", "1"},
+      {"xla_tpu_enable_flash_attention", "SAFE"},
+  };
+  ASSERT_EQ(ApplyCompilerOptionOverrides(std::move(overrides), options),
+            absl::OkStatus());
+  EXPECT_THAT(
+      options.env_option_overrides,
+      ElementsAre(Pair("xla_b", true),
+                  Pair("xla_tpu_enable_flash_attention", std::string("SAFE")),
+                  Pair("a_early_override", std::string("1"))));
+}
+
 }  // namespace
 }  // namespace torch_tpu

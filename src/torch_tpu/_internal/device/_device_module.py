@@ -1439,3 +1439,14 @@ class TpuStreamContext:
     _device_ops_backend._set_current_stream_id(
         self.prev_stream_id, self.stream.device_index
     )
+
+
+def set_libtpu_version() -> None:
+  """Passes the installed libtpu version to the C++ runtime."""
+  version = ""
+  try:
+    version = importlib.metadata.version("libtpu")
+  except importlib.metadata.PackageNotFoundError:
+    pass
+
+  env.set_libtpu_version(version)
