@@ -65,9 +65,19 @@ absl::StatusOr<DynamicMlirOpResults> CallCustomKernel(
 
 namespace internal {
 
+// Returns true if `module` carries any Shardy (`sdy` dialect ops other than
+// unreferenced `sdy.mesh`, `sdy.sharding`, `sdy.sharding_rule`,
+// `sdy.parameters_shardings`, `sdy.output_shardings`), MHLO (`mhlo.spmd_*`,
+// `mhlo.sharding`), `xla.sdy.*` frontend attributes, or GSPMD/Shardy
+// round-trip custom-call targets on the module, functions, or operations.
+//
+// Exposed for testing; not part of the public API.
+[[nodiscard]] bool HasShardingAnnotations(mlir::ModuleOp module);
+
 // Strips residual sharding attributes from `module`: the module-level
-// `mhlo.spmd_parameters_shardings` and `mhlo.spmd_output_sharding` attributes,
-// and the MHLO and Shardy `mhlo.sharding` and `sdy.sharding` attributes on all
+// `mhlo.spmd_parameters_shardings`, `mhlo.spmd_output_sharding`,
+// `sdy.parameters_shardings`, and `sdy.output_shardings` attributes, and the
+// MHLO and Shardy `mhlo.sharding` and `sdy.sharding` attributes on all
 // operations, function arguments, and function results, as well as Shardy
 // `sdy.sharding_rule` attributes on operations.
 //

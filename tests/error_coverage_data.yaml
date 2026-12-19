@@ -185,7 +185,7 @@ csrc/ops/cummax/cummax_aten_kernels.cc: {total: 2, infeasible: 1}
 csrc/ops/cummin/cummin_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/cumprod/cumprod_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/cumsum/cumsum_aten_kernels.cc: {total: 3, infeasible: 0}
-csrc/ops/custom_kernels.cc: {total: 8, infeasible: 7}
+csrc/ops/custom_kernels.cc: {total: 11, infeasible: 6}
 csrc/ops/digamma/digamma_aten_kernels.cc: {total: 1, infeasible: 0}
 csrc/ops/distance/dist_aten_kernels.cc: {total: 19, infeasible: 0}
 csrc/ops/dot/dot_checks.cc: {total: 5, infeasible: 0}

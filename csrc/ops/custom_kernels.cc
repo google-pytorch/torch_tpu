@@ -14,8 +14,10 @@
 
 #include "csrc/ops/custom_kernels.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,6 +35,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
@@ -44,7 +47,11 @@
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/Support/MathExtras.h"
+#include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Operation.h"
@@ -57,6 +64,7 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/WalkResult.h"
 #include "mlir/Transforms/Passes.h"
+#include "shardy/dialect/sdy/ir/constants.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/transforms/common/propagation_options.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
@@ -79,17 +87,111 @@
 #include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
+#include "xla/service/spmd/shardy/constants.h"
 #include "xla/service/spmd/shardy/sdy_round_trip/pipelines.h"
 #include "xla/service/spmd/shardy/shardy_xla_pass.h"
+#include "xla/service/spmd/shardy/utils.h"
 #include "xla/service/spmd/spmd_partitioner.h"
 
 namespace torch_tpu {
 
+namespace {
+
+bool HasSdyFrontendAttr(const mlir::DictionaryAttr attrs) {
+  if (attrs == nullptr) {
+    return false;
+  }
+  for (const mlir::NamedAttribute attr : attrs) {
+    if (attr.getName().getValue().starts_with("xla.sdy.")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasOpSdyFrontendAttr(mlir::Operation* const op) {
+  return HasSdyFrontendAttr(op->getAttrOfType<mlir::DictionaryAttr>(
+      xla::sdy::kFrontendAttributesAttr));
+}
+
+bool IsShardingCustomCallTarget(const llvm::StringRef target) {
+  return target == xla::sdy::kShardingCustomCallTargetName ||
+         target == xla::sdy::kSPMDFullToShardShapeCallTargetName ||
+         target == xla::sdy::kSPMDShardToFullShapeCallTargetName ||
+         target == xla::sdy::kFuncResultShardingTargetName ||
+         target == xla::sdy::kGlobalToLocalShapeCallTargetName ||
+         target == xla::sdy::kLocalToGlobalShapeCallTargetName ||
+         target == xla::sdy::kShardingGroupCustomCallTargetName ||
+         target == xla::sdy::kPropagationBarrierCustomCallTargetName;
+}
+
+bool FuncHasShardingAttrs(mlir::func::FuncOp func_op) {
+  for (unsigned i = 0; i < func_op.getNumArguments(); ++i) {
+    if (func_op.getArgAttr(i, "mhlo.sharding") ||
+        func_op.getArgAttr(i, "sdy.sharding") ||
+        HasSdyFrontendAttr(func_op.getArgAttrOfType<mlir::DictionaryAttr>(
+            i, xla::sdy::kFrontendAttributesAttr))) {
+      return true;
+    }
+  }
+  for (unsigned i = 0; i < func_op.getNumResults(); ++i) {
+    if (func_op.getResultAttr(i, "mhlo.sharding") ||
+        func_op.getResultAttr(i, "sdy.sharding") ||
+        HasSdyFrontendAttr(func_op.getResultAttrOfType<mlir::DictionaryAttr>(
+            i, xla::sdy::kFrontendAttributesAttr))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool OpHasShardingAnnotations(mlir::Operation* const op) {
+  if ((op->getDialect() != nullptr &&
+       op->getDialect()->getNamespace() == "sdy" &&
+       !mlir::isa<mlir::sdy::MeshOp>(op)) ||
+      op->hasAttr("mhlo.sharding") || op->hasAttr("sdy.sharding") ||
+      op->hasAttr("sdy.sharding_rule") || HasOpSdyFrontendAttr(op)) {
+    return true;
+  }
+  if (const auto target_attr =
+          op->getAttrOfType<mlir::StringAttr>("call_target_name");
+      target_attr && IsShardingCustomCallTarget(target_attr.getValue())) {
+    return true;
+  }
+  if (auto func_op = mlir::dyn_cast<mlir::func::FuncOp>(op)) {
+    return FuncHasShardingAttrs(func_op);
+  }
+  return false;
+}
+
+}  // namespace
+
 namespace internal {
+
+bool HasShardingAnnotations(mlir::ModuleOp module) {
+  if (module->hasAttr("mhlo.spmd_parameters_shardings") ||
+      module->hasAttr("mhlo.spmd_output_sharding") ||
+      module->hasAttr(mlir::sdy::kParametersShardingsAttr) ||
+      module->hasAttr(mlir::sdy::kOutputShardingsAttr) ||
+      HasOpSdyFrontendAttr(module.getOperation())) {
+    return true;
+  }
+  bool has_annotations = false;
+  module.walk([&has_annotations](mlir::Operation* const op) {
+    if (OpHasShardingAnnotations(op)) {
+      has_annotations = true;
+      return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  return has_annotations;
+}
 
 void RemoveShardingAnnotations(mlir::ModuleOp module) {
   module->removeAttr("mhlo.spmd_parameters_shardings");
   module->removeAttr("mhlo.spmd_output_sharding");
+  module->removeAttr(mlir::sdy::kParametersShardingsAttr);
+  module->removeAttr(mlir::sdy::kOutputShardingsAttr);
   module.walk([](mlir::Operation* op) {
     op->removeAttr("mhlo.sharding");
     op->removeAttr("sdy.sharding");
@@ -314,60 +416,239 @@ absl::Status AddTpuPartitioningPasses(xla::HloModule* module,
   return absl::OkStatus();
 }
 
+struct ParsedMeshesDict {
+  mlir::DictionaryAttr dict;
+  std::string error_detail;
+};
+
+ParsedMeshesDict ParseMeshesDictAttr(const mlir::Attribute raw_attr,
+                                     mlir::MLIRContext* const context) {
+  const auto str_attr = mlir::dyn_cast<mlir::StringAttr>(raw_attr);
+  if (str_attr == nullptr) {
+    return {.error_detail = "must be a string attribute"};
+  }
+
+  std::string unescaped;
+  std::string unescape_error;
+  if (!absl::CUnescape(xla::sdy::toStringView(str_attr.getValue()), &unescaped,
+                       &unescape_error)) {
+    return {.error_detail = absl::StrCat("failed to unescape attribute (",
+                                         unescape_error, ")")};
+  }
+
+  mlir::BaseScopedDiagnosticHandler diag_handler(context);
+  const mlir::Attribute parsed = mlir::parseAttribute(unescaped, context);
+  if (parsed == nullptr || !diag_handler.ok()) {
+    return {.error_detail = ConsumeMlirDiagnostics(
+                diag_handler, "failed to parse attribute")};
+  }
+
+  const auto meshes_dict = mlir::dyn_cast<mlir::DictionaryAttr>(parsed);
+  if (meshes_dict == nullptr) {
+    return {.error_detail = "must parse as a dictionary attribute"};
+  }
+  if (absl::c_any_of(meshes_dict.getValue(),
+                     [](const mlir::NamedAttribute mesh) {
+                       return !mlir::isa<mlir::sdy::MeshAttr>(mesh.getValue());
+                     })) {
+    return {.error_detail = "must contain only mesh attributes"};
+  }
+  return {.dict = meshes_dict};
+}
+
+absl::StatusOr<mlir::DictionaryAttr> ParseMeshesFrontendAttr(
+    mlir::ModuleOp module) {
+  const mlir::DictionaryAttr frontend_attrs =
+      xla::sdy::getFrontendAttrs(module.getOperation());
+  if (frontend_attrs == nullptr) {
+    return mlir::DictionaryAttr();
+  }
+  const mlir::Attribute raw_attr =
+      frontend_attrs.get(xla::sdy::kMeshesRoundTripAttr);
+  if (raw_attr == nullptr) {
+    return mlir::DictionaryAttr();
+  }
+
+  const ParsedMeshesDict parsed =
+      ParseMeshesDictAttr(raw_attr, module.getContext());
+  TT_RET_CHECK(parsed.dict != nullptr, error::kInvalidArgument)
+      << "invalid " << xla::sdy::toStringView(xla::sdy::kMeshesRoundTripAttr)
+      << " frontend attribute: " << parsed.error_detail;
+  return parsed.dict;
+}
+
+struct MeshPartitionBounds {
+  int64_t axis_partitions = 0;
+  int64_t min_device_partitions = 0;
+};
+
+absl::Status UpdateMeshPartitionBounds(const mlir::sdy::MeshAttr mesh,
+                                       MeshPartitionBounds& bounds) {
+  if (mesh.getAxes().empty()) {
+    if (mesh.isSingleDevice()) {
+      const std::optional<int64_t> device_id = mesh.getSingleDeviceId();
+      TT_RET_CHECK(device_id.has_value() && *device_id >= 0 &&
+                       *device_id < std::numeric_limits<int64_t>::max(),
+                   error::kInvalidArgument)
+          << "invalid single-device mesh device id: " << device_id.value_or(-1);
+      bounds.min_device_partitions =
+          std::max(bounds.min_device_partitions, *device_id + 1);
+    }
+    return absl::OkStatus();
+  }
+  int64_t total_size = 1;
+  for (const mlir::sdy::MeshAxisAttr axis : mesh.getAxes()) {
+    TT_RET_CHECK(!llvm::MulOverflow(total_size, axis.getSize(), total_size),
+                 error::kInvalidArgument)
+        << "mesh axis product overflows int64_t";
+  }
+  bounds.axis_partitions = std::max(bounds.axis_partitions, total_size);
+  return absl::OkStatus();
+}
+
+absl::Status CollectMeshAttrBounds(const mlir::Attribute attr,
+                                   MeshPartitionBounds& bounds) {
+  if (attr == nullptr) {
+    return absl::OkStatus();
+  }
+  if (const auto mesh = mlir::dyn_cast<mlir::sdy::MeshAttr>(attr)) {
+    return UpdateMeshPartitionBounds(mesh, bounds);
+  }
+  if (const auto sharding =
+          mlir::dyn_cast<mlir::sdy::TensorShardingAttr>(attr)) {
+    return CollectMeshAttrBounds(sharding.getMeshOrRef(), bounds);
+  }
+  if (const auto per_value =
+          mlir::dyn_cast<mlir::sdy::TensorShardingPerValueAttr>(attr)) {
+    for (const mlir::sdy::TensorShardingAttr sharding :
+         per_value.getShardings()) {
+      TT_RETURN_IF_ERROR(CollectMeshAttrBounds(sharding, bounds));
+    }
+    return absl::OkStatus();
+  }
+  if (const auto array = mlir::dyn_cast<mlir::ArrayAttr>(attr)) {
+    for (const mlir::Attribute elem : array) {
+      TT_RETURN_IF_ERROR(CollectMeshAttrBounds(elem, bounds));
+    }
+    return absl::OkStatus();
+  }
+  if (const auto dict = mlir::dyn_cast<mlir::DictionaryAttr>(attr)) {
+    for (const mlir::NamedAttribute entry : dict) {
+      TT_RETURN_IF_ERROR(CollectMeshAttrBounds(entry.getValue(), bounds));
+    }
+    return absl::OkStatus();
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<MeshPartitionBounds> GetMeshPartitionBounds(
+    mlir::ModuleOp module) {
+  MeshPartitionBounds bounds;
+  absl::Status status = absl::OkStatus();
+  // Visit `module` and every nested op so both named `sdy.mesh` ops and inlined
+  // `sdy.mesh` attributes (in `sdy.sharding`, `sdy.parameters_shardings`,
+  // `sdy.output_shardings`, `sdy.manual_computation`, and `func.func` arg/res
+  // attrs) are validated before `shardy_pm.run(module)` lifts them.
+  module.walk([&bounds, &status](mlir::Operation* const op) {
+    for (const mlir::NamedAttribute attr : op->getAttrs()) {
+      status = CollectMeshAttrBounds(attr.getValue(), bounds);
+      if (!status.ok()) {
+        return mlir::WalkResult::interrupt();
+      }
+    }
+    return mlir::WalkResult::advance();
+  });
+  TT_RETURN_IF_ERROR(status);
+  TT_ASSIGN_OR_RETURN(const mlir::DictionaryAttr meshes_attr,
+                      ParseMeshesFrontendAttr(module));
+  if (meshes_attr != nullptr) {
+    TT_RETURN_IF_ERROR(CollectMeshAttrBounds(meshes_attr, bounds));
+  }
+  return bounds;
+}
+
+absl::StatusOr<MeshPartitionBounds> RunShardyExportAndGetMeshBounds(
+    mlir::MLIRContext* const context, mlir::ModuleOp module) {
+  // Extract mesh partition count before `shardy_pm.run(module)` erases
+  // unreferenced `sdy.mesh` ops (and before `SdyRoundTripDedupMeshesPass`
+  // calls `getTotalSize()`), and again after export lifts inlined meshes
+  // into `xla.sdy.meshes`.
+  TT_ASSIGN_OR_RETURN(MeshPartitionBounds mesh_bounds,
+                      GetMeshPartitionBounds(module));
+  mlir::BaseScopedDiagnosticHandler diag_handler(context);
+  mlir::PassManager shardy_pm(context);
+  xla::sdy::addSdyRoundTripExportPipeline(shardy_pm);
+  TT_RET_CHECK(mlir::succeeded(shardy_pm.run(module)), error::kInternal)
+      << ConsumeMlirDiagnostics(
+             diag_handler,
+             /* context= */ "failed to run shardy MLIR passes");
+  TT_ASSIGN_OR_RETURN(const MeshPartitionBounds exported_bounds,
+                      GetMeshPartitionBounds(module));
+  mesh_bounds.axis_partitions =
+      std::max(mesh_bounds.axis_partitions, exported_bounds.axis_partitions);
+  mesh_bounds.min_device_partitions = std::max(
+      mesh_bounds.min_device_partitions, exported_bounds.min_device_partitions);
+  return mesh_bounds;
+}
+
+absl::Status PartitionShardedHloModule(
+    xla::HloModule* const hlo_module,
+    const xla::PjRtTopologyDescription* const client_topology,
+    const MeshPartitionBounds& mesh_bounds) {
+  TT_ASSIGN_OR_RETURN(const int chip_count, client_topology->ChipCount());
+  const int64_t base_partitions = (mesh_bounds.axis_partitions > 0)
+                                      ? mesh_bounds.axis_partitions
+                                      : chip_count;
+  const int64_t num_partitions =
+      std::max(base_partitions, mesh_bounds.min_device_partitions);
+  hlo_module->mutable_config().set_num_partitions(num_partitions);
+
+  xla::HloPassPipeline pass("tpu-partition-assignment-pipeline");
+  xla::AliasInfo alias_info;
+  TT_RETURN_IF_ERROR(AddTpuPartitioningPasses(hlo_module, &alias_info, &pass));
+  return WrapXlaError(pass.Run(hlo_module).status(),
+                      "failed to partition custom kernel");
+}
+
+void StripSdyFrontendAttrs(xla::HloInstruction& instruction) {
+  instruction.clear_sharding();
+  xla::FrontendAttributes cleaned_attrs;
+  for (const auto& [key, val] : instruction.frontend_attributes().map()) {
+    if (!absl::StartsWith(key, "xla.sdy.")) {
+      (*cleaned_attrs.mutable_map())[key] = val;
+    }
+  }
+  instruction.set_frontend_attributes(std::move(cleaned_attrs));
+}
+
 absl::Status PartitionGlobalToLocal(
     mlir::MLIRContext* context, mlir::ModuleOp module,
     const xla::PjRtTopologyDescription* client_topology) {
-  int64_t mesh_num_partitions = 0;
-  module.walk(
-      [&](mlir::sdy::MeshOp mesh_op) {  // REF_CAPTURE_OK=called synchronously
-        const int64_t total_size = mesh_op.getMesh().getTotalSize();
-        if (total_size > mesh_num_partitions) {
-          mesh_num_partitions = total_size;
-        }
-      });
+  const bool has_sharding = internal::HasShardingAnnotations(module);
+  MeshPartitionBounds mesh_bounds;
 
-  //////////////////////////////////////////////////////////////////////////////
-  // Perform Shardy StableHLO/MLIR passes.
-
-  mlir::PassManager shardy_pm(context);
-  xla::sdy::addSdyRoundTripExportPipeline(shardy_pm);
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=MLIR pass error not reachable by user
-      mlir::succeeded(shardy_pm.run(module)), error::kInternal)
-      << "Running Shardy MLIR passes failed.";
+  if (has_sharding) {
+    TT_ASSIGN_OR_RETURN(mesh_bounds,
+                        RunShardyExportAndGetMeshBounds(context, module));
+  }
 
   //////////////////////////////////////////////////////////////////////////////
   // Convert StableHLO to HLO.
   TT_ASSIGN_OR_RETURN(std::unique_ptr<xla::HloModule> hlo_module,
                       xla::ConvertStablehloToHlo(module));
 
-  hlo_module->mutable_config().set_use_spmd_partitioning(true);
-  hlo_module->mutable_config().set_use_shardy_partitioner(true);
-  TT_ASSIGN_OR_RETURN(int chip_count, client_topology->ChipCount());
-  const int64_t num_partitions =
-      (mesh_num_partitions > 0) ? mesh_num_partitions : chip_count;
-  hlo_module->mutable_config().set_num_partitions(num_partitions);
-
-  //////////////////////////////////////////////////////////////////////////////
-  // Partition HLO module.
-  xla::HloPassPipeline pass("tpu-partition-assignment-pipeline");
-  xla::AliasInfo alias_info_;
-  TT_RETURN_IF_ERROR(
-      AddTpuPartitioningPasses(hlo_module.get(), &alias_info_, &pass));
-
-  TT_RETURN_IF_ERROR(pass.Run(hlo_module.get()).status());
+  hlo_module->mutable_config().set_use_spmd_partitioning(has_sharding);
+  hlo_module->mutable_config().set_use_shardy_partitioner(has_sharding);
+  if (has_sharding) {
+    TT_RETURN_IF_ERROR(PartitionShardedHloModule(hlo_module.get(),
+                                                 client_topology, mesh_bounds));
+  }
 
   for (xla::HloComputation* computation : hlo_module->computations()) {
     std::vector<xla::HloInstruction*> instructions(
         computation->instructions().begin(), computation->instructions().end());
     for (xla::HloInstruction* instruction : instructions) {
-      instruction->clear_sharding();
-      xla::FrontendAttributes cleaned_attrs;
-      for (const auto& [key, val] : instruction->frontend_attributes().map()) {
-        if (!absl::StartsWith(key, "xla.sdy.")) {
-          (*cleaned_attrs.mutable_map())[key] = val;
-        }
-      }
-      instruction->set_frontend_attributes(std::move(cleaned_attrs));
+      StripSdyFrontendAttrs(*instruction);
 
       if (instruction->opcode() == xla::HloOpcode::kCopy) {
         TT_RETURN_IF_ERROR(instruction->DropAllControlDeps());
