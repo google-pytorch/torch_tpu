@@ -999,6 +999,137 @@ absl::StatusOr<bool> IsFp4OuterDimUnpacked(const at::Tensor& tensor,
   return layout.sizes[dim] != tensor.size(dim);
 }
 
+absl::StatusOr<mlir::ElementType> ValidateScaledMmV2BiasAndOutDtype(
+    const at::ScalarType self_dtype, const std::optional<at::Tensor>& bias,
+    const std::optional<at::ScalarType> out_dtype,
+    const at::Tensor* out_tensor) {
+  if (bias.has_value() && bias->defined()) {
+    TT_RET_CHECK(bias->dim() == 1 || bias->dim() == 2, error::kInvalidArgument)
+        << "expected bias to be 1D or 2D tensor, got " << bias->dim() << "D";
+    TT_RET_CHECK(bias->scalar_type() == at::kFloat ||
+                     bias->scalar_type() == at::kBFloat16,
+                 error::kInvalidArgument)
+        << "expected bias dtype to be " << ToString(at::kFloat) << " or "
+        << ToString(at::kBFloat16) << ", got " << ToString(bias->scalar_type());
+  }
+
+  // FP8 inputs default to FP8 output when out_dtype is omitted, whereas packed
+  // FP4 outputs are unsupported and must specify a float16/bfloat16/float32
+  // out_dtype.
+  const std::optional<at::ScalarType> checked_out_dtype =
+      out_dtype.has_value() ? out_dtype
+                            : (self_dtype == at::kFloat4_e2m1fn_x2
+                                   ? std::optional<at::ScalarType>(self_dtype)
+                                   : std::nullopt);
+  if (checked_out_dtype.has_value()) {
+    TT_RET_CHECK(*checked_out_dtype == at::kFloat ||
+                     *checked_out_dtype == at::kBFloat16 ||
+                     *checked_out_dtype == at::kHalf,
+                 error::kInvalidArgument)
+        << "expected out dtype to be " << ToString(at::kFloat) << ", "
+        << ToString(at::kBFloat16) << ", or " << ToString(at::kHalf) << ", got "
+        << ToString(*checked_out_dtype);
+  }
+
+  const at::ScalarType target_scalar_type =
+      out_dtype.has_value() ? *out_dtype : self_dtype;
+  if (out_tensor != nullptr) {
+    TT_RETURN_IF_ERROR(ValidateOutDtype(*out_tensor, target_scalar_type,
+                                        /*allow_out_dtype_cast=*/false));
+  }
+  return ConvertTo<mlir::ElementType>(target_scalar_type);
+}
+
+struct Fp4UnpackedOuterDims {
+  bool self_dim0 = false;
+  bool mat2_dim1 = false;
+};
+
+absl::StatusOr<mlir::MlirOp> FinalizeScaledMmV2Shlo(
+    mlir::MlirOp result_f32, std::optional<mlir::MlirOp> bias_op,
+    const mlir::ElementType target_elem_dtype) {
+  if (bias_op.has_value()) {
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp bias_f32,
+                        CastIfNeeded(*bias_op, mlir::ElementType::F32));
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp bias_bcast,
+                        BroadcastIfNeeded(bias_f32, result_f32));
+    result_f32 = mlir::stablehlo::Add(result_f32, bias_bcast);
+  }
+  return CastIfNeeded(result_f32, target_elem_dtype);
+}
+
+[[nodiscard]] NAryMlirOpBuilder<kDynamicSize, 1> GetEmptyScaledMmV2OpBuilder(
+    const Dimensions& empty_out_dims, const Fp4UnpackedOuterDims unpacked_dims,
+    const bool has_bias, const mlir::ElementType target_elem_dtype) {
+  return [empty_out_dims, unpacked_dims, has_bias, target_elem_dtype](
+             const absl::Span<mlir::MlirOp> builder_inputs,
+             mlir::MlirBuilder& builder) -> absl::StatusOr<mlir::MlirOp> {
+    const mlir::stablehlo::Dimensions self_dims =
+        GetDimensions(builder_inputs[0]);
+    const mlir::stablehlo::Dimensions mat2_dims =
+        GetDimensions(builder_inputs[1]);
+    auto resolve_out_dim =
+        [](const mlir::stablehlo::DimensionInfo& dim,
+           const int64_t logical_size,
+           const bool is_unpacked_fp4) -> mlir::stablehlo::DimensionInfo {
+      if (!dim.boundOp.has_value()) {
+        return mlir::stablehlo::DimensionInfo{.size = logical_size};
+      }
+      return is_unpacked_fp4
+                 ? mlir::stablehlo::DimensionInfo{.size = dim.size / 2}
+                 : dim;
+    };
+    // Preserve bounded dynamic dimensions on non-zero output axes (halving
+    // upper bound and runtime size if an empty FP4 operand is unpacked along
+    // that outer axis), while using logical sizes for static dimensions.
+    const mlir::stablehlo::Dimensions out_shape = {
+        resolve_out_dim(self_dims[0], empty_out_dims[0],
+                        unpacked_dims.self_dim0),
+        resolve_out_dim(mat2_dims[1], empty_out_dims[1],
+                        unpacked_dims.mat2_dim1),
+    };
+    mlir::MlirOp zero =
+        MakeScalarConstant(builder, 0.0f, mlir::ElementType::F32);
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp result_f32,
+                        BroadcastIfNeeded(zero, out_shape));
+    if (unpacked_dims.self_dim0) {
+      result_f32 = SetDividedDynamicDimSize(result_f32, /*dim=*/0, self_dims[0],
+                                            /*divisor=*/2);
+    }
+    if (unpacked_dims.mat2_dim1) {
+      result_f32 = SetDividedDynamicDimSize(result_f32, /*dim=*/1, mat2_dims[1],
+                                            /*divisor=*/2);
+    }
+    std::optional<mlir::MlirOp> bias_op;
+    if (has_bias) {
+      bias_op = builder_inputs[2];
+    }
+    return FinalizeScaledMmV2Shlo(result_f32, bias_op, target_elem_dtype);
+  };
+}
+
+[[nodiscard]] NAryMlirOpBuilder<kDynamicSize, 1> GetScaledMmV2OpBuilder(
+    const ScaledMmV2Specs& specs, const bool has_bias,
+    const mlir::ElementType target_elem_dtype,
+    const mlir::stablehlo::Precision precision) {
+  return [specs, has_bias, target_elem_dtype, precision](
+             const absl::Span<mlir::MlirOp> builder_inputs,
+             mlir::MlirBuilder& /*builder*/) -> absl::StatusOr<mlir::MlirOp> {
+    size_t idx = 0;
+    const ScaledMmOperandOps ops =
+        UnpackScaledMmOperands(builder_inputs, idx, specs.spec_a, specs.spec_b);
+    std::optional<mlir::MlirOp> bias_op;
+    if (has_bias) {
+      bias_op = builder_inputs[idx++];
+    }
+    TT_ASSIGN_OR_RETURN(
+        mlir::MlirOp result_f32,
+        BuildScaledMmV2CoreF32Shlo(ops, /*alpha_op=*/std::nullopt, precision,
+                                   specs.spec_a, specs.spec_b));
+    return FinalizeScaledMmV2Shlo(result_f32, bias_op, target_elem_dtype);
+  };
+}
+
 absl::StatusOr<at::Tensor> DispatchScaledMmV2(
     const at::Tensor& self, const at::Tensor& mat2,
     const absl::Span<const at::Tensor> scale_a, const at::IntArrayRef recipe_a,
@@ -1014,58 +1145,24 @@ absl::StatusOr<at::Tensor> DispatchScaledMmV2(
                       ValidateScaledMmV2CommonInputs(
                           self, mat2, "self", scale_a, recipe_a, swizzle_a,
                           scale_b, recipe_b, swizzle_b, contraction_dim));
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType target_elem_dtype,
+                      ValidateScaledMmV2BiasAndOutDtype(
+                          self.scalar_type(), bias, out_dtype, out_tensor));
 
   const bool has_bias = bias.has_value() && bias->defined();
-  if (has_bias) {
-    TT_RET_CHECK(bias->dim() == 1 || bias->dim() == 2, error::kInvalidArgument)
-        << "expected bias to be 1D or 2D tensor, got " << bias->dim() << "D";
-    TT_RET_CHECK(bias->scalar_type() == at::kFloat ||
-                     bias->scalar_type() == at::kBFloat16,
-                 error::kInvalidArgument)
-        << "expected bias dtype to be " << ToString(at::kFloat) << " or "
-        << ToString(at::kBFloat16) << ", got " << ToString(bias->scalar_type());
-  }
-
-  // FP8 inputs default to FP8 output when out_dtype is omitted, whereas packed
-  // FP4 outputs are unsupported and must specify a float16/bfloat16/float32
-  // out_dtype.
-  const std::optional<at::ScalarType> checked_out_dtype =
-      out_dtype.has_value()
-          ? out_dtype
-          : (self.scalar_type() == at::kFloat4_e2m1fn_x2
-                 ? std::optional<at::ScalarType>(self.scalar_type())
-                 : std::nullopt);
-  if (checked_out_dtype.has_value()) {
-    TT_RET_CHECK(*checked_out_dtype == at::kFloat ||
-                     *checked_out_dtype == at::kBFloat16 ||
-                     *checked_out_dtype == at::kHalf,
-                 error::kInvalidArgument)
-        << "expected out dtype to be " << ToString(at::kFloat) << ", "
-        << ToString(at::kBFloat16) << ", or " << ToString(at::kHalf) << ", got "
-        << ToString(*checked_out_dtype);
-  }
-
   const Dimensions output_dims = {self.size(0), mat2.size(1)};
-  const at::ScalarType target_scalar_type =
-      out_dtype.has_value() ? *out_dtype : self.scalar_type();
-  if (out_tensor != nullptr) {
-    TT_RETURN_IF_ERROR(ValidateOutDtype(*out_tensor, target_scalar_type,
-                                        /*allow_out_dtype_cast=*/false));
-  }
-  TT_ASSIGN_OR_RETURN(const mlir::ElementType target_elem_dtype,
-                      ConvertTo<mlir::ElementType>(target_scalar_type));
-
   const bool is_empty_gemm =
       (self.size(0) == 0 || self.size(1) == 0 || mat2.size(1) == 0);
-  bool self_dim0_unpacked = false;
-  bool mat2_dim1_unpacked = false;
+  Fp4UnpackedOuterDims unpacked_dims;
   if (is_empty_gemm && self.scalar_type() == at::kFloat4_e2m1fn_x2) {
-    TT_ASSIGN_OR_RETURN(self_dim0_unpacked, IsFp4OuterDimUnpacked(self, 0));
-    TT_ASSIGN_OR_RETURN(mat2_dim1_unpacked, IsFp4OuterDimUnpacked(mat2, 1));
-    if (self_dim0_unpacked) {
+    TT_ASSIGN_OR_RETURN(unpacked_dims.self_dim0,
+                        IsFp4OuterDimUnpacked(self, 0));
+    TT_ASSIGN_OR_RETURN(unpacked_dims.mat2_dim1,
+                        IsFp4OuterDimUnpacked(mat2, 1));
+    if (unpacked_dims.self_dim0) {
       TT_RETURN_IF_ERROR(param_keys.SetParam("self_dim0_unpacked", true));
     }
-    if (mat2_dim1_unpacked) {
+    if (unpacked_dims.mat2_dim1) {
       TT_RETURN_IF_ERROR(param_keys.SetParam("mat2_dim1_unpacked", true));
     }
   }
@@ -1087,70 +1184,10 @@ absl::StatusOr<at::Tensor> DispatchScaledMmV2(
   }
 
   NAryMlirOpBuilder<kDynamicSize, 1> op_builder =
-      [is_empty_gemm, has_bias, target_elem_dtype, precision,
-       spec_a = specs.spec_a, spec_b = specs.spec_b,
-       empty_out_dims = output_dims, self_dim0_unpacked, mat2_dim1_unpacked](
-          const absl::Span<mlir::MlirOp> builder_inputs,
-          mlir::MlirBuilder& builder) -> absl::StatusOr<mlir::MlirOp> {
-    mlir::MlirOp result_f32;
-    std::optional<mlir::MlirOp> bias_op;
-    if (is_empty_gemm) {
-      const mlir::stablehlo::Dimensions self_dims =
-          GetDimensions(builder_inputs[0]);
-      const mlir::stablehlo::Dimensions mat2_dims =
-          GetDimensions(builder_inputs[1]);
-      auto resolve_out_dim =
-          [](const mlir::stablehlo::DimensionInfo& dim,
-             const int64_t logical_size,
-             const bool is_unpacked_fp4) -> mlir::stablehlo::DimensionInfo {
-        if (!dim.boundOp.has_value()) {
-          return mlir::stablehlo::DimensionInfo{.size = logical_size};
-        }
-        return is_unpacked_fp4
-                   ? mlir::stablehlo::DimensionInfo{.size = dim.size / 2}
-                   : dim;
-      };
-      // Preserve bounded dynamic dimensions on non-zero output axes (halving
-      // upper bound and runtime size if an empty FP4 operand is unpacked along
-      // that outer axis), while using logical sizes for static dimensions.
-      const mlir::stablehlo::Dimensions out_shape = {
-          resolve_out_dim(self_dims[0], empty_out_dims[0], self_dim0_unpacked),
-          resolve_out_dim(mat2_dims[1], empty_out_dims[1], mat2_dim1_unpacked),
-      };
-      mlir::MlirOp zero =
-          MakeScalarConstant(builder, 0.0f, mlir::ElementType::F32);
-      TT_ASSIGN_OR_RETURN(result_f32, BroadcastIfNeeded(zero, out_shape));
-      if (self_dim0_unpacked) {
-        result_f32 = SetDividedDynamicDimSize(result_f32, /*dim=*/0,
-                                              self_dims[0], /*divisor=*/2);
-      }
-      if (mat2_dim1_unpacked) {
-        result_f32 = SetDividedDynamicDimSize(result_f32, /*dim=*/1,
-                                              mat2_dims[1], /*divisor=*/2);
-      }
-      if (has_bias) {
-        bias_op = builder_inputs[2];
-      }
-    } else {
-      size_t idx = 0;
-      const ScaledMmOperandOps ops =
-          UnpackScaledMmOperands(builder_inputs, idx, spec_a, spec_b);
-      if (has_bias) {
-        bias_op = builder_inputs[idx++];
-      }
-      TT_ASSIGN_OR_RETURN(
-          result_f32, BuildScaledMmV2CoreF32Shlo(ops, /*alpha_op=*/std::nullopt,
-                                                 precision, spec_a, spec_b));
-    }
-    if (bias_op.has_value()) {
-      TT_ASSIGN_OR_RETURN(mlir::MlirOp bias_f32,
-                          CastIfNeeded(*bias_op, mlir::ElementType::F32));
-      TT_ASSIGN_OR_RETURN(mlir::MlirOp bias_bcast,
-                          BroadcastIfNeeded(bias_f32, result_f32));
-      result_f32 = mlir::stablehlo::Add(result_f32, bias_bcast);
-    }
-    return CastIfNeeded(result_f32, target_elem_dtype);
-  };
+      is_empty_gemm ? GetEmptyScaledMmV2OpBuilder(output_dims, unpacked_dims,
+                                                  has_bias, target_elem_dtype)
+                    : GetScaledMmV2OpBuilder(specs, has_bias, target_elem_dtype,
+                                             precision);
 
   return DispatchScaledOp(std::move(op_builder), inputs, target_elem_dtype,
                           output_dims, std::move(param_keys), out_tensor,
@@ -1161,6 +1198,90 @@ absl::StatusOr<at::Tensor> DispatchScaledMmV2(
 
 enum class BetaMode { kZero, kOne, kTensor };
 enum class GemmAlphaMode { kSkipGemm, kOne, kTensor };
+
+[[nodiscard]] std::vector<at::Tensor> BuildScaledAddmmInputs(
+    const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
+    const absl::Span<const at::Tensor> scale_a,
+    const absl::Span<const at::Tensor> scale_b,
+    std::optional<at::Tensor> beta_tensor,
+    std::optional<at::Tensor> alpha_tensor, const BetaMode beta_mode,
+    const GemmAlphaMode alpha_mode) {
+  std::vector<at::Tensor> inputs;
+  if (alpha_mode == GemmAlphaMode::kSkipGemm) {
+    inputs.push_back(self);
+    if (beta_tensor.has_value()) {
+      inputs.push_back(std::move(*beta_tensor));
+    }
+    return inputs;
+  }
+  if (beta_mode != BetaMode::kZero) {
+    inputs.push_back(self);
+  }
+  inputs.push_back(mat1);
+  inputs.push_back(mat2);
+  inputs.insert(inputs.end(), scale_a.begin(), scale_a.end());
+  inputs.insert(inputs.end(), scale_b.begin(), scale_b.end());
+  if (beta_tensor.has_value()) {
+    inputs.push_back(std::move(*beta_tensor));
+  }
+  if (alpha_tensor.has_value()) {
+    inputs.push_back(std::move(*alpha_tensor));
+  }
+  return inputs;
+}
+
+absl::StatusOr<mlir::MlirOp> BuildScaledAddmmShlo(
+    const absl::Span<mlir::MlirOp> builder_inputs, const BetaMode beta_mode,
+    const GemmAlphaMode alpha_mode, const mlir::ElementType out_dtype,
+    const mlir::stablehlo::Precision precision, const ScaledMmV2Specs& specs) {
+  if (alpha_mode == GemmAlphaMode::kSkipGemm) {
+    mlir::MlirOp self_op = builder_inputs[0];
+    if (beta_mode == BetaMode::kZero) {
+      return MakeConstantLike(self_op, 0.0, out_dtype);
+    }
+    if (beta_mode == BetaMode::kOne) {
+      return self_op;
+    }
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp self_f32,
+                        CastIfNeeded(self_op, mlir::ElementType::F32));
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp beta_bcast,
+                        BroadcastIfNeeded(builder_inputs[1], self_f32));
+    mlir::MlirOp scaled_self = mlir::stablehlo::Mul(self_f32, beta_bcast);
+    return CastIfNeeded(scaled_self, out_dtype);
+  }
+  size_t idx = 0;
+  std::optional<mlir::MlirOp> self_op;
+  if (beta_mode != BetaMode::kZero) {
+    self_op = builder_inputs[idx++];
+  }
+  const ScaledMmOperandOps ops =
+      UnpackScaledMmOperands(builder_inputs, idx, specs.spec_a, specs.spec_b);
+  std::optional<mlir::MlirOp> beta_op;
+  if (beta_mode == BetaMode::kTensor) {
+    beta_op = builder_inputs[idx++];
+  }
+  std::optional<mlir::MlirOp> alpha_op;
+  if (alpha_mode == GemmAlphaMode::kTensor) {
+    alpha_op = builder_inputs[idx++];
+  }
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp mm_f32,
+                      BuildScaledMmV2CoreF32Shlo(ops, alpha_op, precision,
+                                                 specs.spec_a, specs.spec_b));
+  if (!self_op.has_value()) {
+    return CastIfNeeded(mm_f32, out_dtype);
+  }
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp self_f32,
+                      CastIfNeeded(*self_op, mlir::ElementType::F32));
+  if (beta_op.has_value()) {
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp beta_bcast,
+                        BroadcastIfNeeded(*beta_op, self_f32));
+    self_f32 = mlir::stablehlo::Mul(self_f32, beta_bcast);
+  }
+  TT_ASSIGN_OR_RETURN((auto [bcast_self_f32, bcast_mm_f32]),
+                      ApplyBroadcastIfNeeded(self_f32, mm_f32));
+  mlir::MlirOp sum_f32 = mlir::stablehlo::Add(bcast_self_f32, bcast_mm_f32);
+  return CastIfNeeded(sum_f32, out_dtype);
+}
 
 absl::StatusOr<at::Tensor> DispatchScaledAddmm(
     const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2,
@@ -1239,80 +1360,16 @@ absl::StatusOr<at::Tensor> DispatchScaledAddmm(
   TT_ASSIGN_OR_RETURN(const mlir::stablehlo::Precision precision,
                       ResolveScaledDotPrecision(use_fast_accum, param_keys));
 
-  std::vector<at::Tensor> inputs;
-  if (alpha_mode == GemmAlphaMode::kSkipGemm) {
-    inputs.push_back(self);
-    if (beta_mode == BetaMode::kTensor) {
-      inputs.push_back(std::move(*beta_tensor));
-    }
-  } else {
-    if (beta_mode != BetaMode::kZero) {
-      inputs.push_back(self);
-    }
-    inputs.push_back(mat1);
-    inputs.push_back(mat2);
-    inputs.insert(inputs.end(), scale_a_vec.begin(), scale_a_vec.end());
-    inputs.insert(inputs.end(), scale_b_vec.begin(), scale_b_vec.end());
-    if (beta_mode == BetaMode::kTensor) {
-      inputs.push_back(std::move(*beta_tensor));
-    }
-    if (alpha_mode == GemmAlphaMode::kTensor) {
-      inputs.push_back(std::move(*alpha_tensor));
-    }
-  }
+  const std::vector<at::Tensor> inputs = BuildScaledAddmmInputs(
+      self, mat1, mat2, scale_a_vec, scale_b_vec, std::move(beta_tensor),
+      std::move(alpha_tensor), beta_mode, alpha_mode);
 
   NAryMlirOpBuilder<kDynamicSize, 1> op_builder =
-      [beta_mode, alpha_mode, out_dtype, precision, spec_a = specs.spec_a,
-       spec_b = specs.spec_b](
+      [beta_mode, alpha_mode, out_dtype, precision, specs](
           const absl::Span<mlir::MlirOp> builder_inputs,
           mlir::MlirBuilder& /*builder*/) -> absl::StatusOr<mlir::MlirOp> {
-    if (alpha_mode == GemmAlphaMode::kSkipGemm) {
-      mlir::MlirOp self_op = builder_inputs[0];
-      if (beta_mode == BetaMode::kZero) {
-        return MakeConstantLike(self_op, 0.0, out_dtype);
-      }
-      if (beta_mode == BetaMode::kOne) {
-        return self_op;
-      }
-      TT_ASSIGN_OR_RETURN(mlir::MlirOp self_f32,
-                          CastIfNeeded(self_op, mlir::ElementType::F32));
-      TT_ASSIGN_OR_RETURN(mlir::MlirOp beta_bcast,
-                          BroadcastIfNeeded(builder_inputs[1], self_f32));
-      mlir::MlirOp scaled_self = mlir::stablehlo::Mul(self_f32, beta_bcast);
-      return CastIfNeeded(scaled_self, out_dtype);
-    }
-    size_t idx = 0;
-    std::optional<mlir::MlirOp> self_op;
-    if (beta_mode != BetaMode::kZero) {
-      self_op = builder_inputs[idx++];
-    }
-    const ScaledMmOperandOps ops =
-        UnpackScaledMmOperands(builder_inputs, idx, spec_a, spec_b);
-    std::optional<mlir::MlirOp> beta_op;
-    if (beta_mode == BetaMode::kTensor) {
-      beta_op = builder_inputs[idx++];
-    }
-    std::optional<mlir::MlirOp> alpha_op;
-    if (alpha_mode == GemmAlphaMode::kTensor) {
-      alpha_op = builder_inputs[idx++];
-    }
-    TT_ASSIGN_OR_RETURN(
-        mlir::MlirOp mm_f32,
-        BuildScaledMmV2CoreF32Shlo(ops, alpha_op, precision, spec_a, spec_b));
-    if (beta_mode == BetaMode::kZero) {
-      return CastIfNeeded(mm_f32, out_dtype);
-    }
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp self_f32,
-                        CastIfNeeded(*self_op, mlir::ElementType::F32));
-    if (beta_mode == BetaMode::kTensor) {
-      TT_ASSIGN_OR_RETURN(mlir::MlirOp beta_bcast,
-                          BroadcastIfNeeded(*beta_op, self_f32));
-      self_f32 = mlir::stablehlo::Mul(self_f32, beta_bcast);
-    }
-    TT_ASSIGN_OR_RETURN((auto [bcast_self_f32, bcast_mm_f32]),
-                        ApplyBroadcastIfNeeded(self_f32, mm_f32));
-    mlir::MlirOp sum_f32 = mlir::stablehlo::Add(bcast_self_f32, bcast_mm_f32);
-    return CastIfNeeded(sum_f32, out_dtype);
+    return BuildScaledAddmmShlo(builder_inputs, beta_mode, alpha_mode,
+                                out_dtype, precision, specs);
   };
 
   return DispatchScaledOp(std::move(op_builder), inputs, out_dtype, out_dims,
