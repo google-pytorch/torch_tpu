@@ -42812,6 +42812,100 @@ class LinearCrossEntropyUnitTest(TorchTpuVsCpuTestBase):
       )
     self.assertEqual(raw_gb.dtype, in_dtype)
 
+  def test_threshold_backward_broadcast_and_mixed_dtype(self):
+    grad_cpu = torch.tensor([2.0], dtype=torch.float32)
+    self_cpu = torch.tensor([[0.0, 1.0], [2.0, -1.0]], dtype=torch.float32)
+    out_cpu = torch.ops.aten.threshold_backward(grad_cpu, self_cpu, 0.5)
+    out_tpu = torch.ops.aten.threshold_backward(
+        grad_cpu.to("tpu"), self_cpu.to("tpu"), 0.5
+    )
+    self.assertEqual(out_tpu.shape, out_cpu.shape)
+    utils.assert_close(out_tpu.cpu(), out_cpu)
+
+    # Mismatched input dtypes (bfloat16 grad_output + float32 self) with
+    # widened float64 grad_input.
+    grad_bf16_cpu = torch.tensor([2.0], dtype=torch.bfloat16)
+    grad_in_f64_cpu = torch.empty((2, 2), dtype=torch.float64)
+    torch.ops.aten.threshold_backward.grad_input(
+        grad_bf16_cpu, self_cpu, 0.5, grad_input=grad_in_f64_cpu
+    )
+    grad_in_f64_tpu = torch.empty((2, 2), dtype=torch.float64, device="tpu")
+    torch.ops.aten.threshold_backward.grad_input(
+        grad_bf16_cpu.to("tpu"),
+        self_cpu.to("tpu"),
+        0.5,
+        grad_input=grad_in_f64_tpu,
+    )
+    utils.assert_close(grad_in_f64_tpu.cpu(), grad_in_f64_cpu)
+
+    # Safe widening cast on threshold.out (int32 -> float32).
+    x_i32_cpu = torch.tensor([0, 2, 5], dtype=torch.int32)
+    out_f32_cpu = torch.empty(3, dtype=torch.float32)
+    torch.threshold(x_i32_cpu, 2, -1, out=out_f32_cpu)
+    out_f32_tpu = torch.empty(3, dtype=torch.float32, device="tpu")
+    torch.threshold(x_i32_cpu.to("tpu"), 2, -1, out=out_f32_tpu)
+    utils.assert_close(out_f32_tpu.cpu(), out_f32_cpu)
+
+    # NaN propagation in threshold_backward (self <= threshold ? 0 : grad).
+    grad_nan_cpu = torch.tensor([2.0, 3.0, 4.0], dtype=torch.float32)
+    self_nan_cpu = torch.tensor([float("nan"), 0.0, 1.0], dtype=torch.float32)
+    out_nan_self_cpu = torch.ops.aten.threshold_backward(
+        grad_nan_cpu, self_nan_cpu, 0.5
+    )
+    out_nan_self_tpu = torch.ops.aten.threshold_backward(
+        grad_nan_cpu.to("tpu"), self_nan_cpu.to("tpu"), 0.5
+    )
+    utils.assert_close(out_nan_self_tpu.cpu(), out_nan_self_cpu)
+
+    out_nan_thresh_cpu = torch.ops.aten.threshold_backward(
+        grad_nan_cpu, torch.tensor([0.0, 0.5, 1.0]), float("nan")
+    )
+    out_nan_thresh_tpu = torch.ops.aten.threshold_backward(
+        grad_nan_cpu.to("tpu"),
+        torch.tensor([0.0, 0.5, 1.0], device="tpu"),
+        float("nan"),
+    )
+    utils.assert_close(out_nan_thresh_tpu.cpu(), out_nan_thresh_cpu)
+
+    # Mixed bool + float32 promotion in threshold_backward.
+    grad_bool_cpu = torch.tensor([True, False, True], dtype=torch.bool)
+    self_f32_cpu = torch.tensor([0.0, 1.0, 2.0], dtype=torch.float32)
+    out_bool_grad_cpu = torch.ops.aten.threshold_backward(
+        grad_bool_cpu, self_f32_cpu, 0.5
+    )
+    out_bool_grad_tpu = torch.ops.aten.threshold_backward(
+        grad_bool_cpu.to("tpu"), self_f32_cpu.to("tpu"), 0.5
+    )
+    utils.assert_close(out_bool_grad_tpu.cpu(), out_bool_grad_cpu)
+
+    self_bool_cpu = torch.tensor([True, False, True], dtype=torch.bool)
+    out_bool_self_cpu = torch.ops.aten.threshold_backward(
+        grad_nan_cpu, self_bool_cpu, 0.5
+    )
+    out_bool_self_tpu = torch.ops.aten.threshold_backward(
+        grad_nan_cpu.to("tpu"), self_bool_cpu.to("tpu"), 0.5
+    )
+    utils.assert_close(out_bool_self_tpu.cpu(), out_bool_self_cpu)
+
+    # 0D CPU scalar paired with TPU tensor in threshold_backward.
+    grad_scalar_cpu = torch.tensor(2.0, dtype=torch.float32)
+    out_cpu_grad_ref = torch.ops.aten.threshold_backward(
+        grad_scalar_cpu, self_cpu, 0.5
+    )
+    out_cpu_grad_tpu = torch.ops.aten.threshold_backward(
+        grad_scalar_cpu, self_cpu.to("tpu"), 0.5
+    )
+    utils.assert_close(out_cpu_grad_tpu.cpu(), out_cpu_grad_ref)
+
+    self_scalar_cpu = torch.tensor(1.0, dtype=torch.float32)
+    out_cpu_self_ref = torch.ops.aten.threshold_backward(
+        grad_nan_cpu, self_scalar_cpu, 0.5
+    )
+    out_cpu_self_tpu = torch.ops.aten.threshold_backward(
+        grad_nan_cpu.to("tpu"), self_scalar_cpu, 0.5
+    )
+    utils.assert_close(out_cpu_self_tpu.cpu(), out_cpu_self_ref)
+
 
 if __name__ == "__main__":
   absltest.main()
