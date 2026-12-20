@@ -238,7 +238,11 @@ class DeviceToHostTransfer {
 //
 // Each CopyDtoH / CopyHtoD call returns a self-retaining xla::Future<> whose
 // completion callback keeps the underlying PJRT_RawBuffer* and DeviceBufferRef
-// alive until the hardware DMA transfer finishes.
+// alive until the hardware DMA transfer finishes. Callers must ensure exclusive
+// access (no concurrent in-place write to the buffer) while any DMA transfer on
+// it is in flight until the returned future completes; subsequent CopyDtoH /
+// CopyHtoD calls on a reused handle re-check readiness if
+// `RecordInPlaceWrite()` advanced the buffer's write epoch.
 class PreparedRawDmaBuffer {
  public:
   // Awaits computation readiness on buffer_ref and creates a PJRT_RawBuffer
@@ -246,13 +250,17 @@ class PreparedRawDmaBuffer {
   static absl::StatusOr<PreparedRawDmaBuffer> Prepare(
       DeviceBufferRef buffer_ref);
 
-  // Initiates an asynchronous Device-to-Host raw DMA copy of transfer_size
-  // bytes starting at offset in the device buffer into dst.
+  // Re-validates the buffer's readiness if `RecordInPlaceWrite()` updated it
+  // since `Prepare()` or the last check, then initiates an asynchronous
+  // Device-to-Host raw DMA copy of transfer_size bytes starting at offset in
+  // the device buffer into dst.
   absl::StatusOr<xla::Future<>> CopyDtoH(void* dst, int64_t offset,
                                          int64_t transfer_size) const;
 
-  // Initiates an asynchronous Host-to-Device raw DMA copy of transfer_size
-  // bytes from src into the device buffer starting at offset.
+  // Re-validates the buffer's readiness if `RecordInPlaceWrite()` updated it
+  // since `Prepare()` or the last check, then initiates an asynchronous
+  // Host-to-Device raw DMA copy of transfer_size bytes from src into the
+  // device buffer starting at offset.
   absl::StatusOr<xla::Future<>> CopyHtoD(const void* src, int64_t offset,
                                          int64_t transfer_size) const;
 

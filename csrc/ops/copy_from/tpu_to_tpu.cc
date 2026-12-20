@@ -32,6 +32,7 @@
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/copy_from/copy_common.h"
@@ -137,6 +138,18 @@ absl::Status CopyTpuToTpu(const at::Tensor& src, const at::Tensor& dest) {
   at::Tensor viewed_dest = dest;
   TT_RETURN_IF_ERROR(BroadcastAndTranspose(viewed_src, viewed_dest));
   ABSL_CHECK(viewed_src.sizes() == viewed_dest.sizes());  // CRASH_OK
+
+  // Copying zero elements is a no-op once device, shape, dtype, and active
+  // capture/COW preconditions are validated (avoiding spurious captured
+  // storage writes on empty forks).
+  if (viewed_dest.numel() == 0) {
+    TT_RETURN_IF_ERROR(
+        ConvertTo<mlir::ElementType>(src.scalar_type()).status());
+    TT_RETURN_IF_ERROR(
+        ConvertTo<mlir::ElementType>(dest.scalar_type()).status());
+    return ValidateNoOpStorageCopyDuringGraphCapture(src.storage(),
+                                                     dest.storage());
+  }
 
   if (src.dtype() == dest.dtype()) {
     // If both src and dest are pure reinterpretations of all the bytes of

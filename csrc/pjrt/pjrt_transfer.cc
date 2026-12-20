@@ -16,6 +16,7 @@
 
 #include "csrc/pjrt/pjrt_transfer.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -514,13 +515,42 @@ struct PreparedRawDmaBuffer::Holder {
   const PJRT_RawBuffer_Extension* extension{nullptr};
   // Handle to the active raw buffer alias on the TPU device.
   PJRT_RawBuffer* buffer{nullptr};
+  // Underlying PjRtBuffer kept alive by `device_buffer_ref`.
+  xla::PjRtBuffer* pjrt_buffer{nullptr};
+  // Equals `epoch + 1` once `GetBufferReadyFuture(pjrt_buffer)` has completed
+  // cleanly for `in_place_write_epoch == epoch`.
+  mutable std::atomic<uint64_t> ready_epoch{0};
 
   Holder(DeviceBufferRef ref, const PJRT_Api* api,
-         const PJRT_RawBuffer_Extension* ext, PJRT_RawBuffer* buf)
+         const PJRT_RawBuffer_Extension* ext, PJRT_RawBuffer* buf,
+         xla::PjRtBuffer* pjrt_buf, uint64_t synced_epoch)
       : device_buffer_ref(std::move(ref)),
         c_api(api),
         extension(ext),
-        buffer(buf) {}
+        buffer(buf),
+        pjrt_buffer(pjrt_buf),
+        ready_epoch(synced_epoch) {}
+
+  absl::Status EnsureReadyForDma() const {
+    const uint64_t synced = ready_epoch.load(std::memory_order_acquire);
+    const uint64_t current_epoch = device_buffer_ref.in_place_write_epoch();
+    if (synced == current_epoch + 1) {
+      return absl::OkStatus();
+    }
+    TT_RETURN_IF_ERROR(
+        WrapXlaError(device_buffer_ref.device_buffer_list()
+                         ->GetBufferReadyFuture(pjrt_buffer)
+                         .Await(),
+                     "TPU buffer computation failed or not ready"));
+    const uint64_t target_synced = current_epoch + 1;
+    uint64_t prev = ready_epoch.load(std::memory_order_acquire);
+    while (prev < target_synced &&
+           !ready_epoch.compare_exchange_weak(prev, target_synced,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+    }
+    return absl::OkStatus();
+  }
 
   Holder(const Holder&) = delete;
   Holder& operator=(const Holder&) = delete;
@@ -541,11 +571,12 @@ struct PreparedRawDmaBuffer::Holder {
 
 absl::StatusOr<PreparedRawDmaBuffer> PreparedRawDmaBuffer::Prepare(
     DeviceBufferRef buffer_ref) {
+  const uint64_t prepared_epoch = buffer_ref.in_place_write_epoch();
   // Await the PjRtBuffer from the reference and verify computation readiness.
   TT_ASSIGN_OR_RETURN(xla::PjRtBuffer * buffer, buffer_ref.AwaitBuffer());
-  TT_RETURN_IF_ERROR(
-      WrapXlaError(buffer->GetReadyFuture().Await(),
-                   "TPU buffer computation failed or not ready"));
+  TT_RETURN_IF_ERROR(WrapXlaError(
+      buffer_ref.device_buffer_list()->GetBufferReadyFuture(buffer).Await(),
+      "TPU buffer computation failed or not ready"));
 
   // Ensure the buffer is backed by the PjRt C API client.
   auto* capi_buffer = dynamic_cast<xla::PjRtCApiBuffer*>(buffer);
@@ -579,17 +610,13 @@ absl::StatusOr<PreparedRawDmaBuffer> PreparedRawDmaBuffer::Prepare(
   create_args.buffer = capi_buffer->c_buffer();
   create_args.raw_buffer = nullptr;
 
-  PJRT_Error* create_error =
-      extension->PJRT_RawBuffer_CreateRawAliasOfBuffer(&create_args);
-  if (create_error != nullptr) {
-    std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> error_cleanup(
-        create_error, pjrt::MakeErrorDeleter(c_api));
-    return WrapXlaError(pjrt::PjrtErrorToStatus(create_error, c_api),
-                        "Failed to create raw alias of buffer");
-  }
+  TT_RETURN_IF_ERROR(PjRtErrorToStatusWithContext(
+      extension->PJRT_RawBuffer_CreateRawAliasOfBuffer(&create_args), c_api,
+      "failed to create raw alias of buffer"));
 
   return PreparedRawDmaBuffer(std::make_shared<Holder>(
-      std::move(buffer_ref), c_api, extension, create_args.raw_buffer));
+      std::move(buffer_ref), c_api, extension, create_args.raw_buffer, buffer,
+      prepared_epoch + 1));
 }
 
 absl::StatusOr<xla::Future<>> PreparedRawDmaBuffer::CopyDtoH(
@@ -599,6 +626,7 @@ absl::StatusOr<xla::Future<>> PreparedRawDmaBuffer::CopyDtoH(
           holder_->extension->PJRT_RawBuffer_CopyRawDeviceToHost != nullptr,
       error::kUnavailable)
       << "PJRT_RawBuffer_CopyRawDeviceToHost not implemented.";
+  TT_RETURN_IF_ERROR(holder_->EnsureReadyForDma());
 
   PJRT_RawBuffer_CopyRawDeviceToHost_Args args;
   args.struct_size = PJRT_RawBuffer_CopyRawDeviceToHost_Args_STRUCT_SIZE;
@@ -609,14 +637,9 @@ absl::StatusOr<xla::Future<>> PreparedRawDmaBuffer::CopyDtoH(
   args.transfer_size = transfer_size;
   args.event = nullptr;
 
-  PJRT_Error* error =
-      holder_->extension->PJRT_RawBuffer_CopyRawDeviceToHost(&args);
-  if (error != nullptr) {
-    std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> error_cleanup(
-        error, pjrt::MakeErrorDeleter(holder_->c_api));
-    return WrapXlaError(pjrt::PjrtErrorToStatus(error, holder_->c_api),
-                        "PJRT CopyRawDeviceToHost invocation failed");
-  }
+  TT_RETURN_IF_ERROR(PjRtErrorToStatusWithContext(
+      holder_->extension->PJRT_RawBuffer_CopyRawDeviceToHost(&args),
+      holder_->c_api, "failed to start raw device-to-host copy"));
 
   auto [promise, future] = xla::MakePromise<void>();
   pjrt::ConvertCEventToCppFuture(args.event, holder_->c_api)
@@ -635,6 +658,7 @@ absl::StatusOr<xla::Future<>> PreparedRawDmaBuffer::CopyHtoD(
           holder_->extension->PJRT_RawBuffer_CopyRawHostToDevice != nullptr,
       error::kUnavailable)
       << "PJRT_RawBuffer_CopyRawHostToDevice not implemented.";
+  TT_RETURN_IF_ERROR(holder_->EnsureReadyForDma());
 
   PJRT_RawBuffer_CopyRawHostToDevice_Args args;
   args.struct_size = PJRT_RawBuffer_CopyRawHostToDevice_Args_STRUCT_SIZE;
@@ -645,14 +669,9 @@ absl::StatusOr<xla::Future<>> PreparedRawDmaBuffer::CopyHtoD(
   args.transfer_size = transfer_size;
   args.event = nullptr;
 
-  PJRT_Error* error =
-      holder_->extension->PJRT_RawBuffer_CopyRawHostToDevice(&args);
-  if (error != nullptr) {
-    std::unique_ptr<PJRT_Error, pjrt::PJRT_ErrorDeleter> error_cleanup(
-        error, pjrt::MakeErrorDeleter(holder_->c_api));
-    return WrapXlaError(pjrt::PjrtErrorToStatus(error, holder_->c_api),
-                        "PJRT CopyRawHostToDevice invocation failed");
-  }
+  TT_RETURN_IF_ERROR(PjRtErrorToStatusWithContext(
+      holder_->extension->PJRT_RawBuffer_CopyRawHostToDevice(&args),
+      holder_->c_api, "failed to start raw host-to-device copy"));
 
   auto [promise, future] = xla::MakePromise<void>();
   pjrt::ConvertCEventToCppFuture(args.event, holder_->c_api)
