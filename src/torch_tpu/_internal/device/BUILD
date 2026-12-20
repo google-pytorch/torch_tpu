@@ -69,6 +69,9 @@ pybind_extension(
         "//shims/torch:aten_headers",
         "//shims/torch:torch_headers",
         "//shims/torch/c10/core:base_headers",
+        # Registers the "tpu" AOTI runner so torch._inductor.aoti_load_package
+        # works once torch_tpu is imported.
+        "//csrc/aot:runner",  # buildcleaner: keep
         # Exports the external-plugin buffer API from the common library
         # (see alwayslink on the target).
         "//csrc/api:tensor_buffer",
