@@ -145,7 +145,10 @@ class LoadedExecutableWithMetadata {
       Indices argument_indices = {},
       std::optional<UnboundedDynamicExecutionMetadata>
           unbounded_dynamic_execution_metadata = std::nullopt,
-      std::optional<xla::PjRtDeviceDimensions> subslice_origin = std::nullopt);
+      std::optional<xla::PjRtDeviceDimensions> subslice_origin = std::nullopt,
+      std::optional<xla::PjRtDeviceDimensions> subslice_bounds = std::nullopt,
+      std::optional<std::vector<int64_t>>  // INT_VEC_OK
+          resolved_device_assignment = std::nullopt);
 
   static SharedLoadedExecutableWithMetadata WithArgumentIndices(
       const SharedLoadedExecutableWithMetadata& existing,
@@ -157,7 +160,8 @@ class LoadedExecutableWithMetadata {
             existing->output_shapes_kind_, existing->unique_identifier_,
             std::move(argument_indices),
             existing->unbounded_dynamic_execution_metadata_,
-            existing->subslice_origin_));
+            existing->subslice_origin_, existing->subslice_bounds_,
+            existing->resolved_device_assignment_));
   }
 
   static SharedLoadedExecutableWithMetadata WithDynamicExecutionMetadata(
@@ -170,7 +174,8 @@ class LoadedExecutableWithMetadata {
             existing->output_shapes_kind_, existing->unique_identifier_,
             existing->argument_indices_,
             std::move(unbounded_dynamic_execution_metadata),
-            existing->subslice_origin_));
+            existing->subslice_origin_, existing->subslice_bounds_,
+            existing->resolved_device_assignment_));
   }
 
   const xla::PjRtExecutable* GetExecutable() const {
@@ -186,9 +191,16 @@ class LoadedExecutableWithMetadata {
   // For each flat argument buffer the executable takes, the on-device shape
   // (including layout and bounded-dynamic dimension flags) it was compiled for.
   // Tuple parameters take one buffer per element and can't be nested. Empty if
-  // the executable doesn't report them.
+  // the executable has 0 inputs or doesn't report them; use
+  // `has_parameter_device_shapes()` to distinguish unavailable metadata from a
+  // 0-input executable.
   absl::Span<const xla::Shape> parameter_device_shapes() const {
-    return parameter_device_shapes_;
+    return parameter_device_shapes_.has_value()
+               ? absl::MakeConstSpan(*parameter_device_shapes_)
+               : absl::Span<const xla::Shape>{};
+  }
+  bool has_parameter_device_shapes() const {
+    return parameter_device_shapes_.has_value();
   }
   // The sorted indices of the flat argument buffers that the executable
   // donates to its outputs, unless `xla::ExecuteOptions` denies it. Empty if
@@ -217,11 +229,26 @@ class LoadedExecutableWithMetadata {
     return unbounded_dynamic_execution_metadata_;
   }
 
-  // The subslice origin the executable was loaded at (see GetSubsliceOrigin);
-  // nullopt if it was loaded for the full topology. Needed to load it again,
-  // e.g. after pickling.
+  // The subslice origin the executable was loaded at (see
+  // GetSubslicePlacement); nullopt if it was loaded for the full topology.
+  // Needed to load it again, e.g. after pickling.
   const std::optional<xla::PjRtDeviceDimensions>& subslice_origin() const {
     return subslice_origin_;
+  }
+
+  // The chip bounding dimensions (x, y, z) of the subslice the executable was
+  // compiled for (see GetSubslicePlacement); nullopt for full-topology
+  // executables.
+  const std::optional<xla::PjRtDeviceDimensions>& subslice_bounds() const {
+    return subslice_bounds_;
+  }
+
+  // The pre-subslice global device assignment passed into compilation, or
+  // nullopt if unset (e.g. portable executables or executables loaded directly
+  // from serialized bytes).
+  const std::optional<std::vector<int64_t>>&  // INT_VEC_OK
+  resolved_device_assignment() const {
+    return resolved_device_assignment_;
   }
 
   // The unique identifier of the executable.
@@ -242,7 +269,7 @@ class LoadedExecutableWithMetadata {
 
   LoadedExecutableWithMetadata(
       absl_nonnull std::shared_ptr<const xla::PjRtLoadedExecutable> executable,
-      std::vector<xla::Shape> parameter_device_shapes,
+      std::optional<std::vector<xla::Shape>> parameter_device_shapes,
       std::vector<int> donated_parameters,
       absl_nonnull std::shared_ptr<const std::vector<xla::Shape>> output_shapes,
       const OutputShapesKind output_shapes_kind,
@@ -250,7 +277,10 @@ class LoadedExecutableWithMetadata {
       Indices argument_indices = {},
       std::optional<UnboundedDynamicExecutionMetadata>
           unbounded_dynamic_execution_metadata = std::nullopt,
-      std::optional<xla::PjRtDeviceDimensions> subslice_origin = std::nullopt)
+      std::optional<xla::PjRtDeviceDimensions> subslice_origin = std::nullopt,
+      std::optional<xla::PjRtDeviceDimensions> subslice_bounds = std::nullopt,
+      std::optional<std::vector<int64_t>>  // INT_VEC_OK
+          resolved_device_assignment = std::nullopt)
       : executable_(std::move(executable)),
         parameter_device_shapes_(std::move(parameter_device_shapes)),
         donated_parameters_(std::move(donated_parameters)),
@@ -265,11 +295,14 @@ class LoadedExecutableWithMetadata {
         unbounded_dynamic_execution_metadata_(
             std::move(unbounded_dynamic_execution_metadata)),
         subslice_origin_(std::move(subslice_origin)),
+        subslice_bounds_(std::move(subslice_bounds)),
+        resolved_device_assignment_(std::move(resolved_device_assignment)),
         unique_identifier_(std::move(unique_identifier)) {}
 
   absl_nonnull std::shared_ptr<const xla::PjRtLoadedExecutable> executable_;
-  // Cached on-device parameter shapes (with layout) for the executable.
-  std::vector<xla::Shape> parameter_device_shapes_;
+  // Cached on-device parameter shapes (with layout) for the executable, or
+  // `std::nullopt` if the executable doesn't report parameter metadata.
+  std::optional<std::vector<xla::Shape>> parameter_device_shapes_;
   std::vector<int> donated_parameters_;
   // Cached output shapes, shared with materialized output DeviceBufferLists
   // when `output_shapes_kind_ == OutputShapesKind::kOnDevice` so cache eviction
@@ -280,6 +313,9 @@ class LoadedExecutableWithMetadata {
   std::optional<UnboundedDynamicExecutionMetadata>
       unbounded_dynamic_execution_metadata_;
   std::optional<xla::PjRtDeviceDimensions> subslice_origin_;
+  std::optional<xla::PjRtDeviceDimensions> subslice_bounds_;
+  std::optional<std::vector<int64_t>>  // INT_VEC_OK
+      resolved_device_assignment_;
   absl::StatusOr<std::string> unique_identifier_;
 };
 
@@ -415,6 +451,27 @@ CompileAndLoadMlirModule(xla::PjRtClient& client, const ContextedModule& module,
 // Creates an MLIR context and registers all required TPU dialects.
 absl_nonnull std::unique_ptr<mlir::MLIRContext> MakeMlirContext();
 
+// Tuples the program arguments of `options` when `module_op`'s `main`
+// function exceeds the TPU parameter count threshold.
+void ApplyTupleArgumentsIfNeeded(mlir::ModuleOp module_op,
+                                 xla::CompileOptions& options);
+
+// Builds TPU compile options for deviceless compilation against an explicit
+// device assignment without initializing PjrtBackend or expanding `${RANK}`.
+absl::StatusOr<UniqueCompileOptions> MakeDevicelessTpuCompileOptions(
+    CompilationMode mode, absl::Span<const int64_t> device_assignment);
+
+// Builds deviceless single-chip TPU `xla::CompileOptions` with
+// `compile_portable_executable = true` and no fixed device assignment, so
+// collective-free programs can load on any chip in a live runtime.
+absl::StatusOr<UniqueCompileOptions> MakePortableDevicelessTpuCompileOptions(
+    CompilationMode mode);
+
+// Computes a deterministic unique identifier combining the executable's
+// fingerprint and its compiled device assignment.
+absl::StatusOr<std::string> ComputeExecutableUniqueIdentifier(
+    const xla::PjRtExecutableInterface& executable);
+
 // Synchronously compiles a program, without any cache behavior.
 absl::StatusOr<SharedLoadedExecutableWithMetadata> Compile(
     xla::PjRtClient& client, LoadedExecutableBuilder executable_builder,
@@ -452,6 +509,12 @@ void PopCompilerOptionOverrides();
 // Returns the compile options key for the given compile options.
 [[nodiscard]] CompileOptionsKey MakeCompileOptionsKey(
     const xla::CompileOptions& options);
+
+// Populates single-replica SPMD device assignment fields on `compile_options`
+// from `device_assignment`.
+absl::Status SetDeviceAssignmentOnCompileOptions(
+    absl::Span<const int64_t> device_assignment,
+    xla::CompileOptions& compile_options);
 
 }  // namespace torch_tpu
 
