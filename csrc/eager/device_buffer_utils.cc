@@ -250,9 +250,6 @@ absl::Status DeferAndFuseDispatch(absl::Span<const DeviceBufferRef> results,
 // whatever the eager mode: only the replays of the graph run it.
 absl::StatusOr<std::vector<DeviceBufferRef>> CreateCapturedDeferredOp(
     internal::DeferredOpParams&& params, DeviceStreamId capture_stream) {
-  // TODO(cbasile): Support multi-stream graph capture. Currently, graph
-  // captures do not trace through side streams, so recording a deferred op on
-  // a non-captured stream would cause it to be lost.
   TT_RETURN_IF_ERROR(
       ValidateGraphCaptureStream(capture_stream, GetCurrentDeviceStreamId()));
   // Every replay reads the buffers that the tensors read during capture hold
@@ -266,7 +263,7 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateCapturedDeferredOp(
           std::move(params.inputs), std::move(params.op_param_cache_keys),
           std::move(params.output_shapes), params.split_mode,
           std::move(params.donated_indices),
-          std::move(params.device_assignment)));
+          std::move(params.device_assignment), params.side_effects));
   RecordDeferredOpCreated(results[0].device_buffer_list());
   return results;
 }
@@ -297,7 +294,7 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
           std::move(params.inputs), std::move(params.op_param_cache_keys),
           std::move(params.output_shapes), params.split_mode,
           std::move(params.donated_indices),
-          std::move(params.device_assignment)));
+          std::move(params.device_assignment), params.side_effects));
 
   switch (eager_mode) {
     case EagerMode::kDeferNever:

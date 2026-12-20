@@ -48,6 +48,7 @@
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/eager/traversal.h"
 #include "csrc/ops/op_builder_utils.h"
+#include "csrc/ops/op_names.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "llvm/ADT/SmallVector.h"
@@ -1270,6 +1271,65 @@ TEST_F(DispatchInvokeSubgraphTest, RepeatedDispatchReusesCachedModuleBytecode) {
   TT_ASSERT_OK_AND_ASSIGN(const std::shared_ptr<const std::string> bc_after,
                           subgraph->GetSerializedBytecode());
   EXPECT_EQ(bc_before.get(), bc_after.get());
+}
+
+TEST_F(DispatchInvokeSubgraphTest,
+       PropagatesSideEffectsWithoutAffectingCacheKeys) {
+  const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+  const at::Tensor y = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+
+  const std::shared_ptr<ContextedModule> pure_subgraph =
+      CreateSubgraphModule(kAddSubgraphMlir);
+  pure_subgraph->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3}));
+  const std::vector<at::Tensor> pure_out =
+      PyCreateInvokeSubgraphOp({x, y}, pure_subgraph);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef pure_buf,
+                          GetBuffer(pure_out[0]));
+  EXPECT_EQ(pure_buf.deferred_op()->side_effects(), OpSideEffects::kNone);
+
+  const std::shared_ptr<ContextedModule> eff_subgraph =
+      CreateSubgraphModule(kAddSubgraphMlir);
+  eff_subgraph->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3}));
+  eff_subgraph->MarkSideEffects(OpSideEffects::kLocal);
+  const std::vector<at::Tensor> eff_out =
+      PyCreateInvokeSubgraphOp({x, y}, eff_subgraph);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef eff_buf, GetBuffer(eff_out[0]));
+  EXPECT_EQ(eff_buf.deferred_op()->side_effects(), OpSideEffects::kLocal);
+
+  // Side effects are a liveness property and must keep op cache keys
+  // unchanged.
+  TT_ASSERT_OK_AND_ASSIGN(const OpParamCacheKeys k_pure,
+                          GetOpParamCacheKeys(pure_out[0]));
+  TT_ASSERT_OK_AND_ASSIGN(const OpParamCacheKeys k_eff,
+                          GetOpParamCacheKeys(eff_out[0]));
+  EXPECT_THAT(k_eff, ElementsAreArray(k_pure.begin(), k_pure.end()));
+
+  // Collective inside subgraph automatically propagates
+  // OpSideEffects::kCollective.
+  constexpr std::string_view kCollectiveSubgraphMlir = R"mlir(
+    module {
+      func.func @main(%a: tensor<2x3xf32>, %b: tensor<2x3xf32>) -> tensor<2x3xf32> {
+        %sum = stablehlo.add %a, %b : tensor<2x3xf32>
+        %r = "stablehlo.all_reduce"(%sum) <{
+          replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>
+        }> ({
+        ^bb0(%x0: tensor<f32>, %y0: tensor<f32>):
+          %s = stablehlo.add %x0, %y0 : tensor<f32>
+          stablehlo.return %s : tensor<f32>
+        }) : (tensor<2x3xf32>) -> tensor<2x3xf32>
+        return %r : tensor<2x3xf32>
+      }
+    }
+  )mlir";
+  const std::shared_ptr<ContextedModule> col_subgraph =
+      CreateSubgraphModule(kCollectiveSubgraphMlir);
+  EXPECT_EQ(col_subgraph->side_effects(), OpSideEffects::kCollective);
+  const std::vector<at::Tensor> col_out =
+      PyCreateInvokeSubgraphOp({x, y}, col_subgraph);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef col_buf, GetBuffer(col_out[0]));
+  EXPECT_EQ(col_buf.deferred_op()->side_effects(), OpSideEffects::kCollective);
 }
 
 }  // namespace

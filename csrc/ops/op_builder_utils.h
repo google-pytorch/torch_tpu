@@ -44,6 +44,7 @@
 #include "csrc/common/fixed_size_span.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
+#include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
@@ -1151,6 +1152,22 @@ absl::StatusOr<mlir::MlirOp> ReshapeFromStaticDimensions(
 // shape already equals `static_shape_after`.
 absl::StatusOr<mlir::MlirOp> ReshapeToStaticDimensions(
     mlir::MlirOp op, const Dimensions& static_shape_after);
+
+// Parses a `tpu_custom_call` `backend_config` JSON string and returns true if
+// it enables communication (`has_communication: true`, non-boolean
+// `has_communication`, or non-null `collective_id`) or cannot be
+// parsed/interpreted cleanly (fail-closed).
+[[nodiscard]] bool IsCommunicatingTpuCustomCallConfig(
+    std::string_view backend_config_json);
+
+// Analyzes `module` and returns its side-effect classification:
+//   - `OpSideEffects::kCollective` if it contains collective or cross-rank
+//     communications (StableHLO/Shardy collectives, non-host Send/Recv,
+//     `ragged_all_to_all`, communicating or unparseable `tpu_custom_call`),
+//   - `OpSideEffects::kLocal` if it contains non-collective local effects
+//     (Infeed/Outfeed, host-transfer Send/Recv, effectful custom calls), or
+//   - `OpSideEffects::kNone` otherwise.
+[[nodiscard]] OpSideEffects AnalyzeMlirModuleSideEffects(mlir::ModuleOp module);
 
 }  // namespace torch_tpu
 

@@ -84,6 +84,7 @@ torch_tpu_cc_library(
         "//csrc/common:to_string",
         "//csrc/common:utils",
         "//csrc/eager:device_buffer",
+        "//csrc/eager:graph_capture_storage",
         "//csrc/eager:op_dispatcher",
         "//csrc/eager:tensor_to_buffer",
         "//csrc/ops:op_builder_utils",

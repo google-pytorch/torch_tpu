@@ -1131,6 +1131,7 @@ std::vector<at::Tensor> PyCreateScanOp(
           .inputs = std::move(input_buffers),
           .output_shapes = std::move(output_shapes),
           .device_assignment = body_module->device_assignment(),
+          .side_effects = body_module->side_effects(),
       }));
 
   std::vector<at::Tensor> results;
@@ -1228,6 +1229,7 @@ std::vector<at::Tensor> PyCreateAssociativeScanOp(
           .inputs = std::move(buffers.inputs),
           .output_shapes = std::move(buffers.output_shapes),
           .device_assignment = body_module->device_assignment(),
+          .side_effects = body_module->side_effects(),
       }));
 
   std::vector<at::Tensor> results;

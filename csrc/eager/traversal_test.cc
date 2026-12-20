@@ -1100,5 +1100,36 @@ TEST_F(TraversalUnboundedDynamicTest, PinnedHostInputFallsBackToTracing) {
   EXPECT_FALSE(kernel.is_unbounded_dynamic);
 }
 
+TEST_F(TraversalTest, DetectSideEffectsTracksDistributedAndExplicitOps) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto pure_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kAdd, DummyBuilder, {}, OpParamCacheKeys::Empty(), {shape_},
+          OpSplitMode::kNone, /*donated_indices=*/{},
+          /*device_assignment=*/{0, 1}, OpSideEffects::kNone));
+  TT_ASSERT_OK_AND_ASSIGN(auto pure_traversal,
+                          Traversal::Create({pure_refs[0]}));
+  EXPECT_EQ(pure_traversal->DetectSideEffects(), OpSideEffects::kNone);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto dist_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kRaggedAllToAll, DummyBuilder, {}, OpParamCacheKeys::Empty(),
+          {shape_}, OpSplitMode::kNone, /*donated_indices=*/{},
+          /*device_assignment=*/{0, 1}, OpSideEffects::kNone));
+  TT_ASSERT_OK_AND_ASSIGN(auto dist_traversal,
+                          Traversal::Create({dist_refs[0]}));
+  EXPECT_EQ(dist_traversal->DetectSideEffects(), OpSideEffects::kCollective);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto eff_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kCustomKernel, DummyBuilder, {}, OpParamCacheKeys::Empty(),
+          {shape_}, OpSplitMode::kNone, /*donated_indices=*/{},
+          /*device_assignment=*/{}, OpSideEffects::kLocal));
+  TT_ASSERT_OK_AND_ASSIGN(auto eff_traversal, Traversal::Create({eff_refs[0]}));
+  EXPECT_EQ(eff_traversal->DetectSideEffects(), OpSideEffects::kLocal);
+}
+
 }  // namespace
 }  // namespace torch_tpu
