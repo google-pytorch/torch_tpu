@@ -34,15 +34,22 @@
 #include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
+#include "csrc/common/cache_key.h"
+#include "csrc/common/compilation_cache_utils.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/compilation_test_helper.h"
+#include "csrc/common/compile_options_key.h"
 #include "csrc/common/context_manager.h"
+#include "csrc/common/dimension_types.h"
+#include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/excess_precision.h"
 #include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/mlir_test_modules.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/common/tpu_subslice_test_helper.h"
+#include "csrc/common/tpu_subslice_utils.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/pjrt/pjrt_state.h"
@@ -58,6 +65,7 @@
 #include "xla/layout_util.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_device_dimensions.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/service/computation_layout.h"
 #include "xla/shape.h"
@@ -68,13 +76,16 @@
 namespace torch_tpu {
 namespace {
 
+using absl_testing::IsOk;
 using absl_testing::IsOkAndHolds;
 using absl_testing::StatusIs;
 using testing::Contains;
 using testing::ElementsAre;
+using testing::HasSubstr;
 using testing::IsEmpty;
 using testing::MatchesRegex;
 using testing::Pair;
+using testing::VariantWith;
 
 TEST(ContextStateSnapshotDeathTest, CaptureDoesNotInitializeRuntime) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
@@ -88,6 +99,106 @@ TEST(ContextStateSnapshotDeathTest, CaptureDoesNotInitializeRuntime) {
           PopContextStateSnapshot();
         }
         EXPECT_FALSE(backend.InitAttempted());
+        _exit(testing::Test::HasFailure() ? 1 : 0);
+      },
+      testing::ExitedWithCode(0), "");
+}
+
+TEST(MakeDevicelessTpuCompileOptionsDeathTest,
+     FastCompileDoesNotInitializeRuntime) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const auto run_child = []() {
+    const auto& backend = PjrtBackend::GetInstance();
+    EXPECT_FALSE(backend.InitAttempted());
+    const absl::StatusOr<UniqueCompileOptions> opts =
+        MakeDevicelessTpuCompileOptions(CompilationMode::kFastCompile, {0, 1});
+    EXPECT_THAT(opts.status(), IsOk());
+    if (opts.ok()) {
+      EXPECT_EQ((*opts)->executable_build_options.optimization_level(),
+                xla::ExecutionOptions::EFFORT_O1);
+    }
+    // Cold entry into nested custom compiler option contexts must work offline
+    // without initializing PJRT.
+    {
+      const ScopedCompilerOptionOverrides outer(
+          {{"xla_optimization_level", "O0"}});
+      {
+        const ScopedCompilerOptionOverrides inner(
+            {{"xla_optimization_level", "O2"},
+             {"xla_memory_fitting_level", "O1"}});
+        const absl::StatusOr<UniqueCompileOptions> inner_opts =
+            MakeDevicelessTpuCompileOptions(CompilationMode::kFastRuntime,
+                                            {0, 1});
+        EXPECT_THAT(inner_opts.status(), IsOk());
+        if (inner_opts.ok()) {
+          EXPECT_EQ(
+              (*inner_opts)->executable_build_options.optimization_level(),
+              xla::ExecutionOptions::EFFORT_O2);
+          EXPECT_EQ(
+              (*inner_opts)->executable_build_options.memory_fitting_level(),
+              xla::ExecutionOptions::EFFORT_O1);
+        }
+      }
+      const absl::StatusOr<UniqueCompileOptions> restored_opts =
+          MakeDevicelessTpuCompileOptions(CompilationMode::kFastRuntime,
+                                          {0, 1});
+      EXPECT_THAT(restored_opts.status(), IsOk());
+      if (restored_opts.ok()) {
+        EXPECT_EQ(
+            (*restored_opts)->executable_build_options.optimization_level(),
+            xla::ExecutionOptions::EFFORT_O0);
+        EXPECT_EQ(
+            (*restored_opts)->executable_build_options.memory_fitting_level(),
+            xla::ExecutionOptions::EFFORT_UNKNOWN);
+      }
+      const absl::StatusOr<UniqueCompileOptions> portable_opts =
+          MakePortableDevicelessTpuCompileOptions(
+              CompilationMode::kFastRuntime);
+      EXPECT_THAT(portable_opts.status(), absl_testing::IsOk());
+      if (portable_opts.ok()) {
+        EXPECT_TRUE((*portable_opts)->compile_portable_executable);
+        EXPECT_EQ(
+            (*portable_opts)->executable_build_options.optimization_level(),
+            xla::ExecutionOptions::EFFORT_O0);
+      }
+    }
+    EXPECT_FALSE(backend.InitAttempted());
+    _exit(testing::Test::HasFailure() ? 1 : 0);
+  };
+  EXPECT_EXIT(run_child(), testing::ExitedWithCode(0), "");
+}
+
+TEST(MakeDevicelessTpuCompileOptionsDeathTest,
+     WorksInsideSanitizedDevicelessXlaFlags) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        SafeSetEnv<kXlaFlagsEnvVar>(
+            "--xla_dump_to=/tmp/aot_${RANK} --xla_allow_excess_precision=true");
+        RunWithSanitizedDevicelessXlaFlags([&] {
+          const absl::StatusOr<UniqueCompileOptions> opts =
+              MakeDevicelessTpuCompileOptions(CompilationMode::kFastCompile,
+                                              {3, 1});
+          EXPECT_THAT(opts.status(), absl_testing::IsOk());
+          if (opts.ok()) {
+            EXPECT_THAT((*opts)->env_option_overrides,
+                        Contains(Pair("xla_allow_excess_precision",
+                                      testing::VariantWith<bool>(true))));
+          }
+          const absl::StatusOr<UniqueCompileOptions> portable_opts =
+              MakePortableDevicelessTpuCompileOptions(
+                  CompilationMode::kFastCompile);
+          EXPECT_THAT(portable_opts.status(), absl_testing::IsOk());
+          if (portable_opts.ok()) {
+            EXPECT_TRUE((*portable_opts)->compile_portable_executable);
+            EXPECT_THAT((*portable_opts)->env_option_overrides,
+                        Contains(Pair("xla_allow_excess_precision",
+                                      testing::VariantWith<bool>(true))));
+          }
+        });
+        EXPECT_EQ(
+            ReadXlaFlagsWithoutMemoizing(),
+            "--xla_dump_to=/tmp/aot_${RANK} --xla_allow_excess_precision=true");
         _exit(testing::Test::HasFailure() ? 1 : 0);
       },
       testing::ExitedWithCode(0), "");
@@ -924,5 +1035,244 @@ TEST_F(DeviceShapesTest, CompileAndLoadContextedModuleConcurrent) {
   }
 }
 
+TEST(SetDeviceAssignmentOnCompileOptionsTest, PopulatesBuildOptions) {
+  xla::CompileOptions compile_options;
+  const std::vector<int64_t> device_ids = {3, 1, 2, 0};  // INT_VEC_OK
+  ASSERT_EQ(SetDeviceAssignmentOnCompileOptions(device_ids, compile_options),
+            absl::OkStatus());
+
+  const xla::ExecutableBuildOptions& build_opts =
+      compile_options.executable_build_options;
+  EXPECT_EQ(build_opts.num_replicas(), 1);
+  EXPECT_EQ(build_opts.num_partitions(), 4);
+  ASSERT_TRUE(build_opts.has_device_assignment());
+  EXPECT_THAT(FlattenDeviceAssignment(build_opts.device_assignment()),
+              ElementsAre(3, 1, 2, 0));
+
+  xla::CompileOptions empty_options;
+  EXPECT_THAT(SetDeviceAssignmentOnCompileOptions({}, empty_options),
+              StatusIs(error::kInvalidArgument, HasSubstr("non-empty")));
+}
+
+TEST_F(DeviceShapesTest,
+       SubslicePlacementMetadataPreservedAcrossWrapperCopies) {
+  xla::XlaBuilder builder("passthrough");
+  const xla::XlaOp p0 = xla::Parameter(
+      &builder, 0, xla::ShapeUtil::MakeShape(xla::F32, {2, 3}), "p0");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation computation,
+                          builder.Build(p0));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> raw_exec,
+      client_->CompileAndLoad(computation, xla::CompileOptions()));
+  const xla::PjRtDeviceDimensions origin{0, 1, 0};
+  const xla::PjRtDeviceDimensions bounds{2, 2, 1};
+  const std::vector<int64_t> resolved_da = {4, 5, 6, 7};  // INT_VEC_OK
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata exec,
+      LoadedExecutableWithMetadata::MakeShared(
+          std::move(raw_exec), /*argument_indices=*/{},
+          /*unbounded_dynamic_execution_metadata=*/std::nullopt, origin, bounds,
+          resolved_da));
+
+  EXPECT_EQ(exec->subslice_origin(), origin);
+  EXPECT_EQ(exec->subslice_bounds(), bounds);
+  ASSERT_TRUE(exec->resolved_device_assignment().has_value());
+  EXPECT_THAT(*exec->resolved_device_assignment(), ElementsAre(4, 5, 6, 7));
+
+  const SharedLoadedExecutableWithMetadata with_args =
+      LoadedExecutableWithMetadata::WithArgumentIndices(exec, {0});
+  EXPECT_EQ(with_args->subslice_origin(), origin);
+  EXPECT_EQ(with_args->subslice_bounds(), bounds);
+  EXPECT_EQ(with_args->resolved_device_assignment(),
+            exec->resolved_device_assignment());
+
+  const SharedLoadedExecutableWithMetadata with_dyn =
+      LoadedExecutableWithMetadata::WithDynamicExecutionMetadata(
+          with_args, UnboundedDynamicExecutionMetadata{});
+  EXPECT_EQ(with_dyn->subslice_origin(), origin);
+  EXPECT_EQ(with_dyn->subslice_bounds(), bounds);
+  EXPECT_EQ(with_dyn->resolved_device_assignment(),
+            exec->resolved_device_assignment());
+}
+
+TEST_F(DeviceShapesTest, CompileAndLoadPropagateSubsliceAndDeviceAssignment) {
+  xla::XlaBuilder builder("subslice_metadata_passthrough");
+  const xla::XlaOp p0 = xla::Parameter(
+      &builder, 0, xla::ShapeUtil::MakeShape(xla::F32, {2, 3}), "p0");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation computation,
+                          builder.Build(p0));
+
+  const auto make_builder = [&computation]() -> LoadedExecutableBuilder {
+    return [&computation](xla::PjRtClient& client, UniqueCompileOptions opts) {
+      return client.CompileAndLoad(computation, std::move(*opts));
+    };
+  };
+
+  // Without a device assignment, placement and resolved_device_assignment stay
+  // unset.
+  auto default_options = std::make_unique<xla::CompileOptions>();
+  ASSERT_FALSE(
+      default_options->executable_build_options.has_device_assignment());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata default_exec,
+      Compile(*client_, make_builder(), std::move(default_options)));
+  EXPECT_EQ(default_exec->subslice_origin(), std::nullopt);
+  EXPECT_EQ(default_exec->subslice_bounds(), std::nullopt);
+  EXPECT_EQ(default_exec->resolved_device_assignment(), std::nullopt);
+
+  // With a device assignment, Compile() records `resolved_device_assignment`
+  // matching the compile options and `GetSubslicePlacement`.
+  ASSERT_FALSE(client_->devices().empty());
+  const int64_t dev0 = client_->devices()[0]->global_device_id().value();
+  UniqueCompileOptions da_options =
+      GetCompileOptions(CompilationMode::kFastCompile);
+  ASSERT_EQ(SetDeviceAssignmentOnCompileOptions({dev0}, *da_options),
+            absl::OkStatus());
+  const CompileOptionsKey options_key = MakeCompileOptionsKey(*da_options);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata da_exec,
+      Compile(*client_, make_builder(), std::move(da_options)));
+  EXPECT_EQ(da_exec->subslice_origin(), std::nullopt);
+  EXPECT_EQ(da_exec->subslice_bounds(), std::nullopt);
+  ASSERT_TRUE(da_exec->resolved_device_assignment().has_value());
+  EXPECT_THAT(*da_exec->resolved_device_assignment(), ElementsAre(dev0));
+
+  // LoadSerializedExecutable propagates subslice placement and resolved device
+  // assignment metadata through deserialization.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::string serialized,
+      da_exec->GetLoadedExecutable()->SerializeExecutable());
+  const CompilationCacheKey cache_key(
+      GraphKey(ExtentlessKey(77), DimensionsKey(Dimensions{2, 3})),
+      options_key);
+  const std::optional<xla::PjRtDeviceDimensions> expected_origin =
+      xla::PjRtDeviceDimensions{0, 0, 0};
+  const xla::PjRtDeviceDimensions expected_bounds{1, 1, 1};
+  const std::vector<int64_t> expected_da = {dev0};  // INT_VEC_OK
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata deserialized,
+      LoadSerializedExecutable(CacheTier::kTier2, cache_key, serialized,
+                               expected_origin, expected_bounds, expected_da));
+  EXPECT_EQ(deserialized->subslice_origin(), expected_origin);
+  EXPECT_EQ(deserialized->subslice_bounds(), expected_bounds);
+  ASSERT_TRUE(deserialized->resolved_device_assignment().has_value());
+  EXPECT_THAT(*deserialized->resolved_device_assignment(), ElementsAre(dev0));
+}
+
+TEST_F(DeviceShapesTest, CompilePopulatesSubslicePlacementFromMultiChipClient) {
+  xla::XlaBuilder builder("subslice_placement_population");
+  const xla::XlaOp p0 = xla::Parameter(
+      &builder, 0, xla::ShapeUtil::MakeShape(xla::F32, {2, 3}), "p0");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation computation,
+                          builder.Build(p0));
+
+  FakeTpuClient fake_tpu_client({2, 2, 1});
+  UniqueCompileOptions options =
+      GetCompileOptions(CompilationMode::kFastCompile);
+  // Devices 2 and 3 occupy chips (0, 1, 0) and (1, 1, 0) on the 2x2x1 slice,
+  // forming a 2x1x1 subslice at origin (0, 1, 0).
+  ASSERT_EQ(SetDeviceAssignmentOnCompileOptions({2, 3}, *options),
+            absl::OkStatus());
+  bool builder_saw_da = false;
+  const auto builder_fn = [&](xla::PjRtClient& passed_client,
+                              UniqueCompileOptions opts)
+      -> absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>> {
+    EXPECT_EQ(&passed_client, &fake_tpu_client);
+    builder_saw_da = opts->executable_build_options.has_device_assignment();
+    return client_->CompileAndLoad(computation, xla::CompileOptions());
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata exec,
+      Compile(fake_tpu_client, builder_fn, std::move(options)));
+  EXPECT_TRUE(builder_saw_da);
+  EXPECT_EQ(exec->subslice_origin(), (xla::PjRtDeviceDimensions{0, 1, 0}));
+  EXPECT_EQ(exec->subslice_bounds(), (xla::PjRtDeviceDimensions{2, 1, 1}));
+  ASSERT_TRUE(exec->resolved_device_assignment().has_value());
+  EXPECT_THAT(*exec->resolved_device_assignment(), ElementsAre(2, 3));
+
+  // Same computation and shape with a different subslice device assignment
+  // produces a distinct CompileOptionsKey and its own placement metadata.
+  UniqueCompileOptions alt_options =
+      GetCompileOptions(CompilationMode::kFastCompile);
+  ASSERT_EQ(SetDeviceAssignmentOnCompileOptions({0, 1}, *alt_options),
+            absl::OkStatus());
+  UniqueCompileOptions orig_options =
+      GetCompileOptions(CompilationMode::kFastCompile);
+  ASSERT_EQ(SetDeviceAssignmentOnCompileOptions({2, 3}, *orig_options),
+            absl::OkStatus());
+  EXPECT_NE(MakeCompileOptionsKey(*orig_options),
+            MakeCompileOptionsKey(*alt_options));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata alt_exec,
+      Compile(fake_tpu_client, builder_fn, std::move(alt_options)));
+  EXPECT_EQ(alt_exec->subslice_origin(), (xla::PjRtDeviceDimensions{0, 0, 0}));
+  EXPECT_EQ(alt_exec->subslice_bounds(), (xla::PjRtDeviceDimensions{2, 1, 1}));
+  ASSERT_TRUE(alt_exec->resolved_device_assignment().has_value());
+  EXPECT_THAT(*alt_exec->resolved_device_assignment(), ElementsAre(0, 1));
+}
+
+TEST_F(TpuClientTest, MakeDevicelessTpuCompileOptionsAppliesContextOverrides) {
+  const absl::StatusOr<UniqueCompileOptions> opts = []() {
+    const ScopedCompilerOptionOverrides scoped_overrides(
+        {{"xla_optimization_level", "O0"}});
+    return MakeDevicelessTpuCompileOptions(CompilationMode::kFastRuntime,
+                                           {3, 1});
+  }();
+  ASSERT_THAT(opts.status(), IsOk());
+  EXPECT_EQ((*opts)->executable_build_options.optimization_level(),
+            xla::ExecutionOptions::EFFORT_O0);
+  EXPECT_EQ((*opts)->executable_build_options.num_partitions(), 2);
+  ASSERT_TRUE((*opts)->executable_build_options.has_device_assignment());
+  EXPECT_THAT(FlattenDeviceAssignment(
+                  (*opts)->executable_build_options.device_assignment()),
+              ElementsAre(3, 1));
+  EXPECT_TRUE((*opts)->executable_build_options.use_spmd_partitioning());
+  EXPECT_TRUE((*opts)->executable_build_options.use_shardy_partitioner());
+  EXPECT_THAT(
+      (*opts)->env_option_overrides,
+      Contains(Pair("xla_allow_excess_precision",
+                    VariantWith<bool>(GetAllowExcessPrecisionUnmemoized()))));
+}
+
+TEST_F(TpuClientTest, MakeDevicelessTpuCompileOptionsRejectsEmptyAssignment) {
+  const absl::StatusOr<UniqueCompileOptions> opts =
+      MakeDevicelessTpuCompileOptions(CompilationMode::kFastRuntime, {});
+  EXPECT_THAT(opts.status(), StatusIs(error::kInvalidArgument,
+                                      HasSubstr("device_assignment")));
+}
+TEST(MakeDevicelessTpuCompileOptionsDeathTest,
+     PushCompilerOptionOverridesRejectsInvalidEnvOptions) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const auto run_child = []() {
+    setenv("TORCH_TPU_INTERNAL_XLA_OPTIONS", "xla_optimization_level=O99", 1);
+    const absl::Status status = PushCompilerOptionOverrides({});
+    EXPECT_THAT(status, StatusIs(error::kInvalidArgument, HasSubstr("O99")));
+    // Verify stack remains clean (neither pushed nor initialized PJRT).
+    EXPECT_FALSE(PjrtBackend::GetInstance().InitAttempted());
+    _exit(testing::Test::HasFailure() ? 1 : 0);
+  };
+  EXPECT_EXIT(run_child(), testing::ExitedWithCode(0), "");
+}
+
+TEST_F(TpuClientTest,
+       MakePortableDevicelessTpuCompileOptionsSetsPortableAndAppliesOverrides) {
+  const absl::StatusOr<UniqueCompileOptions> opts = []() {
+    const ScopedCompilerOptionOverrides scoped_overrides(
+        {{"xla_optimization_level", "O0"}});
+    return MakePortableDevicelessTpuCompileOptions(
+        CompilationMode::kFastRuntime);
+  }();
+  ASSERT_THAT(opts.status(), absl_testing::IsOk());
+  EXPECT_TRUE((*opts)->compile_portable_executable);
+  EXPECT_FALSE((*opts)->executable_build_options.has_device_assignment());
+  EXPECT_EQ((*opts)->executable_build_options.optimization_level(),
+            xla::ExecutionOptions::EFFORT_O0);
+  EXPECT_THAT((*opts)->env_option_overrides,
+              Contains(Pair("xla_allow_excess_precision",
+                            testing::VariantWith<bool>(
+                                GetAllowExcessPrecisionUnmemoized()))));
+}
 }  // namespace
 }  // namespace torch_tpu

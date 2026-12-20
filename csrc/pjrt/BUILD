@@ -162,10 +162,13 @@ torch_tpu_cc_test(
     requires_libtpu = True,
     deps = [
         ":pjrt_state",
+        "//csrc/common:env_vars",
         "//csrc/common:environment",
         "//csrc/common:error_utils",
         "//csrc/common:oss_test_main",
         "//csrc/common:thread_pool",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
@@ -177,6 +180,7 @@ torch_tpu_cc_test(
         "@xla//xla:xla_data_proto_cc",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_common",
+        "@xla//xla/pjrt:pjrt_device_description",
     ],
 )
 

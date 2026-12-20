@@ -36,6 +36,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/hash/hash.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/statusor.h"
@@ -46,6 +47,8 @@
 #include "c10/core/GradMode.h"
 #include "c10/core/ScalarType.h"
 #include "c10/util/Optional.h"
+#include "csrc/aot/compatibility.h"
+#include "csrc/aot/manifest.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_cache.h"
@@ -65,6 +68,7 @@
 #include "csrc/distributed/handshake.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_gen_impl.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/tensor_to_buffer.h"
@@ -77,8 +81,8 @@
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
 #include "csrc/ops/scan_builder.h"
-#include "csrc/ops/view_decomposition/contiguous_to_view.h"
 #include "csrc/ops/view_decomposition/decomposition.h"
+#include "csrc/ops/view_decomposition/force_strides.h"
 #include "csrc/ops/view_decomposition/strided_layout.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -875,8 +879,7 @@ at::Tensor PyGetDeviceStateTensor(const at::Generator& gen) {
 
 // Sets the internal TPU RNG state tensor {seed, offset} on a generator.
 void PySetDeviceStateTensor(const at::Generator& gen, at::Tensor rng_state) {
-  auto* device_gen = at::check_generator<DeviceGeneratorImplBase>(gen);
-  TT_THROW_IF_ERROR(device_gen->SetDeviceStateTensor(std::move(rng_state)));
+  TT_THROW_IF_ERROR(SetDeviceGeneratorStateTensor(gen, std::move(rng_state)));
 }
 
 // Creates a new export-mode generator by cloning the state of an eager
@@ -1488,77 +1491,28 @@ bool PyIsConstantTensor(const at::Tensor& tensor) {
          deferred_op->op_name() == OpName::kTorchTpuInternalConstant;
 }
 
-// Returns whether `storage_offset` is zero and every element of a tensor with
-// the given layout maps to the same memory offset as in the standard contiguous
-// layout of `shape`, i.e. the strides differ at most along size-1 dimensions
-// (or `shape` has no elements).
-bool IsPhysicallyContiguousLayout(at::IntArrayRef shape, at::IntArrayRef stride,
-                                  int64_t storage_offset) {
-  if (storage_offset != 0 || shape.size() != stride.size()) {
-    return false;
-  }
-  if (absl::c_linear_search(shape, 0)) {
-    return true;
-  }
-  int64_t expected_stride = 1;
-  for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
-    if (shape[i] > 1 && stride[i] != expected_stride) {
-      return false;
-    }
-    expected_stride *= std::max<int64_t>(shape[i], 1);
-  }
-  return true;
-}
-
-at::Tensor ForceStrides(const at::Tensor& tensor,
-                        const Dimensions& target_strides,
-                        int64_t target_storage_offset) {
-  TT_CHECK_THROW(tensor.dim() == target_strides.size(), error::kInvalidArgument)
-      << "expected target strides to have the same number of dimensions as "
-      << "the tensor, got " << target_strides.size() << " vs "
-      << tensor.ndimension();
-  TT_CHECK_THROW(target_storage_offset >= 0, error::kInvalidArgument)
-      << "expected target_storage_offset to be >= 0, got "
-      << target_storage_offset;
-
-  const at::IntArrayRef target_strides_ref(target_strides.data(),
-                                           target_strides.size());
-  if (tensor.strides() == target_strides_ref &&
-      tensor.storage_offset() == target_storage_offset) {
-    return tensor;
-  }
-
-  // Fast path: if the tensor is already contiguous with zero storage offset and
-  // the target layout only differs in strides along size-1 dimensions (e.g.
-  // shape (1, 32, 512) with stride (512, 512, 1)), every element maps to the
-  // exact same physical memory address. Update TensorImpl stride metadata on a
-  // shallow alias without allocating a new device buffer or launching a TPU
-  // copy kernel via ContiguousToView.
-  if (target_storage_offset == 0 && tensor.storage_offset() == 0 &&
-      tensor.is_contiguous() &&
-      IsPhysicallyContiguousLayout(tensor.sizes(), target_strides_ref,
-                                   target_storage_offset)) {
-    at::Tensor view = tensor.alias();
-    view.unsafeGetTensorImpl()->set_sizes_and_strides(tensor.sizes(),
-                                                      target_strides_ref, 0);
-    return view;
-  }
-
-  TT_ASSIGN_OR_THROW(DeviceBufferRef contiguous_buffer, GetBuffer(tensor));
-
-  ScopedPythonContextCapturer capturer(OpName::kForceStrides);
-  TT_ASSIGN_OR_THROW(at::Tensor view_tensor,
-                     ContiguousToView(std::move(contiguous_buffer),
-                                      target_strides, target_storage_offset));
-  return view_tensor;
+at::Tensor ForceStridesOrThrow(const at::Tensor& tensor,
+                               absl::Span<const int64_t> target_strides,
+                               int64_t target_storage_offset) {
+  TT_ASSIGN_OR_THROW(at::Tensor result, ForceStrides(tensor, target_strides,
+                                                     target_storage_offset));
+  return result;
 }
 
 at::Tensor PyForceStrides(
     const at::Tensor& tensor,
     const std::vector<int64_t>& target_strides,  // INT_VEC_OK
     int64_t target_storage_offset) {
-  return ForceStrides(tensor, CopyIntVector(target_strides),
-                      target_storage_offset);
+  return ForceStridesOrThrow(tensor, target_strides, target_storage_offset);
+}
+
+bool PyCanRestrideContiguousMetadataOnly(
+    const at::ScalarType dtype,
+    const std::vector<int64_t>& shape,           // INT_VEC_OK
+    const std::vector<int64_t>& target_strides,  // INT_VEC_OK
+    const int64_t target_storage_offset) {
+  return CanRestrideContiguousMetadataOnly(dtype, shape, target_strides,
+                                           target_storage_offset);
 }
 
 // A context manager for locking multiple generators' mutexes.
@@ -1683,7 +1637,7 @@ class FxOutputReconstructor {
     int64_t storage_offset;
     bool is_dynamic = false;
     bool is_standard_contiguous = false;
-    bool is_physically_contiguous = false;
+    bool can_restride_contiguous_metadata_only = false;
 
     bool MatchesTensor(const at::Tensor& tensor) const {
       if (is_standard_contiguous && tensor.is_contiguous() &&
@@ -1697,22 +1651,6 @@ class FxOutputReconstructor {
              tensor.strides() == at::IntArrayRef(stride.data(), stride.size());
     }
   };
-
-  static bool IsStandardContiguousLayout(const Dimensions& shape,
-                                         const Dimensions& stride,
-                                         int64_t storage_offset) {
-    if (storage_offset != 0 || shape.size() != stride.size()) {
-      return false;
-    }
-    int64_t expected_stride = 1;
-    for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
-      if (stride[i] != expected_stride) {
-        return false;
-      }
-      expected_stride *= std::max<int64_t>(shape[i], 1);
-    }
-    return true;
-  }
 
   // Fast-path categories for PyTree unflattening.
   enum class SpecKind : uint8_t {
@@ -1845,10 +1783,9 @@ class FxOutputReconstructor {
       layout.is_dynamic = idx < dynamic_flags.size() && dynamic_flags[idx];
       layout.is_standard_contiguous = IsStandardContiguousLayout(
           layout.shape, layout.stride, layout.storage_offset);
-      layout.is_physically_contiguous = IsPhysicallyContiguousLayout(
-          at::IntArrayRef(layout.shape.data(), layout.shape.size()),
-          at::IntArrayRef(layout.stride.data(), layout.stride.size()),
-          layout.storage_offset);
+      layout.can_restride_contiguous_metadata_only =
+          CanRestrideContiguousMetadataOnly(
+              layout.dtype, layout.shape, layout.stride, layout.storage_offset);
       layouts_.push_back(std::move(layout));
       ++idx;
     }
@@ -2018,13 +1955,17 @@ class FxOutputReconstructor {
     if ((entry.needs_layout_check || !outputs_are_fresh_pjrt) &&
         !layout.is_dynamic && !layout.MatchesTensor(tensor)) {
       if (outputs_are_fresh_pjrt && entry.can_move &&
-          layout.is_physically_contiguous) {
+          layout.can_restride_contiguous_metadata_only &&
+          tensor.scalar_type() == layout.dtype &&
+          tensor.sizes() ==
+              at::IntArrayRef(layout.shape.data(), layout.shape.size())) {
         tensor.unsafeGetTensorImpl()->set_sizes_and_strides(
-            at::IntArrayRef(layout.shape.data(), layout.shape.size()),
+            tensor.sizes(),
             at::IntArrayRef(layout.stride.data(), layout.stride.size()),
             layout.storage_offset);
       } else {
-        tensor = ForceStrides(tensor, layout.stride, layout.storage_offset);
+        tensor =
+            ForceStridesOrThrow(tensor, layout.stride, layout.storage_offset);
       }
     }
     return THPVariable_Wrap(std::move(tensor));
@@ -2342,6 +2283,24 @@ class CompiledExecutableRunner {
   bool updates_default_generator_state_ = false;
 };
 
+py::dict PyGetRuntimeCompatibilityInfo() {
+  TT_ASSIGN_OR_THROW(const aot::RuntimeCompatibilityInfo info,
+                     aot::CollectRuntimeCompatibilityInfo());
+  py::dict out;
+  out["torchtpu_binary_version"] = info.torchtpu_binary_version;
+  out["pjrt_version"] = info.pjrt_version;
+  out["libtpu_version"] = info.libtpu_version;
+  out["xla_flags"] = info.xla_flags;
+  out["libtpu_init_args"] = info.libtpu_init_args;
+  out["target_device_kind"] = info.target_device_kind;
+  out["num_devices"] = info.num_devices;
+  return out;
+}
+
+void PyValidateAotManifest(std::string_view manifest_json) {
+  TT_THROW_IF_ERROR(aot::ParseTpuAotManifest(manifest_json).status());
+}
+
 TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   PyBindClass<FxOutputReconstructor>(
       m, "FxOutputReconstructor",
@@ -2376,13 +2335,23 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
           [](const DeviceBufferRef& a, const DeviceBufferRef& b) {
             return a == b;
           },
-          py::is_operator());
+          py::is_operator())
+      .def("__hash__", [](const DeviceBufferRef& ref) {
+        return absl::HashOf(ref);  // HASH_OK=ephemeral trace-local map.
+      });
   m.def("base_buffer",
         [](const at::Tensor& t) -> std::optional<DeviceBufferRef> {
           absl::StatusOr<DeviceBufferRef> ref = PeekBaseBuffer(t);
           return ref.ok() ? std::optional<DeviceBufferRef>(*std::move(ref))
                           : std::nullopt;
         });
+  m.def("base_tensor", [](const at::Tensor& t) -> std::optional<at::Tensor> {
+    absl::StatusOr<DeviceBufferRef> ref = PeekBaseBuffer(t);
+    if (!ref.ok()) {
+      return std::nullopt;
+    }
+    return MakeTensor(*std::move(ref), t.device().index());
+  });
 
   PyBindClass<TensorInfo>(m, "TensorInfo")
       .def(py::init([](const py::tuple& t) {
@@ -2479,6 +2448,49 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
           "loaded at, or None if it was loaded for the full topology. Pass it "
           "to load_serialized_executable to load the executable again, e.g. "
           "after pickling.")
+      .def(
+          "subslice_bounds",
+          [](const LoadedExecutableWithMetadata& executable)
+              -> std::optional<std::vector<int32_t>> {
+            const std::optional<xla::PjRtDeviceDimensions>& bounds =
+                executable.subslice_bounds();
+            if (!bounds.has_value()) {
+              return std::nullopt;
+            }
+            return std::vector<int32_t>(bounds->begin(), bounds->end());
+          },
+          "Chip bounding dimensions (x, y, z) of the TPU subslice the "
+          "executable was compiled for, or None for full-topology executables.")
+      .def(
+          "device_assignment",
+          [](const LoadedExecutableWithMetadata& executable)
+              -> std::optional<std::vector<int64_t>> {  // INT_VEC_OK
+            const xla::PjRtExecutable* const pjrt_exec =
+                executable.GetExecutable();
+            if (pjrt_exec == nullptr) {
+              return std::nullopt;
+            }
+            const absl::StatusOr<xla::CompileOptions> compile_options =
+                pjrt_exec->GetCompileOptions();
+            if (!compile_options.ok()) {
+              TT_THROW_TT_ERROR_(compile_options.status(), TT_SOURCE_LOCATION);
+            }
+            if (!compile_options->executable_build_options
+                     .has_device_assignment()) {
+              return std::nullopt;
+            }
+            return FlattenDeviceAssignment(
+                compile_options->executable_build_options.device_assignment());
+          },
+          "Flattened PJRT executable device assignment IDs, or None if unset.")
+      .def(
+          "loaded_device_assignment",
+          [](const LoadedExecutableWithMetadata& executable)
+              -> std::optional<std::vector<int64_t>> {  // INT_VEC_OK
+            return executable.resolved_device_assignment();
+          },
+          "Pre-subslice global device assignment IDs passed into compilation, "
+          "or None if unset.")
       .def(
           "executable_unique_identifier",
           [](const LoadedExecutableWithMetadata& executable) -> std::string {
@@ -2714,6 +2726,11 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("pop_context_state_snapshot", &PopContextStateSnapshot);
   m.def("serialize_executable", PySerializeExecutable, py::arg("executable"),
         "Serializes a PjRtLoadedExecutable to bytes for caching.");
+  m.def("get_runtime_compatibility_info", &PyGetRuntimeCompatibilityInfo,
+        "Returns runtime compatibility metadata for AOT packaging.");
+  m.def("validate_aot_manifest", &PyValidateAotManifest,
+        py::arg("manifest_json"),
+        "Validates a serialized tpu_manifest.json string with the C++ parser.");
   m.def("load_serialized_executable", PyLoadSerializedExecutable,
         py::arg("serialized_bytes"), py::arg("subslice_origin") = py::none(),
         "Loads a PjRtLoadedExecutable from serialized bytes. "
@@ -2743,6 +2760,19 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("make_export_mode_device_generator", &PyMakeExportModeDeviceGenerator,
         py::arg("generator"),
         "Creates a new export-mode generator for the given generator.");
+  m.def(
+      "make_export_mode_placeholder_generator",
+      [](const c10::DeviceIndex device_index) -> at::Generator {
+        TT_ASSIGN_OR_THROW(at::Generator gen,
+                           MakeExportModePlaceholderGenerator(device_index));
+        return gen;
+      },
+      py::arg("device_index") = -1,
+      "Creates an export-mode placeholder generator for the given device "
+      "index without initializing eager default generators.");
+  m.def("set_deviceless_tracing", &SetDevicelessTracing, py::arg("enabled"),
+        "Sets whether the current thread is tracing for offline deviceless "
+        "compilation and returns the previous value.");
   m.def("clear_export_mode_default_device_generators",
         &PyClearExportModeDefaultDeviceGenerators,
         "Clears all export-mode default generator overrides.");
@@ -2759,6 +2789,13 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         "Returns a tensor with equivalent logical values to the input tensor, "
         "but with the given strides and storage offset, copying "
         "data as necessary.");
+  m.def("can_restride_contiguous_metadata_only",
+        &PyCanRestrideContiguousMetadataOnly, py::arg("dtype"),
+        py::arg("shape"), py::arg("target_strides"),
+        py::arg("target_storage_offset"),
+        "Returns whether a standard contiguous tensor of the given dtype and "
+        "shape can be reinterpreted with target_strides and "
+        "target_storage_offset via metadata-only stride updates.");
   m.def("is_graph_capture_active", &IsGraphCaptureActive,
         "Returns whether a TPU graph capture is currently active in this "
         "process.");
