@@ -39,6 +39,8 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
+using ::testing::MatchesRegex;
 using ::testing::Ne;
 
 // A runtime ABI version that only converts to the proto it was made from.
@@ -132,6 +134,44 @@ TEST(GetPjRtVersionTest, FailsIfRuntimeAbiQueryFails) {
   const FakePjRtClient client(TT_ERROR(error::kInternal) << "broken");
 
   EXPECT_THAT(GetPjRtVersion(client), StatusIs(error::kInternal));
+}
+
+TEST(FormatPjRtVersionTest, HandlesAbiSuccessUnimplementedAndError) {
+  xla::PjRtRuntimeAbiVersionProto proto_v1 = MakeAbiProto("v1");
+  proto_v1.set_platform(42);
+  xla::PjRtRuntimeAbiVersionProto proto_v2 = MakeAbiProto("v2");
+  proto_v2.set_platform(42);
+  const absl::StatusOr<std::unique_ptr<xla::PjRtRuntimeAbiVersion>> abi_v1 =
+      std::make_unique<FakeRuntimeAbiVersion>(std::move(proto_v1));
+  const absl::StatusOr<std::unique_ptr<xla::PjRtRuntimeAbiVersion>> abi_v2 =
+      std::make_unique<FakeRuntimeAbiVersion>(std::move(proto_v2));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::string formatted_v1,
+      FormatPjRtVersion("test-platform", /*c_api_major_version=*/0,
+                        /*c_api_minor_version=*/90, abi_v1));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::string formatted_v2,
+      FormatPjRtVersion("test-platform", /*c_api_major_version=*/0,
+                        /*c_api_minor_version=*/90, abi_v2));
+  EXPECT_THAT(formatted_v1,
+              MatchesRegex("^test-platform\nC API version: 0\\.90\n"
+                           "Runtime ABI fingerprint: [a-f0-9]{16}$"));
+  EXPECT_NE(formatted_v1, formatted_v2);
+
+  const absl::StatusOr<std::unique_ptr<xla::PjRtRuntimeAbiVersion>>
+      unimplemented_abi =
+          TT_ERROR(error::kPythonNotImplementedError) << "no abi";
+  EXPECT_THAT(FormatPjRtVersion("test-platform", /*c_api_major_version=*/0,
+                                /*c_api_minor_version=*/90, unimplemented_abi),
+              IsOkAndHolds("test-platform\nC API version: 0.90\n"
+                           "Runtime ABI fingerprint: unavailable"));
+
+  const absl::StatusOr<std::unique_ptr<xla::PjRtRuntimeAbiVersion>> error_abi =
+      TT_ERROR(error::kInternal) << "abi failure";
+  EXPECT_THAT(FormatPjRtVersion("test-platform", /*c_api_major_version=*/0,
+                                /*c_api_minor_version=*/90, error_abi),
+              StatusIs(error::kInternal, HasSubstr("abi failure")));
 }
 
 }  // namespace
