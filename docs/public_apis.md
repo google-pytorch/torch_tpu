@@ -127,6 +127,7 @@ process. Use it at your own risk. Using it triggers a one-time warning.
 *   `torch.tpu.TpuVersion.V8T`
 *   `torch.tpu.allow_excess_precision` (getter)
 *   `torch.tpu.allow_excess_precision` (setter)
+*   `torch.tpu.compiler.aot_compile_and_package`
 *   `torch.tpu.compiler.custom_compiler_options`
 *   `torch.tpu.default_generators`
 *   `torch.tpu.default_stream`
