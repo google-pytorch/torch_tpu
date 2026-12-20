@@ -17,8 +17,10 @@
 #ifndef TORCH_TPU_CSRC_COMMON_TIER2_COMPILATION_CACHE_H_
 #define TORCH_TPU_CSRC_COMMON_TIER2_COMPILATION_CACHE_H_
 
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -73,13 +75,17 @@ struct Tier2CacheEntryStats {
 // made. Populates the output parameter `stats` with the cache entry
 // statistics.
 //
-// `subslice_origin` is passed when loading (see GetSubsliceOrigin); nullopt
-// loads with no computation origin.
+// `subslice_origin` and `subslice_bounds` record the subslice placement (see
+// GetSubslicePlacement); nullopt loads with no computation origin.
 absl::StatusOr<SharedLoadedExecutableWithMetadata> GetFromTier2Cache(
     const CompilationCacheKey& key, absl::Time request_start,
     Tier2CacheEntryStats& stats,
     const std::optional<xla::PjRtDeviceDimensions>& subslice_origin =
-        std::nullopt);
+        std::nullopt,
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_bounds =
+        std::nullopt,
+    const std::optional<std::vector<int64_t>>&  // INT_VEC_OK
+        resolved_device_assignment = std::nullopt);
 
 // Returns the path to the tier-2 cache file for the given key.
 [[nodiscard]] std::string GetTier2CacheEntryPath(
