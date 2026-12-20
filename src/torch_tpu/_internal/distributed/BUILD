@@ -126,10 +126,13 @@ torch_tpu_py_library(
         "spmd_util.py",
     ],
     deps = [
+        ":collective_ops",
         ":tpu_distributed",
         "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal:errors",
         "//src/torch_tpu/_internal/sync",
         "//src/torch_tpu/_internal/utils:annotations",
+        "//src/torch_tpu/_internal/utils:fx_utils",
     ],
 )
 
@@ -188,6 +191,7 @@ torch_tpu_py_library(
     srcs = ["collective_ops.py"],
     deps = [
         "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal:errors",
     ],
 )
 

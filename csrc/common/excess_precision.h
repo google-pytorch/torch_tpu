@@ -17,6 +17,9 @@
 #ifndef TORCH_TPU_CSRC_COMMON_EXCESS_PRECISION_H_
 #define TORCH_TPU_CSRC_COMMON_EXCESS_PRECISION_H_
 
+#include <optional>
+#include <string_view>
+
 #include "xla/client/executable_build_options.h"
 
 namespace torch_tpu {
@@ -28,6 +31,18 @@ void SetAllowExcessPrecision(bool allow);
 
 // Returns whether XLA is allowed to use excess precision for all compilations.
 [[nodiscard]] bool GetAllowExcessPrecision();
+
+// Returns whether XLA is allowed to use excess precision without memoizing
+// `XLA_FLAGS` or expanding `${RANK}` in process environment variables.
+// Intended for offline deviceless compilation before distributed
+// initialization.
+[[nodiscard]] bool GetAllowExcessPrecisionUnmemoized();
+
+// Parses `--[no]xla_allow_excess_precision[=...]` tokens directly from a raw
+// `XLA_FLAGS` string without memoizing or expanding `${RANK}`. Returns `false`
+// when `raw_xla_flags` is `std::nullopt` or contains no valid override.
+[[nodiscard]] bool ParseAllowExcessPrecisionFromRawXlaFlags(
+    std::optional<std::string_view> raw_xla_flags);
 
 // Locks the excess precision setting once XLA compilation has started.
 void LockAllowExcessPrecision();

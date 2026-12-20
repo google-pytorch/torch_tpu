@@ -1,0 +1,750 @@
+/*
+ * Copyright 2026 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "csrc/aot/manifest.h"
+
+#include <exception>
+#include <string>
+#include <string_view>
+
+#include "absl/status/status_matchers.h"
+#include "absl/strings/str_cat.h"
+#include "csrc/common/error_utils.h"
+#include "csrc/common/status_test_utils.h"
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
+#include "torch/headeronly/core/ScalarType.h"
+#include "tsl/platform/path.h"
+#include "xla/tsl/platform/env.h"
+
+namespace torch_tpu::aot {
+namespace {
+
+using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
+using ::testing::HasSubstr;
+using ::testing::ThrowsMessage;
+
+constexpr const char* kValidManifestJson = R"json({
+  "schema_version": 1,
+  "model_name": "mlp",
+  "executable_file": "mlp.pjrt",
+  "stablehlo_file": "mlp.stablehlo.mlirbc",
+  "compat_policy": "fail_closed",
+  "weights_blob_file": "mlp_weights.blob",
+  "weights_blob_size": 64,
+  "compatibility": {
+    "torchtpu_binary_version": 6,
+    "pjrt_version": "TPU PJRT 1.0",
+    "libtpu_version": "",
+    "xla_flags": "",
+    "libtpu_init_args": "",
+    "target_device_kind": "TPU v5 lite",
+    "num_devices": 1
+  },
+  "in_spec": "in_spec_str",
+  "out_spec": "out_spec_str",
+  "updates_default_generator_state": true,
+  "mlir_output_count": 3,
+  "constants": [
+    {
+      "name": "p_weight",
+      "original_fqn": "linear.weight",
+      "kind": "parameter",
+      "dtype": "bfloat16",
+      "shape": [4, 8],
+      "blob_offset": 0,
+      "blob_nbytes": 64
+    }
+  ],
+  "user_inputs": [
+    {
+      "name": "x",
+      "dtype": "float32",
+      "shape": [2, 4]
+    }
+  ],
+  "pjrt_inputs": [
+    {"kind": "constant", "index": 0},
+    {"kind": "user_input", "index": 0}
+  ],
+  "buffer_mutations": [
+    {"mlir_output_idx": 1, "constant_idx": 0}
+  ],
+  "user_input_mutations": [
+    {"mlir_output_idx": 2, "user_input_idx": 0}
+  ],
+  "user_outputs": [
+    {
+      "mlir_output_idx": 0,
+      "dtype": "float32",
+      "shape": [2, 8],
+      "stride": [1, 2],
+      "storage_offset": 0
+    }
+  ]
+})json";
+
+TEST(ManifestTest, ParsesValidManifestAndFile) {
+  TT_ASSERT_OK_AND_ASSIGN(const TpuAotManifest m,
+                          ParseTpuAotManifest(kValidManifestJson));
+  EXPECT_EQ(m.schema_version, 1);
+  EXPECT_EQ(m.model_name, "mlp");
+  EXPECT_EQ(m.executable_file, "mlp.pjrt");
+  EXPECT_EQ(m.compat_policy, CompatPolicy::kFailClosed);
+  EXPECT_EQ(m.weights_blob_size, 64);
+  EXPECT_TRUE(m.updates_default_generator_state);
+  EXPECT_EQ(m.mlir_output_count, 3);
+  ASSERT_EQ(m.constants.size(), 1);
+  EXPECT_EQ(m.constants[0].dtype, at::ScalarType::BFloat16);
+  EXPECT_THAT(m.constants[0].shape, ElementsAre(4, 8));
+  ASSERT_EQ(m.user_inputs.size(), 1);
+  EXPECT_EQ(m.user_inputs[0].dtype, at::ScalarType::Float);
+  ASSERT_EQ(m.pjrt_inputs.size(), 2);
+  EXPECT_EQ(m.pjrt_inputs[0].kind, PjrtInputKind::kConstant);
+  EXPECT_EQ(m.pjrt_inputs[1].kind, PjrtInputKind::kUserInput);
+  ASSERT_EQ(m.user_outputs.size(), 1);
+  EXPECT_THAT(m.user_outputs[0].stride, ElementsAre(1, 2));
+
+  const std::string path =
+      tsl::io::JoinPath(testing::TempDir(), "valid_tpu_manifest.json");
+  ASSERT_THAT(
+      tsl::WriteStringToFile(tsl::Env::Default(), path, kValidManifestJson),
+      IsOk());
+  TT_ASSERT_OK_AND_ASSIGN(const TpuAotManifest from_file,
+                          LoadTpuAotManifestFromFile(path));
+  EXPECT_EQ(from_file.model_name, "mlp");
+
+  EXPECT_THAT(LoadTpuAotManifestFromFile(
+                  tsl::io::JoinPath(testing::TempDir(), "missing.json")),
+              StatusIs(error::kNotFound,
+                       HasSubstr("failed to open tpu_manifest.json")));
+}
+
+TEST(ManifestTest, ValidatesRelativeArtifactPaths) {
+  EXPECT_THAT(ValidateRelativeArtifactPath("model.pjrt"), IsOk());
+  EXPECT_THAT(ValidateRelativeArtifactPath("sub/model.pjrt"), IsOk());
+  EXPECT_THAT(ValidateRelativeArtifactPath(""),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("expected relative artifact path")));
+  EXPECT_THAT(ValidateRelativeArtifactPath("/etc/passwd"),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("expected relative artifact path")));
+  EXPECT_THAT(ValidateRelativeArtifactPath("."),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("escapes package directory")));
+  EXPECT_THAT(ValidateRelativeArtifactPath(".."),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("escapes package directory")));
+  EXPECT_THAT(ValidateRelativeArtifactPath("../escape.pjrt"),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("escapes package directory")));
+  EXPECT_THAT(ValidateRelativeArtifactPath("sub/../../escape.pjrt"),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("escapes package directory")));
+  EXPECT_THAT(ValidateRelativeArtifactPath("sub\\model.pjrt"),
+              StatusIs(error::kInvalidArgument, HasSubstr("backslashes")));
+  EXPECT_THAT(ValidateRelativeArtifactPath(std::string_view(".\0", 2)),
+              StatusIs(error::kInvalidArgument, HasSubstr("NUL bytes")));
+}
+
+TEST(ManifestTest, RejectsInvalidJsonSchemaBoundsAndOverflows) {
+  struct InvalidCase {
+    std::string_view name;
+    std::string_view json;
+    std::string_view expected_substr;
+  };
+  constexpr InvalidCase kInvalidCases[] = {
+      {"invalid_json", "{not json", "invalid JSON syntax"},
+      {"wrong_schema_version", R"json({"schema_version": 99})json",
+       "schema_version"},
+      {"recompile_missing_stablehlo", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compat_policy": "recompile_from_stablehlo",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1
+      })json",
+       "stablehlo_file"},
+      {"missing_target_device_kind", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1
+      })json",
+       "target_device_kind"},
+      {"empty_target_device_kind", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1
+      })json",
+       "target_device_kind"},
+      {"zero_num_devices", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 0
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1
+      })json",
+       "expected num_devices to be >= 1, got 0"},
+      {"escaping_executable_file", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "../escape.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1
+      })json",
+       "escapes package directory"},
+      {"nul_executable_file", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": ".\u0000",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1
+      })json",
+       "NUL bytes"},
+      {"blob_range_exceeds_size", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "weights_blob_size": 16,
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1,
+        "constants": [{
+          "name": "c",
+          "original_fqn": "c",
+          "kind": "parameter",
+          "dtype": "float32",
+          "shape": [4, 4],
+          "blob_offset": 8,
+          "blob_nbytes": 64
+        }]
+      })json",
+       "weights_blob_size"},
+      {"user_output_idx_oob", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1,
+        "user_outputs": [{
+          "mlir_output_idx": 5,
+          "dtype": "float32",
+          "shape": [2],
+          "stride": [1],
+          "storage_offset": 0
+        }]
+      })json",
+       "out of bounds"},
+      {"blob_nbytes_mismatch", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "weights_blob_size": 16,
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1,
+        "constants": [{
+          "name": "c",
+          "original_fqn": "c",
+          "kind": "parameter",
+          "dtype": "float32",
+          "shape": [4],
+          "blob_offset": 0,
+          "blob_nbytes": 8
+        }]
+      })json",
+       "expected blob_nbytes 16 for constant 'c', got 8"},
+      {"fp4_0d_shape", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "weights_blob_size": 0,
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1,
+        "constants": [{
+          "name": "fp4",
+          "original_fqn": "fp4",
+          "kind": "parameter",
+          "dtype": "float4_e2m1fn_x2",
+          "shape": [],
+          "blob_offset": 0,
+          "blob_nbytes": 0
+        }]
+      })json",
+       "expected float4_e2m1fn_x2 tensor to be >= 1D, got 0D"},
+      {"weights_blob_file_with_zero_size", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "weights_blob_file": "unused.blob",
+        "weights_blob_size": 0,
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1
+      })json",
+       "weights_blob_file"},
+      {"negative_output_stride", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1,
+        "user_outputs": [{
+          "mlir_output_idx": 0,
+          "dtype": "float32",
+          "shape": [2],
+          "stride": [-1],
+          "storage_offset": 0
+        }]
+      })json",
+       ">= 0"},
+      {"overflow_output_storage_offset", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1,
+        "user_outputs": [{
+          "mlir_output_idx": 0,
+          "dtype": "float32",
+          "shape": [4],
+          "stride": [1],
+          "storage_offset": 9223372036854775807
+        }]
+      })json",
+       "user_outputs strided view extent"},
+      {"overflow_output_stride", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1,
+        "user_outputs": [{
+          "mlir_output_idx": 0,
+          "dtype": "float32",
+          "shape": [4],
+          "stride": [4611686018427387904],
+          "storage_offset": 0
+        }]
+      })json",
+       "user_outputs strided view extent"},
+      {"overflow_output_shape_bytes", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1,
+        "user_outputs": [{
+          "mlir_output_idx": 0,
+          "dtype": "float32",
+          "shape": [4611686018427387904, 4],
+          "stride": [4, 1],
+          "storage_offset": 0
+        }]
+      })json",
+       "overflows"},
+      {"overflow_output_stride_1byte_int8", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1,
+        "user_outputs": [{
+          "mlir_output_idx": 0,
+          "dtype": "int8",
+          "shape": [2],
+          "stride": [576460752303423488],
+          "storage_offset": 0
+        }]
+      })json",
+       "user_outputs strided view extent"},
+      {"non_contiguous_float4_output", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1,
+        "user_outputs": [{
+          "mlir_output_idx": 0,
+          "dtype": "float4_e2m1fn_x2",
+          "shape": [3, 2],
+          "stride": [2, 1],
+          "storage_offset": 2
+        }]
+      })json",
+       "non-contiguous or offset float4_e2m1fn_x2"},
+      {"offset_empty_float4_output", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1,
+        "user_outputs": [{
+          "mlir_output_idx": 0,
+          "dtype": "float4_e2m1fn_x2",
+          "shape": [0, 2],
+          "stride": [2, 1],
+          "storage_offset": 1
+        }]
+      })json",
+       "non-contiguous or offset float4_e2m1fn_x2"},
+      {"scalar_float4_output", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1,
+        "user_outputs": [{
+          "mlir_output_idx": 0,
+          "dtype": "float4_e2m1fn_x2",
+          "shape": [],
+          "stride": [],
+          "storage_offset": 0
+        }]
+      })json",
+       "expected float4_e2m1fn_x2 tensor to be >= 1D"},
+      {"packed_dim_changed_size1_float4_output", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1,
+        "user_outputs": [{
+          "mlir_output_idx": 0,
+          "dtype": "float4_e2m1fn_x2",
+          "shape": [1, 4],
+          "stride": [1, 1],
+          "storage_offset": 0
+        }]
+      })json",
+       "non-contiguous or offset float4_e2m1fn_x2"},
+      {"packed_dim_changed_empty_float4_output", R"json({
+        "schema_version": 1,
+        "model_name": "m",
+        "executable_file": "m.pjrt",
+        "compatibility": {
+          "torchtpu_binary_version": 6,
+          "pjrt_version": "v",
+          "target_device_kind": "TPU v5 lite",
+          "num_devices": 1
+        },
+        "in_spec": "i",
+        "out_spec": "o",
+        "mlir_output_count": 1,
+        "user_outputs": [{
+          "mlir_output_idx": 0,
+          "dtype": "float4_e2m1fn_x2",
+          "shape": [0, 4],
+          "stride": [1, 0],
+          "storage_offset": 0
+        }]
+      })json",
+       "non-contiguous or offset float4_e2m1fn_x2"},
+  };
+
+  for (const InvalidCase& test_case : kInvalidCases) {
+    SCOPED_TRACE(test_case.name);
+    EXPECT_THAT(ParseTpuAotManifest(test_case.json),
+                StatusIs(error::kInvalidArgument,
+                         HasSubstr(test_case.expected_substr)));
+    // Verify every manifest error passes TorchTPU's ErrorFormatChecker when
+    // translated across the C++ / PyTorch boundary.
+    EXPECT_THAT(
+        [&]() {
+          TranslateTtErrorToC10Error([&]() -> int {
+            TT_THROW_IF_ERROR(ParseTpuAotManifest(test_case.json).status());
+            return 0;
+          });
+        },
+        ThrowsMessage<std::exception>(HasSubstr(test_case.expected_substr)));
+  }
+}
+
+TEST(ManifestTest, AcceptsFloat4UserOutputLayoutsPreservingPackedDim) {
+  auto make_manifest = [](std::string_view shape_json,
+                          std::string_view stride_json) {
+    return absl::StrCat(R"json({
+      "schema_version": 1,
+      "model_name": "m",
+      "executable_file": "m.pjrt",
+      "compatibility": {
+        "torchtpu_binary_version": 6,
+        "pjrt_version": "v",
+        "target_device_kind": "TPU v5 lite",
+        "num_devices": 1
+      },
+      "in_spec": "i",
+      "out_spec": "o",
+      "mlir_output_count": 1,
+      "user_outputs": [{
+        "mlir_output_idx": 0,
+        "dtype": "float4_e2m1fn_x2",
+        "shape": )json",
+                        shape_json, R"json(,
+        "stride": )json",
+                        stride_json, R"json(,
+        "storage_offset": 0
+      }]
+    })json");
+  };
+
+  EXPECT_THAT(ParseTpuAotManifest(make_manifest("[1, 4]", "[8, 1]")), IsOk());
+  EXPECT_THAT(ParseTpuAotManifest(make_manifest("[0, 4]", "[4, 1]")), IsOk());
+}
+
+TEST(ManifestTest, ParsesAndValidatesUserInputAndMlirOutputViews) {
+  constexpr const char* kValidViewManifest = R"json({
+    "schema_version": 1,
+    "model_name": "m",
+    "executable_file": "m.pjrt",
+    "compatibility": {
+      "torchtpu_binary_version": 6,
+      "pjrt_version": "v",
+      "target_device_kind": "TPU v5 lite",
+      "num_devices": 1
+    },
+    "in_spec": "i",
+    "out_spec": "o",
+    "mlir_output_count": 1,
+    "user_inputs": [
+      {"name": "x", "dtype": "float32", "shape": [2, 3]}
+    ],
+    "user_outputs": [
+      {
+        "source": "user_input_view",
+        "user_input_idx": 0,
+        "dtype": "float32",
+        "shape": [3, 2],
+        "stride": [1, 3],
+        "storage_offset": 0
+      },
+      {
+        "source": "mlir_output_view",
+        "mlir_output_idx": 0,
+        "dtype": "float32",
+        "shape": [2],
+        "stride": [3],
+        "storage_offset": 1
+      }
+    ]
+  })json";
+  TT_ASSERT_OK_AND_ASSIGN(const TpuAotManifest manifest,
+                          ParseTpuAotManifest(kValidViewManifest));
+  ASSERT_EQ(manifest.user_outputs.size(), 2);
+  EXPECT_EQ(manifest.user_outputs[0].source, UserOutputSource::kUserInputView);
+  EXPECT_EQ(manifest.user_outputs[0].user_input_idx, 0);
+  EXPECT_EQ(manifest.user_outputs[1].source, UserOutputSource::kMlirOutputView);
+  EXPECT_EQ(manifest.user_outputs[1].mlir_output_idx, 0);
+  EXPECT_EQ(manifest.user_outputs[1].storage_offset, 1);
+
+  // Reject out-of-bounds user_input_view extent.
+  constexpr const char* kOobInputView = R"json({
+    "schema_version": 1,
+    "model_name": "m",
+    "executable_file": "m.pjrt",
+    "compatibility": {
+      "torchtpu_binary_version": 6,
+      "pjrt_version": "v",
+      "target_device_kind": "TPU v5 lite",
+      "num_devices": 1
+    },
+    "in_spec": "i",
+    "out_spec": "o",
+    "mlir_output_count": 0,
+    "user_inputs": [
+      {"name": "x", "dtype": "float32", "shape": [2, 3]}
+    ],
+    "user_outputs": [
+      {
+        "source": "user_input_view",
+        "user_input_idx": 0,
+        "dtype": "float32",
+        "shape": [4],
+        "stride": [2],
+        "storage_offset": 0
+      }
+    ]
+  })json";
+  EXPECT_THAT(ParseTpuAotManifest(kOobInputView),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("exceeding user input 0 size 6")));
+}
+
+TEST(ManifestTest, UntrustedDtypeNamesTranslateCleanlyThroughErrorFormatCheck) {
+  for (const std::string_view bad_dtype :
+       {"unknown_dtype", "f32", "torch.float32", "Float", "complex32",
+        "float8_e5m3fnu"}) {
+    SCOPED_TRACE(bad_dtype);
+    EXPECT_THAT(ParseScalarTypeName(bad_dtype),
+                StatusIs(error::kInvalidArgument,
+                         HasSubstr("unsupported dtype in manifest")));
+    EXPECT_THAT(
+        [&]() {
+          TranslateTtErrorToC10Error([&]() -> int {
+            TT_THROW_IF_ERROR(ParseScalarTypeName(bad_dtype).status());
+            return 0;
+          });
+        },
+        ThrowsMessage<std::exception>(
+            HasSubstr("unsupported dtype in manifest")));
+  }
+}
+
+}  // namespace
+}  // namespace torch_tpu::aot

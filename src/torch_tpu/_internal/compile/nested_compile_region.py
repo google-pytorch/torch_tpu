@@ -123,8 +123,11 @@ def _compute_cache_key(
 
   # Include active TPU autocast state because subgraph tracing dispatches
   # through AutocastPrivateUse1.
-  autocast_enabled = torch.is_autocast_enabled("tpu")
-  autocast_dtype = torch.get_autocast_dtype("tpu") if autocast_enabled else None
+  backend = torch._C._get_privateuse1_backend_name()  # pylint: disable=protected-access
+  autocast_enabled = torch.is_autocast_enabled(backend)
+  autocast_dtype = (
+      torch.get_autocast_dtype(backend) if autocast_enabled else None
+  )
   hasher.update(f"autocast_{autocast_enabled}_{autocast_dtype}".encode("utf-8"))
 
   # Include all bound operands (already ordered and defaults applied)
@@ -194,8 +197,9 @@ def handle_invoke_subgraph(
         else op
         for op in bound_operands
     ]
-    # Recursively compile subgraph to MLIR
-    subgraph_exported_mlir = export.fx_to_mlir(
+    # Recursively trace subgraph to MLIR without triggering standalone live
+    # compilation so offline deviceless traces never initialize PJRT.
+    subgraph_exported_mlir = export.trace_fx_to_mlir(
         subgraph,
         args=subgraph_sample_args,
         arg_strides=[

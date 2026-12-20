@@ -168,6 +168,7 @@ torch_tpu_py_library(
     # statements for them.
     deps = [
         ":errors",
+        "//src/torch_tpu/_internal/aot:package",  # build_cleaner: keep
         "//src/torch_tpu/_internal/compiler_options",  # build_cleaner: keep
         "//src/torch_tpu/_internal/device:_device_module",  # build_cleaner: keep
         "//src/torch_tpu/_internal/distributed",  # build_cleaner: keep
