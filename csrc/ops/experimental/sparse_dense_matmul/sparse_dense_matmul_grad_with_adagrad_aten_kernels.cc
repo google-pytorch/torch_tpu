@@ -289,6 +289,9 @@ std::tuple<at::Tensor, at::Tensor> AtenSparseDenseMatmulGradWithAdagrad(
         TT_ASSIGN_OR_THROW(
             std::vector<int64_t> device_assignment,  // INT_VEC_OK
             GetWorldDeviceAssignment());
+        const OpSideEffects side_effects = device_assignment.size() > 1
+                                               ? OpSideEffects::kCollective
+                                               : OpSideEffects::kNone;
 
         TT_ASSIGN_OR_THROW(const DeviceBufferRef table_buf,
                            GetBuffer(embedding_table));
@@ -304,7 +307,8 @@ std::tuple<at::Tensor, at::Tensor> AtenSparseDenseMatmulGradWithAdagrad(
                                  acc_buf.shape().layout()},
                  .op_param_cache_keys = std::move(param_keys),
                  .donated_indices = {4, 5},
-                 .device_assignment = std::move(device_assignment)})));
+                 .device_assignment = std::move(device_assignment),
+                 .side_effects = side_effects})));
 
         return std::make_tuple(torch_tpu::MakeTensor(std::move(results[0])),
                                torch_tpu::MakeTensor(std::move(results[1])));

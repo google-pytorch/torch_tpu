@@ -1012,6 +1012,8 @@ absl::StatusOr<OpParamCacheKeys> BuildWhileLoopCacheKeys(
           .output_shapes = std::move(output_shapes),
           .donated_indices = std::move(donated_indices),
           .device_assignment = std::move(resolved_da),
+          .side_effects = MergeOpSideEffects(cond_module->side_effects(),
+                                             body_module->side_effects()),
       }));
 
   std::vector<at::Tensor> result_tensors;

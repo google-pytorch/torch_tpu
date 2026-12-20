@@ -55,6 +55,7 @@
 namespace torch_tpu {
 namespace {
 
+using absl_testing::IsOk;
 using absl_testing::StatusIs;
 using testing::Each;
 using testing::ElementsAre;
@@ -961,6 +962,291 @@ TEST_F(
                           allowed_outputs[0]->ToLiteral().Await());
   EXPECT_THAT(allowed_literal->data<float>(),
               ElementsAre(15.0f, 15.0f, 15.0f, 15.0f, 15.0f, 15.0f));
+}
+
+TEST_F(PjrtExecuteTest,
+       ValidateArgumentLayoutsSkipsNullBuffersAndValidatesRemainingArguments) {
+  xla::XlaBuilder builder("validate_argument_layouts_null_test");
+  const xla::Shape default_layout_shape =
+      xla::ShapeUtil::MakeShapeWithDenseLayout(xla::F32, /*dimensions=*/{8, 8},
+                                               /*minor_to_major=*/{1, 0});
+  const xla::XlaOp p0 = xla::Parameter(&builder, 0, default_layout_shape, "p0");
+  const xla::XlaOp p1 = xla::Parameter(&builder, 1, default_layout_shape, "p1");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation computation,
+                          builder.Build(xla::Add(p0, p1)));
+
+  xla::CompileOptions compile_options;
+  compile_options.argument_layouts = {default_layout_shape,
+                                      default_layout_shape};
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> loaded_exec,
+      client_->CompileAndLoad(computation, compile_options));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata executable,
+      LoadedExecutableWithMetadata::MakeShared(std::move(loaded_exec),
+                                               /*argument_indices=*/{}));
+
+  const xla::Shape transposed_layout_shape =
+      xla::ShapeUtil::MakeShapeWithDenseLayout(xla::F32, /*dimensions=*/{8, 8},
+                                               /*minor_to_major=*/{0, 1});
+  const std::vector<float> host_input(64, 1.0f);
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> raw_default_buf,
+      client_->BufferFromHostBuffer(
+          host_input.data(), xla::F32, /*dims=*/{8, 8},
+          /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space_,
+          &executable->parameter_device_shapes()[1].layout()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> mismatched_buf,
+      client_->BufferFromHostBuffer(
+          host_input.data(), xla::F32, /*dims=*/{8, 8},
+          /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space_,
+          &transposed_layout_shape.layout()));
+
+  const auto calls = std::make_shared<std::atomic<int>>(0);
+  CountingPjRtBuffer counting_default_buf(std::move(raw_default_buf), calls);
+
+  // A null entry at index 0 is skipped even when `known_argument_shapes[0]`
+  // carries a mismatched layout, while index 1 still validates cleanly.
+  EXPECT_THAT(
+      ValidateArgumentLayouts(*executable, {nullptr, &counting_default_buf},
+                              {&transposed_layout_shape}),
+      IsOk());
+  EXPECT_EQ(calls->load(std::memory_order_relaxed), 1);
+
+  // A layout mismatch after a null slot preserves its parameter index in the
+  // error message instead of short-circuiting the loop.
+  EXPECT_THAT(
+      ValidateArgumentLayouts(*executable, {nullptr, mismatched_buf.get()},
+                              /*known_argument_shapes=*/{}),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected argument 1 to have on-device layout")));
+
+  EXPECT_THAT(ValidateArgumentLayouts(
+                  *executable, {nullptr, nullptr},
+                  {&transposed_layout_shape, &transposed_layout_shape}),
+              IsOk());
+}
+
+TEST_F(PjrtExecuteTest, ValidateArgumentLayoutsDetectsTileOnlyMismatch) {
+  xla::XlaBuilder builder("validate_argument_layouts_tiles_test");
+  const xla::Shape default_layout_shape =
+      xla::ShapeUtil::MakeShapeWithDenseLayout(xla::F32, /*dimensions=*/{8, 8},
+                                               /*minor_to_major=*/{1, 0});
+  const xla::XlaOp p0 = xla::Parameter(&builder, 0, default_layout_shape, "p0");
+  const xla::XlaOp p1 = xla::Parameter(&builder, 1, default_layout_shape, "p1");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation computation,
+                          builder.Build(xla::Add(p0, p1)));
+
+  xla::CompileOptions compile_options;
+  compile_options.argument_layouts = {default_layout_shape,
+                                      default_layout_shape};
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> loaded_exec,
+      client_->CompileAndLoad(computation, compile_options));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata executable,
+      LoadedExecutableWithMetadata::MakeShared(std::move(loaded_exec),
+                                               /*argument_indices=*/{}));
+
+  const std::vector<float> host_input(64, 1.0f);
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> buf0,
+      client_->BufferFromHostBuffer(
+          host_input.data(), xla::F32, /*dims=*/{8, 8},
+          /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space_,
+          &executable->parameter_device_shapes()[0].layout()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> buf1,
+      client_->BufferFromHostBuffer(
+          host_input.data(), xla::F32, /*dims=*/{8, 8},
+          /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space_,
+          &executable->parameter_device_shapes()[1].layout()));
+
+  // Copy parameter 1's exact compiled shape (same dimensions and
+  // minor_to_major) and alter only tiles.
+  xla::Shape different_tiles_shape = executable->parameter_device_shapes()[1];
+  const std::vector<xla::Tile> alternate_tiles =
+      different_tiles_shape.layout().tiles() ==
+              std::vector<xla::Tile>{xla::Tile({2, 2})}
+          ? std::vector<xla::Tile>{xla::Tile({4, 4})}
+          : std::vector<xla::Tile>{xla::Tile({2, 2})};
+  different_tiles_shape = xla::ShapeUtil::MakeShapeWithDenseLayout(
+      xla::F32, /*dimensions=*/{8, 8},
+      executable->parameter_device_shapes()[1].layout().minor_to_major(),
+      alternate_tiles);
+  ASSERT_EQ(different_tiles_shape.layout().minor_to_major(),
+            executable->parameter_device_shapes()[1].layout().minor_to_major());
+
+  EXPECT_THAT(
+      ValidateArgumentLayouts(
+          *executable, {buf0.get(), buf1.get()},
+          {&executable->parameter_device_shapes()[0], &different_tiles_shape}),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected argument 1 to have on-device layout")));
+}
+
+TEST_F(PjrtExecuteTest,
+       ValidateArgumentLayoutsSkipsMissingLayoutAndDynamicShapes) {
+  xla::XlaBuilder builder("validate_argument_layouts_skip_non_static_test");
+  const xla::Shape default_layout_shape =
+      xla::ShapeUtil::MakeShapeWithDenseLayout(xla::F32, /*dimensions=*/{8, 8},
+                                               /*minor_to_major=*/{1, 0});
+  const xla::XlaOp p0 = xla::Parameter(&builder, 0, default_layout_shape, "p0");
+  const xla::XlaOp p1 = xla::Parameter(&builder, 1, default_layout_shape, "p1");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation computation,
+                          builder.Build(xla::Add(p0, p1)));
+
+  xla::CompileOptions compile_options;
+  compile_options.argument_layouts = {default_layout_shape,
+                                      default_layout_shape};
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> loaded_exec,
+      client_->CompileAndLoad(computation, compile_options));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata executable,
+      LoadedExecutableWithMetadata::MakeShared(std::move(loaded_exec),
+                                               /*argument_indices=*/{}));
+
+  const std::vector<float> host_input(64, 1.0f);
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> buf0,
+      client_->BufferFromHostBuffer(
+          host_input.data(), xla::F32, /*dims=*/{8, 8},
+          /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space_,
+          &executable->parameter_device_shapes()[0].layout()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> buf1,
+      client_->BufferFromHostBuffer(
+          host_input.data(), xla::F32, /*dims=*/{8, 8},
+          /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space_,
+          &executable->parameter_device_shapes()[1].layout()));
+
+  xla::Shape no_layout_shape =
+      xla::ShapeUtil::MakeShape(xla::F32, /*dimensions=*/{8, 8});
+  no_layout_shape.clear_layout();
+  xla::Shape dynamic_shape = xla::ShapeUtil::MakeShape(
+      xla::F32, /*dimensions=*/{8, 8}, /*dynamic_dimensions=*/{true, false});
+  *dynamic_shape.mutable_layout() = xla::Layout({0, 1});
+  const xla::Shape diff_dims_shape = xla::ShapeUtil::MakeShapeWithDenseLayout(
+      xla::F32, /*dimensions=*/{4, 16}, /*minor_to_major=*/{0, 1});
+
+  const auto calls = std::make_shared<std::atomic<int>>(0);
+  CountingPjRtBuffer counting_buf0(std::move(buf0), calls);
+
+  // Pointer-identity (`known_actual == &expected`), missing layout, dynamic
+  // actual shapes, and differing-dimensions reinterpretation shapes bypass
+  // layout comparison, and shorter `known_argument_shapes` spans are accepted.
+  EXPECT_THAT(
+      ValidateArgumentLayouts(
+          *executable, {&counting_buf0, buf1.get()},
+          {&executable->parameter_device_shapes()[0], &diff_dims_shape}),
+      IsOk());
+  EXPECT_EQ(calls->load(std::memory_order_relaxed), 0);
+
+  EXPECT_THAT(ValidateArgumentLayouts(*executable, {&counting_buf0, buf1.get()},
+                                      {&no_layout_shape}),
+              IsOk());
+  EXPECT_THAT(ValidateArgumentLayouts(*executable, {&counting_buf0, buf1.get()},
+                                      {&no_layout_shape, &dynamic_shape}),
+              IsOk());
+}
+
+TEST_F(PjrtExecuteTest, ExecuteEnforcesArgumentArityContract) {
+  xla::XlaBuilder builder("execute_arity_contract_test");
+  const xla::Shape arg_shape = xla::ShapeUtil::MakeShapeWithDenseLayout(
+      xla::F32, /*dimensions=*/{8, 8}, /*minor_to_major=*/{1, 0});
+  const xla::XlaOp p0 = xla::Parameter(&builder, 0, arg_shape, "p0");
+  const xla::XlaOp p1 = xla::Parameter(&builder, 1, arg_shape, "p1");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation computation,
+                          builder.Build(xla::Add(p0, p1)));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> loaded_exec,
+      client_->CompileAndLoad(computation, xla::CompileOptions()));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata static_exec,
+      LoadedExecutableWithMetadata::MakeShared(std::move(loaded_exec),
+                                               /*argument_indices=*/{}));
+
+  const std::vector<float> host_input(64, 1.0f);
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> buf0,
+      client_->BufferFromHostBuffer(
+          host_input.data(), xla::F32, /*dims=*/{8, 8},
+          /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space_,
+          /*device_layout=*/nullptr));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> buf1,
+      client_->BufferFromHostBuffer(
+          host_input.data(), xla::F32, /*dims=*/{8, 8},
+          /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space_,
+          /*device_layout=*/nullptr));
+
+  // `ValidateArgumentLayouts` checks only the common prefix; `Execute` (via
+  // PJRT on static executables and `PrepareDynamicExecutionArguments` on
+  // dynamic executables) owns arity enforcement.
+  EXPECT_THAT(ValidateArgumentLayouts(*static_exec, {buf0.get()}, {}), IsOk());
+  EXPECT_THAT(ValidateArgumentLayouts(*static_exec,
+                                      {buf0.get(), buf1.get(), buf0.get()}, {}),
+              IsOk());
+
+  const Shape logical_shape({8, 8}, mlir::ElementType::F32);
+  EXPECT_THAT(
+      Execute(static_exec, {buf0.get()}, /*logical_output_shapes=*/{},
+              ArgumentLayoutValidation::kValidate,
+              /*known_argument_shapes=*/{}),
+      StatusIs(error::kInvalidArgument, HasSubstr("failed to run executable")));
+  EXPECT_THAT(
+      Execute(static_exec, {buf0.get(), buf1.get(), buf0.get()},
+              /*logical_output_shapes=*/{}, ArgumentLayoutValidation::kValidate,
+              /*known_argument_shapes=*/{}),
+      StatusIs(error::kInvalidArgument, HasSubstr("failed to run executable")));
+
+  xla::XlaBuilder dyn_builder("dynamic_arity_contract_test");
+  const xla::Shape meta_shape =
+      xla::ShapeUtil::MakeShapeWithDenseLayout(xla::S32, {2}, {0});
+  xla::Parameter(&dyn_builder, 0, meta_shape, "meta");
+  const xla::XlaOp dyn_in = xla::Parameter(&dyn_builder, 1, arg_shape, "in");
+  TT_ASSERT_OK_AND_ASSIGN(const xla::XlaComputation dyn_comp,
+                          dyn_builder.Build(dyn_in));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtLoadedExecutable> dyn_loaded,
+      client_->CompileAndLoad(dyn_comp, xla::CompileOptions()));
+  UnboundedDynamicExecutionMetadata dynamic_meta;
+  dynamic_meta.logical_input_to_pjrt_param = {1};
+  dynamic_meta.pjrt_param_shapes = {meta_shape, arg_shape};
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata dynamic_exec,
+      LoadedExecutableWithMetadata::MakeShared(std::move(dyn_loaded),
+                                               /*argument_indices=*/{},
+                                               std::move(dynamic_meta)));
+
+  EXPECT_THAT(Execute(dynamic_exec, /*argument_buffers=*/{}, {logical_shape},
+                      ArgumentLayoutValidation::kValidate,
+                      /*known_argument_shapes=*/{}),
+              StatusIs(error::kInternal,
+                       HasSubstr("Mismatch between number of logical inputs")));
+  EXPECT_THAT(Execute(dynamic_exec, {buf0.get(), buf1.get()}, {logical_shape},
+                      ArgumentLayoutValidation::kValidate,
+                      /*known_argument_shapes=*/{}),
+              StatusIs(error::kInternal,
+                       HasSubstr("Mismatch between number of logical inputs")));
 }
 
 }  // namespace

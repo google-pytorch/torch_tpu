@@ -122,6 +122,57 @@ void ValidateDeviceIndex(c10::DeviceIndex device_index) {
               : "");
 }
 
+void BlockOnCapturedEvent(const EventSnapshot& snapshot,
+                          const c10::Stream& stream) {
+  const std::optional<uint64_t> active_id = GetActiveGraphCaptureId();
+  const std::optional<DeviceStreamId> capture_stream =
+      GetActiveGraphCaptureStream();
+  const bool capturing_stream =
+      IsStreamCapturing(stream.device_index(), stream.id());
+  if (!active_id.has_value() || !capture_stream.has_value() ||
+      (*active_id != *snapshot.graph_capture_id() && !capturing_stream)) {
+    TT_THROW_IF_ERROR(
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot wait on an event recorded during graph capture outside "
+           "that capture");
+  }
+  if (*active_id != *snapshot.graph_capture_id()) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot make a stream wait on an event recorded outside the active "
+           "graph capture"));
+  }
+  if (stream.device_index() != capture_stream->device_index) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(  // ERROR_COV_INFEASIBLE=Requires >= 2 TPU devices.
+            error::kFailedPrecondition)
+        << "cannot fork graph capture onto a stream on device "
+        << static_cast<int>(stream.device_index())
+        << " when capture began on device "
+        << static_cast<int>(capture_stream->device_index)));
+  }
+  if (stream.id() <= 0) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot fork graph capture onto the default stream"));
+  }
+  if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+    // FX tracing skips runtime stream waits just like InsertStreamWait().
+    return;
+  }
+  if (!IsStreamCapturing(stream.device_index(), stream.id()) &&
+      !TryBeginStreamGraphCapture(stream.device_index(), stream.id())) {
+    TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
+        TT_ERROR(  // ERROR_COV_INFEASIBLE=Requires pending uncaptured work on a
+                   // forked stream after capture_begin() synchronized the
+                   // device.
+            error::kFailedPrecondition)
+        << "cannot fork graph capture onto a stream with pending uncaptured "
+           "work"));
+  }
+  InsertStreamWait(stream.device_index(), stream.id(), snapshot);
+}
+
 // Translates TtError into c10::Error across every non-noexcept guard hook.
 class TpuDeviceGuardImpl final : public c10::impl::DeviceGuardImplInterface {
  public:
@@ -374,33 +425,37 @@ c10::Stream TpuDeviceGuardImpl::GetDefaultStream(c10::Device d) const {
 void TpuDeviceGuardImpl::Record(void** event, const c10::Stream& stream,
                                 const c10::DeviceIndex device_index,
                                 const c10::EventFlag flag) const {
-  // TODO(cbasile): Record events on streams captured into a graph, so that
-  // graphs can fork work onto other streams and join it back, like CUDA graphs.
-  TT_CHECK_THROW(!IsGraphCaptureActive(), error::kPythonNotImplementedError)
-      << "recording events while capturing a graph is not supported yet";
-  TT_ASSIGN_OR_THROW(EventSnapshot snapshot,
-                     MaterializeStream(stream.device_index(), stream.id(),
-                                       MaterializationReason::kExplicitSync));
-  // The previous snapshot is destroyed only once the new one exists, so that
-  // the event remains valid if recording fails.
-  auto* new_snapshot = new EventSnapshot(std::move(snapshot));
+  const std::optional<uint64_t> capture_id = GetActiveGraphCaptureId();
+  TT_ASSIGN_OR_THROW(
+      EventSnapshot snapshot,
+      capture_id.has_value()
+          ? EventSnapshot::RecordForGraphCapture(stream.device_index(),
+                                                 stream.id(), *capture_id)
+          : MaterializeStream(stream.device_index(), stream.id(),
+                              MaterializationReason::kExplicitSync));
+  // Allocate the replacement snapshot before destroying the old one so
+  // `*event` stays valid on allocation failure.
+  auto* const new_snapshot = new EventSnapshot(std::move(snapshot));
   if (*event != nullptr) {
     this->destroyEvent(*event, device_index);
   }
   *event = new_snapshot;
 }
 void TpuDeviceGuardImpl::Block(void* event, const c10::Stream& stream) const {
-  // TODO(cbasile): Support cross-stream waits on events recorded during graph
-  // capture, while still invalidating capture on external events like CUDA.
+  EventSnapshot* const snapshot = reinterpret_cast<EventSnapshot*>(event);
+  if (snapshot->is_graph_captured()) {
+    BlockOnCapturedEvent(*snapshot, stream);
+    return;
+  }
+  // An eager EventSnapshot marks work outside any graph capture. Like on CUDA,
+  // a stream being captured cannot depend on such external work.
   if (IsStreamCapturing(stream)) {
     TT_THROW_IF_ERROR(InvalidateActiveGraphCapture(
-        TT_ERROR(error::kPythonNotImplementedError)
-        << "cross-stream waits in captured graphs are not supported yet"));
+        TT_ERROR(error::kFailedPrecondition)
+        << "cannot make a stream wait on an event recorded outside the active "
+           "graph capture"));
   }
-  EventSnapshot* snapshot = reinterpret_cast<EventSnapshot*>(event);
-  c10::DeviceIndex device_index = stream.device_index();
-  c10::StreamId stream_id = stream.id();
-  InsertStreamWait(device_index, stream_id, *snapshot);
+  InsertStreamWait(stream.device_index(), stream.id(), *snapshot);
 }
 
 bool TpuDeviceGuardImpl::QueryEvent(void* event) const {

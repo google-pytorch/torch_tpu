@@ -206,10 +206,14 @@ def handle_invoke_subgraph(
         ],
     )
     mlir_text = subgraph_exported_mlir.serialize_text()
+    has_side_effects = subgraph_exported_mlir.has_side_effects
+    has_collectives = subgraph_exported_mlir.has_collectives
 
-    mlir_fingerprint = hashlib.blake2b(
-        mlir_text.encode("utf-8"), digest_size=16
-    ).hexdigest()
+    hasher = hashlib.blake2b(mlir_text.encode("utf-8"), digest_size=16)
+    hasher.update(
+        f":se={int(has_side_effects)}:c={int(has_collectives)}".encode("utf-8")
+    )
+    mlir_fingerprint = hasher.hexdigest()
     kernel_name = f"nested_region_{identifier or 'subgraph'}"
 
     # Register kernel with the custom kernel registry (tpu_torch_pallas pybind binding)
@@ -217,6 +221,8 @@ def handle_invoke_subgraph(
         kernel_name,
         mlir_fingerprint,
         serialized_mlir_module=mlir_text,
+        has_side_effects=has_side_effects,
+        has_collectives=has_collectives,
     )
 
     output_shapes = subgraph_exported_mlir.mlir_result_tensors
