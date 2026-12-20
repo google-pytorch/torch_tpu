@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -28,13 +29,18 @@
 #include <vector>
 
 #include "ATen/core/TensorBody.h"
+#include "absl/base/nullability.h"
 #include "absl/cleanup/cleanup.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "c10/core/Device.h"
+#include "c10/core/Stream.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_cache.h"
@@ -45,12 +51,14 @@
 #include "csrc/common/error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/common/thread_pool.h"
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/execution_task.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
@@ -74,14 +82,20 @@
 #include "tsl/profiler/protobuf/profiler_options.pb.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xla/future.h"
+#include "xla/layout.h"
+#include "xla/literal.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/pjrt_layout.h"
+#include "xla/service/device_assignment.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/xla_data.pb.h"
 
 namespace torch_tpu {
 namespace {
+
+using ::absl_testing::IsOk;
 
 class MaterializeTest : public testing::Test {
  protected:
@@ -183,6 +197,37 @@ class MaterializeTest : public testing::Test {
         const std::unique_ptr<Traversal> traversal,
         Traversal::Create(std::vector<DeviceBufferRef>{consumer_ops[0]}));
     return CompileCounting(*traversal, on_device_shape_calls);
+  }
+
+  absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
+  CompileUnaryAddExecutable() {
+    const ScopedPythonContextCapturer capturer(OpName::kAdd);
+    TT_ASSIGN_OR_RETURN(xla::PjRtClient* const client,
+                        PjrtBackend::GetInstance().GetClient());
+    TT_ASSIGN_OR_RETURN(const DeviceBufferRef placeholder,
+                        DeviceBufferList::CreatePlaceholder(
+                            Dimensions{8, 8}, mlir::ElementType::F32));
+    TT_ASSIGN_OR_RETURN(
+        const std::vector<DeviceBufferRef> id_ops,
+        DeviceBufferList::CreateDeferred(
+            OpName::kAdd,
+            [](mlir::MlirBuilder&, absl::Span<mlir::MlirOp> operands)
+                -> absl::StatusOr<DynamicMlirOpResults> {
+              return DynamicMlirOpResults{
+                  mlir::stablehlo::Add(operands[0], operands[0])};
+            },
+            {placeholder}, OpParamCacheKeys::Empty(), {out_shape0_}));
+    TT_ASSIGN_OR_RETURN(
+        const std::unique_ptr<Traversal> traversal,
+        Traversal::Create(std::vector<DeviceBufferRef>{id_ops[0]}));
+    TT_ASSIGN_OR_RETURN(
+        ContextedModule contexted_module,
+        ContextedModule::Make([&traversal](mlir::MLIRContext& ctx) {
+          return traversal->BuildMlirModule(ctx);
+        }));
+    return CompileAndLoadMlirModule(
+        *client, std::move(contexted_module).ToMaybeOwningMlirModule(),
+        xla::CompileOptions());
   }
 
   const Shape out_shape0_{Dimensions{8, 8}, mlir::ElementType::F32};
@@ -1413,6 +1458,766 @@ TEST_F(MaterializeTest, PropagatesTraceMeProducerConsumerAcrossWorkerThreads) {
                event.stats.at("_ct") == kGenericType &&
                event.stats.at("_c") == compiled_ctx_id;
       }));
+}
+
+struct ManualEventGate {
+  ManualEventGate(const c10::DeviceIndex device_index,
+                  const c10::StreamId stream_id)
+      : snapshot(device_index, stream_id) {
+    auto [p, f] = xla::MakePromise<void>();
+    promise = std::move(p);
+    snapshot.Start(std::move(f));
+  }
+
+  void Fulfill() {
+    if (!fulfilled.exchange(true, std::memory_order_acq_rel)) {
+      promise.Set(absl::OkStatus());
+    }
+  }
+
+  xla::Promise<void> promise;
+  EventSnapshot snapshot;
+  std::atomic<bool> fulfilled{false};
+};
+
+TEST_F(MaterializeTest,
+       FlushStreamForGraphReplayDoesNotWaitForOtherBlockedStream) {
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  const absl::Cleanup restore_mode = [prev_mode] { SetEagerMode(prev_mode); };
+
+  const auto [device_index, stream_a] = GetCurrentDeviceStreamId();
+  const c10::StreamId stream_b = NextStreamId(device_index);
+
+  ManualEventGate gate(device_index, stream_a);
+  ManualEventGate blocker(device_index, stream_a);
+  absl::Notification idle_flush_done;
+  absl::Notification active_flush_done;
+  absl::Status idle_flush_status;
+  absl::Status active_flush_status;
+  torch_tpu::ThreadPool pool("mat_noblock", /*num_threads=*/1);
+  const absl::Cleanup unblock_streams = [&gate, &blocker]() {
+    gate.Fulfill();
+    blocker.Fulfill();
+  };
+
+  std::optional<DeviceBufferRef> blocked_ref;
+  std::optional<EventSnapshot> pre_snapshot;
+  {
+    ExchangeCurrentStreamId(device_index, stream_b);
+    const absl::Cleanup restore_stream = [device_index, stream_a] {
+      ExchangeCurrentStreamId(device_index, stream_a);
+    };
+    InsertStreamWait(device_index, stream_b, gate.snapshot);
+    TT_ASSERT_OK_AND_ASSIGN(
+        const DeviceBufferRef pre_ref,
+        CreateIotaOp(/*record_on_stream=*/true, /*size=*/8));
+    TT_ASSERT_OK_AND_ASSIGN(
+        pre_snapshot,
+        EventSnapshot::Record(
+            device_index, stream_b, {pre_ref.device_buffer_list()},
+            MaterializationReason::kExplicitSync, GraphSplitMode::kSplitGraph));
+    InsertStreamWait(device_index, stream_b, blocker.snapshot);
+    TT_ASSERT_OK_AND_ASSIGN(
+        blocked_ref, CreateIotaOp(/*record_on_stream=*/true, /*size=*/8));
+    ASSERT_THAT(EagerlyExecuteStream(device_index, stream_b,
+                                     MaterializationReason::kExplicitSync,
+                                     GraphSplitMode::kSplitGraph,
+                                     {blocked_ref->device_buffer_list()}),
+                IsOk());
+  }
+
+  // Releasing `gate` lets `stream_b` materialize `pre_ref` and enqueue
+  // `PushBlocked(..., blocker.snapshot)` before `pre_snapshot` completes.
+  gate.Fulfill();
+  ASSERT_THAT(pre_snapshot->Synchronize(), IsOk());
+
+  // Flush an idle unrelated stream (`idle_stream`) AND an active stream
+  // (`stream_a`) while `stream_b` remains blocked on `blocker`.
+  const c10::StreamId idle_stream = NextStreamId(device_index);
+  pool.Schedule([device_index, idle_stream, &idle_flush_done,
+                 &idle_flush_status]() {
+    idle_flush_status = FlushStreamForGraphReplay(device_index, idle_stream);
+    idle_flush_done.Notify();
+  });
+  ASSERT_TRUE(
+      idle_flush_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_THAT(idle_flush_status, IsOk());
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef ref_a,
+                          CreateIotaOp(/*record_on_stream=*/true, /*size=*/8));
+  pool.Schedule(
+      [device_index, stream_a, &active_flush_done, &active_flush_status]() {
+        active_flush_status = FlushStreamForGraphReplay(device_index, stream_a);
+        active_flush_done.Notify();
+      });
+  ASSERT_TRUE(
+      active_flush_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  ASSERT_THAT(active_flush_status, IsOk());
+  EXPECT_TRUE(ref_a.GetMaterializationFuture().IsKnownReady());
+  TT_ASSERT_OK_AND_ASSIGN(xla::PjRtBuffer* const pjrt_buf_a,
+                          ref_a.AwaitBuffer());
+  ASSERT_THAT(pjrt_buf_a->GetReadyFuture().Await(), IsOk());
+
+  // Unblock `stream_b` and verify its queued op completes cleanly.
+  blocker.Fulfill();
+  EXPECT_THAT(blocked_ref->AwaitBuffer(), IsOk());
+}
+
+TEST_F(MaterializeTest,
+       FlushStreamForGraphReplayWaitOnlyStreamBlocksUntilEventFulfilled) {
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  const absl::Cleanup restore_mode = [prev_mode] { SetEagerMode(prev_mode); };
+
+  const auto [device_index, prev_stream] = GetCurrentDeviceStreamId();
+  const c10::StreamId stream_a = NextStreamId(device_index);
+
+  ManualEventGate gate(device_index, prev_stream);
+  std::optional<DeviceBufferRef> pre_gate_ref;
+  {
+    ExchangeCurrentStreamId(device_index, stream_a);
+    const absl::Cleanup restore_stream = [device_index, prev_stream] {
+      ExchangeCurrentStreamId(device_index, prev_stream);
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        pre_gate_ref, CreateIotaOp(/*record_on_stream=*/true, /*size=*/8));
+    InsertStreamWait(device_index, stream_a, gate.snapshot);
+  }
+  ASSERT_FALSE(pre_gate_ref->GetMaterializationFuture().IsKnownReady());
+
+  absl::Notification flush_started;
+  absl::Notification flush_done;
+  absl::Status flush_status;
+  bool saw_gate_fulfilled = false;
+  torch_tpu::ThreadPool pool("mat_test", /*num_threads=*/1);
+  const absl::Cleanup unblock_gate = [&gate] { gate.Fulfill(); };
+  pool.Schedule([device_index, stream_a, &gate, &flush_started, &flush_done,
+                 &flush_status, &saw_gate_fulfilled]() {
+    flush_started.Notify();
+    flush_status = FlushStreamForGraphReplay(device_index, stream_a);
+    saw_gate_fulfilled = gate.fulfilled.load(std::memory_order_acquire);
+    flush_done.Notify();
+  });
+
+  flush_started.WaitForNotification();
+  // Positive handshake: `pre_gate_ref` materializes only after flush wakes
+  // `stream_a` and parks behind `gate.snapshot`.
+  ASSERT_THAT(pre_gate_ref->GetMaterializationFuture().Await(), IsOk());
+  EXPECT_FALSE(flush_done.HasBeenNotified());
+
+  gate.Fulfill();
+  ASSERT_TRUE(flush_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_TRUE(saw_gate_fulfilled);
+  EXPECT_THAT(flush_status, IsOk());
+}
+
+TEST_F(MaterializeTest, FlushStreamForGraphReplayUnknownStreamReturnsOk) {
+  const auto [device_index, stream_a] = GetCurrentDeviceStreamId();
+  const c10::StreamId unknown_stream = NextStreamId(device_index);
+  EXPECT_THAT(FlushStreamForGraphReplay(device_index, unknown_stream), IsOk());
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef ref_a,
+                          CreateIotaOp(/*record_on_stream=*/true, /*size=*/8));
+  ASSERT_THAT(FlushStreamForGraphReplay(device_index, stream_a), IsOk());
+  EXPECT_TRUE(ref_a.GetMaterializationFuture().IsKnownReady());
+  EXPECT_THAT(FlushStreamForGraphReplay(device_index, stream_a), IsOk());
+  ASSERT_THAT(ref_a.Synchronize(), IsOk());
+}
+
+TEST_F(
+    MaterializeTest,
+    FlushStreamForGraphReplayAwaitsPostWaitDeferredOpAndAdvancesPastBlockedFlush) {
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  const absl::Cleanup restore_mode = [prev_mode] { SetEagerMode(prev_mode); };
+
+  const auto [device_index, stream_a] = GetCurrentDeviceStreamId();
+  const c10::StreamId stream_b = NextStreamId(device_index);
+
+  ManualEventGate blocker(device_index, stream_a);
+  std::optional<DeviceBufferRef> pre_wait_ref;
+  std::optional<DeviceBufferRef> post_wait_ref;
+  {
+    ExchangeCurrentStreamId(device_index, stream_b);
+    const absl::Cleanup restore_stream = [device_index, stream_a] {
+      ExchangeCurrentStreamId(device_index, stream_a);
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        pre_wait_ref, CreateIotaOp(/*record_on_stream=*/true, /*size=*/8));
+    InsertStreamWait(device_index, stream_b, blocker.snapshot);
+    TT_ASSERT_OK_AND_ASSIGN(
+        post_wait_ref, CreateIotaOp(/*record_on_stream=*/true, /*size=*/8));
+  }
+  ASSERT_FALSE(pre_wait_ref->GetMaterializationFuture().IsKnownReady());
+
+  absl::Notification flush_b_started;
+  absl::Notification flush_b_done;
+  absl::Status flush_b_status;
+  bool saw_blocker_fulfilled = false;
+  bool saw_post_wait_ready = false;
+  torch_tpu::ThreadPool pool("mat_test", /*num_threads=*/1);
+  const absl::Cleanup unblock_blocker = [&blocker] { blocker.Fulfill(); };
+  pool.Schedule([device_index, stream_b, &blocker, &post_wait_ref,
+                 &flush_b_started, &flush_b_done, &flush_b_status,
+                 &saw_blocker_fulfilled, &saw_post_wait_ready]() {
+    flush_b_started.Notify();
+    flush_b_status = FlushStreamForGraphReplay(device_index, stream_b);
+    saw_blocker_fulfilled = blocker.fulfilled.load(std::memory_order_acquire);
+    saw_post_wait_ready =
+        post_wait_ref->GetMaterializationFuture().IsKnownReady();
+    flush_b_done.Notify();
+  });
+
+  flush_b_started.WaitForNotification();
+  ASSERT_THAT(pre_wait_ref->GetMaterializationFuture().Await(), IsOk());
+  EXPECT_FALSE(flush_b_done.HasBeenNotified());
+
+  // Flushing an unblocked stream completes promptly even while `stream_b`'s
+  // flush barrier stays blocked.
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef ref_a,
+                          CreateIotaOp(/*record_on_stream=*/true, /*size=*/8));
+  ASSERT_THAT(FlushStreamForGraphReplay(device_index, stream_a), IsOk());
+  EXPECT_TRUE(ref_a.GetMaterializationFuture().IsKnownReady());
+  EXPECT_THAT(ref_a.AwaitBuffer(), IsOk());
+
+  // Unblocking `stream_b` lets its flush barrier finish only after
+  // `post_wait_ref` has been submitted to PJRT.
+  blocker.Fulfill();
+  ASSERT_TRUE(flush_b_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_TRUE(saw_blocker_fulfilled);
+  EXPECT_TRUE(saw_post_wait_ready);
+  EXPECT_THAT(flush_b_status, IsOk());
+  EXPECT_TRUE(post_wait_ref->GetMaterializationFuture().IsKnownReady());
+  EXPECT_THAT(post_wait_ref->AwaitBuffer(), IsOk());
+}
+
+class PendingReadyPjRtBuffer final : public xla::PjRtBuffer {
+ public:
+  PendingReadyPjRtBuffer(absl_nonnull std::unique_ptr<xla::PjRtBuffer> wrapped,
+                         xla::Future<void> ready_future)
+      : wrapped_(std::move(wrapped)), ready_future_(std::move(ready_future)) {}
+
+  xla::PrimitiveType element_type() const override {
+    return wrapped_->element_type();
+  }
+  absl::Span<const int64_t> dimensions() const override {
+    return wrapped_->dimensions();
+  }
+  std::shared_ptr<const xla::PjRtLayout> layout() const override {
+    return wrapped_->layout();
+  }
+  bool IsTuple() const override { return wrapped_->IsTuple(); }
+  const xla::Shape& on_device_shape() const override {
+    return wrapped_->on_device_shape();
+  }
+  bool has_dynamic_dimensions() const override {
+    return wrapped_->has_dynamic_dimensions();
+  }
+  absl::Span<const bool> is_dynamic_dimension() const override {
+    return wrapped_->is_dynamic_dimension();
+  }
+  absl::StatusOr<std::vector<int64_t>>  // INT_VEC_OK
+  logical_dimensions() override {
+    return wrapped_->logical_dimensions();
+  }
+  absl::StatusOr<xla::Shape> logical_on_device_shape() override {
+    return wrapped_->logical_on_device_shape();
+  }
+  xla::PjRtMemorySpace* memory_space() const override {
+    return wrapped_->memory_space();
+  }
+  xla::PjRtDevice* device() const override { return wrapped_->device(); }
+  xla::PjRtClient* client() const override { return wrapped_->client(); }
+  absl::StatusOr<std::unique_ptr<ExternalReference>> AcquireExternalReference()
+      override {
+    return wrapped_->AcquireExternalReference();
+  }
+  xla::Future<> ToLiteral(xla::MutableLiteralBase* literal) override {
+    return wrapped_->ToLiteral(literal);
+  }
+  xla::Future<> LazyToLiteral(
+      absl::AnyInvocable<xla::Future<xla::MutableLiteralBase*>() &&> generator)
+      override {
+    return wrapped_->LazyToLiteral(std::move(generator));
+  }
+  absl::StatusOr<size_t> GetOnDeviceSizeInBytes() const override {
+    return wrapped_->GetOnDeviceSizeInBytes();
+  }
+  xla::Future<> CopyRawToHost(void* dst, int64_t offset,
+                              int64_t transfer_size) override {
+    return wrapped_->CopyRawToHost(dst, offset, transfer_size);
+  }
+  xla::Future<> CopyRawToHostFuture(xla::Future<void*> dst, int64_t offset,
+                                    int64_t transfer_size) override {
+    return wrapped_->CopyRawToHostFuture(std::move(dst), offset, transfer_size);
+  }
+  void Delete() override { wrapped_->Delete(); }
+  absl::StatusOr<std::unique_ptr<ExternalReference>>
+  ReleaseDeviceMemoryOwnership(bool wait_for_operations_to_complete) override {
+    return wrapped_->ReleaseDeviceMemoryOwnership(
+        wait_for_operations_to_complete);
+  }
+  bool IsDeleted() const override { return wrapped_->IsDeleted(); }
+  absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> CopyToMemorySpace(
+      xla::PjRtMemorySpace* dst_memory_space) override {
+    return wrapped_->CopyToMemorySpace(dst_memory_space);
+  }
+  absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> CopyToMemorySpace(
+      xla::PjRtBuffer* donated_dst) override {
+    return wrapped_->CopyToMemorySpace(donated_dst);
+  }
+  void CopyToRemoteDevice(xla::Future<std::string> serialized_descriptor,
+                          RemoteSendCallback on_done) override {
+    wrapped_->CopyToRemoteDevice(std::move(serialized_descriptor),
+                                 std::move(on_done));
+  }
+  absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> Bitcast(
+      xla::PrimitiveType element_type, absl::Span<const int64_t> dims,
+      const xla::Layout* device_layout) override {
+    return wrapped_->Bitcast(element_type, dims, device_layout);
+  }
+  xla::Future<> GetReadyFuture() override { return ready_future_; }
+  bool IsOnCpu() const override { return wrapped_->IsOnCpu(); }
+
+ private:
+  absl_nonnull std::unique_ptr<xla::PjRtBuffer> wrapped_;
+  xla::Future<void> ready_future_;
+};
+
+class HookedLoadedExecutable final : public xla::PjRtLoadedExecutable {
+ public:
+  explicit HookedLoadedExecutable(
+      absl_nonnull std::unique_ptr<xla::PjRtLoadedExecutable> wrapped,
+      absl::Notification* absl_nullable execute_started = nullptr,
+      absl::Notification* absl_nullable allow_execute_finish = nullptr,
+      absl::Status execute_status = absl::OkStatus(),
+      std::optional<xla::Future<void>> override_ready_future = std::nullopt)
+      : wrapped_(std::move(wrapped)),
+        execute_started_(execute_started),
+        allow_execute_finish_(allow_execute_finish),
+        execute_status_(std::move(execute_status)),
+        override_ready_future_(std::move(override_ready_future)) {}
+
+  xla::PjRtExecutable* GetExecutable() const override {
+    return wrapped_->GetExecutable();
+  }
+  xla::PjRtClient* client() const override { return wrapped_->client(); }
+  const xla::DeviceAssignment& device_assignment() const override {
+    return wrapped_->device_assignment();
+  }
+  absl::Span<xla::PjRtDevice* const> addressable_devices() const override {
+    return wrapped_->addressable_devices();
+  }
+  void Delete() override { wrapped_->Delete(); }
+  bool IsDeleted() const override { return wrapped_->IsDeleted(); }
+
+  absl::StatusOr<std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>>>
+  Execute(absl::Span<const std::vector<xla::PjRtBuffer*>> argument_handles,
+          const xla::ExecuteOptions& options,
+          std::optional<std::vector<xla::Future<>>>& returned_futures)
+      const override {
+    TT_RETURN_IF_ERROR(WaitAndCheckHook());
+    TT_ASSIGN_OR_RETURN(
+        auto outputs,
+        wrapped_->Execute(argument_handles, options, returned_futures));
+    MaybeOverrideReady(outputs);
+    return outputs;
+  }
+
+  absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>> ExecuteSharded(
+      absl::Span<xla::PjRtBuffer* const> argument_handles,
+      xla::PjRtDevice* device, const xla::ExecuteOptions& options,
+      std::optional<xla::Future<>>& returned_future,
+      bool fill_future) const override {
+    TT_RETURN_IF_ERROR(WaitAndCheckHook());
+    TT_ASSIGN_OR_RETURN(auto outputs, wrapped_->ExecuteSharded(
+                                          argument_handles, device, options,
+                                          returned_future, fill_future));
+    MaybeOverrideReadyDevice(outputs);
+    return outputs;
+  }
+
+  absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>> ExecutePortable(
+      absl::Span<xla::PjRtBuffer* const> argument_handles,
+      xla::PjRtDevice* device, const xla::ExecuteOptions& options,
+      std::optional<xla::Future<>>& returned_future,
+      bool fill_future) const override {
+    TT_RETURN_IF_ERROR(WaitAndCheckHook());
+    TT_ASSIGN_OR_RETURN(auto outputs, wrapped_->ExecutePortable(
+                                          argument_handles, device, options,
+                                          returned_future, fill_future));
+    MaybeOverrideReadyDevice(outputs);
+    return outputs;
+  }
+
+ private:
+  absl::Status WaitAndCheckHook() const {
+    if (execute_started_ != nullptr && !execute_started_->HasBeenNotified()) {
+      execute_started_->Notify();
+    }
+    if (allow_execute_finish_ != nullptr) {
+      allow_execute_finish_->WaitForNotification();
+    }
+    return execute_status_;
+  }
+
+  void MaybeOverrideReady(
+      std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>>& outputs)
+      const {
+    if (!override_ready_future_.has_value()) {
+      return;
+    }
+    for (auto& device_outputs : outputs) {
+      MaybeOverrideReadyDevice(device_outputs);
+    }
+  }
+
+  void MaybeOverrideReadyDevice(
+      std::vector<std::unique_ptr<xla::PjRtBuffer>>& outputs) const {
+    if (!override_ready_future_.has_value()) {
+      return;
+    }
+    for (auto& out : outputs) {
+      if (out != nullptr) {
+        out = std::make_unique<PendingReadyPjRtBuffer>(std::move(out),
+                                                       *override_ready_future_);
+      }
+    }
+  }
+
+  absl_nonnull std::unique_ptr<xla::PjRtLoadedExecutable> wrapped_;
+  absl::Notification* absl_nullable execute_started_;
+  absl::Notification* absl_nullable allow_execute_finish_;
+  absl::Status execute_status_;
+  std::optional<xla::Future<void>> override_ready_future_;
+};
+
+TEST_F(
+    MaterializeTest,
+    FlushStreamForGraphReplayReleasesDequeuedExecutionTaskInputBeforeReturn) {
+  const auto [device_index, prev_stream] = GetCurrentDeviceStreamId();
+  const c10::StreamId stream_a = NextStreamId(device_index);
+
+  TT_ASSERT_OK_AND_ASSIGN(xla::PjRtClient* const client,
+                          PjrtBackend::GetInstance().GetClient());
+  TT_ASSERT_OK_AND_ASSIGN(xla::PjRtDevice* const device,
+                          PjrtBackend::GetInstance().GetDevice());
+  TT_ASSERT_OK_AND_ASSIGN(xla::PjRtMemorySpace* const memory_space,
+                          device->default_memory_space());
+  const std::vector<float> host_data(64, 1.0f);
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> raw_input_buf,
+      client->BufferFromHostBuffer(
+          host_data.data(), xla::F32, /*dims=*/{8, 8},
+          /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space,
+          /*device_layout=*/nullptr));
+  std::optional<DeviceBufferRef> input_ref;
+  {
+    TT_ASSERT_OK_AND_ASSIGN(
+        DeviceBufferRef tmp,
+        DeviceBufferList::CreateMaterialized(std::move(raw_input_buf)));
+    input_ref.emplace(std::move(tmp));
+  }
+
+  // Compile a 1-arg passthrough executable wrapped with a synchronous Execute
+  // hook so the dequeued ExecutionTask pauses mid-Run() holding `input_ref`.
+  TT_ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtLoadedExecutable> raw_exec,
+                          CompileUnaryAddExecutable());
+
+  absl::Notification execute_started;
+  absl::Notification allow_execute_finish;
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata hooked_exec,
+      LoadedExecutableWithMetadata::MakeShared(
+          std::make_unique<HookedLoadedExecutable>(
+              std::move(raw_exec), &execute_started, &allow_execute_finish)));
+
+  std::weak_ptr<DeviceBufferList> weak_input = input_ref->device_buffer_list();
+  std::optional<DeviceBufferRef> output_ref;
+  {
+    ExchangeCurrentStreamId(device_index, stream_a);
+    const absl::Cleanup restore_stream = [device_index, prev_stream] {
+      ExchangeCurrentStreamId(device_index, prev_stream);
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> outputs,
+        EnqueueExecutable(hooked_exec, {*std::move(input_ref)},
+                          "hooked_release_test"));
+    output_ref.emplace(std::move(outputs[0]));
+  }
+  input_ref.reset();
+  EXPECT_FALSE(weak_input.expired());
+
+  absl::Notification flush_started;
+  absl::Notification flush_done;
+  absl::Status flush_status;
+  bool expired_on_return = false;
+  torch_tpu::ThreadPool pool("mat_rel", /*num_threads=*/1);
+  const absl::Cleanup release_execute = [&allow_execute_finish] {
+    if (!allow_execute_finish.HasBeenNotified()) {
+      allow_execute_finish.Notify();
+    }
+  };
+  pool.Schedule([device_index, stream_a, &weak_input, &flush_started,
+                 &flush_done, &flush_status, &expired_on_return]() {
+    flush_started.Notify();
+    flush_status = FlushStreamForGraphReplay(device_index, stream_a);
+    expired_on_return = weak_input.expired();
+    flush_done.Notify();
+  });
+
+  // Positive handshake: confirm Flush woke the worker and ExecutionTask is
+  // currently dequeued and paused inside Execute() as sole owner of `input`.
+  flush_started.WaitForNotification();
+  ASSERT_TRUE(
+      execute_started.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_EQ(weak_input.use_count(), 1);
+  EXPECT_FALSE(flush_done.HasBeenNotified());
+
+  allow_execute_finish.Notify();
+  ASSERT_TRUE(flush_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_THAT(flush_status, IsOk());
+  EXPECT_TRUE(expired_on_return);
+  EXPECT_THAT(output_ref->AwaitBuffer(), IsOk());
+}
+
+TEST_F(MaterializeTest,
+       FlushStreamForGraphReplayDoesNotWaitForPendingDeviceFuture) {
+  const auto [device_index, prev_stream] = GetCurrentDeviceStreamId();
+  const c10::StreamId stream_a = NextStreamId(device_index);
+
+  std::optional<DeviceBufferRef> input_ref;
+  {
+    TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef tmp, MakeIota2d(Dimensions{8, 8}));
+    RecordDeferredOpCreated(tmp.device_buffer_list());
+    input_ref.emplace(std::move(tmp));
+  }
+  ASSERT_THAT(Materialize(*input_ref, MaterializationReason::kExplicitSync),
+              IsOk());
+  ASSERT_THAT(input_ref->AwaitBuffer(), IsOk());
+
+  TT_ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtLoadedExecutable> raw_exec,
+                          CompileUnaryAddExecutable());
+
+  auto [device_promise, device_future] = xla::MakePromise<void>();
+  std::atomic<bool> device_fulfilled{false};
+  absl::Notification flush_done;
+  absl::Status flush_status;
+  torch_tpu::ThreadPool pool("mat_pending", /*num_threads=*/1);
+  const absl::Cleanup fulfill_device = [&device_promise, &device_fulfilled] {
+    if (!device_fulfilled.exchange(true, std::memory_order_acq_rel)) {
+      device_promise.Set(absl::OkStatus());
+    }
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata pending_exec,
+      LoadedExecutableWithMetadata::MakeShared(
+          std::make_unique<HookedLoadedExecutable>(
+              std::move(raw_exec), /*execute_started=*/nullptr,
+              /*allow_execute_finish=*/nullptr, absl::OkStatus(),
+              device_future)));
+
+  std::optional<DeviceBufferRef> output_ref;
+  {
+    ExchangeCurrentStreamId(device_index, stream_a);
+    const absl::Cleanup restore_stream = [device_index, prev_stream] {
+      ExchangeCurrentStreamId(device_index, prev_stream);
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> outputs,
+        EnqueueExecutable(pending_exec, {*std::move(input_ref)},
+                          "pending_device_future_test"));
+    output_ref.emplace(std::move(outputs[0]));
+  }
+
+  pool.Schedule([device_index, stream_a, &flush_done, &flush_status]() {
+    flush_status = FlushStreamForGraphReplay(device_index, stream_a);
+    flush_done.Notify();
+  });
+  ASSERT_TRUE(flush_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  ASSERT_THAT(flush_status, IsOk());
+  EXPECT_TRUE(output_ref->GetMaterializationFuture().IsKnownReady());
+  EXPECT_FALSE(device_future.IsKnownReady());
+  EXPECT_FALSE(output_ref->GetReadyFuture().IsKnownReady());
+
+  device_fulfilled.store(true, std::memory_order_release);
+  device_promise.Set(absl::OkStatus());
+  EXPECT_THAT(output_ref->Synchronize(), IsOk());
+}
+
+TEST_F(MaterializeTest,
+       FlushStreamForGraphReplayReturnsOkOnFailureWhileErrorRemainsVisible) {
+  const auto [device_index, prev_stream] = GetCurrentDeviceStreamId();
+  const c10::StreamId stream_compile_fail = NextStreamId(device_index);
+  const c10::StreamId stream_exec_fail = NextStreamId(device_index);
+
+  // 1. Failing materialization (compile) task retires with `OkStatus()` while
+  // leaving the compile error visible on the output buffer and snapshot.
+  CompilationCache::GetInstance().EvictAll();
+  const absl::Cleanup evict_cache = [] {
+    CompilationCache::GetInstance().EvictAll();
+  };
+  std::optional<DeviceBufferRef> compile_fail_ref;
+  {
+    ExchangeCurrentStreamId(device_index, stream_compile_fail);
+    const absl::Cleanup restore_stream = [device_index, prev_stream] {
+      ExchangeCurrentStreamId(device_index, prev_stream);
+    };
+    const ScopedPythonContextCapturer capturer(OpName::kAdd);
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> refs,
+        DeviceBufferList::CreateDeferred(
+            OpName::kAdd,
+            [](mlir::MlirBuilder&, absl::Span<mlir::MlirOp>)
+                -> absl::StatusOr<DynamicMlirOpResults> {
+              return TT_ERROR(error::kInternal) << "injected compile failure";
+            },
+            /*inputs=*/{}, OpParamCacheKeys::Empty(),
+            {Shape(Dimensions{13, 17}, mlir::ElementType::F32)}));
+    RecordDeferredOpCreated(refs[0].device_buffer_list());
+    compile_fail_ref.emplace(std::move(refs[0]));
+  }
+  ASSERT_THAT(FlushStreamForGraphReplay(device_index, stream_compile_fail),
+              IsOk());
+  EXPECT_THAT(
+      compile_fail_ref->AwaitBuffer().status(),
+      absl_testing::StatusIs(error::kInternal,
+                             testing::HasSubstr("injected compile failure")));
+  TT_ASSERT_OK_AND_ASSIGN(
+      EventSnapshot post_fail_snapshot,
+      MaterializeStream(device_index, stream_compile_fail,
+                        MaterializationReason::kExplicitSync,
+                        GraphSplitMode::kSplitGraph));
+  EXPECT_THAT(
+      post_fail_snapshot.Synchronize(),
+      absl_testing::StatusIs(error::kInternal,
+                             testing::HasSubstr("injected compile failure")));
+
+  // 2. Failing ExecutionTask retires with `OkStatus()` while propagating the
+  // error onto its output buffer.
+  std::optional<DeviceBufferRef> input_ref;
+  {
+    TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef tmp, MakeIota2d(Dimensions{8, 8}));
+    RecordDeferredOpCreated(tmp.device_buffer_list());
+    input_ref.emplace(std::move(tmp));
+  }
+  ASSERT_THAT(Materialize(*input_ref, MaterializationReason::kExplicitSync),
+              IsOk());
+  ASSERT_THAT(input_ref->AwaitBuffer(), IsOk());
+  TT_ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtLoadedExecutable> raw_exec,
+                          CompileUnaryAddExecutable());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata failing_exec,
+      LoadedExecutableWithMetadata::MakeShared(
+          std::make_unique<HookedLoadedExecutable>(
+              std::move(raw_exec), /*execute_started=*/nullptr,
+              /*allow_execute_finish=*/nullptr,
+              TT_ERROR(error::kInternal) << "injected execution failure")));
+
+  std::optional<DeviceBufferRef> exec_fail_ref;
+  {
+    ExchangeCurrentStreamId(device_index, stream_exec_fail);
+    const absl::Cleanup restore_stream = [device_index, prev_stream] {
+      ExchangeCurrentStreamId(device_index, prev_stream);
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> outputs,
+        EnqueueExecutable(failing_exec, {*std::move(input_ref)},
+                          "failing_exec_test"));
+    exec_fail_ref.emplace(std::move(outputs[0]));
+  }
+  ASSERT_THAT(FlushStreamForGraphReplay(device_index, stream_exec_fail),
+              IsOk());
+  EXPECT_THAT(
+      exec_fail_ref->AwaitBuffer().status(),
+      absl_testing::StatusIs(error::kInternal,
+                             testing::HasSubstr("injected execution failure")));
+}
+
+TEST_F(MaterializeTest, FlushStreamForGraphReplayWaitsOnLaterSameStreamGate) {
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  const absl::Cleanup restore_mode = [prev_mode] { SetEagerMode(prev_mode); };
+
+  const auto [device_index, stream_a] = GetCurrentDeviceStreamId();
+  const c10::StreamId stream_target = NextStreamId(device_index);
+  const c10::StreamId idle_stream = NextStreamId(device_index);
+
+  ManualEventGate gate1(device_index, stream_a);
+  ManualEventGate gate2(device_index, stream_a);
+
+  std::optional<DeviceBufferRef> mid_ref;
+  std::optional<DeviceBufferRef> post_ref;
+  {
+    ExchangeCurrentStreamId(device_index, stream_target);
+    const absl::Cleanup restore_stream = [device_index, stream_a] {
+      ExchangeCurrentStreamId(device_index, stream_a);
+    };
+    InsertStreamWait(device_index, stream_target, gate1.snapshot);
+    TT_ASSERT_OK_AND_ASSIGN(
+        mid_ref, CreateIotaOp(/*record_on_stream=*/true, /*size=*/8));
+    InsertStreamWait(device_index, stream_target, gate2.snapshot);
+    TT_ASSERT_OK_AND_ASSIGN(
+        post_ref, CreateIotaOp(/*record_on_stream=*/true, /*size=*/8));
+  }
+
+  absl::Notification flush_done;
+  absl::Status flush_status;
+  torch_tpu::ThreadPool pool("mat_gate", /*num_threads=*/1);
+  const absl::Cleanup unblock_all = [&gate1, &gate2] {
+    gate1.Fulfill();
+    gate2.Fulfill();
+  };
+  pool.Schedule([device_index, stream_target, &flush_done, &flush_status]() {
+    flush_status = FlushStreamForGraphReplay(device_index, stream_target);
+    flush_done.Notify();
+  });
+
+  // Releasing only `gate1` drains `mid_ref` and leaves flush parked on the
+  // later same-stream `gate2` while unrelated idle streams still flush freely.
+  gate1.Fulfill();
+  ASSERT_THAT(mid_ref->GetMaterializationFuture().Await(), IsOk());
+  EXPECT_FALSE(flush_done.HasBeenNotified());
+  EXPECT_THAT(FlushStreamForGraphReplay(device_index, idle_stream), IsOk());
+  EXPECT_FALSE(flush_done.HasBeenNotified());
+
+  gate2.Fulfill();
+  ASSERT_TRUE(flush_done.WaitForNotificationWithTimeout(absl::Seconds(10)));
+  EXPECT_THAT(flush_status, IsOk());
+  EXPECT_TRUE(post_ref->GetMaterializationFuture().IsKnownReady());
+  EXPECT_THAT(post_ref->AwaitBuffer(), IsOk());
+}
+
+TEST_F(MaterializeTest,
+       FlushStreamForGraphReplayRejectsFxTraceAndActiveGraphCapture) {
+  const auto [device_index, stream_a] = GetCurrentDeviceStreamId();
+
+  {
+    const EagerMode prev_mode = GetEagerMode();
+    SetEagerMode(EagerMode::kInternalCompileFxGraph);
+    const absl::Cleanup restore_mode = [prev_mode] { SetEagerMode(prev_mode); };
+    EXPECT_THAT(
+        FlushStreamForGraphReplay(device_index, stream_a),
+        testing::AllOf(absl_testing::StatusIs(error::kFailedPrecondition,
+                                              testing::HasSubstr("FX trace"))));
+  }
+
+  const c10::StreamId capture_stream_id = NextStreamId(device_index);
+  ASSERT_TRUE(
+      TryBeginActiveGraphCapture(DeviceStreamId{.device_index = device_index,
+                                                .stream_id = capture_stream_id})
+          .has_value());
+  const absl::Cleanup end_capture = [device_index, capture_stream_id] {
+    DrainCapturedDeviceWork(device_index);
+    EndStreamGraphCapture(device_index, capture_stream_id);
+    EndActiveGraphCapture();
+  };
+  EXPECT_THAT(FlushStreamForGraphReplay(device_index, stream_a),
+              absl_testing::StatusIs(error::kFailedPrecondition,
+                                     testing::HasSubstr("capturing a graph")));
 }
 
 }  // namespace

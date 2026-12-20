@@ -23,9 +23,11 @@
 #include <optional>
 #include <thread>  // NOLINT(build/c++11)
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ATen/core/TensorBody.h"
+#include "ATen/ops/ones.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
@@ -34,6 +36,7 @@
 #include "absl/types/span.h"
 #include "c10/core/Allocator.h"
 #include "c10/core/Device.h"
+#include "c10/core/ScalarType.h"
 #include "c10/core/Storage.h"
 #include "c10/core/StorageImpl.h"
 #include "c10/core/TensorImpl.h"
@@ -72,14 +75,21 @@
 namespace torch_tpu {
 namespace {
 
-// Starts both active graph capture state and storage tracking for `stream`,
-// returning the monotonic capture ID.
+// Starts both active graph capture state (enrolling `stream` in events_queue)
+// and storage tracking for `stream`, returning the monotonic capture ID.
 uint64_t BeginTestGraphCapture(const DeviceStreamId stream) {
-  const std::optional<uint64_t> capture_id =
-      internal::TryBeginActiveGraphCaptureWithLock(stream, [] { return true; });
+  const std::optional<uint64_t> capture_id = TryBeginActiveGraphCapture(stream);
   ABSL_CHECK(capture_id.has_value());  // CRASH_OK=test helper
   BeginGraphCaptureStorageTracking(stream, *capture_id);
   return *capture_id;
+}
+
+CapturedGraphStorages EndTestGraphCapture(const c10::DeviceIndex device_index,
+                                          const uint64_t capture_id) {
+  DrainCapturedDeviceWork(device_index);
+  CapturedGraphStorages captured = EndGraphCaptureStorageTracking(capture_id);
+  EndActiveGraphCapture();
+  return captured;
 }
 
 absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> MakeMaterializedPjRtBuffer(
@@ -183,15 +193,14 @@ TEST(GraphCaptureStorageTest,
                           CreateEmptyDeviceBufferRef({2}, f32_type));
 
   const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
-  absl::Cleanup end_tracking = [capture_id] {
-    EndGraphCaptureStorageTracking(capture_id);
-    EndActiveGraphCapture();
+  absl::Cleanup end_tracking = [capture_stream, capture_id] {
+    EndTestGraphCapture(capture_stream.device_index, capture_id);
   };
 
   // Reading on a stream other than `capture_stream` fails without installing
   // a placeholder.
   EXPECT_THAT(GetBuffer(read_only).status(),
-              absl_testing::StatusIs(error::kPythonNotImplementedError));
+              absl_testing::StatusIs(error::kFailedPrecondition));
 
   const StreamId prev_stream = ExchangeCurrentStreamId(
       capture_stream.device_index, capture_stream.stream_id);
@@ -250,8 +259,7 @@ TEST(GraphCaptureStorageTest,
 
   std::move(end_tracking).Cancel();
   const CapturedGraphStorages captured =
-      EndGraphCaptureStorageTracking(capture_id);
-  EndActiveGraphCapture();
+      EndTestGraphCapture(capture_stream.device_index, capture_id);
 
   // Ending the same capture ID twice is a harmless no-op.
   const CapturedGraphStorages second_end =
@@ -399,10 +407,16 @@ TEST(GraphCaptureStorageTest, RejectsDynamicShapesDuringCapture) {
   at::Tensor deferred_logical_size =
       MakeTensor(init_deferred_logical_size_outputs[0]);
 
-  const uint64_t capture_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
-  absl::Cleanup end_tracking = [capture_id] {
-    EndGraphCaptureStorageTracking(capture_id);
-    EndActiveGraphCapture();
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
+  absl::Cleanup end_tracking = [capture_stream, capture_id] {
+    EndTestGraphCapture(capture_stream.device_index, capture_id);
+  };
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
   };
 
   for (const at::Tensor& tensor :
@@ -429,10 +443,16 @@ TEST(GraphCaptureStorageTest, RejectsNonOwningStoragesDuringCapture) {
   at::Tensor owner = MakeTensor(init_buf);
   at::Tensor borrowed = MakeBorrowingTensor(owner);
 
-  const uint64_t capture_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
-  absl::Cleanup end_tracking = [capture_id] {
-    EndGraphCaptureStorageTracking(capture_id);
-    EndActiveGraphCapture();
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
+  absl::Cleanup end_tracking = [capture_stream, capture_id] {
+    EndTestGraphCapture(capture_stream.device_index, capture_id);
+  };
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
   };
 
   // Reading or writing a borrowing storage before its owner is tracked fails
@@ -461,8 +481,7 @@ TEST(GraphCaptureStorageTest, RejectsNonOwningStoragesDuringCapture) {
 
   std::move(end_tracking).Cancel();
   const CapturedGraphStorages captured =
-      EndGraphCaptureStorageTracking(capture_id);
-  EndActiveGraphCapture();
+      EndTestGraphCapture(capture_stream.device_index, capture_id);
 
   // Only the owning storage was tracked and restored.
   ASSERT_EQ(captured.placeholder_to_storage.size(), 1);
@@ -520,10 +539,16 @@ TEST(GraphCaptureStorageTest,
   at::Tensor preexisting_read = MakeTensor(init_preexisting_read);
   at::Tensor preexisting_written = MakeTensor(init_preexisting_written);
 
-  const uint64_t capture_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
-  absl::Cleanup end_tracking = [capture_id] {
-    EndGraphCaptureStorageTracking(capture_id);
-    EndActiveGraphCapture();
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
+  absl::Cleanup end_tracking = [capture_stream, capture_id] {
+    EndTestGraphCapture(capture_stream.device_index, capture_id);
+  };
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
   };
 
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef captured_placeholder,
@@ -550,8 +575,7 @@ TEST(GraphCaptureStorageTest,
 
   std::move(end_tracking).Cancel();
   const CapturedGraphStorages captured =
-      EndGraphCaptureStorageTracking(capture_id);
-  EndActiveGraphCapture();
+      EndTestGraphCapture(capture_stream.device_index, capture_id);
 
   ASSERT_EQ(captured.placeholder_to_storage.size(), 1);
   EXPECT_TRUE(captured.placeholder_to_storage.contains(captured_placeholder));
@@ -627,10 +651,19 @@ TEST(GraphCaptureStorageTest, ResetForTestingRestoresAndAllowsNextCapture) {
                           CreateEmptyDeviceBufferRef({4}, f32_type));
   at::Tensor tensor = MakeTensor(init_buf);
 
-  const uint64_t first_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
+  };
+
+  const uint64_t first_id = BeginTestGraphCapture(capture_stream);
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef placeholder, GetBuffer(tensor));
   EXPECT_NE(placeholder, init_buf);
 
+  DrainCapturedDeviceWork(capture_stream.device_index);
   internal::ResetGraphCaptureStorageTrackingForTesting();
   EndActiveGraphCapture();
 
@@ -638,10 +671,9 @@ TEST(GraphCaptureStorageTest, ResetForTestingRestoresAndAllowsNextCapture) {
   EXPECT_EQ(restored, init_buf);
 
   // A new capture can begin cleanly, and a late End(first_id) is a no-op.
-  const uint64_t second_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
-  absl::Cleanup end_second = [second_id] {
-    EndGraphCaptureStorageTracking(second_id);
-    EndActiveGraphCapture();
+  const uint64_t second_id = BeginTestGraphCapture(capture_stream);
+  absl::Cleanup end_second = [capture_stream, second_id] {
+    EndTestGraphCapture(capture_stream.device_index, second_id);
   };
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef second_placeholder,
                           GetBuffer(tensor));
@@ -788,30 +820,61 @@ TEST(GraphCaptureStorageTest, IsThreadSafeAcrossBeginAndEnd) {
   at::Tensor captured_tensor = MakeTensor(init_buf);
   std::atomic<bool> stop{false};
 
-  std::thread worker([&stop, f32_type] {
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef worker_init,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  at::Tensor worker_tensor = MakeTensor(worker_init);
+  std::thread worker([&stop, f32_type,
+                      worker_tensor = std::move(worker_tensor)] {
     ScopedPythonContextCapturer worker_capturer(OpName::kAdd);
-    TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef worker_init,
-                            CreateEmptyDeviceBufferRef({4}, f32_type));
-    at::Tensor worker_tensor = MakeTensor(worker_init);
     while (!stop.load(std::memory_order_acquire)) {
-      TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef read_buf,
-                              GetBuffer(worker_tensor));
-      EXPECT_EQ(read_buf.element_type(), f32_type);
-      TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef temp_buf,
-                              CreateEmptyDeviceBufferRef({4}, f32_type));
-      at::Tensor temp = MakeTensor(temp_buf);
-      ASSERT_EQ(AssignBufferToAtTensor(temp_buf, temp), absl::OkStatus());
+      const absl::StatusOr<DeviceBufferRef> read_buf = GetBuffer(worker_tensor);
+      ASSERT_TRUE(read_buf.ok() ||
+                  read_buf.status().code() == error::kFailedPrecondition)
+          << read_buf.status();
+      if (read_buf.ok()) {
+        EXPECT_EQ(read_buf->element_type(), f32_type);
+      }
+      const absl::StatusOr<DeviceBufferRef> temp_buf =
+          CreateEmptyDeviceBufferRef({4}, f32_type);
+      ASSERT_TRUE(temp_buf.ok() ||
+                  temp_buf.status().code() == error::kFailedPrecondition)
+          << temp_buf.status();
+      if (temp_buf.ok()) {
+        try {
+          at::Tensor temp = MakeTensor(*temp_buf);
+          const absl::Status write_status =
+              AssignBufferToAtTensor(*temp_buf, temp);
+          ASSERT_TRUE(write_status.ok() ||
+                      write_status.code() == error::kFailedPrecondition)
+              << write_status;
+        } catch (const TtError& err) {
+          ASSERT_EQ(err.status().code(), error::kFailedPrecondition)
+              << err.status();
+        }
+      }
     }
   });
+  absl::Cleanup join_worker = [&stop, &worker] {
+    stop.store(true, std::memory_order_release);
+    if (worker.joinable()) {
+      worker.join();
+    }
+  };
+
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
+  };
 
   for (int i = 0; i < 100; ++i) {
-    const uint64_t capture_id =
-        BeginTestGraphCapture(GetCurrentDeviceStreamId());
+    const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
     TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef buf,
                             GetBuffer(captured_tensor));
     EXPECT_EQ(buf.element_type(), f32_type);
-    EndGraphCaptureStorageTracking(capture_id);
-    EndActiveGraphCapture();
+    EndTestGraphCapture(capture_stream.device_index, capture_id);
   }
   stop.store(true, std::memory_order_release);
   worker.join();
@@ -835,10 +898,16 @@ TEST(GraphCaptureStorageTest, ClearCapturedDeferredStoragesAbortedSetsErrors) {
       const DeviceBufferRef deferred_two,
       CreateEmptyDeviceBufferRef({2, 3}, mlir::ElementType::F32));
 
-  const uint64_t capture_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
-  absl::Cleanup end_tracking = [capture_id] {
-    EndGraphCaptureStorageTracking(capture_id);
-    EndActiveGraphCapture();
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
+  absl::Cleanup end_tracking = [capture_stream, capture_id] {
+    EndTestGraphCapture(capture_stream.device_index, capture_id);
+  };
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
   };
 
   at::Tensor t1 = MakeTensor(deferred_one);
@@ -846,8 +915,7 @@ TEST(GraphCaptureStorageTest, ClearCapturedDeferredStoragesAbortedSetsErrors) {
 
   std::move(end_tracking).Cancel();
   const CapturedGraphStorages captured =
-      EndGraphCaptureStorageTracking(capture_id);
-  EndActiveGraphCapture();
+      EndTestGraphCapture(capture_stream.device_index, capture_id);
   ASSERT_EQ(captured.writes.size(), 2);
 
   ASSERT_EQ(ClearCapturedDeferredStorages(captured, StorageClearMode::kAborted),
@@ -878,10 +946,11 @@ TEST(GraphCaptureStorageTest,
       const DeviceBufferRef buf,
       CreateEmptyDeviceBufferRef({4}, mlir::ElementType::F32));
 
-  const uint64_t capture_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
-  absl::Cleanup end_tracking = [capture_id] {
-    EndGraphCaptureStorageTracking(capture_id);
-    EndActiveGraphCapture();
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
+  absl::Cleanup end_tracking = [capture_stream, capture_id] {
+    EndTestGraphCapture(capture_stream.device_index, capture_id);
   };
 
   for (const c10::DeviceIndex bad_device :
@@ -893,7 +962,7 @@ TEST(GraphCaptureStorageTest,
              << static_cast<int>(bad_device);
     } catch (const TtError& e) {
       EXPECT_THAT(e.status(),
-                  absl_testing::StatusIs(error::kPythonNotImplementedError));
+                  absl_testing::StatusIs(error::kFailedPrecondition));
     }
   }
 }
@@ -922,9 +991,8 @@ TEST(GraphCaptureStorageTest,
   const DeviceStreamId capture_stream{
       .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
   const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
-  absl::Cleanup end_tracking = [capture_id] {
-    EndGraphCaptureStorageTracking(capture_id);
-    EndActiveGraphCapture();
+  absl::Cleanup end_tracking = [capture_stream, capture_id] {
+    EndTestGraphCapture(capture_stream.device_index, capture_id);
   };
 
   // Switch onto the capture stream to create a storage and test replacing a
@@ -1001,14 +1069,13 @@ TEST(GraphCaptureStorageTest,
     c10::DataPtr wrong_stream_ptr(nullptr, created.device());
     EXPECT_THAT(
         ReplaceStorageDataPtr(created.storage(), std::move(wrong_stream_ptr)),
-        StatusIs(error::kPythonNotImplementedError));
+        StatusIs(error::kFailedPrecondition));
     EXPECT_THAT(PeekBaseBuffer(created.storage()),
                 IsOkAndHolds(replacement_buf));
   }
 
   std::move(end_tracking).Cancel();
-  EndGraphCaptureStorageTracking(capture_id);
-  EndActiveGraphCapture();
+  EndTestGraphCapture(capture_stream.device_index, capture_id);
 
   EXPECT_THAT(GetBaseBuffer(preexisting.storage()),
               IsOkAndHolds(preexisting_buf));
@@ -1042,9 +1109,8 @@ TEST(GraphCaptureStorageTest,
   const DeviceStreamId capture_stream{
       .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
   const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
-  absl::Cleanup end_tracking = [capture_id] {
-    EndGraphCaptureStorageTracking(capture_id);
-    EndActiveGraphCapture();
+  absl::Cleanup end_tracking = [capture_stream, capture_id] {
+    EndTestGraphCapture(capture_stream.device_index, capture_id);
   };
 
   // Peeking off-stream during active capture succeeds without installing
@@ -1065,8 +1131,7 @@ TEST(GraphCaptureStorageTest,
 
   std::move(end_tracking).Cancel();
   const CapturedGraphStorages captured =
-      EndGraphCaptureStorageTracking(capture_id);
-  EndActiveGraphCapture();
+      EndTestGraphCapture(capture_stream.device_index, capture_id);
 
   EXPECT_THAT(captured.placeholder_to_storage, IsEmpty());
   EXPECT_THAT(captured.writes, IsEmpty());
@@ -1100,10 +1165,16 @@ TEST(GraphCaptureStorageTest, FxSubTraceRejectsTrackedStorageAccessesOnly) {
   const at::Tensor preexisting_untracked =
       MakeTensor(preexisting_untracked_buf);
 
-  const uint64_t capture_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
-  absl::Cleanup end_tracking = [capture_id] {
-    EndGraphCaptureStorageTracking(capture_id);
-    EndActiveGraphCapture();
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
+  absl::Cleanup end_tracking = [capture_stream, capture_id] {
+    EndTestGraphCapture(capture_stream.device_index, capture_id);
+  };
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
   };
 
   // Read `preexisting_tracked`, write `preexisting_write_only`, allocate
@@ -1251,8 +1322,7 @@ TEST(GraphCaptureStorageTest, FxSubTraceRejectsTrackedStorageAccessesOnly) {
   SetEagerMode(EagerMode::kInternalDeferAll);
   std::move(end_tracking).Cancel();
   const CapturedGraphStorages captured =
-      EndGraphCaptureStorageTracking(capture_id);
-  EndActiveGraphCapture();
+      EndTestGraphCapture(capture_stream.device_index, capture_id);
 
   EXPECT_THAT(GetBaseBuffer(preexisting_tracked.storage()),
               IsOkAndHolds(preexisting_tracked_buf));
@@ -1285,10 +1355,16 @@ TEST(GraphCaptureStorageTest,
   const at::Tensor preexisting = MakeTensor(preexisting_buf);
   EXPECT_EQ(GetCapturedPlaceholderInitialBuffer(preexisting_buf), std::nullopt);
 
-  const uint64_t capture_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
-  absl::Cleanup end_tracking = [capture_id] {
-    EndGraphCaptureStorageTracking(capture_id);
-    EndActiveGraphCapture();
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
+  absl::Cleanup end_tracking = [capture_stream, capture_id] {
+    EndTestGraphCapture(capture_stream.device_index, capture_id);
+  };
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
   };
 
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef placeholder,
@@ -1312,9 +1388,178 @@ TEST(GraphCaptureStorageTest,
             std::nullopt);
 
   std::move(end_tracking).Cancel();
+  EndTestGraphCapture(capture_stream.device_index, capture_id);
+  EXPECT_EQ(GetCapturedPlaceholderInitialBuffer(placeholder), std::nullopt);
+}
+
+TEST(
+    GraphCaptureStorageTest,
+    CreateCapturedHostInputPoisonsPlaceholderPreservesLayoutAndRecordsHostCopy) {
+  using absl_testing::StatusIs;
+  using testing::ElementsAre;
+  using testing::HasSubstr;
+
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const std::optional<uint64_t> capture_id =
+      TryBeginActiveGraphCapture(capture_stream);
+  ASSERT_TRUE(capture_id.has_value());
+  BeginGraphCaptureStorageTracking(capture_stream, *capture_id);
+  absl::Cleanup end_capture = [capture_id] {
+    DrainCapturedDeviceWork(/*device_index=*/0);
+    EndGraphCaptureStorageTracking(*capture_id);
+    EndActiveGraphCapture();
+  };
+
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
+  };
+
+  const at::Tensor host =
+      at::ones({2, 3}, at::TensorOptions().dtype(at::kFloat));
+  const CustomLayout custom_layout{
+      .minor_to_major = {0, 1},
+      .tiles = {{8, 128}},
+  };
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef placeholder,
+      CreateCapturedHostInput(host, capture_stream.device_index,
+                              custom_layout));
+
+  EXPECT_THAT(placeholder.dimensions(), ElementsAre(2, 3));
+  EXPECT_EQ(placeholder.shape().layout(), custom_layout);
+  EXPECT_THAT(placeholder.AwaitBuffer().status(),
+              StatusIs(error::kFailedPrecondition, HasSubstr("graph capture")));
+
+  const std::vector<StreamWork> drained =
+      DrainCapturedDeviceWork(capture_stream.device_index);
+  ASSERT_EQ(drained.size(), 1);
+  EXPECT_EQ(drained[0].stream_id, capture_stream.stream_id);
+  ASSERT_EQ(drained[0].work_items.size(), 1);
+  const auto* host_copy =
+      std::get_if<CapturedHostCopy>(&drained[0].work_items[0]);
+  ASSERT_NE(host_copy, nullptr);
+  EXPECT_EQ(host_copy->placeholder, placeholder);
+
+  std::move(end_capture).Cancel();
+  const CapturedGraphStorages captured =
+      EndGraphCaptureStorageTracking(*capture_id);
+  EndActiveGraphCapture();
+
+  const auto it = captured.placeholder_to_host_tensor.find(placeholder);
+  ASSERT_NE(it, captured.placeholder_to_host_tensor.end());
+  EXPECT_EQ(it->second.unsafeGetTensorImpl(), host.unsafeGetTensorImpl());
+}
+
+TEST(GraphCaptureStorageTest,
+     RepeatedCrossStreamStorageReadsEmitSingleReadMarker) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  constexpr auto f32_type = mlir::ElementType::F32;
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const StreamId fork_stream_id = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef init_buf,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef write_buf,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  at::Tensor tensor = MakeTensor(init_buf);
+
+  const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
+  absl::Cleanup end_capture = [capture_stream, capture_id] {
+    EndTestGraphCapture(capture_stream.device_index, capture_id);
+  };
+  ASSERT_EQ(AssignBufferToAtTensor(write_buf, tensor), absl::OkStatus());
+
+  ASSERT_TRUE(
+      TryBeginStreamGraphCapture(capture_stream.device_index, fork_stream_id));
+  ExchangeCurrentStreamId(capture_stream.device_index, fork_stream_id);
+  for (int i = 0; i < 4; ++i) {
+    TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef read_buf, GetBuffer(tensor));
+    EXPECT_EQ(read_buf, write_buf);
+  }
+
+  const std::vector<StreamWork> drained =
+      DrainCapturedDeviceWork(capture_stream.device_index);
+  int fork_read_marker_count = 0;
+  for (const StreamWork& stream_work : drained) {
+    if (stream_work.stream_id != fork_stream_id) {
+      continue;
+    }
+    for (const CapturedWorkItem& item : stream_work.work_items) {
+      if (std::holds_alternative<StorageReadMarker>(item)) {
+        ++fork_read_marker_count;
+      }
+    }
+  }
+  EXPECT_EQ(fork_read_marker_count, 1);
+
+  ExchangeCurrentStreamId(capture_stream.device_index,
+                          capture_stream.stream_id);
+  std::move(end_capture).Cancel();
   EndGraphCaptureStorageTracking(capture_id);
   EndActiveGraphCapture();
-  EXPECT_EQ(GetCapturedPlaceholderInitialBuffer(placeholder), std::nullopt);
+}
+
+TEST(GraphCaptureStorageTest,
+     ValidateNoOpStorageCopyRejectsClearedCreatedStorageInFxMode) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const absl::Cleanup restore_mode = [prev_mode] { SetEagerMode(prev_mode); };
+
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef untracked_buf,
+      CreateEmptyDeviceBufferRef({2}, mlir::ElementType::F32));
+  const at::Tensor untracked = MakeTensor(untracked_buf);
+
+  const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
+  absl::Cleanup end_capture = [capture_stream, capture_id] {
+    EndTestGraphCapture(capture_stream.device_index, capture_id);
+  };
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
+  };
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef created_buf,
+      CreateEmptyDeviceBufferRef({2}, mlir::ElementType::F32));
+  const at::Tensor created = MakeTensor(created_buf);
+  ASSERT_TRUE(IsStorageTrackedByActiveGraphCapture(created.storage()));
+  ASSERT_FALSE(IsStorageTrackedByActiveGraphCapture(untracked.storage()));
+
+  ASSERT_THAT(internal::ReplaceCapturedStorageDataPtr(
+                  created.storage(), c10::DataPtr(nullptr, created.device())),
+              absl_testing::IsOk());
+  ASSERT_EQ(created.storage().data_ptr().get(), nullptr);
+
+  SetEagerMode(EagerMode::kInternalCompileFxGraph);
+  EXPECT_THAT(ValidateNoOpStorageCopyDuringGraphCapture(created.storage(),
+                                                        untracked.storage()),
+              absl_testing::StatusIs(error::kFailedPrecondition,
+                                     testing::HasSubstr("graph capture")));
+  EXPECT_THAT(ValidateNoOpStorageCopyDuringGraphCapture(untracked.storage(),
+                                                        created.storage()),
+              absl_testing::StatusIs(error::kFailedPrecondition,
+                                     testing::HasSubstr("graph capture")));
+  EXPECT_THAT(ValidateNoOpStorageCopyDuringGraphCapture(untracked.storage(),
+                                                        untracked.storage()),
+              absl_testing::IsOk());
+
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  std::move(end_capture).Cancel();
+  EndTestGraphCapture(capture_stream.device_index, capture_id);
 }
 
 }  // namespace

@@ -112,6 +112,36 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow,
     absl::flat_hash_set<int> non_donatable_parameters = {});
 
+// Ensures all deferred ops and background materialization/execution tasks
+// queued on `(device_index, stream_id)` have retired from host-side
+// processing (and released their `ExecutionTask` buffer references) before a
+// caller such as `TpuGraphImpl` directly enqueues onto PJRT.
+//
+// Contract and guarantees:
+// - Exclusive same-stream submission: callers must serialize all submissions on
+//   `(device_index, stream_id)` across `FlushStreamForGraphReplay()` and the
+//   subsequent direct PJRT enqueue (no concurrent thread may enqueue new work
+//   or stream waits onto `(device_index, stream_id)` until direct enqueue
+//   finishes).
+// - Cross-stream producer progress: any cross-stream producer streams that
+//   `(device_index, stream_id)` waits on must already be scheduled on the
+//   materialization worker (as normal stream exit / `Event.record()` does);
+//   this call wakes only `(device_index, stream_id)`.
+// - Retirement-only `OkStatus`: returning `OkStatus()` guarantees only that
+//   prior host tasks on `(device_index, stream_id)` have retired and released
+//   their references, not that they succeeded. Prior compilation or enqueue
+//   errors remain recorded on the stream and output buffers for callers to
+//   observe separately; returns `kCancelled` only if the worker is shutting
+//   down.
+// - Shared worker queuing: skips the worker round trip when no tasks are in
+//   flight for `(device_index, stream_id)` and does not wait on unrelated idle
+//   or blocked streams or device-only execution futures, whereas non-idle
+//   work on `(device_index, stream_id)` shares the single materialization and
+//   execution worker threads and can queue behind already-running tasks.
+// - Caller must ensure neither FX graph tracing nor graph capture is active.
+absl::Status FlushStreamForGraphReplay(c10::DeviceIndex device_index,
+                                       c10::StreamId stream_id);
+
 // Shuts down the materialization worker and joins its threads.
 void ShutDownMaterializationState();
 
