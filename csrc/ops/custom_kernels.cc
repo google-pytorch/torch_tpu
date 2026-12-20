@@ -14,6 +14,7 @@
 
 #include "csrc/ops/custom_kernels.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -33,6 +34,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
@@ -42,11 +44,17 @@
 #include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/mlir_error_utils.h"
 #include "csrc/ops/op_builder_utils.h"
+#include "csrc/ops/op_names.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+#include "mlir/AsmParser/AsmParser.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/DialectRegistry.h"
+#include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/PatternMatch.h"
@@ -57,6 +65,7 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/WalkResult.h"
 #include "mlir/Transforms/Passes.h"
+#include "shardy/dialect/sdy/ir/constants.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/transforms/common/propagation_options.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
@@ -74,22 +83,116 @@
 #include "xla/hlo/transforms/call_inliner.h"
 #include "xla/hlo/transforms/simplifiers/flatten_call_graph.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
+#include "xla/hlo/translate/register.h"
 #include "xla/hlo/translate/stablehlo.h"
 #include "xla/mlir/utils/error_util.h"
 #include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
+#include "xla/service/spmd/shardy/constants.h"
 #include "xla/service/spmd/shardy/sdy_round_trip/pipelines.h"
 #include "xla/service/spmd/shardy/shardy_xla_pass.h"
+#include "xla/service/spmd/shardy/utils.h"
 #include "xla/service/spmd/spmd_partitioner.h"
 
 namespace torch_tpu {
 
+namespace {
+
+bool HasSdyFrontendAttr(mlir::DictionaryAttr attrs) {
+  if (attrs == nullptr) {
+    return false;
+  }
+  for (const mlir::NamedAttribute attr : attrs) {
+    if (attr.getName().getValue().starts_with("xla.sdy.")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasOpSdyFrontendAttr(mlir::Operation* const op) {
+  return HasSdyFrontendAttr(op->getAttrOfType<mlir::DictionaryAttr>(
+      xla::sdy::kFrontendAttributesAttr));
+}
+
+bool IsShardingCustomCallTarget(const llvm::StringRef target) {
+  return target == xla::sdy::kShardingCustomCallTargetName ||
+         target == xla::sdy::kSPMDFullToShardShapeCallTargetName ||
+         target == xla::sdy::kSPMDShardToFullShapeCallTargetName ||
+         target == xla::sdy::kFuncResultShardingTargetName ||
+         target == xla::sdy::kGlobalToLocalShapeCallTargetName ||
+         target == xla::sdy::kLocalToGlobalShapeCallTargetName ||
+         target == xla::sdy::kShardingGroupCustomCallTargetName ||
+         target == xla::sdy::kPropagationBarrierCustomCallTargetName;
+}
+
+bool FuncHasShardingAttrs(mlir::func::FuncOp func_op) {
+  for (unsigned i = 0; i < func_op.getNumArguments(); ++i) {
+    if (func_op.getArgAttr(i, "mhlo.sharding") ||
+        func_op.getArgAttr(i, "sdy.sharding") ||
+        HasSdyFrontendAttr(func_op.getArgAttrOfType<mlir::DictionaryAttr>(
+            i, xla::sdy::kFrontendAttributesAttr))) {
+      return true;
+    }
+  }
+  for (unsigned i = 0; i < func_op.getNumResults(); ++i) {
+    if (func_op.getResultAttr(i, "mhlo.sharding") ||
+        func_op.getResultAttr(i, "sdy.sharding") ||
+        HasSdyFrontendAttr(func_op.getResultAttrOfType<mlir::DictionaryAttr>(
+            i, xla::sdy::kFrontendAttributesAttr))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool OpHasShardingAnnotations(mlir::Operation* const op) {
+  if ((op->getDialect() != nullptr &&
+       op->getDialect()->getNamespace() == "sdy") ||
+      op->hasAttr("mhlo.sharding") || op->hasAttr("sdy.sharding") ||
+      op->hasAttr("sdy.sharding_rule") || HasOpSdyFrontendAttr(op)) {
+    return true;
+  }
+  if (auto target_attr =
+          op->getAttrOfType<mlir::StringAttr>("call_target_name");
+      target_attr && IsShardingCustomCallTarget(target_attr.getValue())) {
+    return true;
+  }
+  if (auto func_op = mlir::dyn_cast<mlir::func::FuncOp>(op)) {
+    return FuncHasShardingAttrs(func_op);
+  }
+  return false;
+}
+
+}  // namespace
+
 namespace internal {
+
+bool HasShardingAnnotations(mlir::ModuleOp module) {
+  if (module->hasAttr("mhlo.spmd_parameters_shardings") ||
+      module->hasAttr("mhlo.spmd_output_sharding") ||
+      module->hasAttr(mlir::sdy::kParametersShardingsAttr) ||
+      module->hasAttr(mlir::sdy::kOutputShardingsAttr) ||
+      HasOpSdyFrontendAttr(module.getOperation())) {
+    return true;
+  }
+  bool has_annotations = false;
+  module.walk([&has_annotations](mlir::Operation* const op) {
+    if (OpHasShardingAnnotations(op)) {
+      has_annotations = true;
+      return mlir::WalkResult::interrupt();
+    }
+    return mlir::WalkResult::advance();
+  });
+  return has_annotations;
+}
 
 void RemoveShardingAnnotations(mlir::ModuleOp module) {
   module->removeAttr("mhlo.spmd_parameters_shardings");
   module->removeAttr("mhlo.spmd_output_sharding");
+  module->removeAttr(mlir::sdy::kParametersShardingsAttr);
+  module->removeAttr(mlir::sdy::kOutputShardingsAttr);
   module.walk([](mlir::Operation* op) {
     op->removeAttr("mhlo.sharding");
     op->removeAttr("sdy.sharding");
@@ -314,47 +417,127 @@ absl::Status AddTpuPartitioningPasses(xla::HloModule* module,
   return absl::OkStatus();
 }
 
+absl::StatusOr<mlir::DictionaryAttr> ParseMeshesFrontendAttr(
+    mlir::ModuleOp module) {
+  const mlir::DictionaryAttr frontend_attrs =
+      xla::sdy::getFrontendAttrs(module.getOperation());
+  if (frontend_attrs == nullptr) {
+    return mlir::DictionaryAttr();
+  }
+  const mlir::Attribute raw_attr =
+      frontend_attrs.get(xla::sdy::kMeshesRoundTripAttr);
+  if (raw_attr == nullptr) {
+    return mlir::DictionaryAttr();
+  }
+
+  mlir::DictionaryAttr meshes_dict;
+  std::string error_detail;
+  if (const auto str_attr = mlir::dyn_cast<mlir::StringAttr>(raw_attr)) {
+    std::string unescaped;
+    std::string unescape_error;
+    if (absl::CUnescape(xla::sdy::toStringView(str_attr.getValue()), &unescaped,
+                        &unescape_error)) {
+      mlir::BaseScopedDiagnosticHandler diag_handler(module.getContext());
+      const mlir::Attribute parsed =
+          mlir::parseAttribute(unescaped, module.getContext());
+      if (parsed == nullptr || !diag_handler.ok()) {
+        error_detail =
+            ConsumeMlirDiagnostics(diag_handler, "failed to parse attribute");
+      } else {
+        meshes_dict = mlir::dyn_cast<mlir::DictionaryAttr>(parsed);
+        if (meshes_dict == nullptr) {
+          error_detail = "must parse as a dictionary attribute";
+        }
+      }
+    } else {
+      error_detail =
+          absl::StrCat("failed to unescape attribute (", unescape_error, ")");
+    }
+  } else {
+    error_detail = "must be a string attribute";
+  }
+
+  TT_RET_CHECK(meshes_dict != nullptr, error::kInvalidArgument)
+      << "invalid " << xla::sdy::toStringView(xla::sdy::kMeshesRoundTripAttr)
+      << " frontend attribute: " << error_detail;
+  return meshes_dict;
+}
+
+absl::StatusOr<int64_t> GetMaxMeshNumPartitions(mlir::ModuleOp module) {
+  int64_t max_partitions = 0;
+  module.walk([&max_partitions](mlir::sdy::MeshOp mesh_op) {
+    const int64_t total_size = mesh_op.getMesh().getTotalSize();
+    if (total_size > max_partitions) {
+      max_partitions = total_size;
+    }
+  });
+  TT_ASSIGN_OR_RETURN(const mlir::DictionaryAttr meshes_attr,
+                      ParseMeshesFrontendAttr(module));
+  if (meshes_attr != nullptr) {
+    for (const mlir::NamedAttribute mesh : meshes_attr.getValue()) {
+      if (const auto mesh_attr =
+              mlir::dyn_cast<mlir::sdy::MeshAttr>(mesh.getValue())) {
+        const int64_t total_size = mesh_attr.getTotalSize();
+        if (total_size > max_partitions) {
+          max_partitions = total_size;
+        }
+      }
+    }
+  }
+  return max_partitions;
+}
+
 absl::Status PartitionGlobalToLocal(
     mlir::MLIRContext* context, mlir::ModuleOp module,
     const xla::PjRtTopologyDescription* client_topology) {
+  const bool has_sharding = internal::HasShardingAnnotations(module);
   int64_t mesh_num_partitions = 0;
-  module.walk(
-      [&](mlir::sdy::MeshOp mesh_op) {  // REF_CAPTURE_OK=called synchronously
-        const int64_t total_size = mesh_op.getMesh().getTotalSize();
-        if (total_size > mesh_num_partitions) {
-          mesh_num_partitions = total_size;
-        }
-      });
 
   //////////////////////////////////////////////////////////////////////////////
   // Perform Shardy StableHLO/MLIR passes.
-
-  mlir::PassManager shardy_pm(context);
-  xla::sdy::addSdyRoundTripExportPipeline(shardy_pm);
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=MLIR pass error not reachable by user
-      mlir::succeeded(shardy_pm.run(module)), error::kInternal)
-      << "Running Shardy MLIR passes failed.";
+  if (has_sharding) {
+    // Extract mesh partition count before `shardy_pm.run(module)` erases
+    // unreferenced `sdy.mesh` ops, and again after export lifts inlined meshes
+    // into `xla.sdy.meshes`.
+    TT_ASSIGN_OR_RETURN(mesh_num_partitions, GetMaxMeshNumPartitions(module));
+    mlir::BaseScopedDiagnosticHandler diag_handler(context);
+    mlir::PassManager shardy_pm(context);
+    xla::sdy::addSdyRoundTripExportPipeline(shardy_pm);
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal Shardy pass failure on valid
+                   // parsed MLIR.
+        mlir::succeeded(shardy_pm.run(module)), error::kInternal)
+        << ConsumeMlirDiagnostics(
+               diag_handler,
+               /* context= */ "failed to run shardy MLIR passes");
+    TT_ASSIGN_OR_RETURN(const int64_t exported_mesh_num_partitions,
+                        GetMaxMeshNumPartitions(module));
+    mesh_num_partitions =
+        std::max(mesh_num_partitions, exported_mesh_num_partitions);
+  }
 
   //////////////////////////////////////////////////////////////////////////////
   // Convert StableHLO to HLO.
   TT_ASSIGN_OR_RETURN(std::unique_ptr<xla::HloModule> hlo_module,
                       xla::ConvertStablehloToHlo(module));
 
-  hlo_module->mutable_config().set_use_spmd_partitioning(true);
-  hlo_module->mutable_config().set_use_shardy_partitioner(true);
-  TT_ASSIGN_OR_RETURN(int chip_count, client_topology->ChipCount());
-  const int64_t num_partitions =
-      (mesh_num_partitions > 0) ? mesh_num_partitions : chip_count;
-  hlo_module->mutable_config().set_num_partitions(num_partitions);
+  hlo_module->mutable_config().set_use_spmd_partitioning(has_sharding);
+  hlo_module->mutable_config().set_use_shardy_partitioner(has_sharding);
+  if (has_sharding) {
+    TT_ASSIGN_OR_RETURN(const int chip_count, client_topology->ChipCount());
+    const int64_t num_partitions =
+        (mesh_num_partitions > 0) ? mesh_num_partitions : chip_count;
+    hlo_module->mutable_config().set_num_partitions(num_partitions);
 
-  //////////////////////////////////////////////////////////////////////////////
-  // Partition HLO module.
-  xla::HloPassPipeline pass("tpu-partition-assignment-pipeline");
-  xla::AliasInfo alias_info_;
-  TT_RETURN_IF_ERROR(
-      AddTpuPartitioningPasses(hlo_module.get(), &alias_info_, &pass));
+    ////////////////////////////////////////////////////////////////////////////
+    // Partition HLO module.
+    xla::HloPassPipeline pass("tpu-partition-assignment-pipeline");
+    xla::AliasInfo alias_info_;
+    TT_RETURN_IF_ERROR(
+        AddTpuPartitioningPasses(hlo_module.get(), &alias_info_, &pass));
 
-  TT_RETURN_IF_ERROR(pass.Run(hlo_module.get()).status());
+    TT_RETURN_IF_ERROR(WrapXlaError(pass.Run(hlo_module.get()).status(),
+                                    "failed to partition custom kernel"));
+  }
 
   for (xla::HloComputation* computation : hlo_module->computations()) {
     std::vector<xla::HloInstruction*> instructions(
@@ -538,15 +721,61 @@ class CustomKernelRegistry {
   // Returns true if the kernel was newly inserted, or false if it already
   // existed.
   bool RegisterCustomKernel(std::string_view name, std::string_view kwargs,
-                            std::string_view mlir_module_string) {
+                            std::string_view mlir_module_string,
+                            const OpSideEffects explicit_effects) {
+    {
+      absl::MutexLock lock(mutex_);
+      if (const auto it =
+              registry_.find(CustomKernelIdRef{.name = name, .kwargs = kwargs});
+          it != registry_.end()) {
+        // Fast path: merge explicit metadata without re-parsing MLIR, and never
+        // downgrade previously classified effect levels.
+        it->second.side_effects =
+            MergeOpSideEffects(it->second.side_effects, explicit_effects);
+        return false;
+      }
+    }
+
+    OpSideEffects side_effects = explicit_effects;
+    // Parse and classify outside mutex_ so other threads accessing the
+    // registry do not block.
+    mlir::DialectRegistry registry;
+    xla::RegisterMlirToHloDependentDialects(registry);
+    mlir::MLIRContext context(registry);
+    context.loadAllAvailableDialects();
+    if (const absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>>
+            deserialized_module =
+                xla::ParseMlirModuleString(mlir_module_string, context);
+        deserialized_module.ok()) {
+      side_effects = MergeOpSideEffects(
+          side_effects, AnalyzeMlirModuleSideEffects(**deserialized_module));
+      if (internal::HasShardingAnnotations(**deserialized_module)) {
+        // SPMD partitioning of sharded custom kernels (e.g. tiled reductions)
+        // can introduce cross-partition collectives not visible in pre-SPMD
+        // MLIR.
+        side_effects = OpSideEffects::kCollective;
+      }
+    } else {
+      // Fail closed so invalid MLIR stays unprunable until real lowering
+      // surfaces the parse diagnostic.
+      side_effects = MergeOpSideEffects(side_effects, OpSideEffects::kLocal);
+    }
+
     absl::MutexLock lock(mutex_);
-    if (registry_.contains(CustomKernelId{.name = std::string(name),
-                                          .kwargs = std::string(kwargs)})) {
+    if (const auto it =
+            registry_.find(CustomKernelIdRef{.name = name, .kwargs = kwargs});
+        it != registry_.end()) {
+      // Never downgrade classified effect levels if another thread registered
+      // the same (name, kwargs) first.
+      it->second.side_effects =
+          MergeOpSideEffects(it->second.side_effects, side_effects);
       return false;
     }
-    registry_[CustomKernelId{.name = std::string(name),
-                             .kwargs = std::string(kwargs)}] =
-        std::string(mlir_module_string);
+    registry_.emplace(
+        CustomKernelId{.name = std::string(name),
+                       .kwargs = std::string(kwargs)},
+        CustomKernelEntry{.mlir_module_string = std::string(mlir_module_string),
+                          .side_effects = side_effects});
     return true;
   }
 
@@ -554,6 +783,19 @@ class CustomKernelRegistry {
     absl::MutexLock lock(mutex_);
     return registry_.contains(CustomKernelId{.name = std::string(name),
                                              .kwargs = std::string(kwargs)});
+  }
+
+  OpSideEffects CustomKernelSideEffects(std::string_view name,
+                                        std::string_view kwargs) {
+    absl::MutexLock lock(mutex_);
+    const auto it =
+        registry_.find(CustomKernelIdRef{.name = name, .kwargs = kwargs});
+    if (it == registry_.end()) {
+      // Fail closed so missing kernels are not pruned before lowering raises
+      // kNotFound.
+      return OpSideEffects::kLocal;
+    }
+    return it->second.side_effects;
   }
 
   // Loads a registered custom kernel's MLIR into the given builder, and
@@ -581,7 +823,7 @@ class CustomKernelRegistry {
           << "unknown custom kernel \"" << name << "\" with key \""
           << kernel_key << "\"; call " << kRegisterCustomKernelCall
           << "() to register the kernel before calling it";
-      mlir_module_string = it->second;
+      mlir_module_string = it->second.mlir_module_string;
     }
 
     // Deserialize the MLIR module from the string.
@@ -607,10 +849,15 @@ class CustomKernelRegistry {
   }
 
  private:
+  struct CustomKernelEntry {
+    std::string mlir_module_string;
+    OpSideEffects side_effects = OpSideEffects::kNone;
+  };
+
   // A map from CustomKernelId to the serialized representation of the
-  // MLIR for an mlir::ModuleOp. Can be transparently accessed by
-  // CustomKernelIdRef as well.
-  absl::flat_hash_map<CustomKernelId, std::string, CustomKernelId::Hash,
+  // MLIR for an mlir::ModuleOp and its cached side-effect classification. Can
+  // be transparently accessed by CustomKernelIdRef as well.
+  absl::flat_hash_map<CustomKernelId, CustomKernelEntry, CustomKernelId::Hash,
                       CustomKernelId::Eq>
       registry_ ABSL_GUARDED_BY(mutex_);
   absl::Mutex mutex_;  // Protects registry_.
@@ -619,13 +866,20 @@ class CustomKernelRegistry {
 }  // namespace
 
 bool RegisterCustomKernel(std::string_view name, std::string_view kwargs,
-                          std::string_view mlir_module_string) {
+                          std::string_view mlir_module_string,
+                          const OpSideEffects explicit_effects) {
   return CustomKernelRegistry::GetInstance().RegisterCustomKernel(
-      name, kwargs, mlir_module_string);
+      name, kwargs, mlir_module_string, explicit_effects);
 }
 
 bool LookupCustomKernel(std::string_view name, std::string_view kwargs) {
   return CustomKernelRegistry::GetInstance().LookupCustomKernel(name, kwargs);
+}
+
+OpSideEffects CustomKernelSideEffects(std::string_view name,
+                                      std::string_view kwargs) {
+  return CustomKernelRegistry::GetInstance().CustomKernelSideEffects(name,
+                                                                     kwargs);
 }
 
 absl::StatusOr<DynamicMlirOpResults> CallCustomKernel(

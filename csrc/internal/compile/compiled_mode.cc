@@ -275,6 +275,7 @@ absl::StatusOr<ContextedModule> MakeContextedModuleWithDeviceAssignment(
   TT_ASSIGN_OR_RETURN(DeviceAssignment device_assignment,
                       traversal.ResolveDeviceAssignment());
   module.set_device_assignment(std::move(device_assignment));
+  module.MarkSideEffects(traversal.DetectSideEffects());
   return module;
 }
 

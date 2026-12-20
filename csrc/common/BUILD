@@ -424,7 +424,9 @@ torch_tpu_cc_library(
         "//csrc/eager:device_assignment",
         "//csrc/mlir:pipeline",
         "//csrc/ops:op_builder_utils",
+        "//csrc/ops:op_names",
         "//csrc/pjrt:pjrt_state",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/base:nullability",
@@ -451,6 +453,7 @@ torch_tpu_cc_library(
         "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/pjrt:pjrt_layout",
         "@xla//xla/pjrt:utils",
+        "@xla//xla/service:collective_ops_utils",
         "@xla//xla/service:computation_layout",
         "@xla//xla/service:device_assignment",
     ],
@@ -1800,6 +1803,7 @@ torch_tpu_cc_test(
         "//csrc/common:oss_test_main",
         "//csrc/eager:device_assignment",
         "//csrc/ops:op_builder_utils",
+        "//csrc/ops:op_names",
         "//csrc/pjrt:pjrt_state",
         "//shims/torch:torch_headers",
         "@com_google_absl//absl/base:nullability",
@@ -1811,6 +1815,7 @@ torch_tpu_cc_test(
         "@com_google_absl//absl/types:span",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Parser",
+        "@xla//xla:future",
         "@xla//xla:shape_util",
         "@xla//xla:xla_data_proto_cc",
         "@xla//xla:xla_proto_cc",
@@ -1822,6 +1827,8 @@ torch_tpu_cc_test(
         "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/pjrt/plugin/xla_tpu:xla_tpu_pjrt_client",  # buildcleaner: keep
         "@xla//xla/service:computation_layout",
+        "@xla//xla/service:device_assignment",
+        "@xla//xla/service:hlo_module_config",
     ],
 )
 
