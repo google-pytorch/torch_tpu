@@ -322,6 +322,7 @@ torch_tpu_cc_test(
         "//csrc/eager:tensor_to_buffer",
         "//csrc/eager:traversal",
         "//csrc/ops:op_builder_utils",
+        "//csrc/ops:op_names",
         "//shims/torch:aten_headers",
         "//shims/torch/c10/core:base_headers",
         "@com_google_absl//absl/container:inlined_vector",

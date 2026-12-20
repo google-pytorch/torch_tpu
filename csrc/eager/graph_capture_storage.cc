@@ -51,6 +51,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/eager_mode.h"
+#include "csrc/eager/events_queue.h"
 #include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/storage_slot.h"
 #include "csrc/ops/op_names.h"
@@ -126,7 +127,7 @@ struct GraphCaptureStorageState {
 };
 
 // Validates that both the thread's current stream and the active stream on
-// `device_index` match the graph capture stream.
+// `device_index` belong to the active graph capture.
 absl::Status ValidateCaptureStreamForDevice(
     const GraphCaptureStorageState& state,
     const c10::DeviceIndex device_index) {
@@ -368,26 +369,39 @@ class ActiveCaptureStorage {
   absl::StatusOr<DeviceBufferRef> CreateHostInput(
       const at::Tensor& host, const c10::DeviceIndex device_index,
       std::optional<CustomLayout> custom_layout) ABSL_LOCKS_EXCLUDED(mu_) {
-    absl::MutexLock lock(mu_);
-    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Checked by caller.
-        IsActiveCaptureLocked(), error::kInternal)
-        << "no graph capture is in progress";
-    TT_RETURN_IF_ERROR(ValidateCaptureStreamForDevice(*state_, device_index));
-    const DeviceStreamId stream = state_->capture_stream;
-    TT_ASSIGN_OR_RETURN(TpuLayout layout, ResolveTpuLayout(host));
-    Shape placeholder_shape(std::move(layout.sizes), layout.element_type);
-    if (custom_layout.has_value()) {
-      placeholder_shape.set_layout(std::move(*custom_layout));
+    std::optional<DeviceBufferRef> placeholder;
+    {
+      absl::MutexLock lock(mu_);
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Checked by caller.
+          IsActiveCaptureLocked(), error::kInternal)
+          << "no graph capture is in progress";
+      TT_RETURN_IF_ERROR(ValidateCaptureStreamForDevice(*state_, device_index));
+      const DeviceStreamId stream{
+          .device_index = device_index,
+          .stream_id = GetCurrentStreamId(device_index),
+      };
+      TT_ASSIGN_OR_RETURN(TpuLayout layout, ResolveTpuLayout(host));
+      Shape placeholder_shape(std::move(layout.sizes), layout.element_type);
+      if (custom_layout.has_value()) {
+        placeholder_shape.set_layout(std::move(*custom_layout));
+      }
+      TT_ASSIGN_OR_RETURN(DeviceBufferRef created,
+                          DeviceBufferList::CreatePendingExecution(
+                              std::move(placeholder_shape), stream.device_index,
+                              stream.stream_id));
+      // Only the replays of the graph provide the contents of the placeholder.
+      created.device_buffer_list()->SetAsError(
+          TensorAccessedByGraphCaptureError());
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=capture_begin always enrolls
+                     // capture_stream before creating host inputs.
+          RecordCapturedHostCopy(created.device_index(), created.stream_id(),
+                                 created),
+          error::kInternal)
+          << "capturing stream is not enrolled for host copy recording";
+      state_->host_inputs.emplace(created, host);
+      placeholder.emplace(std::move(created));
     }
-    TT_ASSIGN_OR_RETURN(DeviceBufferRef placeholder,
-                        DeviceBufferList::CreatePendingExecution(
-                            std::move(placeholder_shape), stream.device_index,
-                            stream.stream_id));
-    // Only the replays of the graph provide the contents of the placeholder.
-    placeholder.device_buffer_list()->SetAsError(
-        TensorAccessedByGraphCaptureError());
-    state_->host_inputs.emplace(placeholder, host);
-    return placeholder;
+    return std::move(*placeholder);
   }
 
   void RecordCreatedStorage(const c10::Storage& storage)
@@ -585,9 +599,10 @@ class ActiveCaptureStorage {
   }
 
   // Lock ordering:
-  // - `mu_` -> `ActiveGraphCapture::mu_` (via `GetActiveGraphCaptureId()`); the
-  //   latter only runs stream-state callbacks and never enters storage
-  //   tracking.
+  // - `mu_` -> `ActiveGraphCapture::mu_` (via `GetActiveGraphCaptureId()`).
+  // - `mu_` -> `StreamState::mu_` (via `ValidateGraphCaptureStream()` ->
+  //   `IsStreamCapturing()`); `events_queue` never enters storage tracking, and
+  //   `RecordCapturedHostCopy()` runs only after releasing `mu_`.
   // - No concurrent TPU tensor access is permitted while capture is active, and
   //   all storage and buffer drops happen after releasing `mu_`.
   absl::Mutex mu_;

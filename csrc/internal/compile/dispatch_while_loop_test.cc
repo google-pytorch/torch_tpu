@@ -3553,5 +3553,61 @@ TEST_F(DispatchWhileLoopTest, StackChunkRejectsInvalidParameters) {
   }
 }
 
+TEST_F(DispatchWhileLoopTest, PropagatesSideEffectsFromCondAndBody) {
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+
+  // Pure cond and body—even with multi-device DA—produce OpSideEffects::kNone.
+  const std::shared_ptr<ContextedModule> pure_cond =
+      CreateModule(kBasicCondMlir);
+  const std::shared_ptr<ContextedModule> pure_body =
+      CreateModule(kBasicBodyMlir);
+  pure_body->set_device_assignment(
+      DeviceAssignment(/*local=*/{0, 1}, /*global=*/{0, 1, 2, 3}));
+  const std::vector<at::Tensor> pure_results =
+      PyCreateWhileLoopOp({i, x}, {}, pure_cond, pure_body);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef pure_buf,
+                          GetBuffer(pure_results[0]));
+  EXPECT_EQ(pure_buf.deferred_op()->side_effects(), OpSideEffects::kNone);
+
+  // Side effects on cond propagate through while_loop and ExtractMlirFromGraph.
+  const std::shared_ptr<ContextedModule> effectful_cond =
+      CreateModule(kBasicCondMlir);
+  effectful_cond->MarkSideEffects(OpSideEffects::kLocal);
+  const std::vector<at::Tensor> cond_results = PyCreateWhileLoopOp(
+      {i, x}, {}, effectful_cond, CreateModule(kBasicBodyMlir));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef cond_buf,
+                          GetBuffer(cond_results[0]));
+  EXPECT_EQ(cond_buf.deferred_op()->side_effects(), OpSideEffects::kLocal);
+  TT_ASSERT_OK_AND_ASSIGN(const ContextedModule extracted_cond_loop,
+                          ExtractMlirFromGraph({i, x}, cond_results,
+                                               /*use_stablehlo_bounds=*/false));
+  EXPECT_EQ(extracted_cond_loop.side_effects(), OpSideEffects::kLocal);
+
+  // Collective in body automatically marks body ContextedModule and while_loop.
+  constexpr std::string_view kBodyWithAllReduceMlir = R"mlir(
+    module {
+      func.func @main(%i: tensor<i32>, %x: tensor<2x3xf32>) -> (tensor<i32>, tensor<2x3xf32>) {
+        %r = "stablehlo.all_reduce"(%x) <{
+          replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>
+        }> ({
+        ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+          %s = stablehlo.add %a, %b : tensor<f32>
+          stablehlo.return %s : tensor<f32>
+        }) : (tensor<2x3xf32>) -> tensor<2x3xf32>
+        return %i, %r : tensor<i32>, tensor<2x3xf32>
+      }
+    }
+  )mlir";
+  const std::shared_ptr<ContextedModule> collective_body =
+      CreateModule(kBodyWithAllReduceMlir);
+  EXPECT_EQ(collective_body->side_effects(), OpSideEffects::kCollective);
+  const std::vector<at::Tensor> body_results =
+      PyCreateWhileLoopOp({i, x}, {}, pure_cond, collective_body);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef body_buf,
+                          GetBuffer(body_results[0]));
+  EXPECT_EQ(body_buf.deferred_op()->side_effects(), OpSideEffects::kCollective);
+}
+
 }  // namespace
 }  // namespace torch_tpu
