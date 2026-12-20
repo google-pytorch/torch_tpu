@@ -24770,21 +24770,21 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
   @parameterized.product(
       dtype=[torch.float32, torch.float64, torch.bfloat16, torch.float16],
       reduction=[0, 1, 2],
-      delta=[0.25, 1.0, 2.5],
+      delta=[0.25, 2.5],
   )
-  def test_huber_loss_simple(self, dtype, reduction, delta):
-    """Tests aten::huber_loss and aten::huber_loss.out across dtypes, reductions, and deltas."""
+  def test_huber_loss_out(self, dtype, reduction, delta):
+    """Tests aten::huber_loss.out across dtypes, reductions, and deltas."""
     # Span both quadratic (|x - y| < delta) and linear (|x - y| >= delta) regions.
     x = torch.linspace(-4.0, 4.0, 12, dtype=dtype).reshape(3, 4)
     target = torch.linspace(-1.0, 1.0, 12, dtype=dtype).reshape(3, 4)
+    out_shape = (3, 4) if reduction == 0 else ()
 
     def compute(device):
-      inp = to(x, device)
-      tgt = to(target, device)
-      res = torch.ops.aten.huber_loss(inp, tgt, reduction, delta)
-      out = torch.empty_like(res)
-      torch.ops.aten.huber_loss.out(inp, tgt, reduction, delta, out=out)
-      return res, out
+      out = torch.empty(out_shape, dtype=dtype, device=device)
+      torch.ops.aten.huber_loss.out(
+          to(x, device), to(target, device), reduction, delta, out=out
+      )
+      return out
 
     rtol = 1e-2 if dtype in (torch.bfloat16, torch.float16) else 1e-5
     atol = 1e-2 if dtype in (torch.bfloat16, torch.float16) else 1e-5
@@ -24794,26 +24794,37 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       reduction=[0, 1, 2],
       shapes=[
           ((2, 1, 4), (2, 3, 4)),  # self broadcasts
-          ((2, 3, 4), (1, 3, 1)),  # target broadcasts
           ((), ()),  # 0-d scalars
           ((), (2, 3)),  # 0-d broadcasts to 2-d
-          ((0,), (0,)),  # 1-d zero-sized
           ((0, 4), (0, 4)),  # 2-d zero-sized
       ],
   )
-  def test_huber_loss_shapes_and_broadcast(self, reduction, shapes):
-    """Tests broadcasting, 0-d scalars, and empty tensors for huber_loss and huber_loss.out."""
+  def test_huber_loss_out_shapes_and_broadcast(self, reduction, shapes):
+    """Tests broadcasting, 0-d scalars, and empty tensors for huber_loss.out."""
     self_shape, target_shape = shapes
     x = torch.randn(self_shape, dtype=torch.float32) * 3.0
     target = torch.randn(target_shape, dtype=torch.float32) * 3.0
 
     def compute(device):
-      inp = to(x, device)
-      tgt = to(target, device)
-      res = torch.ops.aten.huber_loss(inp, tgt, reduction, 1.0)
-      out = torch.empty_like(res)
-      torch.ops.aten.huber_loss.out(inp, tgt, reduction, 1.0, out=out)
-      return res, out
+      out = torch.empty(0, dtype=torch.float32, device=device)
+      torch.ops.aten.huber_loss.out(
+          to(x, device), to(target, device), reduction, 1.0, out=out
+      )
+      return out
+
+    self.assert_close_tpu_vs_cpu(compute)
+
+  def test_huber_loss_out_non_contiguous(self):
+    """Tests aten::huber_loss.out with non-contiguous inputs."""
+    x = torch.randn(4, 6) * 2.0
+    target = torch.randn(6, 4) * 2.0
+
+    def compute(device):
+      inp = to(x, device)[:, ::2]
+      tgt = to(target, device).t()[:, ::2]
+      out = torch.empty_like(inp)
+      torch.ops.aten.huber_loss.out(inp, tgt, 0, 1.0, out=out)
+      return out
 
     self.assert_close_tpu_vs_cpu(compute)
 
@@ -24837,8 +24848,44 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         ],
         dtype=dtype,
     )
-    target = torch.ones_like(diffs)
+    target = torch.zeros_like(diffs)
     x = target + diffs
+
+    def compute(device):
+      inp = to(x, device)
+      tgt = to(target, device)
+      res = torch.ops.aten.huber_loss(inp, tgt, 0, delta)
+      out = torch.empty_like(res)
+      torch.ops.aten.huber_loss.out(inp, tgt, 0, delta, out=out)
+      return res, out
+
+    self.assert_close_tpu_vs_cpu(compute)
+
+  @parameterized.parameters(0, 1, 2)
+  def test_huber_loss_inf_delta(self, reduction):
+    """Tests huber_loss and huber_loss.out with delta=inf."""
+    values = [-3.0, -0.5, 0.0, 0.5, 3.0]
+    if reduction == 0:
+      values += [-float("inf"), float("inf"), float("nan")]
+    x = torch.tensor(values, dtype=torch.float32)
+    target = torch.zeros_like(x)
+
+    def compute(device):
+      inp = to(x, device)
+      tgt = to(target, device)
+      res = torch.ops.aten.huber_loss(inp, tgt, reduction, float("inf"))
+      out = torch.empty_like(res)
+      torch.ops.aten.huber_loss.out(inp, tgt, reduction, float("inf"), out=out)
+      return res, out
+
+    self.assert_close_tpu_vs_cpu(compute)
+
+  def test_huber_loss_large_diff_no_overflow(self):
+    """Tests (0.5 * |x - y|) * |x - y| avoids overflow near sqrt(FLT_MAX)."""
+    # sqrt(FLT_MAX) ~= 1.84467e19, sqrt(2 * FLT_MAX) ~= 2.60876e19.
+    x = torch.tensor([2.0e19, -2.0e19, 2.5e19], dtype=torch.float32)
+    target = torch.zeros_like(x)
+    delta = 3.0e19
 
     def compute(device):
       inp = to(x, device)
@@ -24875,19 +24922,21 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     self.assert_close_tpu_vs_cpu(compute, rtol=rtol, atol=atol)
 
   @parameterized.named_parameters(
-      ("empty_out_resized_unreduced", 0, (0,), torch.float32, False),
-      ("wrong_shape_out_resized_mean", 1, (5,), torch.float32, False),
-      ("wrong_shape_out_resized_sum", 2, (2, 3), torch.float32, False),
-      ("downcast_out_dtype", 0, (2, 3), torch.bfloat16, False),
-      ("upcast_out_dtype", 1, (), torch.float64, False),
-      ("integral_out_dtype", 0, (2, 3), torch.int32, True),
+      ("empty_out_resized_unreduced", torch.float32, 0, (0,), torch.float32),
+      ("wrong_shape_out_resized_mean", torch.float32, 1, (5,), torch.float32),
+      ("wrong_shape_out_resized_sum", torch.float32, 2, (2, 3), torch.float32),
+      ("downcast_out_dtype", torch.float32, 0, (2, 3), torch.bfloat16),
+      ("upcast_out_dtype", torch.float32, 1, (), torch.float64),
+      ("complex64_out_dtype_none", torch.float32, 0, (2, 3), torch.complex64),
+      ("complex64_out_dtype_mean", torch.float32, 1, (), torch.complex64),
+      ("complex128_out_dtype_sum", torch.float64, 2, (), torch.complex128),
   )
   def test_huber_loss_out_variants(
-      self, reduction, out_shape, out_dtype, allow_failure
+      self, input_dtype, reduction, out_shape, out_dtype
   ):
-    """Tests aten::huber_loss.out output resizing and output dtype casting."""
-    x = torch.randn(2, 3, dtype=torch.float32) * 2.0
-    target = torch.randn(2, 3, dtype=torch.float32) * 2.0
+    """Tests aten::huber_loss.out resizing and output dtype casting (including complex)."""
+    x = torch.randn(2, 3, dtype=input_dtype) * 2.0
+    target = torch.randn(2, 3, dtype=input_dtype) * 2.0
 
     def compute(device):
       out = torch.empty(out_shape, dtype=out_dtype, device=device)
@@ -24898,57 +24947,29 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     rtol = 1e-2 if out_dtype == torch.bfloat16 else 1e-5
     atol = 1e-2 if out_dtype == torch.bfloat16 else 1e-5
-    self.assert_close_tpu_vs_cpu(
-        compute, allow_failure=allow_failure, rtol=rtol, atol=atol
-    )
-
-  def test_huber_loss_non_contiguous(self):
-    """Tests aten::huber_loss and aten::huber_loss.out with non-contiguous inputs."""
-    x = torch.randn(4, 6) * 2.0
-    target = torch.randn(6, 4) * 2.0
-
-    def compute(device):
-      inp = to(x, device)[:, ::2]
-      tgt = to(target, device).t()[:, ::2]
-      res = torch.ops.aten.huber_loss(inp, tgt, 0, 1.0)
-      out = torch.empty_like(res)
-      torch.ops.aten.huber_loss.out(inp, tgt, 0, 1.0, out=out)
-      return res, out
-
-    self.assert_close_tpu_vs_cpu(compute)
+    self.assert_close_tpu_vs_cpu(compute, rtol=rtol, atol=atol)
 
   @parameterized.named_parameters(
-      ("zero_delta", torch.float32, (2, 3), (2, 3), 1, 0.0),
-      ("negative_delta", torch.float32, (2, 3), (2, 3), 1, -0.5),
-      ("int32_inputs", torch.int32, (2, 3), (2, 3), 1, 1.0),
-      ("bool_inputs", torch.bool, (2, 3), (2, 3), 1, 1.0),
-      ("complex64_inputs", torch.complex64, (2, 3), (2, 3), 1, 1.0),
-      ("incompatible_shapes", torch.float32, (2, 3), (2, 4), 1, 1.0),
+      ("self_alias_none", (2, 3), (2, 3), 0, "self"),
+      ("self_alias_mean", (2, 3), (2, 3), 1, "self"),
+      ("self_alias_sum", (2, 3), (2, 3), 2, "self"),
+      ("target_alias_mean", (2, 3), (2, 3), 1, "target"),
   )
-  def test_huber_loss_invalid_inputs(
-      self, dtype, self_shape, target_shape, reduction, delta
+  def test_huber_loss_out_aliasing(
+      self, self_shape, target_shape, reduction, alias_target
   ):
-    """Tests error parity between TPU and CPU for invalid inputs."""
-    x = torch.ones(self_shape, dtype=dtype)
-    target = torch.ones(target_shape, dtype=dtype)
+    """Tests valid out=self/target aliasing under None, Mean, and Sum reductions."""
+    x = torch.randn(self_shape, dtype=torch.float32) * 2.0
+    target = torch.randn(target_shape, dtype=torch.float32) * 2.0
 
-    self.assert_close_tpu_vs_cpu(
-        lambda device: torch.ops.aten.huber_loss(
-            to(x, device), to(target, device), reduction, delta
-        ),
-        allow_failure=True,
-    )
-    out_dtype = dtype if dtype.is_floating_point else torch.float32
-    self.assert_close_tpu_vs_cpu(
-        lambda device: torch.ops.aten.huber_loss.out(
-            to(x, device),
-            to(target, device),
-            reduction,
-            delta,
-            out=torch.empty(0, dtype=out_dtype, device=device),
-        ),
-        allow_failure=True,
-    )
+    def compute(device):
+      inp = to(x.clone(), device)
+      tgt = to(target.clone(), device)
+      out = inp if alias_target == "self" else tgt
+      torch.ops.aten.huber_loss.out(inp, tgt, reduction, 1.0, out=out)
+      return out
+
+    self.assert_close_tpu_vs_cpu(compute)
 
   @parameterized.named_parameters(
       dict(

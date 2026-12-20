@@ -7014,6 +7014,24 @@ module {
     ):
       torch.ops.aten.nll_loss_nd(t, target, None, 3, -100)
 
+  @et.why_tpu_only(
+      "PyTorch CUDA huber_loss does not validate integer reduction values."
+  )
+  def test_huber_loss_invalid_reduction(self):
+    x = torch.ones(2, 3, device=et.device(), dtype=torch.float32)
+    target = torch.ones(2, 3, device=et.device(), dtype=torch.float32)
+    out = torch.empty(0, device=et.device(), dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""huber_loss(): unrecognized reduction mode 3""",
+    ):
+      torch.ops.aten.huber_loss(x, target, 3, 1.0)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""huber_loss(): unrecognized reduction mode 3""",
+    ):
+      torch.ops.aten.huber_loss.out(x, target, 3, 1.0, out=out)
+
   @et.why_tpu_only("torch.tpu.allow_excess_precision is TPU-specific.")
   def test_allow_excess_precision_after_compilation(self):
     # Run an op to initialize the TPU device and compilation context.
