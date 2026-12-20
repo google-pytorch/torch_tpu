@@ -266,7 +266,7 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateCapturedDeferredOp(
           std::move(params.inputs), std::move(params.op_param_cache_keys),
           std::move(params.output_shapes), params.split_mode,
           std::move(params.donated_indices),
-          std::move(params.device_assignment)));
+          std::move(params.device_assignment), params.side_effects));
   RecordDeferredOpCreated(results[0].device_buffer_list());
   return results;
 }
@@ -297,7 +297,7 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
           std::move(params.inputs), std::move(params.op_param_cache_keys),
           std::move(params.output_shapes), params.split_mode,
           std::move(params.donated_indices),
-          std::move(params.device_assignment)));
+          std::move(params.device_assignment), params.side_effects));
 
   switch (eager_mode) {
     case EagerMode::kDeferNever:

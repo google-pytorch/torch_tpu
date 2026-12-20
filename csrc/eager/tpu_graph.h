@@ -85,10 +85,10 @@ namespace torch_tpu {
 //
 // Storages and replay:
 // - First reads of pre-existing tensor storages capture placeholders so every
-//   replay reads their runtime contents anew; likewise, non-blocking copies
-//   from pinned CPU tensors copy their runtime contents asynchronously at
-//   replay start (as on CUDA, the host must not mutate them until the replay's
-//   transfers complete).
+//   replay reads their runtime contents anew; likewise, live non-blocking
+//   copies from pinned CPU tensors are scheduled asynchronously at their
+//   captured timeline positions during replay (as on CUDA, the host must not
+//   mutate them until the replay's transfers complete).
 // - Every replay overwrites captured output storages (both pre-existing and
 //   live capture-created storages), executes precompiled stages with input
 //   buffer donation suppressed so captured inputs remain valid across replays,
@@ -174,6 +174,20 @@ class TpuGraphImpl final : public at::GraphImplInterface {
 
   using Input = std::variant<StorageInput, HostInput>;
 
+  // A host-to-device copy from `HostInput` at `input_idx` executed at its
+  // captured timeline position.
+  struct HostCopyTimelineItem {
+    size_t input_idx = 0;
+  };
+
+  // A compiled or eager-traversal execution of `Stage` at `stage_idx`.
+  struct StageTimelineItem {
+    size_t stage_idx = 0;
+  };
+
+  // An ordered replay step (either a pinned host copy or a stage execution).
+  using TimelineItem = std::variant<HostCopyTimelineItem, StageTimelineItem>;
+
   // A tensor storage that every replay overwrites with the buffer from
   // `source`.
   struct StorageWrite {
@@ -215,9 +229,16 @@ class TpuGraphImpl final : public at::GraphImplInterface {
   at::MempoolId_t PoolImpl() const;
   // Compiles captured stages into PJRT executables.
   void InstantiateLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  // Registers `HostInput` for a `HostCopyCaptureSegment` placeholder into
+  // `inputs_` and `sources`, returning its `InputRef`.
+  InputRef RegisterHostInputLocked(const DeviceBufferRef& placeholder,
+                                   const CapturedGraphStorages& captured,
+                                   SourceMap& sources)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   // Returns the source at replay time of `buffer`, a buffer used during
-  // capture. Adds the input storage or pinned CPU tensor that `buffer` stands
-  // for to `inputs_` on its first use.
+  // capture. Adds the input storage that `buffer` stands for to `inputs_` on
+  // its first use; `HostCopyCaptureSegment` placeholders must already be
+  // registered in `sources`.
   ArgSource ResolveCapturedBufferLocked(const DeviceBufferRef& buffer,
                                         const CapturedGraphStorages& captured,
                                         SourceMap& sources)
@@ -242,32 +263,40 @@ class TpuGraphImpl final : public at::GraphImplInterface {
                                  SourceMap& sources)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void FinishCaptureEndLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-  // Reads storage inputs and validates host inputs and write targets before
-  // scheduling any host-to-device transfers, then returns the replay input
-  // buffers.
-  std::vector<DeviceBufferRef> ReadInputsAndValidateTargetsLocked() const
-      ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  // Validates all input and output storages before any host-to-device transfer
+  // or stream flush, returning staged `DeviceBufferRef`s for `StorageInput`s
+  // and `std::nullopt` for `HostInput`s.
+  [[nodiscard]] std::vector<std::optional<DeviceBufferRef>>
+  ValidateAndStageStorageInputsLocked() const ABSL_SHARED_LOCKS_REQUIRED(mu_);
   // Enqueues materialization once for all deferred buffers consumed by stages
   // so multi-stage replays do not insert redundant graph breaks.
-  void MaterializeStageInputsLocked(absl::Span<const DeviceBufferRef> inputs)
-      const ABSL_SHARED_LOCKS_REQUIRED(mu_);
+  void MaterializeStageInputsLocked(
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs) const
+      ABSL_SHARED_LOCKS_REQUIRED(mu_);
   static void CollectDeferredArgSource(
-      const ArgSource& source, absl::Span<const DeviceBufferRef> inputs,
+      const ArgSource& source,
+      absl::Span<const std::optional<DeviceBufferRef>> staged_inputs,
       std::vector<bool>& seen_input,
       std::vector<DeviceBufferRef>& deferred_inputs);
   static DeviceBufferRef ResolveSingleArg(
-      const ArgSource& source, absl::Span<const DeviceBufferRef> inputs,
+      const ArgSource& source,
+      absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
       const std::vector<std::vector<DeviceBufferRef>>& stage_outputs);
   static std::vector<DeviceBufferRef> ResolveStageArgs(
-      const Stage& stage, absl::Span<const DeviceBufferRef> inputs,
+      const Stage& stage,
+      absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
       const std::vector<std::vector<DeviceBufferRef>>& stage_outputs);
   void ApplyWritesLocked(
-      absl::Span<const DeviceBufferRef> inputs,
+      absl::Span<const std::optional<DeviceBufferRef>> resolved_inputs,
       const std::vector<std::vector<DeviceBufferRef>>& stage_outputs) const
       ABSL_SHARED_LOCKS_REQUIRED(mu_);
   void DebugDumpImpl(const std::string& path);
-  // Serializes the StableHLO MLIR of all retained captured eager stages and the
-  // HLO of precompiled stages.
+  static void AppendHostCopyDebugMarker(const HostCopyTimelineItem& host_item,
+                                        std::string& dump);
+  [[nodiscard]] static std::string StageDebugText(
+      const Stage& stage, std::unique_ptr<mlir::MLIRContext>& mlir_context);
+  // Serializes the StableHLO MLIR of all retained captured eager stages, the
+  // HLO of precompiled stages, and interleaved host-copy timeline markers.
   std::string BuildDebugDumpTextLocked() const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
@@ -286,6 +315,8 @@ class TpuGraphImpl final : public at::GraphImplInterface {
   bool has_attempted_capture_ ABSL_GUARDED_BY(mu_) = false;
   std::shared_ptr<const CompilationContext> compilation_context_
       ABSL_GUARDED_BY(mu_);
+  // Ordered sequence of host copies and stages to execute on replay.
+  std::vector<TimelineItem> timeline_ ABSL_GUARDED_BY(mu_);
   std::vector<Input> inputs_ ABSL_GUARDED_BY(mu_);
   std::vector<StorageWrite> writes_ ABSL_GUARDED_BY(mu_);
   std::vector<Stage> stages_ ABSL_GUARDED_BY(mu_);

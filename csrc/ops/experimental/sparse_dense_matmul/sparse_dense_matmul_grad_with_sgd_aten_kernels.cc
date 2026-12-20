@@ -219,6 +219,9 @@ at::Tensor AtenSparseDenseMatmulGradWithSgd(
               TT_ASSIGN_OR_THROW(
                   std::vector<int64_t> device_assignment,  // INT_VEC_OK
                   GetWorldDeviceAssignment());
+              const OpSideEffects side_effects =
+                  device_assignment.size() > 1 ? OpSideEffects::kCollective
+                                               : OpSideEffects::kNone;
 
               TT_ASSIGN_OR_THROW(const DeviceBufferRef table_buf,
                                  GetBuffer(embedding_table));
@@ -231,7 +234,8 @@ at::Tensor AtenSparseDenseMatmulGradWithSgd(
                        .out_layout = table_buf.shape().layout(),
                        .op_param_cache_keys = std::move(param_keys),
                        .donated_indices = {4},
-                       .device_assignment = std::move(device_assignment)})));
+                       .device_assignment = std::move(device_assignment),
+                       .side_effects = side_effects})));
 
               return MakeTensor(results);
             });

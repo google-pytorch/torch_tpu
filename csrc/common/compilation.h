@@ -39,6 +39,7 @@
 #include "csrc/common/shape.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/ops/op_builder_utils.h"
+#include "csrc/ops/op_names.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
@@ -372,6 +373,16 @@ class ContextedModule {
   void set_device_assignment(DeviceAssignment device_assignment) {
     device_assignment_ = std::move(device_assignment);
   }
+
+  // Side-effect and collective classification of this module (e.g.,
+  // collectives, I/O ops, or multi-device SparseCore ops). Lazily inspected
+  // from the MLIR module on first query and merged monotonically with
+  // `MarkSideEffects()`. Safe for concurrent calls to `side_effects()`,
+  // `GetCacheKeyFingerprint()`, and `GetSerializedBytecode()` while the
+  // underlying MLIR module is not mutated.
+  [[nodiscard]] OpSideEffects side_effects() const;
+
+  void MarkSideEffects(OpSideEffects side_effects);
 
  private:
   struct CachedArtifacts;

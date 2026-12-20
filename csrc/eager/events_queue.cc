@@ -322,7 +322,7 @@ class GlobalCollectivesOrder {
 using CrossStreamDataDependency = xla::Future<void>;
 using WorkQueueItem =
     std::variant<EagerExecution, CompiledExecution, SnapshotRequest,
-                 CrossStreamWait, CrossStreamDataDependency>;
+                 CrossStreamWait, CrossStreamDataDependency, CapturedHostCopy>;
 
 class StreamState {
  public:
@@ -410,11 +410,12 @@ class StreamState {
         return std::nullopt;
       }
       DeferredOpEvent event;
-      if (IsSideEffectingOp(deferred_op->op_name())) {
+      if (IsSideEffectingOp(*deferred_op)) {
         ABSL_VLOG(3) << "[DeferredOpEvent] Created side-effecting event for "
                      << device_buffer_list.get() << "("
                      << ToString(deferred_op->op_name()) << ")";
         event.side_effects = device_buffer_list;
+        event.is_distributed = HasCollectives(deferred_op->side_effects());
         event.is_split_before = IsSplitBefore(deferred_op->split_mode());
       } else {
         ABSL_VLOG(3)
@@ -437,6 +438,7 @@ class StreamState {
     // If neither is valid, that indicates the DeviceBufferList has been freed.
     std::weak_ptr<DeviceBufferList> no_side_effects;
     absl_nullable std::shared_ptr<DeviceBufferList> side_effects;
+    bool is_distributed = false;
     bool is_split_before = false;
 
     // If compute_hash is true, this will contain a minimal hash of the
@@ -658,9 +660,13 @@ class StreamState {
   }
 
   // Records that the graph capture in progress on this stream, if any, has
-  // ended.
+  // ended, dropping any leftover capture-only host copies if capture ended
+  // without draining `work_queue_`.
   void EndGraphCapture() ABSL_LOCKS_EXCLUDED(mu_) {
     absl::MutexLock lock(mu_);
+    std::erase_if(work_queue_, [](const WorkQueueItem& item) {
+      return std::holds_alternative<CapturedHostCopy>(item);
+    });
     SetCapturingGraphLocked(false);
   }
 
@@ -800,6 +806,17 @@ class StreamState {
             .task = std::move(execution_task),
             .stream = {.device_index = device_index, .stream_id = stream_id},
         });
+  }
+
+  [[nodiscard]] bool RecordCapturedHostCopy(DeviceBufferRef placeholder)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (!is_capturing_graph_) {
+      return false;
+    }
+    work_queue_.push_back(
+        CapturedHostCopy{.placeholder = std::move(placeholder)});
+    return true;
   }
 
   void WriteBackMaterializationFutures(
@@ -1246,18 +1263,21 @@ class StreamState {
   // and QueryStream() may return true.
   bool materializing_ ABSL_GUARDED_BY(mu_) = false;
 
-  // Asserts that work_item is not a CrossStreamWait or
-  // CrossStreamDataDependency, and returns the underlying item.
+  // Asserts that work_item is not a CrossStreamWait, CrossStreamDataDependency,
+  // or CapturedHostCopy, and returns the underlying item.
   static ReadyWorkItem ExtractReadyWorkItem(WorkQueueItem&& work_item) {
     if (auto* snapshot_request = std::get_if<SnapshotRequest>(&work_item)) {
       return std::move(*snapshot_request);
     } else if (auto* eager_execution =
                    std::get_if<EagerExecution>(&work_item)) {
       return std::move(*eager_execution);
-    } else {
-      auto& compiled_execution = std::get<CompiledExecution>(work_item);
-      return std::move(compiled_execution);
     }
+    auto* compiled_execution = std::get_if<CompiledExecution>(&work_item);
+    ABSL_CHECK(  // CRASH_OK=only ready work items reach ExtractReadyWorkItem.
+        compiled_execution != nullptr)
+        << "unexpected non-ready work item in materialization queue. This is "
+           "a TorchTPU bug.";
+    return std::move(*compiled_execution);
   }
 
   // Asserts that work_item is not a CrossStreamDataDependency and converts it
@@ -1272,6 +1292,9 @@ class StreamState {
     if (auto* snapshot_request = std::get_if<SnapshotRequest>(&work_item)) {
       return std::move(*snapshot_request);
     }
+    if (auto* captured_host_copy = std::get_if<CapturedHostCopy>(&work_item)) {
+      return std::move(*captured_host_copy);
+    }
     auto* cross_stream_wait = std::get_if<CrossStreamWait>(&work_item);
     ABSL_CHECK(cross_stream_wait != nullptr)  // CRASH_OK=graph capture never
                                               // enqueues
@@ -1283,10 +1306,14 @@ class StreamState {
   void RecordCollectiveDataDependencyLocked(const DeferredOpEvent& event,
                                             const EagerMode eager_mode)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    // Captured ops do not materialize or execute during capture, so registering
-    // them in GlobalCollectivesOrder would leave an unresolved dependency
-    // future and could trigger InsertGraphBreakLocked on captured ops.
-    if (event.side_effects == nullptr || is_capturing_graph_) {
+    // Only collective/cross-rank operations participate in
+    // GlobalCollectivesOrder; local side-effecting ops (such as non-collective
+    // effectful Pallas/scan/while ops or single-device SparseCore ops) are
+    // retained when dead without imposing cross-stream barriers that could
+    // stall an independent stream in defer-and-fuse mode. Captured ops do not
+    // materialize or execute during capture, so registering them would leave an
+    // unresolved dependency future.
+    if (!event.is_distributed || is_capturing_graph_) {
       return;
     }
     CollectiveDataDependency dependency =
@@ -1834,6 +1861,21 @@ void ClearAllStreams() {
     ResetStreamIdCounters();
     GlobalCollectivesOrder::Get().Reset();
   });
+}
+
+bool RecordCapturedHostCopy(const c10::DeviceIndex device_index,
+                            const c10::StreamId stream_id,
+                            DeviceBufferRef placeholder) {
+  ABSL_CHECK_NE(  // CRASH_OK=Must exit trace before capturing host copy
+      GetEagerMode(), EagerMode::kInternalCompileFxGraph)
+      << "Must exit FX trace mode before capturing a host copy. This is a "
+         "TorchTPU bug.";
+  if (StreamState* const stream_state =
+          FindStreamState(device_index, stream_id);
+      stream_state != nullptr) {
+    return stream_state->RecordCapturedHostCopy(std::move(placeholder));
+  }
+  return false;
 }
 
 void SetCorePinningMode(c10::DeviceIndex device_index, c10::StreamId stream_id,
