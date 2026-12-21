@@ -173,6 +173,29 @@ TEST(KernelUtilsTest, MakeKernelInputTypeTransform) {
     EXPECT_TRUE(xla::Shape::Equal()(operands[0]->shape(), expected))
         << operands[0]->shape();
   }
+
+  // Non-zero operand_idx bitcasts only the targeted operand.
+  const xla::Shape f32_input =
+      MakeUnboundedShape(xla::F32, /*rank=*/1, {xla::Tile({kTile})});
+  const xla::Shape pred_input =
+      MakeUnboundedShape(xla::PRED, /*rank=*/1, {xla::Tile({kTile})});
+  xla::HloComputation::Builder builder("main");
+  xla::HloInstruction* const p0 = builder.AddInstruction(
+      xla::HloInstruction::CreateParameter(0, f32_input, "p0"));
+  xla::HloInstruction* const p1 = builder.AddInstruction(
+      xla::HloInstruction::CreateParameter(1, pred_input, "p1"));
+  std::vector<xla::HloInstruction*> operands = {p0, p1};
+  OperandsTransform transform =
+      MakeKernelInputTypeTransform(xla::PRED, /*operand_idx=*/1);
+  ASSERT_NE(transform, nullptr);
+  transform(builder, absl::MakeSpan(operands));
+  EXPECT_EQ(operands[0], p0);
+  ASSERT_EQ(operands[1]->opcode(), xla::HloOpcode::kBitcast);
+  EXPECT_EQ(operands[1]->operand(0), p1);
+  xla::Shape expected = pred_input;
+  expected.set_element_type(xla::U8);
+  EXPECT_TRUE(xla::Shape::Equal()(operands[1]->shape(), expected))
+      << operands[1]->shape();
 }
 
 TEST(KernelUtilsTest, UnaryOpExtentlessKeyDistinguishesSignature) {

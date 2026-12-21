@@ -131,12 +131,12 @@ BitcastToLogical1D(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
 // unchanged.
 [[nodiscard]] xla::PrimitiveType KernelInputType(xla::PrimitiveType type);
 
-// Returns an `OperandsTransform` that replaces parameter 0, of element type
-// `type`, by an HLO bitcast to `KernelInputType(type)`, or null if they're the
-// same. Unbounded dynamic HLO bitcasts require libtpu 0.0.54.dev20261125 or
-// newer.
+// Returns an `OperandsTransform` that replaces `operands[operand_idx]`, of
+// element type `type`, by an HLO bitcast to `KernelInputType(type)`, or null if
+// they're the same. Unbounded dynamic HLO bitcasts require libtpu
+// 0.0.54.dev20261125 or newer.
 [[nodiscard]] OperandsTransform MakeKernelInputTypeTransform(
-    xla::PrimitiveType type);
+    xla::PrimitiveType type, int operand_idx = 0);
 
 // Whether libtpu supports unbounded dynamic HLO bitcasts, which XLA:TPU added
 // in libtpu 0.0.54.dev20261125.
@@ -169,8 +169,8 @@ BitcastToLogical1D(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
 
 // Whether `shapes` resolve to exactly the on-device `layouts`, e.g. those a
 // kernel was compiled for.
-bool HasDeviceLayouts(absl::Span<const Shape> shapes,
-                      absl::Span<const xla::Layout> layouts);
+[[nodiscard]] bool HasDeviceLayouts(absl::Span<const Shape> shapes,
+                                    absl::Span<const xla::Layout> layouts);
 
 }  // namespace torch_tpu
 

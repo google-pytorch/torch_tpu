@@ -197,23 +197,27 @@ xla::PrimitiveType KernelInputType(const xla::PrimitiveType type) {
   }
 }
 
-OperandsTransform MakeKernelInputTypeTransform(const xla::PrimitiveType type) {
+OperandsTransform MakeKernelInputTypeTransform(const xla::PrimitiveType type,
+                                               const int operand_idx) {
   const xla::PrimitiveType kernel_type = KernelInputType(type);
   if (kernel_type == type) {
     return nullptr;
   }
-  return [type, kernel_type](xla::HloComputation::Builder& builder,
-                             absl::Span<xla::HloInstruction*> operands) {
-    ABSL_CHECK(!operands.empty())  // CRASH_OK=kernel construction bug
-        << "The kernel has no input to bitcast. This is a TorchTPU bug.";
+  return [type, kernel_type, operand_idx](
+             xla::HloComputation::Builder& builder,
+             absl::Span<xla::HloInstruction*> operands) {
+    ABSL_CHECK(operand_idx >= 0 &&  // CRASH_OK=kernel construction bug
+               operand_idx < static_cast<int>(operands.size()))
+        << "The kernel has no operand " << operand_idx
+        << " to bitcast. This is a TorchTPU bug.";
     ABSL_CHECK_EQ(  // CRASH_OK=kernel construction bug
-        operands[0]->shape().element_type(), type)
+        operands[operand_idx]->shape().element_type(), type)
         << "The kernel input has an unexpected element type. This is a "
            "TorchTPU bug.";
-    xla::Shape shape = operands[0]->shape();
+    xla::Shape shape = operands[operand_idx]->shape();
     shape.set_element_type(kernel_type);
-    operands[0] = builder.AddInstruction(
-        xla::HloInstruction::CreateBitcast(shape, operands[0]));
+    operands[operand_idx] = builder.AddInstruction(
+        xla::HloInstruction::CreateBitcast(shape, operands[operand_idx]));
   };
 }
 
