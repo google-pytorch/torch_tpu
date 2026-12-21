@@ -4910,44 +4910,6 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     )
     return nll.cpu(), loss.cpu(), grad_list.cpu(), grad_tensor.cpu()
 
-  def test_ctc_loss_zero_infinity_false_impossible_alignment(self):
-    """Covers +inf loss and NaN/0 gradients under impossible alignment."""
-    logits = torch.randn(4, 2, 5)
-    log_probs = torch.nn.functional.log_softmax(
-        logits, dim=-1, dtype=torch.float32
-    )
-    targets_imp = torch.tensor(
-        [[1, 2, 3, 4, 1, 2], [1, 2, 1, 2, 1, 2]], dtype=torch.long
-    )
-    in_lens_imp = torch.tensor([3, 4], dtype=torch.long)
-    tgt_lens_imp = torch.tensor([6, 2], dtype=torch.long)
-
-    def run_imp(device):
-      lp = log_probs.to(device).detach().requires_grad_(True)
-      loss = torch.nn.functional.ctc_loss(
-          lp,
-          targets_imp.to(device),
-          in_lens_imp.to(device),
-          tgt_lens_imp.to(device),
-          blank=0,
-          reduction="none",
-          zero_infinity=False,
-      )
-      loss.sum().backward()
-      return loss.cpu(), lp.grad.cpu()
-
-    loss_cpu, grad_cpu = run_imp("cpu")
-    loss_tpu, grad_tpu = run_imp("tpu")
-    self.assertTrue(torch.isposinf(loss_tpu[0]).item())
-    self.assertTrue(torch.isnan(grad_tpu[:3, 0]).all().item())
-    self.assertTrue((grad_tpu[3:, 0] == 0).all().item())
-    self.assert_close(
-        golden_result=loss_cpu, torch_tpu_result=loss_tpu, rtol=1e-3, atol=1e-4
-    )
-    self.assert_close(
-        golden_result=grad_cpu, torch_tpu_result=grad_tpu, rtol=1e-3, atol=1e-4
-    )
-
   @parameterized.named_parameters(
       dict(testcase_name="list_lengths", use_tpu_tensor_lengths=False),
       dict(testcase_name="tpu_tensor_lengths", use_tpu_tensor_lengths=True),
@@ -5121,6 +5083,203 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     self.assert_close(
         golden_result=loss_t1_c,
         torch_tpu_result=loss_t1_t,
+        rtol=1e-3,
+        atol=1e-4,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="zero_infinity_false",
+          zero_infinity=False,
+          expect_loss0_posinf=True,
+          expect_active_grad_nan=True,
+      ),
+      dict(
+          testcase_name="zero_infinity_true",
+          zero_infinity=True,
+          expect_loss0_posinf=False,
+          expect_active_grad_nan=False,
+      ),
+  )
+  def test_ctc_loss_absent_labels_impossible_alignment(
+      self, zero_infinity, expect_loss0_posinf, expect_active_grad_nan
+  ):
+    # Labels {3, 4} never appear in `targets`. When batch 0 alignment is
+    # impossible (input_len=3, target_len=6) and zero_infinity=False, all
+    # active timesteps/labels (including absent labels) must get NaN gradients.
+    log_probs = torch.nn.functional.log_softmax(torch.randn(4, 2, 5), dim=-1)
+    targets = torch.tensor(
+        [[1, 2, 1, 2, 1, 2], [1, 2, 1, 2, 1, 2]], dtype=torch.long
+    )
+    input_lengths = torch.tensor([3, 4], dtype=torch.long)
+    target_lengths = torch.tensor([6, 2], dtype=torch.long)
+
+    def run(device):
+      lp = log_probs.to(device).detach().requires_grad_(True)
+      loss = torch.nn.functional.ctc_loss(
+          lp,
+          targets.to(device),
+          input_lengths.to(device),
+          target_lengths.to(device),
+          blank=0,
+          reduction="none",
+          zero_infinity=zero_infinity,
+      )
+      loss.sum().backward()
+      return loss.cpu(), lp.grad.cpu()
+
+    loss_cpu, grad_cpu = run("cpu")
+    loss_tpu, grad_tpu = run("tpu")
+    self.assertEqual(torch.isposinf(loss_tpu[0]).item(), expect_loss0_posinf)
+    self.assertEqual(
+        torch.isnan(grad_tpu[:3, 0]).all().item(), expect_active_grad_nan
+    )
+    self.assertTrue((grad_tpu[3:, 0] == 0).all().item())
+    self.assert_close(
+        golden_result=loss_cpu,
+        torch_tpu_result=loss_tpu,
+        rtol=1e-3,
+        atol=1e-4,
+    )
+    self.assert_close(
+        golden_result=grad_cpu,
+        torch_tpu_result=grad_tpu,
+        rtol=1e-3,
+        atol=1e-4,
+    )
+
+  def test_ctc_loss_2d_target_lengths_mean(self):
+    log_probs = torch.nn.functional.log_softmax(torch.randn(5, 2, 4), dim=-1)
+    targets = torch.tensor([[1, 2], [2, 3]], dtype=torch.long)
+    input_lengths = torch.tensor([[5, 4]], dtype=torch.long)
+    target_lengths = torch.tensor([[2, 2]], dtype=torch.long)
+
+    def run(device):
+      lp = log_probs.to(device).detach().requires_grad_(True)
+      loss = torch.nn.functional.ctc_loss(
+          lp,
+          targets.to(device),
+          input_lengths.to(device),
+          target_lengths.to(device),
+          blank=0,
+          reduction="mean",
+      )
+      loss.backward()
+      return loss.cpu(), lp.grad.cpu()
+
+    self.assert_close_tpu_vs_cpu(run, rtol=1e-3, atol=1e-4)
+
+  def test_ctc_loss_0d_target_lengths_mean(self):
+    log_probs = torch.nn.functional.log_softmax(torch.randn(4, 5), dim=-1)
+    targets = torch.tensor([1, 2], dtype=torch.long)
+    input_lengths = torch.tensor(4, dtype=torch.long)
+    target_lengths = torch.tensor(2, dtype=torch.long)
+
+    def run(device):
+      lp = log_probs.to(device).detach().requires_grad_(True)
+      loss = torch.nn.functional.ctc_loss(
+          lp,
+          targets.to(device),
+          input_lengths.to(device),
+          target_lengths.to(device),
+          blank=0,
+          reduction="mean",
+      )
+      loss.backward()
+      return loss.cpu(), lp.grad.cpu()
+
+    self.assert_close_tpu_vs_cpu(run, rtol=1e-3, atol=1e-4)
+
+  @parameterized.named_parameters(
+      ("int16", torch.int16),
+      ("float32", torch.float32),
+      ("bool", torch.bool),
+  )
+  def test_ctc_loss_casts_non_int32_int64_targets(self, target_dtype):
+    log_probs = torch.nn.functional.log_softmax(torch.randn(5, 2, 4), dim=-1)
+    targets = torch.tensor([[1, 2], [2, 3]], dtype=target_dtype)
+    input_lengths = torch.tensor([5, 4], dtype=torch.long)
+    target_lengths = torch.tensor([2, 2], dtype=torch.long)
+
+    def run(device):
+      lp = log_probs.to(device).detach().requires_grad_(True)
+      loss = torch.nn.functional.ctc_loss(
+          lp,
+          targets.to(device),
+          input_lengths.to(device),
+          target_lengths.to(device),
+          blank=0,
+          reduction="mean",
+      )
+      loss.backward()
+      return loss.cpu(), lp.grad.cpu()
+
+    self.assert_close_tpu_vs_cpu(run, rtol=1e-3, atol=1e-4)
+
+  def test_ctc_loss_public_float_targets_requires_grad_detached(self):
+    log_probs = torch.nn.functional.log_softmax(torch.randn(5, 2, 4), dim=-1)
+    targets = torch.tensor([[1.0, 2.0], [2.0, 3.0]], dtype=torch.float32)
+    input_lengths = torch.tensor([5, 4], dtype=torch.long)
+    target_lengths = torch.tensor([2, 2], dtype=torch.long)
+
+    # Case 1: only targets has requires_grad=True -> loss must not require grad.
+    tgt_cpu_no_lp_grad = targets.clone().requires_grad_(True)
+    loss_cpu_no_lp_grad = torch.nn.functional.ctc_loss(
+        log_probs,
+        tgt_cpu_no_lp_grad,
+        input_lengths,
+        target_lengths,
+        blank=0,
+        reduction="mean",
+    )
+    tgt_tpu_no_lp_grad = targets.to("tpu").detach().requires_grad_(True)
+    loss_tpu_no_lp_grad = torch.nn.functional.ctc_loss(
+        log_probs.to("tpu"),
+        tgt_tpu_no_lp_grad,
+        input_lengths.to("tpu"),
+        target_lengths.to("tpu"),
+        blank=0,
+        reduction="mean",
+    )
+    self.assertFalse(loss_tpu_no_lp_grad.requires_grad)
+    self.assertEqual(
+        loss_tpu_no_lp_grad.requires_grad, loss_cpu_no_lp_grad.requires_grad
+    )
+    self.assert_close(
+        golden_result=loss_cpu_no_lp_grad,
+        torch_tpu_result=loss_tpu_no_lp_grad.cpu(),
+        rtol=1e-3,
+        atol=1e-4,
+    )
+
+    # Case 2: both log_probs and targets require grad -> targets stays detached.
+    def run_with_grads(device):
+      lp = log_probs.to(device).detach().requires_grad_(True)
+      tgts = targets.to(device).detach().requires_grad_(True)
+      loss = torch.nn.functional.ctc_loss(
+          lp,
+          tgts,
+          input_lengths.to(device),
+          target_lengths.to(device),
+          blank=0,
+          reduction="mean",
+      )
+      loss.backward()
+      return loss, lp.grad, tgts.grad
+
+    loss_cpu, lp_grad_cpu, tgts_grad_cpu = run_with_grads("cpu")
+    loss_tpu, lp_grad_tpu, tgts_grad_tpu = run_with_grads("tpu")
+    self.assertIsNone(tgts_grad_cpu)
+    self.assertIsNone(tgts_grad_tpu)
+    self.assert_close(
+        golden_result=loss_cpu,
+        torch_tpu_result=loss_tpu.cpu(),
+        rtol=1e-3,
+        atol=1e-4,
+    )
+    self.assert_close(
+        golden_result=lp_grad_cpu,
+        torch_tpu_result=lp_grad_tpu.cpu(),
         rtol=1e-3,
         atol=1e-4,
     )

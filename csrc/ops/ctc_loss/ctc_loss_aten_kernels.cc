@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -30,16 +31,20 @@
 #include "ATen/core/Reduction.h"
 #include "ATen/ops/empty.h"
 #include "ATen/ops/tensor.h"
+#include "absl/base/optimization.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "c10/core/ScalarType.h"
+#include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fixed_size_span.h"
 #include "csrc/common/to_string.h"
+#include "csrc/common/warnings.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/binary.h"
@@ -69,14 +74,20 @@ namespace torch_tpu {
 
 namespace {
 
-void ValidateLogProbsDtype(const at::Tensor& log_probs) {
+absl::Status ValidateLogProbsDtype(const at::Tensor& log_probs) {
   const c10::ScalarType dtype = log_probs.scalar_type();
-  TT_CHECK_THROW(dtype == at::kFloat || dtype == at::kDouble,
-                 error::kPythonNotImplementedError)
+  TT_RET_CHECK(dtype == at::kFloat || dtype == at::kDouble,
+               error::kPythonNotImplementedError)
       << "not implemented for " << ToString(dtype);
+  return absl::OkStatus();
 }
 
 enum class CtcLogProbsRank { k2dOr3d, k3dOnly };
+enum class CtcTargetsDtypePolicy { kInt32OrInt64Only, kAllowPublicCast };
+
+// Whether to zero infinite losses and gradients. If kYes, infinite
+// losses/gradients are zeroed out.
+enum class ZeroInfinity { kNo, kYes };
 
 absl::Status ValidateCtcLossLogProbsAndBlank(
     const at::Tensor& log_probs, const int64_t blank,
@@ -99,54 +110,182 @@ absl::Status ValidateCtcLossLogProbsAndBlank(
   return absl::OkStatus();
 }
 
-// Whether to zero infinite losses and gradients. If kYes, infinite
-// losses/gradients are zeroed out.
-enum class ZeroInfinity { kNo, kYes };
-
-// Returns the maximum target length for CTC loss, either from the 2-D shape
-// or by reading target_lengths from TPU without dispatching through the ATen
-// operator stack.
-absl::StatusOr<int64_t> GetMaxTargetLength(const at::Tensor& targets,
-                                           const at::Tensor& target_lengths) {
+absl::Status ValidateCtcLossTargetsAndLengthShapes(
+    const at::Tensor& log_probs, const at::Tensor& targets,
+    const int64_t input_lengths_numel, const int64_t target_lengths_numel,
+    const CtcTargetsDtypePolicy targets_dtype_policy) {
+  if (targets_dtype_policy == CtcTargetsDtypePolicy::kInt32OrInt64Only) {
+    TT_RET_CHECK(
+        targets.scalar_type() == at::kInt || targets.scalar_type() == at::kLong,
+        error::kInvalidArgument)
+        << "expected targets dtype to be int32 or int64, got "
+        << ToString(targets.scalar_type());
+  } else {
+    TT_RET_CHECK(!IsShellDtype(targets.scalar_type()),
+                 error::kPythonNotImplementedError)
+        << "casting from " << ToString(targets.scalar_type())
+        << " to int64 is not supported";
+  }
   TT_RET_CHECK(targets.dim() == 1 || targets.dim() == 2,
                error::kInvalidArgument)
       << "expected targets to be 1D or 2D, got " << targets.dim() << "D";
+  const int64_t batch_size = log_probs.dim() == 3 ? log_probs.size(1) : 1;
   if (targets.dim() == 2) {
-    return targets.size(1);
+    TT_RET_CHECK(targets.size(0) == batch_size, error::kInvalidArgument)
+        << "expected targets dim 0 to have size batch_size (" << batch_size
+        << "), got " << targets.size(0);
   }
-
-  // target_lengths is on TPU. Use CopyTpuToCpu to avoid ATen dispatcher.
-  const at::Tensor target_lengths_cpu = at::empty(
-      target_lengths.sizes(), target_lengths.options().device(at::kCPU));
-  TT_RETURN_IF_ERROR(CopyTpuToCpu(target_lengths, target_lengths_cpu,
-                                  GetTransferSyncMode(/*non_blocking=*/false)));
-
-  const at::Tensor target_lengths_long =
-      (target_lengths_cpu.scalar_type() == at::kLong)
-          ? target_lengths_cpu.contiguous()
-          : target_lengths_cpu.to(at::kLong).contiguous();
-  const int64_t* data = target_lengths_long.data_ptr<int64_t>();
-  int64_t max_target_length = 0;
-  for (int64_t i = 0; i < target_lengths_long.numel(); ++i) {
-    max_target_length = std::max(max_target_length, data[i]);
-  }
-  return max_target_length;
+  TT_RET_CHECK(input_lengths_numel == batch_size, error::kInvalidArgument)
+      << "expected input_lengths to have batch_size (" << batch_size
+      << ") elements, got " << input_lengths_numel;
+  TT_RET_CHECK(target_lengths_numel == batch_size, error::kInvalidArgument)
+      << "expected target_lengths to have batch_size (" << batch_size
+      << ") elements, got " << target_lengths_numel;
+  return absl::OkStatus();
 }
 
-absl::StatusOr<int64_t> GetMaxTargetLength(const at::Tensor& targets,
-                                           at::IntArrayRef target_lengths) {
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=PyTorch dispatcher decomposes targets
-                 // first
-      targets.dim() == 1 || targets.dim() == 2, error::kInvalidArgument)
-      << "expected targets to be 1D or 2D, got " << targets.dim() << "D";
-  if (targets.dim() == 2) {
-    return targets.size(1);
-  }
+absl::Status ValidateCtcLossLengthTensorDtypes(
+    const at::Tensor& input_lengths, const at::Tensor& target_lengths) {
+  TT_RET_CHECK(
+      at::isIntegralType(input_lengths.scalar_type(), /*includeBool=*/false),
+      error::kInvalidArgument)
+      << "expected input_lengths to have an integer dtype, got "
+      << ToString(input_lengths.scalar_type());
+  TT_RET_CHECK(
+      at::isIntegralType(target_lengths.scalar_type(), /*includeBool=*/false),
+      error::kInvalidArgument)
+      << "expected target_lengths to have an integer dtype, got "
+      << ToString(target_lengths.scalar_type());
+  return absl::OkStatus();
+}
+
+absl::Status ValidateCtcLossTensorInputs(
+    const at::Tensor& log_probs, const at::Tensor& targets,
+    const at::Tensor& input_lengths, const at::Tensor& target_lengths,
+    const int64_t blank, const CtcLogProbsRank log_probs_rank,
+    const CtcTargetsDtypePolicy targets_dtype_policy) {
+  TT_RETURN_IF_ERROR(
+      ValidateCtcLossLengthTensorDtypes(input_lengths, target_lengths));
+  TT_RETURN_IF_ERROR(ValidateLogProbsDtype(log_probs));
+  TT_RETURN_IF_ERROR(
+      ValidateCtcLossLogProbsAndBlank(log_probs, blank, log_probs_rank));
+  return ValidateCtcLossTargetsAndLengthShapes(
+      log_probs, targets, input_lengths.numel(), target_lengths.numel(),
+      targets_dtype_policy);
+}
+
+absl::StatusOr<at::Tensor> CopyLengthTensorToHost(const at::Tensor& lengths) {
+  const at::Tensor lengths_cpu =
+      at::empty(lengths.sizes(), lengths.options().device(at::kCPU));
+  TT_RETURN_IF_ERROR(CopyTpuToCpu(lengths, lengths_cpu,
+                                  GetTransferSyncMode(/*non_blocking=*/false)));
+  return (lengths_cpu.scalar_type() == at::kLong)
+             ? lengths_cpu.contiguous()
+             : lengths_cpu.to(at::kLong).contiguous();
+}
+
+absl::StatusOr<int64_t> ValidateAndResolveCtcLossTargetLengths(
+    const at::Tensor& targets, const at::IntArrayRef target_lengths) {
   int64_t max_target_length = 0;
-  for (int64_t len : target_lengths) {
-    max_target_length = std::max(max_target_length, len);
+  int64_t total_target_length = 0;
+  bool sum_overflowed = false;
+  for (int64_t b = 0; b < static_cast<int64_t>(target_lengths.size()); ++b) {
+    TT_RET_CHECK(target_lengths[b] >= 0, error::kInvalidArgument)
+        << "expected target_lengths >= 0, got " << target_lengths[b];
+    max_target_length = std::max(max_target_length, target_lengths[b]);
+    if (target_lengths[b] >
+        std::numeric_limits<int64_t>::max() - total_target_length) {
+      sum_overflowed = true;
+    } else {
+      total_target_length += target_lengths[b];
+    }
   }
-  return max_target_length;
+  if (targets.dim() == 1) {
+    TT_RET_CHECK(!sum_overflowed && total_target_length == targets.size(0),
+                 error::kInvalidArgument)
+        << "expected 1D targets to have size "
+        << (sum_overflowed ? "within int64 range (sum overflowed)"
+                           : std::to_string(total_target_length))
+        << ", got " << targets.size(0);
+    return max_target_length;
+  }
+  TT_RET_CHECK(targets.size(1) >= max_target_length, error::kInvalidArgument)
+      << "expected targets to have size at least " << max_target_length
+      << " at dim 1, got " << targets.size(1);
+  return targets.size(1);
+}
+
+absl::StatusOr<int64_t> ValidateCtcLossLengthValues(
+    const at::Tensor& log_probs, const at::Tensor& targets,
+    const at::IntArrayRef input_lengths, const at::IntArrayRef target_lengths) {
+  const int64_t max_input_length = log_probs.size(0);
+  for (int64_t b = 0; b < static_cast<int64_t>(input_lengths.size()); ++b) {
+    TT_RET_CHECK(input_lengths[b] >= 0, error::kInvalidArgument)
+        << "expected input_lengths >= 0, got " << input_lengths[b];
+    TT_RET_CHECK(input_lengths[b] <= max_input_length, error::kInvalidArgument)
+        << "expected input_lengths <= " << max_input_length << ", got "
+        << input_lengths[b];
+  }
+  return ValidateAndResolveCtcLossTargetLengths(targets, target_lengths);
+}
+
+// Resolves `max_target_length` (`S`) and validates length values. Full D2H
+// length-bounds validation runs only when `ShouldRunHostDebugChecks()` is true
+// (`TORCH_TPU_ENABLE_DEBUG_CHECKS=1` and `AllowsHostSyncValidation()`). When
+// skipped, 2D `targets` avoids D2H completely using `targets.size(1)`, while 1D
+// `targets` still copies `target_lengths` to host to determine `S` and validate
+// `targets` size.
+absl::StatusOr<int64_t> ResolveAndValidateCtcLossTensorLengths(
+    const at::Tensor& log_probs, const at::Tensor& targets,
+    const at::Tensor& input_lengths, const at::Tensor& target_lengths) {
+  if (!ShouldRunHostDebugChecks()) {
+    if (!GetEnableDebugChecks()) {
+      TT_WARN_ONCE(
+          WarningCategory::kCorrectness,
+          "Unlike PyTorch on CUDA or CPU, TorchTPU doesn't by default validate "
+          "tensor length bounds in ctc_loss() to avoid blocking TPU-to-CPU "
+          "transfers. Set the TORCH_TPU_ENABLE_DEBUG_CHECKS environment "
+          "variable to \"1\" to enable this check, which incurs a performance "
+          "penalty.");
+    } else if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
+      TT_WARN_ONCE(
+          WarningCategory::kCorrectness,
+          "skipping tensor length bounds validation in ctc_loss() while a "
+          "graph capture is active");
+    }
+    if (targets.dim() == 2) {
+      return targets.size(1);
+    }
+    TT_ASSIGN_OR_RETURN(const at::Tensor target_lengths_cpu,
+                        CopyLengthTensorToHost(target_lengths));
+    // Non-templated const_data_ptr() avoids linking errors against older OSS
+    // PyTorch wheels where TensorBase::const_data_ptr<int64_t>() is missing.
+    return ValidateAndResolveCtcLossTargetLengths(
+        targets, at::IntArrayRef(static_cast<const int64_t*>(
+                                     target_lengths_cpu.const_data_ptr()),
+                                 target_lengths_cpu.numel()));
+  }
+  TT_ASSIGN_OR_RETURN(const at::Tensor input_lengths_cpu,
+                      CopyLengthTensorToHost(input_lengths));
+  TT_ASSIGN_OR_RETURN(const at::Tensor target_lengths_cpu,
+                      CopyLengthTensorToHost(target_lengths));
+  return ValidateCtcLossLengthValues(
+      log_probs, targets,
+      at::IntArrayRef(
+          static_cast<const int64_t*>(input_lengths_cpu.const_data_ptr()),
+          input_lengths_cpu.numel()),
+      at::IntArrayRef(
+          static_cast<const int64_t*>(target_lengths_cpu.const_data_ptr()),
+          target_lengths_cpu.numel()));
+}
+
+absl::StatusOr<int64_t> ComputeCtcLossAlphaStates(const int64_t s) {
+  constexpr int64_t kMaxCtcTargetLength =
+      (std::numeric_limits<int64_t>::max() - 1) / 2;
+  TT_RET_CHECK(s >= 0 && s <= kMaxCtcTargetLength, error::kInvalidArgument)
+      << "expected max target length in [0, " << kMaxCtcTargetLength
+      << "], got " << s;
+  return 2 * s + 1;
 }
 
 // Computes a numerically stable log-sum-exp over a list of MLIR operations.
@@ -631,8 +770,7 @@ absl::StatusOr<std::vector<mlir::MlirOp>> BuildCtcLossShlo(
     mlir::MlirOp log_probs, mlir::MlirOp targets, mlir::MlirOp input_lengths,
     mlir::MlirOp target_lengths, int64_t blank, mlir::MlirBuilder& builder,
     std::optional<int64_t> max_target_length = std::nullopt) {
-  TT_ASSIGN_OR_RETURN(targets,
-                      ConvertIfInteger(targets, mlir::ElementType::I32));
+  TT_ASSIGN_OR_RETURN(targets, CastIfNeeded(targets, mlir::ElementType::I32));
   TT_ASSIGN_OR_RETURN(input_lengths,
                       ConvertIfInteger(input_lengths, mlir::ElementType::I32));
   TT_ASSIGN_OR_RETURN(target_lengths,
@@ -884,8 +1022,7 @@ absl::StatusOr<mlir::MlirOp> BuildCtcLossBackwardShlo(
     mlir::MlirOp input_lengths, mlir::MlirOp target_lengths,
     mlir::MlirOp neg_log_likelihood, mlir::MlirOp log_alpha, int64_t blank,
     ZeroInfinity zero_infinity, mlir::MlirBuilder& builder) {
-  TT_ASSIGN_OR_RETURN(targets,
-                      ConvertIfInteger(targets, mlir::ElementType::I32));
+  TT_ASSIGN_OR_RETURN(targets, CastIfNeeded(targets, mlir::ElementType::I32));
   TT_ASSIGN_OR_RETURN(input_lengths,
                       ConvertIfInteger(input_lengths, mlir::ElementType::I32));
   TT_ASSIGN_OR_RETURN(target_lengths,
@@ -1026,6 +1163,23 @@ absl::StatusOr<mlir::MlirOp> BuildCtcLossBackwardShlo(
   auto log_probs_exp = mlir::stablehlo::Exp(log_probs);
   auto grad_inner = mlir::stablehlo::Subtract(log_probs_exp, prob_tnc);
 
+  // Labels absent from targets yield zero accumulated probability in prob_tnc,
+  // which would leave finite exp(log_probs) instead of NaN when nll is +inf (or
+  // NaN) under zero_infinity=False; match CPU and small-input / deterministic
+  // CUDA's exp(res + nll - lp) = NaN (non-deterministic large-input CUDA leaves
+  // absent labels finite).
+  mlir::MlirOp pos_inf_n = MakeConstantLike(
+      neg_log_likelihood, std::numeric_limits<double>::infinity());
+  mlir::MlirOp nll_lt_pos_inf = mlir::stablehlo::Compare(
+      neg_log_likelihood, pos_inf_n, mlir::stablehlo::ComparisonDirection::LT);
+  mlir::MlirOp nll_lt_pos_inf_tnc = mlir::stablehlo::BroadcastInDim(
+      mlir::RankedTensorType::get({t, n, c},
+                                  builder.getOpBuilder().getI1Type()),
+      nll_lt_pos_inf, {1});
+  mlir::MlirOp nan_tnc =
+      MakeConstantLike(grad_inner, std::numeric_limits<double>::quiet_NaN());
+  grad_inner = mlir::stablehlo::Select(nll_lt_pos_inf_tnc, grad_inner, nan_tnc);
+
   const mlir::RankedTensorType grad_out_type = GetTensorTypeOrDie(grad_out);
   Dimensions grad_out_bcast_dims;
   if (grad_out_type.getRank() == 1) {
@@ -1073,6 +1227,8 @@ absl::StatusOr<std::vector<mlir::MlirOp>> BuildCtcLossPublicShlo(
     int64_t reduction, mlir::MlirBuilder& builder,
     std::optional<int64_t> max_target_length = std::nullopt) {
   TT_ASSIGN_OR_RETURN(
+      targets, ComplexSafeConvertElementType(targets, mlir::ElementType::I32));
+  TT_ASSIGN_OR_RETURN(
       auto results,
       BuildCtcLossShlo(log_probs, targets, input_lengths, target_lengths, blank,
                        builder, max_target_length));
@@ -1095,11 +1251,13 @@ absl::StatusOr<std::vector<mlir::MlirOp>> BuildCtcLossPublicShlo(
   int64_t N = GetTensorTypeOrDie(log_probs).getDimSize(1);
 
   if (reduction == at::Reduction::Mean) {
+    mlir::MlirOp target_lengths_1d =
+        mlir::stablehlo::Reshape(target_lengths, {N});
     // Clamp target lengths to min 1: Max(target_lengths, 1)
     auto one_const = MakeScalarConstant(
-        builder, 1, GetTensorTypeOrDie(target_lengths).getElementType());
+        builder, 1, GetTensorTypeOrDie(target_lengths_1d).getElementType());
     TT_ASSIGN_OR_RETURN(auto target_lengths_clamped,
-                        BuildMaximumShlo(target_lengths, one_const));
+                        BuildMaximumShlo(target_lengths_1d, one_const));
     auto target_lengths_type = GetTensorTypeOrDie(target_lengths_clamped);
     auto float_tensor_type =
         mlir::RankedTensorType::get(target_lengths_type.getShape(), float_type);
@@ -1132,6 +1290,9 @@ absl::StatusOr<mlir::MlirOp> BuildCtcLossPublicBackwardShlo(
     mlir::MlirOp input_lengths, mlir::MlirOp target_lengths,
     mlir::MlirOp loss_unreduced, mlir::MlirOp log_alpha, int64_t blank,
     ZeroInfinity zero_infinity, int64_t reduction, mlir::MlirBuilder& builder) {
+  TT_ASSIGN_OR_RETURN(
+      targets, ComplexSafeConvertElementType(targets, mlir::ElementType::I32));
+
   auto float_type = GetTensorTypeOrDie(log_probs).getElementType();
   int64_t N = GetTensorTypeOrDie(log_probs).getDimSize(1);
 
@@ -1141,11 +1302,13 @@ absl::StatusOr<mlir::MlirOp> BuildCtcLossPublicBackwardShlo(
     auto grad_output_broadcasted = mlir::stablehlo::BroadcastInDim(
         mlir::RankedTensorType::get({N}, float_type), grad_output, {});
 
+    mlir::MlirOp target_lengths_1d =
+        mlir::stablehlo::Reshape(target_lengths, {N});
     // Clamp target lengths: Max(target_lengths, 1)
     auto one_const = MakeScalarConstant(
-        builder, 1, GetTensorTypeOrDie(target_lengths).getElementType());
+        builder, 1, GetTensorTypeOrDie(target_lengths_1d).getElementType());
     TT_ASSIGN_OR_RETURN(auto target_lengths_clamped,
-                        BuildMaximumShlo(target_lengths, one_const));
+                        BuildMaximumShlo(target_lengths_1d, one_const));
     auto target_lengths_type = GetTensorTypeOrDie(target_lengths_clamped);
     auto float_tensor_type =
         mlir::RankedTensorType::get(target_lengths_type.getShape(), float_type);
@@ -1191,7 +1354,6 @@ CtcLossForwardInternal(
     int64_t blank, int64_t reduction, bool zero_infinity,
     OpParamCacheKeys param_keys,
     std::optional<int64_t> max_target_length = std::nullopt) {
-  TT_RETURN_IF_ERROR(ValidateCtcLossLogProbsAndBlank(log_probs, blank));
   bool is_batched = log_probs.dim() == 3;
   const int64_t batch_size = is_batched ? log_probs.size(1) : 1;
   const int64_t t = log_probs.size(0);
@@ -1200,10 +1362,12 @@ CtcLossForwardInternal(
   if (max_target_length.has_value()) {
     s = *max_target_length;
   } else {
-    TT_ASSIGN_OR_RETURN(s, GetMaxTargetLength(targets, target_lengths));
+    TT_ASSIGN_OR_RETURN(s,
+                        ResolveAndValidateCtcLossTensorLengths(
+                            log_probs, targets, input_lengths, target_lengths));
   }
 
-  const int64_t l = 2 * s + 1;
+  TT_ASSIGN_OR_RETURN(const int64_t l, ComputeCtcLossAlphaStates(s));
 
   TT_ASSIGN_OR_RETURN(mlir::ElementType output_dtype,
                       ConvertTo<mlir::ElementType>(log_probs.scalar_type()));
@@ -1339,7 +1503,6 @@ absl::StatusOr<at::Tensor> CtcLossPublicInternal(
     int64_t blank, int64_t reduction, bool zero_infinity,
     OpParamCacheKeys param_keys,
     std::optional<int64_t> max_target_length = std::nullopt) {
-  TT_RETURN_IF_ERROR(ValidateCtcLossLogProbsAndBlank(log_probs, blank));
   bool is_batched = log_probs.dim() == 3;
   const int64_t batch_size = is_batched ? log_probs.size(1) : 1;
 
@@ -1347,8 +1510,11 @@ absl::StatusOr<at::Tensor> CtcLossPublicInternal(
   if (max_target_length.has_value()) {
     s = *max_target_length;
   } else {
-    TT_ASSIGN_OR_RETURN(s, GetMaxTargetLength(targets, target_lengths));
+    TT_ASSIGN_OR_RETURN(s,
+                        ResolveAndValidateCtcLossTensorLengths(
+                            log_probs, targets, input_lengths, target_lengths));
   }
+  TT_RETURN_IF_ERROR(ComputeCtcLossAlphaStates(s).status());
   if (targets.dim() == 1) {
     TT_RETURN_IF_ERROR(param_keys.SetParam("max_target_length", s));
   }
@@ -1402,6 +1568,63 @@ absl::StatusOr<at::Tensor> CtcLossPublicInternal(
   return MakeTensor(output_bufs);
 }
 
+absl::StatusOr<std::tuple<at::Tensor, at::Tensor>> AtenCtcLossTensorInternal(
+    const at::Tensor& log_probs, const at::Tensor& targets,
+    const at::Tensor& input_lengths, const at::Tensor& target_lengths,
+    int64_t blank, OpParamCacheKeys param_keys,
+    std::optional<int64_t> max_target_length) {
+  const int64_t n = log_probs.size(1);
+  const int64_t t = log_probs.size(0);
+
+  int64_t s = 0;
+  if (max_target_length.has_value()) {
+    s = *max_target_length;
+  } else {
+    TT_ASSIGN_OR_RETURN(s,
+                        ResolveAndValidateCtcLossTensorLengths(
+                            log_probs, targets, input_lengths, target_lengths));
+  }
+  TT_ASSIGN_OR_RETURN(const int64_t l, ComputeCtcLossAlphaStates(s));
+
+  TT_ASSIGN_OR_RETURN(mlir::ElementType output_dtype,
+                      ConvertTo<mlir::ElementType>(log_probs.scalar_type()));
+  const std::array<mlir::ElementType, 2> out_dtypes = {output_dtype,
+                                                       output_dtype};
+
+  const Dimensions loss_dims = {n};
+  const Dimensions log_alpha_dims = {n, t, l};
+
+  const std::array<absl::Span<const int64_t>, 2> out_dims_list = {
+      absl::MakeConstSpan(loss_dims), absl::MakeConstSpan(log_alpha_dims)};
+
+  DispatchOpOptions<2> options = {
+      .out_dtypes = out_dtypes,
+      .out_dims_list = out_dims_list,
+      .op_param_cache_keys = std::move(param_keys),
+  };
+
+  auto op_builder = [blank, s](FixedSizeSpan<mlir::MlirOp, 4> inputs)
+      -> absl::StatusOr<MlirOpResults<2>> {
+    auto& [log_probs_op, targets_op, input_lengths_op, target_lengths_op] =
+        inputs;
+    auto& builder = log_probs_op.getBuilder();
+    TT_ASSIGN_OR_RETURN(
+        auto results,
+        BuildCtcLossShlo(log_probs_op, targets_op, input_lengths_op,
+                         target_lengths_op, blank, builder, s));
+    return MlirOpResults<2>{results[0], results[1]};
+  };
+
+  TT_ASSIGN_OR_RETURN(
+      auto output_bufs,
+      (DispatchOp<4, 2>(std::move(op_builder),
+                        {log_probs, targets, input_lengths, target_lengths},
+                        std::move(options))));
+
+  return std::make_tuple(MakeTensor(output_bufs[0]),
+                         MakeTensor(output_bufs[1]));
+}
+
 }  // namespace
 
 std::tuple<at::Tensor, at::Tensor> AtenCtcLoss(const at::Tensor& log_probs,
@@ -1410,24 +1633,39 @@ std::tuple<at::Tensor, at::Tensor> AtenCtcLoss(const at::Tensor& log_probs,
                                                at::IntArrayRef target_lengths,
                                                int64_t blank,
                                                bool zero_infinity) {
-  TT_KERNEL(OpName::kCtcLoss, _,
-            (log_probs, targets,
-             IgnoreInCacheKey(input_lengths, "delegates to AtenCtcLossTensor"),
-             IgnoreInCacheKey(target_lengths, "delegates to AtenCtcLossTensor"),
-             IgnoreInCacheKey(blank, "delegates to AtenCtcLossTensor"),
-             IgnoreInCacheKey(zero_infinity, "delegates to AtenCtcLossTensor")),
-            {
-              ValidateLogProbsDtype(log_probs);
-              TT_THROW_IF_ERROR(ValidateCtcLossLogProbsAndBlank(
-                  log_probs, blank, CtcLogProbsRank::k3dOnly));
-              at::Tensor input_lengths_tensor =
-                  at::tensor(input_lengths, at::kLong).to(log_probs.device());
-              at::Tensor target_lengths_tensor =
-                  at::tensor(target_lengths, at::kLong).to(log_probs.device());
-              return AtenCtcLossTensor(log_probs, targets, input_lengths_tensor,
-                                       target_lengths_tensor, blank,
-                                       zero_infinity);
-            });
+  TT_KERNEL(
+      OpName::kCtcLoss, param_keys,
+      (log_probs, targets,
+       IgnoreInCacheKey(input_lengths,
+                        "converted to input_lengths_tensor for DispatchOp"),
+       IgnoreInCacheKey(target_lengths,
+                        "converted to target_lengths_tensor for DispatchOp"),
+       blank,
+       IgnoreInCacheKey(zero_infinity,
+                        "unused in raw _ctc_loss forward; handled by "
+                        "public ctc_loss and backward")),
+      {
+        TT_THROW_IF_ERROR(ValidateLogProbsDtype(log_probs));
+        TT_THROW_IF_ERROR(ValidateCtcLossLogProbsAndBlank(
+            log_probs, blank, CtcLogProbsRank::k3dOnly));
+        TT_THROW_IF_ERROR(ValidateCtcLossTargetsAndLengthShapes(
+            log_probs, targets, input_lengths.size(), target_lengths.size(),
+            CtcTargetsDtypePolicy::kInt32OrInt64Only));
+        TT_ASSIGN_OR_THROW(
+            const int64_t max_target_len,
+            ValidateCtcLossLengthValues(log_probs, targets, input_lengths,
+                                        target_lengths));
+        at::Tensor input_lengths_tensor =
+            at::tensor(input_lengths, at::kLong).to(log_probs.device());
+        at::Tensor target_lengths_tensor =
+            at::tensor(target_lengths, at::kLong).to(log_probs.device());
+        TT_ASSIGN_OR_THROW(
+            auto result,
+            AtenCtcLossTensorInternal(log_probs, targets, input_lengths_tensor,
+                                      target_lengths_tensor, blank,
+                                      std::move(param_keys), max_target_len));
+        return result;
+      });
 }
 
 std::tuple<at::Tensor, at::Tensor> AtenCtcLossTensor(
@@ -1441,70 +1679,15 @@ std::tuple<at::Tensor, at::Tensor> AtenCtcLossTensor(
                         "unused in raw _ctc_loss forward; handled by public "
                         "ctc_loss and backward")),
       {
-        ValidateLogProbsDtype(log_probs);
-        TT_THROW_IF_ERROR(ValidateCtcLossLogProbsAndBlank(
-            log_probs, blank, CtcLogProbsRank::k3dOnly));
-        TT_CHECK_THROW(targets.dim() == 1 || targets.dim() == 2,
-                       error::kInvalidArgument)
-            << "expected targets to be 1D or 2D, got " << targets.dim() << "D";
-
-        const int64_t batch_size = log_probs.size(1);
-        TT_CHECK_THROW(input_lengths.numel() == batch_size,
-                       error::kInvalidArgument)
-            << "expected input_lengths to have batch_size (" << batch_size
-            << ") elements, got " << input_lengths.numel();
-        TT_CHECK_THROW(target_lengths.numel() == batch_size,
-                       error::kInvalidArgument)
-            << "expected target_lengths to have batch_size (" << batch_size
-            << ") elements, got " << target_lengths.numel();
-
-        const int64_t n = log_probs.size(1);
-        const int64_t t = log_probs.size(0);
-
-        TT_ASSIGN_OR_THROW(const int64_t s,
-                           GetMaxTargetLength(targets, target_lengths));
-
-        const int64_t l = 2 * s + 1;
-
+        TT_THROW_IF_ERROR(ValidateCtcLossTensorInputs(
+            log_probs, targets, input_lengths, target_lengths, blank,
+            CtcLogProbsRank::k3dOnly,
+            CtcTargetsDtypePolicy::kInt32OrInt64Only));
         TT_ASSIGN_OR_THROW(
-            mlir::ElementType output_dtype,
-            ConvertTo<mlir::ElementType>(log_probs.scalar_type()));
-        const std::array<mlir::ElementType, 2> out_dtypes = {output_dtype,
-                                                             output_dtype};
-
-        const Dimensions loss_dims = {n};
-        const Dimensions log_alpha_dims = {n, t, l};
-
-        const std::array<absl::Span<const int64_t>, 2> out_dims_list = {
-            absl::MakeConstSpan(loss_dims),
-            absl::MakeConstSpan(log_alpha_dims)};
-
-        DispatchOpOptions<2> options = {
-            .out_dtypes = out_dtypes,
-            .out_dims_list = out_dims_list,
-            .op_param_cache_keys = std::move(param_keys),
-        };
-
-        auto op_builder = [blank, s](FixedSizeSpan<mlir::MlirOp, 4> inputs)
-            -> absl::StatusOr<MlirOpResults<2>> {
-          auto& [log_probs_op, targets_op, input_lengths_op,
-                 target_lengths_op] = inputs;
-          auto& builder = log_probs_op.getBuilder();
-          TT_ASSIGN_OR_RETURN(
-              auto results,
-              BuildCtcLossShlo(log_probs_op, targets_op, input_lengths_op,
-                               target_lengths_op, blank, builder, s));
-          return MlirOpResults<2>{results[0], results[1]};
-        };
-
-        TT_ASSIGN_OR_THROW(auto output_bufs,
-                           (DispatchOp<4, 2>(std::move(op_builder),
-                                             {log_probs, targets, input_lengths,
-                                              target_lengths},
-                                             std::move(options))));
-
-        return std::make_tuple(MakeTensor(output_bufs[0]),
-                               MakeTensor(output_bufs[1]));
+            auto result, AtenCtcLossTensorInternal(
+                             log_probs, targets, input_lengths, target_lengths,
+                             blank, std::move(param_keys), std::nullopt));
+        return result;
       });
 }
 
@@ -1515,8 +1698,6 @@ at::Tensor AtenCtcLossAutograd::forward(torch::autograd::AutogradContext* ctx,
                                         at::IntArrayRef target_lengths,
                                         int64_t blank, int64_t reduction,
                                         bool zero_infinity) {
-  TT_ASSIGN_OR_THROW(int64_t max_target_len,
-                     GetMaxTargetLength(targets, target_lengths));
   at::Tensor input_lengths_tensor =
       at::tensor(input_lengths, at::kLong).to(log_probs.device());
   at::Tensor target_lengths_tensor =
@@ -1528,7 +1709,15 @@ at::Tensor AtenCtcLossAutograd::forward(torch::autograd::AutogradContext* ctx,
        input_lengths_tensor, target_lengths_tensor, blank, reduction,
        zero_infinity),
       {
-        ValidateLogProbsDtype(log_probs);
+        TT_THROW_IF_ERROR(ValidateLogProbsDtype(log_probs));
+        TT_THROW_IF_ERROR(ValidateCtcLossLogProbsAndBlank(log_probs, blank));
+        TT_THROW_IF_ERROR(ValidateCtcLossTargetsAndLengthShapes(
+            log_probs, targets, input_lengths.size(), target_lengths.size(),
+            CtcTargetsDtypePolicy::kAllowPublicCast));
+        TT_ASSIGN_OR_THROW(
+            int64_t max_target_len,
+            ValidateCtcLossLengthValues(log_probs, targets, input_lengths,
+                                        target_lengths));
         TT_ASSIGN_OR_THROW(
             auto results,
             CtcLossForwardInternal(log_probs, targets, input_lengths_tensor,
@@ -1600,7 +1789,9 @@ at::Tensor AtenCtcLossTensorAutograd::forward(
       (IgnoreInCacheKey(ctx, "autograd context"), log_probs, targets,
        input_lengths, target_lengths, blank, reduction, zero_infinity),
       {
-        ValidateLogProbsDtype(log_probs);
+        TT_THROW_IF_ERROR(ValidateCtcLossTensorInputs(
+            log_probs, targets, input_lengths, target_lengths, blank,
+            CtcLogProbsRank::k2dOr3d, CtcTargetsDtypePolicy::kAllowPublicCast));
         TT_ASSIGN_OR_THROW(
             auto results,
             CtcLossForwardInternal(log_probs, targets, input_lengths,
@@ -1667,9 +1858,9 @@ at::Tensor AtenCtcLossPublicAutograd(const at::Tensor& log_probs,
                                      at::IntArrayRef target_lengths,
                                      int64_t blank, int64_t reduction,
                                      bool zero_infinity) {
-  return AtenCtcLossAutograd::apply(log_probs, targets, input_lengths,
-                                    target_lengths, blank, reduction,
-                                    zero_infinity);
+  return AtenCtcLossAutograd::apply(
+      log_probs, targets.requires_grad() ? targets.detach() : targets,
+      input_lengths, target_lengths, blank, reduction, zero_infinity);
 }
 
 at::Tensor AtenCtcLossPublicTensorAutograd(const at::Tensor& log_probs,
@@ -1678,9 +1869,9 @@ at::Tensor AtenCtcLossPublicTensorAutograd(const at::Tensor& log_probs,
                                            const at::Tensor& target_lengths,
                                            int64_t blank, int64_t reduction,
                                            bool zero_infinity) {
-  return AtenCtcLossTensorAutograd::apply(log_probs, targets, input_lengths,
-                                          target_lengths, blank, reduction,
-                                          zero_infinity);
+  return AtenCtcLossTensorAutograd::apply(
+      log_probs, targets.requires_grad() ? targets.detach() : targets,
+      input_lengths, target_lengths, blank, reduction, zero_infinity);
 }
 
 at::Tensor AtenCtcLossPublicTensor(const at::Tensor& log_probs,
@@ -1689,18 +1880,21 @@ at::Tensor AtenCtcLossPublicTensor(const at::Tensor& log_probs,
                                    const at::Tensor& target_lengths,
                                    int64_t blank, int64_t reduction,
                                    bool zero_infinity) {
-  TT_KERNEL(OpName::kCtcLossPublicTensor, param_keys,
-            (log_probs, targets, input_lengths, target_lengths, blank,
-             reduction, zero_infinity),
-            {
-              ValidateLogProbsDtype(log_probs);
-              TT_ASSIGN_OR_THROW(
-                  at::Tensor loss,
-                  CtcLossPublicInternal(log_probs, targets, input_lengths,
-                                        target_lengths, blank, reduction,
-                                        zero_infinity, std::move(param_keys)));
-              return loss;
-            });
+  TT_KERNEL(
+      OpName::kCtcLossPublicTensor, param_keys,
+      (log_probs, targets, input_lengths, target_lengths, blank, reduction,
+       zero_infinity),
+      {
+        TT_THROW_IF_ERROR(ValidateCtcLossTensorInputs(
+            log_probs, targets, input_lengths, target_lengths, blank,
+            CtcLogProbsRank::k2dOr3d, CtcTargetsDtypePolicy::kAllowPublicCast));
+        TT_ASSIGN_OR_THROW(
+            at::Tensor loss,
+            CtcLossPublicInternal(log_probs, targets, input_lengths,
+                                  target_lengths, blank, reduction,
+                                  zero_infinity, std::move(param_keys)));
+        return loss;
+      });
 }
 
 at::Tensor AtenCtcLossPublic(const at::Tensor& log_probs,
@@ -1708,25 +1902,32 @@ at::Tensor AtenCtcLossPublic(const at::Tensor& log_probs,
                              at::IntArrayRef input_lengths,
                              at::IntArrayRef target_lengths, int64_t blank,
                              int64_t reduction, bool zero_infinity) {
-  TT_KERNEL(OpName::kCtcLossPublic, param_keys,
-            (log_probs, targets, input_lengths, target_lengths, blank,
-             reduction, zero_infinity),
-            {
-              ValidateLogProbsDtype(log_probs);
-              TT_ASSIGN_OR_THROW(int64_t max_target_len,
-                                 GetMaxTargetLength(targets, target_lengths));
-              at::Tensor input_lengths_tensor =
-                  at::tensor(input_lengths, at::kLong).to(log_probs.device());
-              at::Tensor target_lengths_tensor =
-                  at::tensor(target_lengths, at::kLong).to(log_probs.device());
-              TT_ASSIGN_OR_THROW(
-                  at::Tensor loss,
-                  CtcLossPublicInternal(
-                      log_probs, targets, input_lengths_tensor,
-                      target_lengths_tensor, blank, reduction, zero_infinity,
-                      std::move(param_keys), max_target_len));
-              return loss;
-            });
+  TT_KERNEL(
+      OpName::kCtcLossPublic, param_keys,
+      (log_probs, targets, input_lengths, target_lengths, blank, reduction,
+       zero_infinity),
+      {
+        TT_THROW_IF_ERROR(ValidateLogProbsDtype(log_probs));
+        TT_THROW_IF_ERROR(ValidateCtcLossLogProbsAndBlank(log_probs, blank));
+        TT_THROW_IF_ERROR(ValidateCtcLossTargetsAndLengthShapes(
+            log_probs, targets, input_lengths.size(), target_lengths.size(),
+            CtcTargetsDtypePolicy::kAllowPublicCast));
+        TT_ASSIGN_OR_THROW(
+            int64_t max_target_len,
+            ValidateCtcLossLengthValues(log_probs, targets, input_lengths,
+                                        target_lengths));
+        at::Tensor input_lengths_tensor =
+            at::tensor(input_lengths, at::kLong).to(log_probs.device());
+        at::Tensor target_lengths_tensor =
+            at::tensor(target_lengths, at::kLong).to(log_probs.device());
+        TT_ASSIGN_OR_THROW(
+            at::Tensor loss,
+            CtcLossPublicInternal(log_probs, targets, input_lengths_tensor,
+                                  target_lengths_tensor, blank, reduction,
+                                  zero_infinity, std::move(param_keys),
+                                  max_target_len));
+        return loss;
+      });
 }
 
 at::Tensor AtenCtcLossBackward(
@@ -1734,29 +1935,33 @@ at::Tensor AtenCtcLossBackward(
     const at::Tensor& targets, at::IntArrayRef input_lengths,
     at::IntArrayRef target_lengths, const at::Tensor& neg_log_likelihood,
     const at::Tensor& log_alpha, int64_t blank, bool zero_infinity) {
-  TT_KERNEL(OpName::kCtcLossBackward, _,
-            (grad_out, log_probs, targets,
-             IgnoreInCacheKey(input_lengths,
-                              "delegates to AtenCtcLossBackwardTensor"),
-             IgnoreInCacheKey(target_lengths,
-                              "delegates to AtenCtcLossBackwardTensor"),
-             neg_log_likelihood, log_alpha,
-             IgnoreInCacheKey(blank, "delegates to AtenCtcLossBackwardTensor"),
-             IgnoreInCacheKey(zero_infinity,
-                              "delegates to AtenCtcLossBackwardTensor")),
-            {
-              ValidateLogProbsDtype(log_probs);
-              TT_THROW_IF_ERROR(ValidateCtcLossLogProbsAndBlank(
-                  log_probs, blank, CtcLogProbsRank::k3dOnly));
-              at::Tensor input_lengths_tensor =
-                  at::tensor(input_lengths, at::kLong).to(log_probs.device());
-              at::Tensor target_lengths_tensor =
-                  at::tensor(target_lengths, at::kLong).to(log_probs.device());
-              return AtenCtcLossBackwardTensor(
-                  grad_out, log_probs, targets, input_lengths_tensor,
-                  target_lengths_tensor, neg_log_likelihood, log_alpha, blank,
-                  zero_infinity);
-            });
+  TT_KERNEL(
+      OpName::kCtcLossBackward, _,
+      (grad_out, log_probs, targets,
+       IgnoreInCacheKey(input_lengths,
+                        "delegates to AtenCtcLossBackwardTensor"),
+       IgnoreInCacheKey(target_lengths,
+                        "delegates to AtenCtcLossBackwardTensor"),
+       neg_log_likelihood, log_alpha,
+       IgnoreInCacheKey(blank, "delegates to AtenCtcLossBackwardTensor"),
+       IgnoreInCacheKey(zero_infinity,
+                        "delegates to AtenCtcLossBackwardTensor")),
+      {
+        TT_THROW_IF_ERROR(ValidateLogProbsDtype(log_probs));
+        TT_THROW_IF_ERROR(ValidateCtcLossLogProbsAndBlank(
+            log_probs, blank, CtcLogProbsRank::k3dOnly));
+        TT_THROW_IF_ERROR(ValidateCtcLossTargetsAndLengthShapes(
+            log_probs, targets, input_lengths.size(), target_lengths.size(),
+            CtcTargetsDtypePolicy::kInt32OrInt64Only));
+        at::Tensor input_lengths_tensor =
+            at::tensor(input_lengths, at::kLong).to(log_probs.device());
+        at::Tensor target_lengths_tensor =
+            at::tensor(target_lengths, at::kLong).to(log_probs.device());
+        return AtenCtcLossBackwardTensor(
+            grad_out, log_probs, targets, input_lengths_tensor,
+            target_lengths_tensor, neg_log_likelihood, log_alpha, blank,
+            zero_infinity);
+      });
 }
 
 at::Tensor AtenCtcLossBackwardTensor(
@@ -1769,21 +1974,10 @@ at::Tensor AtenCtcLossBackwardTensor(
       (grad_out, log_probs, targets, input_lengths, target_lengths,
        neg_log_likelihood, log_alpha, blank, zero_infinity),
       {
-        ValidateLogProbsDtype(log_probs);
-        TT_THROW_IF_ERROR(ValidateCtcLossLogProbsAndBlank(
-            log_probs, blank, CtcLogProbsRank::k3dOnly));
-        const int64_t n = log_probs.size(1);
-
-        TT_CHECK_THROW(targets.dim() == 1 || targets.dim() == 2,
-                       error::kInvalidArgument)
-            << "expected targets to be 1D or 2D, got " << targets.dim() << "D";
-
-        TT_CHECK_THROW(input_lengths.numel() == n, error::kInvalidArgument)
-            << "expected input_lengths to have batch_size (" << n
-            << ") elements, got " << input_lengths.numel();
-        TT_CHECK_THROW(target_lengths.numel() == n, error::kInvalidArgument)
-            << "expected target_lengths to have batch_size (" << n
-            << ") elements, got " << target_lengths.numel();
+        TT_THROW_IF_ERROR(ValidateCtcLossTensorInputs(
+            log_probs, targets, input_lengths, target_lengths, blank,
+            CtcLogProbsRank::k3dOnly,
+            CtcTargetsDtypePolicy::kInt32OrInt64Only));
 
         TT_ASSIGN_OR_THROW(
             mlir::ElementType output_dtype,

@@ -4559,6 +4559,62 @@ module {
           False,
       )
 
+  @et.why_tpu_only(
+      "Zero-stride 1 << 62 target expansion exercises TPU"
+      " ComputeCtcLossAlphaStates limit without allocating."
+  )
+  def test_ctc_loss_alpha_states_overflow(self):
+    log_probs = torch.zeros(1, 1, 2, device=et.device())
+    targets = torch.zeros((1, 1), dtype=torch.int32, device=et.device()).expand(
+        1, 1 << 62
+    )
+    input_lengths = torch.tensor([1], dtype=torch.int64, device=et.device())
+    target_lengths = torch.tensor([0], dtype=torch.int64, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""ctc_loss(): expected max target length in [0, 4611686018427387903], got 4611686018427387904""",
+    ):
+      torch.ops.aten.ctc_loss.Tensor(
+          log_probs, targets, input_lengths, target_lengths, 0, 0, False
+      )
+
+  @et.why_tpu_only(
+      "Deferred mode still syncs 1D target_lengths to validate 1D targets size."
+  )
+  def test_ctc_loss_deferred_1d_targets_length_bounds(self):
+    log_probs = torch.randn(5, 2, 3, device=et.device())
+    targets_1d = torch.randint(
+        1, 3, (3,), dtype=torch.int32, device=et.device()
+    )
+    input_lengths = torch.tensor([5, 5], dtype=torch.int32, device=et.device())
+    neg_tgt_lengths = torch.tensor(
+        [-1, 2], dtype=torch.int32, device=et.device()
+    )
+    mismatch_tgt_lengths = torch.tensor(
+        [2, 2], dtype=torch.int32, device=et.device()
+    )
+    with execution_mode.set_eager_mode(_EagerMode.INTERNAL_DEFER_ALL):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""ctc_loss(): expected target_lengths >= 0, got -1""",
+      ):
+        torch.ops.aten.ctc_loss.Tensor(
+            log_probs, targets_1d, input_lengths, neg_tgt_lengths, 0, 0, False
+        )
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""ctc_loss(): expected 1D targets to have size 4, got 3""",
+      ):
+        torch.ops.aten.ctc_loss.Tensor(
+            log_probs,
+            targets_1d,
+            input_lengths,
+            mismatch_tgt_lengths,
+            0,
+            0,
+            False,
+        )
+
   @et.why_tpu_only("TODO: investigate why this is TPU-only.")
   def test_rng_validate_device_index_error(self):
     self.assertEqual(torch.accelerator.current_device_index(), 0)

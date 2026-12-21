@@ -19,11 +19,14 @@
 #include "csrc/ops/ctc_loss/ctc_loss_aten_kernels.h"
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 
+#include "ATen/core/ATen_fwd.h"
 #include "ATen/core/Reduction.h"
 #include "ATen/core/TensorBody.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/statusor.h"
 #include "c10/util/Exception.h"
@@ -31,7 +34,11 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/common/to_string.h"
+#include "csrc/eager/current_stream.h"
 #include "csrc/eager/eager_mode.h"
+#include "csrc/eager/events_queue.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/internal/compile/compiled_mode.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "gmock/gmock.h"
@@ -179,6 +186,9 @@ TEST_F(CtcLossAtenKernelsTest, RawCtcLossIgnoresZeroInfinityInForward) {
   const auto [nll_no_zero, alpha_no_zero] =
       AtenCtcLossTensor(log_probs, targets, input_lengths, target_lengths,
                         /*blank=*/0, /*zero_infinity=*/false);
+  EXPECT_EQ(nll_no_zero.sizes(), at::IntArrayRef({kBatch}));
+  EXPECT_EQ(alpha_no_zero.sizes(),
+            at::IntArrayRef({kBatch, kTime, 2 * kTargetLen + 1}));
   const auto [nll_zero_inf, alpha_zero_inf] =
       AtenCtcLossTensor(log_probs, targets, input_lengths, target_lengths,
                         /*blank=*/0, /*zero_infinity=*/true);
@@ -376,6 +386,331 @@ TEST_F(CtcLossAtenKernelsTest, ValidatesLogProbsRankEmptyAndBlankEagerly) {
                             target_lengths, nll, log_alpha},
                            {valid_bwd}, /*use_stablehlo_bounds=*/false));
   EXPECT_TRUE(HasZeroInfinityPosInfMask(bwd_mod.get()));
+}
+
+TEST_F(CtcLossAtenKernelsTest, PublicMeanFlattensNon1dTargetLengths) {
+  const at::Tensor log_probs_3d = MakePlaceholderTensor(
+      {kTime, kBatch, kNumLabels}, mlir::ElementType::F32);
+  const at::Tensor log_probs_2d =
+      MakePlaceholderTensor({kTime, kNumLabels}, mlir::ElementType::F32);
+  const at::Tensor targets_3d =
+      MakePlaceholderTensor({kBatch, kTargetLen}, mlir::ElementType::I64);
+  const at::Tensor in_lens_2d =
+      MakePlaceholderTensor({1, kBatch}, mlir::ElementType::I32);
+  const at::Tensor tgt_lens_2d =
+      MakePlaceholderTensor({1, kBatch}, mlir::ElementType::I32);
+
+  const at::Tensor loss_2d_lens = AtenCtcLossPublicTensorAutograd(
+      log_probs_3d, targets_3d, in_lens_2d, tgt_lens_2d, /*blank=*/0,
+      at::Reduction::Mean, /*zero_infinity=*/false);
+  EXPECT_EQ(loss_2d_lens.dim(), 0);
+  TT_ASSERT_OK_AND_ASSIGN(
+      ContextedModule mod_2d_lens,
+      ExtractMlirFromGraph({log_probs_3d, targets_3d, in_lens_2d, tgt_lens_2d},
+                           {loss_2d_lens}, /*use_stablehlo_bounds=*/false));
+  EXPECT_TRUE(mod_2d_lens.get());
+  bool found_2d_batch_div = false;
+  mod_2d_lens.get().walk([&](mlir::stablehlo::DivOp div_op) {
+    const auto div_type =
+        mlir::dyn_cast<mlir::RankedTensorType>(div_op.getResult().getType());
+    ASSERT_TRUE(div_type);
+    EXPECT_LE(div_type.getRank(), 1);
+    if (div_type.getShape() == llvm::ArrayRef<int64_t>{kBatch}) {
+      found_2d_batch_div = true;
+    }
+  });
+  EXPECT_TRUE(found_2d_batch_div);
+
+  const at::Tensor targets_1 =
+      MakePlaceholderTensor({1, kTargetLen}, mlir::ElementType::I64);
+  const at::Tensor in_len_0d =
+      MakePlaceholderTensor({}, mlir::ElementType::I32);
+  const at::Tensor tgt_len_0d =
+      MakePlaceholderTensor({}, mlir::ElementType::I32);
+  const at::Tensor loss_0d_lens = AtenCtcLossPublicTensorAutograd(
+      log_probs_2d, targets_1, in_len_0d, tgt_len_0d, /*blank=*/0,
+      at::Reduction::Mean, /*zero_infinity=*/false);
+  EXPECT_EQ(loss_0d_lens.dim(), 0);
+  TT_ASSERT_OK_AND_ASSIGN(
+      ContextedModule mod_0d_lens,
+      ExtractMlirFromGraph({log_probs_2d, targets_1, in_len_0d, tgt_len_0d},
+                           {loss_0d_lens}, /*use_stablehlo_bounds=*/false));
+  EXPECT_TRUE(mod_0d_lens.get());
+  bool found_0d_unit_div = false;
+  mod_0d_lens.get().walk([&](mlir::stablehlo::DivOp div_op) {
+    const auto div_type =
+        mlir::dyn_cast<mlir::RankedTensorType>(div_op.getResult().getType());
+    ASSERT_TRUE(div_type);
+    EXPECT_LE(div_type.getRank(), 1);
+    if (div_type.getShape() == llvm::ArrayRef<int64_t>{1}) {
+      found_0d_unit_div = true;
+    }
+  });
+  EXPECT_TRUE(found_0d_unit_div);
+}
+
+TEST_F(CtcLossAtenKernelsTest, ValidatesInputsDtypesAndLengthBoundsEagerly) {
+  const at::Tensor log_probs = MakePlaceholderTensor(
+      {kTime, kBatch, kNumLabels}, mlir::ElementType::F32);
+  const at::Tensor targets =
+      MakePlaceholderTensor({kBatch, kTargetLen}, mlir::ElementType::I64);
+  const at::Tensor targets_f32 =
+      MakePlaceholderTensor({kBatch, kTargetLen}, mlir::ElementType::F32);
+  const at::Tensor targets_i16 =
+      MakePlaceholderTensor({kBatch, kTargetLen}, mlir::ElementType::I16);
+  const at::Tensor targets_bad_batch =
+      MakePlaceholderTensor({kBatch + 1, kTargetLen}, mlir::ElementType::I64);
+  const at::Tensor targets_1d_len3 =
+      MakePlaceholderTensor({3}, mlir::ElementType::I64);
+  const at::Tensor input_lengths =
+      MakePlaceholderTensor({kBatch}, mlir::ElementType::I32);
+  const at::Tensor target_lengths =
+      MakePlaceholderTensor({kBatch}, mlir::ElementType::I32);
+  const at::Tensor lengths_bad_size =
+      MakePlaceholderTensor({kBatch + 1}, mlir::ElementType::I32);
+  const at::Tensor lengths_f32 =
+      MakePlaceholderTensor({kBatch}, mlir::ElementType::F32);
+  const at::Tensor lengths_bool =
+      MakePlaceholderTensor({kBatch}, mlir::ElementType::PRED);
+  const at::Tensor grad_out =
+      MakePlaceholderTensor({kBatch}, mlir::ElementType::F32);
+  const at::Tensor nll =
+      MakePlaceholderTensor({kBatch}, mlir::ElementType::F32);
+  const at::Tensor log_alpha = MakePlaceholderTensor(
+      {kBatch, kTime, 2 * kTargetLen + 1}, mlir::ElementType::F32);
+
+  const at::Tensor lp_i32 = MakePlaceholderTensor({kTime, kBatch, kNumLabels},
+                                                  mlir::ElementType::I32);
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLossTensor(lp_i32, targets, input_lengths, target_lengths,
+                                /*blank=*/0, false);
+      },
+      ThrowsMessage<c10::Error>(HasSubstr("not implemented for")));
+
+  for (const at::Tensor& bad_targets : {targets_f32, targets_i16}) {
+    SCOPED_TRACE(testing::Message()
+                 << "bad_targets=" << ToString(bad_targets.scalar_type()));
+    EXPECT_THAT(
+        [&] {
+          (void)AtenCtcLossTensor(log_probs, bad_targets, input_lengths,
+                                  target_lengths, /*blank=*/0, false);
+        },
+        ThrowsMessage<c10::Error>(
+            HasSubstr("expected targets dtype to be int32 or int64")));
+    EXPECT_THAT(
+        [&] {
+          (void)AtenCtcLossBackwardTensor(grad_out, log_probs, bad_targets,
+                                          input_lengths, target_lengths, nll,
+                                          log_alpha, /*blank=*/0, false);
+        },
+        ThrowsMessage<c10::Error>(
+            HasSubstr("expected targets dtype to be int32 or int64")));
+  }
+
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLossPublicTensor(log_probs, targets_bad_batch,
+                                      input_lengths, target_lengths,
+                                      /*blank=*/0, at::Reduction::Mean, false);
+      },
+      ThrowsMessage<c10::Error>(
+          HasSubstr("expected targets dim 0 to have size batch_size")));
+
+  for (const at::Tensor& bad_lengths : {lengths_f32, lengths_bool}) {
+    SCOPED_TRACE(testing::Message()
+                 << "bad_lengths=" << ToString(bad_lengths.scalar_type()));
+    EXPECT_THAT(
+        [&] {
+          (void)AtenCtcLossTensor(log_probs, targets, bad_lengths,
+                                  target_lengths, /*blank=*/0, false);
+        },
+        ThrowsMessage<c10::Error>(HasSubstr(
+            "expected input_lengths to have an integer dtype, got ")));
+    EXPECT_THAT(
+        [&] {
+          (void)AtenCtcLossPublicTensor(log_probs, targets, input_lengths,
+                                        bad_lengths, /*blank=*/0,
+                                        at::Reduction::Mean, false);
+        },
+        ThrowsMessage<c10::Error>(HasSubstr(
+            "expected target_lengths to have an integer dtype, got ")));
+    EXPECT_THAT(
+        [&] {
+          (void)AtenCtcLossBackwardTensor(grad_out, log_probs, targets,
+                                          bad_lengths, target_lengths, nll,
+                                          log_alpha, /*blank=*/0, false);
+        },
+        ThrowsMessage<c10::Error>(HasSubstr(
+            "expected input_lengths to have an integer dtype, got ")));
+  }
+
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLossPublicTensor(log_probs, targets, lengths_bad_size,
+                                      target_lengths, /*blank=*/0,
+                                      at::Reduction::Mean, false);
+      },
+      ThrowsMessage<c10::Error>(
+          HasSubstr("expected input_lengths to have batch_size (2) elements")));
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLossPublicTensor(log_probs, targets, input_lengths,
+                                      lengths_bad_size, /*blank=*/0,
+                                      at::Reduction::Mean, false);
+      },
+      ThrowsMessage<c10::Error>(HasSubstr(
+          "expected target_lengths to have batch_size (2) elements")));
+
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLoss(log_probs, targets, {-1, 5}, {2, 2}, /*blank=*/0,
+                          false);
+      },
+      ThrowsMessage<c10::Error>(HasSubstr("expected input_lengths >= 0")));
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLoss(log_probs, targets, {kTime + 1, 5}, {2, 2},
+                          /*blank=*/0, false);
+      },
+      ThrowsMessage<c10::Error>(
+          HasSubstr("expected input_lengths <= 5, got 6")));
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLoss(log_probs, targets, {5, 5}, {-1, 2}, /*blank=*/0,
+                          false);
+      },
+      ThrowsMessage<c10::Error>(HasSubstr("expected target_lengths >= 0")));
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLoss(log_probs, targets, {5, 5}, {kTargetLen + 1, 1},
+                          /*blank=*/0, false);
+      },
+      ThrowsMessage<c10::Error>(
+          HasSubstr("expected targets to have size at least 3 at dim 1")));
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLoss(log_probs, targets_1d_len3, {5, 5}, {2, 2},
+                          /*blank=*/0, false);
+      },
+      ThrowsMessage<c10::Error>(
+          HasSubstr("expected 1D targets to have size 4, got 3")));
+
+  // Guard 2 * s + 1 against signed int64 overflow.
+  constexpr int64_t kOverflowTargetLen =
+      (std::numeric_limits<int64_t>::max() - 1) / 2 + 1;
+  const at::Tensor lp_b1 =
+      MakePlaceholderTensor({kTime, 1, kNumLabels}, mlir::ElementType::F32);
+  const at::Tensor targets_overflow =
+      MakePlaceholderTensor({1, kOverflowTargetLen}, mlir::ElementType::I8);
+  const at::Tensor len_b1 = MakePlaceholderTensor({1}, mlir::ElementType::I32);
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLossPublicTensor(lp_b1, targets_overflow, len_b1, len_b1,
+                                      /*blank=*/0, at::Reduction::Mean, false);
+      },
+      ThrowsMessage<c10::Error>(
+          HasSubstr("expected max target length in [0,")));
+
+  // Length tensor dtype checks run before log_probs emptiness/rank and length
+  // shape checks, and raw targets dtype checks run before targets rank checks.
+  const at::Tensor empty_lp =
+      MakePlaceholderTensor({0, kBatch, kNumLabels}, mlir::ElementType::F32);
+  const at::Tensor lengths_f32_bad_size =
+      MakePlaceholderTensor({kBatch + 1}, mlir::ElementType::F32);
+  const at::Tensor targets_3d_f32 =
+      MakePlaceholderTensor({kBatch, kTargetLen, 1}, mlir::ElementType::F32);
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLossTensor(empty_lp, targets, lengths_f32_bad_size,
+                                target_lengths, /*blank=*/0, false);
+      },
+      ThrowsMessage<c10::Error>(
+          HasSubstr("expected input_lengths to have an integer dtype, got ")));
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLossPublicTensor(empty_lp, targets, lengths_f32_bad_size,
+                                      target_lengths, /*blank=*/0,
+                                      at::Reduction::Mean, false);
+      },
+      ThrowsMessage<c10::Error>(
+          HasSubstr("expected input_lengths to have an integer dtype, got ")));
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLossPublicTensorAutograd(
+            empty_lp, targets, lengths_f32_bad_size, target_lengths,
+            /*blank=*/0, at::Reduction::Mean, false);
+      },
+      ThrowsMessage<c10::Error>(
+          HasSubstr("expected input_lengths to have an integer dtype, got ")));
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLossBackwardTensor(grad_out, empty_lp, targets,
+                                        lengths_f32_bad_size, target_lengths,
+                                        nll, log_alpha, /*blank=*/0, false);
+      },
+      ThrowsMessage<c10::Error>(
+          HasSubstr("expected input_lengths to have an integer dtype, got ")));
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLossTensor(log_probs, targets_3d_f32, input_lengths,
+                                target_lengths, /*blank=*/0, false);
+      },
+      ThrowsMessage<c10::Error>(
+          HasSubstr("expected targets dtype to be int32 or int64")));
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLossBackwardTensor(grad_out, log_probs, targets_3d_f32,
+                                        input_lengths, target_lengths, nll,
+                                        log_alpha, /*blank=*/0, false);
+      },
+      ThrowsMessage<c10::Error>(
+          HasSubstr("expected targets dtype to be int32 or int64")));
+}
+
+TEST_F(CtcLossAtenKernelsTest, NonSyncModesSkipLengthD2H) {
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  absl::Cleanup restore_mode = [] {
+    SetEagerMode(EagerMode::kInternalCompileFxGraph);
+  };
+
+  const at::Tensor log_probs = MakePlaceholderTensor(
+      {kTime, kBatch, kNumLabels}, mlir::ElementType::F32);
+  const at::Tensor targets =
+      MakePlaceholderTensor({kBatch, kTargetLen}, mlir::ElementType::I64);
+
+  const DeviceStreamId stream = {
+      .device_index = 0,
+      .stream_id = NextStreamId(/*device_index=*/0),
+  };
+  const StreamId prev_stream_id =
+      ExchangeCurrentStreamId(stream.device_index, stream.stream_id);
+  ASSERT_TRUE(TryBeginActiveGraphCapture(stream).has_value());
+  absl::Cleanup end_capture = [stream, prev_stream_id] {
+    ExchangeCurrentStreamId(stream.device_index, prev_stream_id);
+    EndStreamGraphCapture(stream.device_index, stream.stream_id);
+    EndActiveGraphCapture();
+  };
+
+  const at::Tensor tpu_in_lens =
+      MakePlaceholderTensor({kBatch}, mlir::ElementType::I32);
+  const at::Tensor tpu_tgt_lens =
+      MakePlaceholderTensor({kBatch}, mlir::ElementType::I32);
+  const auto [nll, log_alpha] = AtenCtcLossTensor(
+      log_probs, targets, tpu_in_lens, tpu_tgt_lens, /*blank=*/0,
+      /*zero_infinity=*/false);
+  EXPECT_EQ(nll.sizes(), at::IntArrayRef({kBatch}));
+  EXPECT_EQ(log_alpha.sizes(),
+            at::IntArrayRef({kBatch, kTime, 2 * kTargetLen + 1}));
+
+  std::move(end_capture).Invoke();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto [defer_nll, defer_log_alpha] = AtenCtcLossTensor(
+      log_probs, targets, tpu_in_lens, tpu_tgt_lens, /*blank=*/0,
+      /*zero_infinity=*/false);
+  EXPECT_EQ(defer_nll.sizes(), at::IntArrayRef({kBatch}));
+  EXPECT_EQ(defer_log_alpha.sizes(),
+            at::IntArrayRef({kBatch, kTime, 2 * kTargetLen + 1}));
 }
 
 }  // namespace

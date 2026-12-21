@@ -1367,6 +1367,303 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
           False,
       )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="float32",
+          targets_dtype=torch.float32,
+          gpu_tensor_name="FloatTensor",
+          tpu_dtype_name="float32",
+      ),
+      dict(
+          testcase_name="int16",
+          targets_dtype=torch.int16,
+          gpu_tensor_name="ShortTensor",
+          tpu_dtype_name="int16",
+      ),
+  )
+  def test_ctc_loss_targets_dtype_int32_or_int64(
+      self,
+      targets_dtype: torch.dtype,
+      gpu_tensor_name: str,
+      tpu_dtype_name: str,
+  ):
+    log_probs = torch.randn(5, 2, 3, device=et.device())
+    input_lengths = torch.tensor([5, 5], dtype=torch.int32, device=et.device())
+    target_lengths = torch.tensor([2, 2], dtype=torch.int32, device=et.device())
+    targets = torch.ones((2, 2), dtype=targets_dtype, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu=f"""Expected tensor for argument #2 'targets' to have scalar type Int; but got torch.cuda.{gpu_tensor_name} instead (while checking arguments for ctc_loss_gpu)""",
+        tpu=f"""_ctc_loss(): expected targets dtype to be int32 or int64, got {tpu_dtype_name}""",
+    ):
+      torch.ops.aten._ctc_loss.Tensor(
+          log_probs, targets, input_lengths, target_lengths, 0, False
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="float32",
+          targets_dtype=torch.float32,
+          gpu_dtype_name="Float",
+          tpu_dtype_name="float32",
+      ),
+      dict(
+          testcase_name="int16",
+          targets_dtype=torch.int16,
+          gpu_dtype_name="Short",
+          tpu_dtype_name="int16",
+      ),
+  )
+  def test_ctc_loss_backward_targets_dtype_int32_or_int64(
+      self,
+      targets_dtype: torch.dtype,
+      gpu_dtype_name: str,
+      tpu_dtype_name: str,
+  ):
+    grad_out = torch.randn(2, device=et.device())
+    log_probs = torch.randn(5, 2, 3, device=et.device())
+    input_lengths = torch.tensor([5, 5], dtype=torch.int32, device=et.device())
+    target_lengths = torch.tensor([2, 2], dtype=torch.int32, device=et.device())
+    neg_log_likelihood = torch.randn(2, device=et.device())
+    log_alpha = torch.randn(2, 5, 5, device=et.device())
+    targets = torch.ones((2, 2), dtype=targets_dtype, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu=f"""expected scalar type Int but found {gpu_dtype_name}""",
+        tpu=f"""ctc_loss_backward(): expected targets dtype to be int32 or int64, got {tpu_dtype_name}""",
+    ):
+      torch.ops.aten._ctc_loss_backward.Tensor(
+          grad_out,
+          log_probs,
+          targets,
+          input_lengths,
+          target_lengths,
+          neg_log_likelihood,
+          log_alpha,
+          0,
+          False,
+      )
+
+  def test_ctc_loss_2d_targets_batch_size_mismatch(self):
+    log_probs = torch.randn(5, 2, 3, device=et.device())
+    targets = torch.randint(1, 3, (3, 2), dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu="""Expected tensor to have size 2 at dimension 0, but got size 3 for argument #2 'targets' (while checking arguments for ctc_loss_gpu)""",
+        tpu="""ctc_loss(): expected targets dim 0 to have size batch_size (2), got 3""",
+    ):
+      torch.ctc_loss(log_probs, targets, [5, 5], [2, 2], 0, 0, False)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="float32_input_lengths",
+          bad_dtype=torch.float32,
+          check_input_lengths=True,
+      ),
+      dict(
+          testcase_name="float32_target_lengths",
+          bad_dtype=torch.float32,
+          check_input_lengths=False,
+      ),
+      dict(
+          testcase_name="bool_input_lengths",
+          bad_dtype=torch.bool,
+          check_input_lengths=True,
+      ),
+      dict(
+          testcase_name="bool_target_lengths",
+          bad_dtype=torch.bool,
+          check_input_lengths=False,
+      ),
+  )
+  def test_ctc_loss_length_tensors_must_be_integral(
+      self, bad_dtype: torch.dtype, check_input_lengths: bool
+  ):
+    log_probs = torch.randn(5, 2, 3, device=et.device())
+    targets = torch.randint(1, 3, (2, 2), dtype=torch.int32, device=et.device())
+    valid_lengths = torch.tensor([5, 5], dtype=torch.int32, device=et.device())
+    bad_lengths = torch.tensor([2, 2], dtype=bad_dtype, device=et.device())
+    in_lengths = bad_lengths if check_input_lengths else valid_lengths
+    tgt_lengths = valid_lengths if check_input_lengths else bad_lengths
+    arg_name = "input_lengths" if check_input_lengths else "target_lengths"
+    dtype_name = str(bad_dtype).removeprefix("torch.")
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu=f"""{arg_name} must be integral""",
+        tpu=f"""ctc_loss(): expected {arg_name} to have an integer dtype, got {dtype_name}""",
+    ):
+      torch.ops.aten.ctc_loss.Tensor(
+          log_probs, targets, in_lengths, tgt_lengths, 0, 0, False
+      )
+
+  def test_ctc_loss_public_length_size_mismatch(self):
+    log_probs = torch.randn(5, 2, 3, device=et.device())
+    targets = torch.randint(1, 3, (2, 2), dtype=torch.int32, device=et.device())
+    bad_in = torch.tensor([5, 5, 5], dtype=torch.int32, device=et.device())
+    good_len = torch.tensor([2, 2], dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu="""input_lengths must be of size batch_size""",
+        tpu="""ctc_loss(): expected input_lengths to have batch_size (2) elements, got 3""",
+    ):
+      torch.ops.aten.ctc_loss.Tensor(
+          log_probs, targets, bad_in, good_len, 0, 0, False
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu="""target_lengths must be of size batch_size""",
+        tpu="""ctc_loss(): expected target_lengths to have batch_size (2) elements, got 3""",
+    ):
+      torch.ctc_loss(log_probs, targets, [5, 5], [2, 2, 2], 0, 0, False)
+
+  @parameterized.named_parameters(*[
+      dict(
+          testcase_name=f"{case_name}_{api}",
+          api=api,
+          targets_is_1d=targets_is_1d,
+          in_lens_vals=in_lens_vals,
+          tgt_lens_vals=tgt_lens_vals,
+          lens_dtype=lens_dtype,
+          gpu_msg=gpu_msg,
+          tpu_msg=tpu_msg,
+      )
+      for (
+          case_name,
+          targets_is_1d,
+          in_lens_vals,
+          tgt_lens_vals,
+          lens_dtype,
+          gpu_msg,
+          tpu_msg,
+      ), api in itertools.product(
+          (
+              (
+                  "input_lengths_negative",
+                  False,
+                  [-1, 5],
+                  [2, 2],
+                  torch.int32,
+                  (
+                      "Expected input_lengths to have value at least 0, but got"
+                      " value -1 (while checking arguments for ctc_loss_gpu)"
+                  ),
+                  "expected input_lengths >= 0, got -1",
+              ),
+              (
+                  "input_lengths_exceeds_input_len",
+                  False,
+                  [6, 5],
+                  [2, 2],
+                  torch.int32,
+                  (
+                      "Expected input_lengths to have value at most 5, but got"
+                      " value 6 (while checking arguments for ctc_loss_gpu)"
+                  ),
+                  "expected input_lengths <= 5, got 6",
+              ),
+              (
+                  "target_lengths_negative",
+                  False,
+                  [5, 5],
+                  [-1, 2],
+                  torch.int32,
+                  (
+                      "Expected target_lengths to have value at least 0, but"
+                      " got value -1 (while checking arguments for"
+                      " ctc_loss_gpu)"
+                  ),
+                  "expected target_lengths >= 0, got -1",
+              ),
+              (
+                  "targets_2d_too_short",
+                  False,
+                  [5, 5],
+                  [3, 1],
+                  torch.int32,
+                  (
+                      "Expected tensor to have size at least 3 at dimension 1,"
+                      " but got size 2 for argument #2 'targets' (while"
+                      " checking arguments for ctc_loss_gpu)"
+                  ),
+                  "expected targets to have size at least 3 at dim 1, got 2",
+              ),
+              (
+                  "targets_1d_size_mismatch",
+                  True,
+                  [5, 5],
+                  [2, 2],
+                  torch.int64,
+                  (
+                      "Expected tensor to have size 4 at dimension 0, but got"
+                      " size 3 for argument #2 'targets' (while checking"
+                      " arguments for ctc_loss_gpu)"
+                  ),
+                  "expected 1D targets to have size 4, got 3",
+              ),
+          ),
+          ("list", "ctc_loss_tensor", "raw_ctc_loss_tensor"),
+      )
+  ])
+  def test_ctc_loss_length_bounds_and_targets_size_mismatch(
+      self,
+      api,
+      targets_is_1d,
+      in_lens_vals,
+      tgt_lens_vals,
+      lens_dtype,
+      gpu_msg,
+      tpu_msg,
+  ):
+    dev = et.device()
+    log_probs = torch.randn(5, 2, 3, device=dev)
+    targets_shape = (3,) if targets_is_1d else (2, 2)
+    targets = torch.randint(1, 3, targets_shape, dtype=torch.int32, device=dev)
+    if api == "list":
+      in_lens, tgt_lens = in_lens_vals, tgt_lens_vals
+    else:
+      in_lens = torch.tensor(in_lens_vals, dtype=lens_dtype, device=dev)
+      tgt_lens = torch.tensor(tgt_lens_vals, dtype=lens_dtype, device=dev)
+    op_prefix = "_ctc_loss()" if api == "raw_ctc_loss_tensor" else "ctc_loss()"
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu=f"""{gpu_msg}""",
+        tpu=f"""{op_prefix}: {tpu_msg}""",
+    ):
+      if api == "list":
+        torch.ctc_loss(log_probs, targets, in_lens, tgt_lens, 0, 0, False)
+      elif api == "ctc_loss_tensor":
+        torch.ops.aten.ctc_loss.Tensor(
+            log_probs, targets, in_lens, tgt_lens, 0, 0, False
+        )
+      else:
+        torch.ops.aten._ctc_loss.Tensor(
+            log_probs, targets, in_lens, tgt_lens, 0, False
+        )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="inference", use_autograd=False),
+      dict(testcase_name="autograd", use_autograd=True),
+  )
+  def test_ctc_loss_public_targets_float4_e2m1fn_x2_unsupported(
+      self, use_autograd
+  ):
+    dev = et.device()
+    log_probs = torch.randn(5, 2, 3, device=dev, requires_grad=use_autograd)
+    targets = torch.zeros((2, 2), dtype=torch.uint8, device=dev).view(
+        torch.float4_e2m1fn_x2
+    )
+    in_lens = torch.tensor([5, 5], dtype=torch.int32, device=dev)
+    tgt_lens = torch.tensor([2, 2], dtype=torch.int32, device=dev)
+    with torch.inference_mode(not use_autograd):
+      with et.assert_raises_message(
+          NotImplementedError,
+          gpu="""Casting from Float4_e2m1fn_x2 to Int is not supported. torch.float4_e2m1fn_x2 packs two fp4 values per byte, so there is no elementwise conversion. To decode, use .view(torch.uint8) and unpack the nibbles (low 4 bits are the first element, high 4 bits the second); to encode, pack fp4 codes into torch.uint8 and .view(torch.float4_e2m1fn_x2).""",
+          tpu="""ctc_loss(): casting from float4_e2m1fn_x2 to int64 is not supported""",
+      ):
+        torch.ops.aten.ctc_loss.Tensor(
+            log_probs, targets, in_lens, tgt_lens, 0, 0, False
+        )
+
   def test_tril_insufficient_dims(self):
     """Tests that tril with insufficient dims fails with expected error."""
     t = torch.tensor(42, device=et.device(), dtype=torch.float32)

@@ -643,7 +643,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
     "test_nn": {
         "TestNNDeviceType": {
             "test_CTCLoss_critical_target_len": "*",
-            "test_CTCLoss_lengthchecks": "*",
             "test_CTCLoss_max_threads_launch_bounds": "*",
             "test_CTCLoss_no_batch_dim": "*",
             "test_CTCLoss_zero_infinity": "*",
