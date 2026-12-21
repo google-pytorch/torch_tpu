@@ -21,12 +21,14 @@
 #include <sys/mman.h>
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "absl/base/no_destructor.h"
 #include "absl/cleanup/cleanup.h"
@@ -70,21 +72,14 @@ std::ostream& operator<<(std::ostream& os, const CacheTier tier) {
   }
 }
 
-absl::StatusOr<std::string> GetPjRtVersion(const xla::PjRtClient& client) {
-  // Get the PjRt C API version.
-  const auto attrib_opt = client.plugin_attributes();
-  const auto attrib = attrib_opt.has_value()
-                          ? *attrib_opt
-                          : xla::PjRtPluginAttributes{
-                                .pjrt_c_api_major_version = 0,
-                                .pjrt_c_api_minor_version = 0,
-                            };
-
+absl::StatusOr<std::string> FormatPjRtVersion(
+    const std::string_view platform_version, const int c_api_major_version,
+    const int c_api_minor_version,
+    const absl::StatusOr<std::unique_ptr<xla::PjRtRuntimeAbiVersion>>&
+        abi_version) {
   // Get the runtime ABI fingerprint. Only a plugin without the ABI-version
   // extension has none.
   std::string abi_fingerprint = "unavailable";
-  const absl::StatusOr<std::unique_ptr<xla::PjRtRuntimeAbiVersion>>
-      abi_version = client.RuntimeAbiVersion();
   if (abi_version.ok()) {
     TT_ASSIGN_OR_RETURN(const xla::PjRtRuntimeAbiVersionProto abi_proto,
                         (*abi_version)->ToProto());
@@ -95,11 +90,24 @@ absl::StatusOr<std::string> GetPjRtVersion(const xla::PjRtClient& client) {
     TT_RETURN_IF_ERROR(abi_version.status());
   }
 
-  // Get the full version string.
-  return absl::StrCat(client.platform_version(),
-                      "\nC API version: ", attrib.pjrt_c_api_major_version, ".",
-                      attrib.pjrt_c_api_minor_version,
-                      "\nRuntime ABI fingerprint: ", abi_fingerprint);
+  return absl::StrCat(
+      platform_version, "\nC API version: ", c_api_major_version, ".",
+      c_api_minor_version, "\nRuntime ABI fingerprint: ", abi_fingerprint);
+}
+
+absl::StatusOr<std::string> GetPjRtVersion(const xla::PjRtClient& client) {
+  // Get the PjRt C API version.
+  const auto attrib_opt = client.plugin_attributes();
+  const auto attrib = attrib_opt.has_value()
+                          ? *attrib_opt
+                          : xla::PjRtPluginAttributes{
+                                .pjrt_c_api_major_version = 0,
+                                .pjrt_c_api_minor_version = 0,
+                            };
+
+  return FormatPjRtVersion(
+      client.platform_version(), attrib.pjrt_c_api_major_version,
+      attrib.pjrt_c_api_minor_version, client.RuntimeAbiVersion());
 }
 
 FingerprintType GetTorchTpuBinaryFingerprint() {
@@ -127,7 +135,10 @@ FingerprintType GetTorchTpuBinaryFingerprint() {
 
 absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutable(
     CacheTier tier, const CompilationCacheKey& key, const std::string_view data,
-    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin) {
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin,
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_bounds,
+    const std::optional<std::vector<int64_t>>&  // INT_VEC_OK
+        resolved_device_assignment) {
   TT_ASSIGN_OR_RETURN(
       xla::PjRtClient* const client, PjrtBackend::GetInstance().GetClient(),
       _ << "PjRtClient must be initialized before accessing the " << tier
@@ -142,7 +153,8 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutable(
               data.size(), " bytes")));
   return LoadedExecutableWithMetadata::MakeShared(
       std::move(pjrt_executable), /*argument_indices=*/{},
-      /*unbounded_dynamic_execution_metadata=*/std::nullopt, subslice_origin);
+      /*unbounded_dynamic_execution_metadata=*/std::nullopt, subslice_origin,
+      subslice_bounds, resolved_device_assignment);
 }
 
 absl::Status AtomicWriteToCacheFile(const std::string& cache_entry_path,
