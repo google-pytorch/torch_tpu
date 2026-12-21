@@ -27138,6 +27138,26 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       self.assertLess(math.copysign(1.0, signed_zero_value.cpu().item()), 0)
     self.assertEqual(signed_zero_index.cpu().item(), 0)
 
+  @parameterized.named_parameters(
+      dict(testcase_name="complex64", dtype=torch.complex64),
+      dict(testcase_name="complex128", dtype=torch.complex128),
+  )
+  def test_isnan_complex(self, dtype):
+    vals = [
+        complex(float("nan"), 0.0),
+        complex(0.0, float("nan")),
+        complex(float("nan"), float("nan")),
+        complex(1.0, 2.0),
+        complex(float("inf"), 0.0),
+        complex(0.0, float("-inf")),
+    ]
+    z_cpu = torch.tensor(vals, dtype=dtype)
+    z_tpu = z_cpu.to("tpu")
+    self.assert_close(
+        golden_result=torch.isnan(z_cpu),
+        torch_tpu_result=torch.isnan(z_tpu).cpu(),
+    )
+
 
 class OpsCustomOpUnitTest(TorchTpuVsCpuTestBase):
   """Tests for custom ops."""
