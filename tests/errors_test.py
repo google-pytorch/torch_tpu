@@ -27548,6 +27548,18 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
           x, hx, params[:3], True, 1, 0.0, False, False, False
       )
 
+  def test_lstm_input_zero_proj_size_unprojected_params_mismatch(self):
+    x, hx, params = _get_lstm_inputs()
+    h0_zero = torch.randn(1, 3, 0, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""lstm(): expected 5 parameters, got 4""",
+        gpu="""cuDNN error: CUDNN_STATUS_BAD_PARAM""",
+    ):
+      torch.ops.aten.lstm.input(
+          x, [h0_zero, hx[1]], params, True, 1, 0.0, False, False, False
+      )
+
   def test_gru_input_zero_seq_len(self):
     _, hx, params = _get_gru_inputs()
     x_zero_seq = torch.randn(0, 3, 16, device=et.device())
