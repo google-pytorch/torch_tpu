@@ -562,6 +562,31 @@ class AsyncTransferTest(seed_test_utils.RepeatableTest):
     del poison
     utils.assert_close(work_result[0, :2].to('cpu'), torch.full((2,), 1 / 4096))
 
+  def test_event_wait_deferred_blocking_h2d_error_awaits_transfer(self):
+    """Verifies blocking H2D awaits a deferred transfer on early error."""
+    device = torch.device('tpu')
+    src = torch.arange(256 * 256, dtype=torch.float32).reshape(256, 256).t()
+    dest = torch.zeros(256, dtype=torch.float32, device=device).expand(256, 256)
+
+    work_stream = torch.tpu.Stream()
+    transfer_stream = torch.tpu.Stream()
+    work_event, work_result = _record_event_after_long_work(work_stream)
+
+    with torch.tpu.stream(transfer_stream):
+      transfer_stream.wait_event(work_event)
+      self.assertFalse(work_event.query())
+      # `src` is non-contiguous so CopyCpuToTpu allocates a temporary unpinned
+      # buffer; failing on the overlapping `dest` view must still await the
+      # deferred transfer before returning and freeing that buffer.
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=tests sync on error
+          RuntimeError, 'overlapping views'
+      ):
+        dest.copy_(src, non_blocking=False)
+      self.assertTrue(work_event.query())
+
+    transfer_stream.synchronize()
+    utils.assert_close(work_result[0, :2].to('cpu'), torch.full((2,), 1 / 4096))
+
   def test_event_wait_delays_device_to_host_transfer(self):
     """Verifies that inserting a stream wait delays D2H transfer."""
     device = torch.device('tpu')
