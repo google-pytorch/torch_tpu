@@ -4461,26 +4461,21 @@ void BuildBidirLayerBackwardChunkedWhileBody(
     body_grad_b_hh_rev = mlir::MlirOp(builder, body_block->getArgument(12));
   }
 
-  // Calculate chunk start index for forward sweep (reverse chronological: T -
-  // 8, T - 16, ...)
+  // Both forward and time-reversed reverse buffers run from seq_len - 1 down
+  // to 0 in lockstep: remainder steps cover [chunked_steps, seq_len), and
+  // this loop traverses chunks from chunked_steps - kGruUnrollFactor down to 0
+  // so `ComputeBidirBackwardChunkSteps` (k = kGruUnrollFactor - 1 .. 0) aligns
+  // across chunk boundaries.
   mlir::MlirOp const_chunk_limit =
       MakeScalarConstant(builder, chunked_steps - kGruUnrollFactor, i64);
   mlir::MlirOp chunk_start_t =
       mlir::stablehlo::Subtract(const_chunk_limit, body_step_idx);
 
   mlir::MlirOp zero_i64 = MakeScalarConstant(builder, 0, i64);
-  const llvm::SmallVector<mlir::MlirOp, 3> fwd_chunk_start_indices =
+  const llvm::SmallVector<mlir::MlirOp, 3> chunk_start_indices =
       batch_first ? llvm::SmallVector<mlir::MlirOp, 3>{zero_i64, chunk_start_t,
                                                        zero_i64}
                   : llvm::SmallVector<mlir::MlirOp, 3>{chunk_start_t, zero_i64,
-                                                       zero_i64};
-
-  // Reverse chunk start index progresses chronologically along the
-  // time-reversed buffer
-  const llvm::SmallVector<mlir::MlirOp, 3> rev_chunk_start_indices =
-      batch_first ? llvm::SmallVector<mlir::MlirOp, 3>{zero_i64, body_step_idx,
-                                                       zero_i64}
-                  : llvm::SmallVector<mlir::MlirOp, 3>{body_step_idx, zero_i64,
                                                        zero_i64};
 
   const llvm::SmallVector<int64_t, 3> grad_y_slice_sizes =
@@ -4498,22 +4493,22 @@ void BuildBidirLayerBackwardChunkedWhileBody(
 
   // Slice chunk inputs for forward and reverse directions
   mlir::MlirOp grad_y_chunk_fwd = mlir::stablehlo::DynamicSlice(
-      grad_y_fwd, fwd_chunk_start_indices, grad_y_slice_sizes);
+      grad_y_fwd, chunk_start_indices, grad_y_slice_sizes);
   mlir::MlirOp act_chunk_fwd = mlir::stablehlo::DynamicSlice(
-      act_fwd_seq, fwd_chunk_start_indices, act_slice_sizes);
+      act_fwd_seq, chunk_start_indices, act_slice_sizes);
   mlir::MlirOp h_prev_chunk_fwd = mlir::stablehlo::DynamicSlice(
-      h_prev_fwd_seq, fwd_chunk_start_indices, grad_y_slice_sizes);
+      h_prev_fwd_seq, chunk_start_indices, grad_y_slice_sizes);
   mlir::MlirOp layer_in_chunk_fwd = mlir::stablehlo::DynamicSlice(
-      layer_in, fwd_chunk_start_indices, in_slice_sizes);
+      layer_in, chunk_start_indices, in_slice_sizes);
 
   mlir::MlirOp grad_y_chunk_rev = mlir::stablehlo::DynamicSlice(
-      grad_y_rev_time_reversed, rev_chunk_start_indices, grad_y_slice_sizes);
+      grad_y_rev_time_reversed, chunk_start_indices, grad_y_slice_sizes);
   mlir::MlirOp act_chunk_rev = mlir::stablehlo::DynamicSlice(
-      act_rev_time_reversed, rev_chunk_start_indices, act_slice_sizes);
+      act_rev_time_reversed, chunk_start_indices, act_slice_sizes);
   mlir::MlirOp h_prev_chunk_rev = mlir::stablehlo::DynamicSlice(
-      h_prev_rev_seq, rev_chunk_start_indices, grad_y_slice_sizes);
+      h_prev_rev_seq, chunk_start_indices, grad_y_slice_sizes);
   mlir::MlirOp layer_in_chunk_rev = mlir::stablehlo::DynamicSlice(
-      layer_in_time_reversed, rev_chunk_start_indices, in_slice_sizes);
+      layer_in_time_reversed, chunk_start_indices, in_slice_sizes);
 
   // Compute unrolled backward steps for this chunk
   GruBidirBackwardChunkStepsResult chunk_steps = ComputeBidirBackwardChunkSteps(
@@ -4588,11 +4583,11 @@ void BuildBidirLayerBackwardChunkedWhileBody(
   // Update chunked input gradients in place
   mlir::MlirOp next_grad_x_fwd_chunked = mlir::stablehlo::DynamicUpdateSlice(
       body_grad_x_fwd_chunked, chunk_steps.chunk_grad_x_fwd,
-      fwd_chunk_start_indices);
+      chunk_start_indices);
 
   mlir::MlirOp next_grad_x_rev_chunked = mlir::stablehlo::DynamicUpdateSlice(
       body_grad_x_rev_chunked, chunk_steps.chunk_grad_x_rev,
-      rev_chunk_start_indices);
+      chunk_start_indices);
 
   mlir::MlirOp step_k = MakeScalarConstant(builder, kGruUnrollFactor, i64);
   mlir::MlirOp next_step_idx = mlir::stablehlo::Add(body_step_idx, step_k);
