@@ -71,9 +71,9 @@ _UNBOUNDED_DYNAMIC_KERNELS_ENV_VAR = (
     "TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS"
 )
 
-# TODO(suzukiryo): Remove once nonzero and unique migrate to the op-name
-# dynamic kernel registry.
-_UNMIGRATED_UNBOUNDED_DYNAMIC_OPS = frozenset({"test_nonzero", "test_unique"})
+# TODO(suzukiryo): Remove once unique migrates to the op-name dynamic kernel
+# registry.
+_UNMIGRATED_UNBOUNDED_DYNAMIC_OPS = frozenset({"test_unique"})
 
 
 def _unbounded_dynamic_kernels_disabled() -> bool:

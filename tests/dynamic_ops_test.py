@@ -523,8 +523,6 @@ _UNIQUE_NOT_SERVED_CASES = (
 class DynamicOpsTest(UnboundedDynamicKernelTestBase):
 
   @parameterized.named_parameters(*_NONZERO_SERVED_CASES)
-  # TODO(suzukiryo): Re-enable after nonzero migrates to op-name registry.
-  @absltest.skip("Unbounded dynamic nonzero kernel not yet migrated.")
   def test_nonzero_served(self, x: torch.Tensor):
     if _nonzero_kernels_disabled(x.dtype):
       torch.tpu._clear_cache()  # pylint: disable=protected-access
@@ -571,8 +569,6 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
     )
 
   @parameterized.named_parameters(("1d", (3000,)), ("2d", (9, 129)))
-  # TODO(suzukiryo): Re-enable after nonzero migrates to op-name registry.
-  @absltest.skip("Unbounded dynamic nonzero kernel not yet migrated.")
   def test_nonzero_bfloat16_subnormals_are_zero(self, shape: tuple[int, ...]):
     if _nonzero_kernels_disabled(torch.bfloat16):
       self.skipTest("libtpu is too old for the bfloat16 nonzero kernels.")
@@ -598,8 +594,6 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
         expected=torch.nonzero(is_nonzero[i].reshape(shape)),
     )
 
-  # TODO(suzukiryo): Re-enable after nonzero migrates to op-name registry.
-  @absltest.skip("Unbounded dynamic nonzero kernel not yet migrated.")
   def test_nonzero_bfloat16_deferred_subnormals_are_zero(self):
     # Deferred constant-foldable bfloat16 subnormals must fold to zero in
     # GetNonzeroMask so host HloConstantFolding agrees with TPU and the
@@ -664,8 +658,6 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
         static_compilations=1 if x.count_nonzero() and x.ndim else 0,
     )
 
-  # TODO(suzukiryo): Re-enable after nonzero migrates to op-name registry.
-  @absltest.skip("Unbounded dynamic nonzero kernel not yet migrated.")
   def test_nonzero_bounded_dynamic_input_not_served(self):
     # Bounded-dynamic on-device buffers carry padded upper-bound extents (rows
     # [9, 16) in the second 8-row tile hold nonzero padding from `x + 1.0`, and
