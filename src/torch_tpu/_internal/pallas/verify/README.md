@@ -138,8 +138,8 @@ uses only public Pallas and JAX APIs.
 
 The constraints are decided by the Google OR-Tools CP-SAT solver
 (`ortools.sat.python.cp_model`), installed via `pip install "torch_tpu[verify]"`
-on Python `<3.15` (semaphore conservation and parallel-grid conflict checks run
-even without OR-Tools).
+(semaphore conservation and parallel-grid conflict checks run even without
+OR-Tools).
 
 ## Limitations
 

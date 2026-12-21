@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -48,6 +49,17 @@ enum class ArgumentLayoutValidation {
   kSkip,
 };
 
+// Controls whether PJRT may donate input buffers matching `jax.buffer_donor`
+// annotations during execution.
+enum class BufferDonationPolicy {
+  // PJRT may donate arguments the executable marks `jax.buffer_donor`.
+  kAllow,
+  // Marks every logical argument non-donatable
+  // (`xla::ExecuteOptions::non_donatable_input_indices`); internal adapter
+  // buffers (e.g. pre-allocated dynamic outputs) remain donatable.
+  kSuppress,
+};
+
 // Launches the executable. This is a synchronous call, and will block
 // until the execution is fully enqueued (but not completed). Calls for D2H
 // on the returned buffers will block until the execution and transfer from
@@ -62,6 +74,12 @@ enum class ArgumentLayoutValidation {
 // equal `argument_buffers[i]->on_device_shape()` and avoids querying the buffer
 // directly; `known_argument_shapes` is ignored when
 // `executable->unbounded_dynamic_execution_metadata()` is present.
+// `donation_policy` controls whether PJRT may donate logical inputs marked
+// `jax.buffer_donor` (for example, graph replays pass `kSuppress`). When
+// `donation_policy` is `kAllow`, the logical parameter indices in
+// `non_donatable_parameters` are still excluded from donation (mapped through
+// `logical_input_to_pjrt_param` when `unbounded_dynamic_execution_metadata()`
+// is present; see `xla::ExecuteOptions::non_donatable_input_indices`).
 absl::StatusOr<PjRtBufferPointers> Execute(
     const SharedLoadedExecutableWithMetadata& executable,
     std::vector<xla::PjRtBuffer* absl_nullable> argument_buffers,
@@ -69,7 +87,9 @@ absl::StatusOr<PjRtBufferPointers> Execute(
     ArgumentLayoutValidation layout_validation =
         ArgumentLayoutValidation::kValidate,
     absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes =
-        {});
+        {},
+    BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow,
+    absl::flat_hash_set<int> non_donatable_parameters = {});
 
 }  // namespace torch_tpu
 

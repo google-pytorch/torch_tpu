@@ -28,14 +28,19 @@ builds compute the same keys.
 import ast
 import bisect
 import collections
-from collections.abc import Iterable, Mapping, Sequence, Set
+from collections.abc import Iterable, Mapping, MutableSet, Sequence, Set
 import concurrent.futures
+import contextlib
 import dataclasses
 import io
 import os
 import re
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import tokenize
 
 from absl import logging
@@ -46,12 +51,21 @@ import yaml
 # They must be data dependencies of the target that runs them.
 # TODO(wan): Add *_cov versions of tests/distributed:device_mesh_errors_test and
 # tests/distributed:handshake_errors_test, and run them in error_coverage_test.
-COV_TEST_BINARIES = (
+_COLLECTIVE_COV_TEST_BINARY = "tests/distributed/collective_errors_test_cov"
+_SINGLE_CHIP_COV_TEST_BINARIES = (
     # go/keep-sorted start
-    "tests/distributed/collective_errors_test_cov",
     "tests/errors_test_cov",
     "tests/tpu_errors_test_cov",
     # go/keep-sorted end
+)
+# CI runners cap test actions to 4 CPUs by default (NPROC=4), so running more
+# than 4 single-chip shards concurrently increases CPU contention and peak
+# memory.
+_MAX_SINGLE_CHIP_WORKERS = 4
+
+COV_TEST_BINARIES = (
+    _COLLECTIVE_COV_TEST_BINARY,
+    *_SINGLE_CHIP_COV_TEST_BINARIES,
 )
 
 # The environment variables for running the error tests in coverage mode. They
@@ -577,8 +591,10 @@ def _scan_file_error_macros(
     torch_version: tuple[int, ...] | None = None,
 ) -> tuple[list[ErrorMacroLine], bool]:
   """Scans a C++ file for active error macros and skipped coverable macros."""
+  # LINT.IfChange(non_test_cpp_excludes)
   if cpp_file.endswith(("_test.cc", "_test_helper.h")):
     return [], False
+  # LINT.ThenChange(../build_files/build_defs.bzl:non_test_cpp_excludes)
   macro_lines: list[ErrorMacroLine] = []
   has_skipped_coverable = False
   in_preprocessor = False
@@ -682,12 +698,137 @@ def parse_cov_output(cov_output: str) -> Set[SourceLoc]:
   }
 
 
-def run_cov_tests(repo_root: str) -> str:
+_PROC_TERMINATE_TIMEOUT_S = 5.0
+
+
+def get_visible_tpu_chips(
+    device_count: int = 0,
+    env: Mapping[str, str] | None = None,
+) -> Sequence[str]:
+  """Returns unique visible TPU chip IDs from `env` or `device_count`.
+
+  Args:
+    device_count: Maximum number of TPU devices available on the host. Used to
+      generate chip IDs `("0", ..., str(device_count - 1))` when neither
+      visibility env var is set (or valid), and to cap parsed env chip lists
+      when positive.
+    env: Environment mapping to inspect for `TPU_VISIBLE_DEVICES` and
+      `TPU_VISIBLE_CHIPS`. Passing `None` falls back to `os.environ`.
+
+  Returns:
+    A sequence of unique non-negative integer chip ID strings.
+  """
+  source_env = os.environ if env is None else env
+  for var in ("TPU_VISIBLE_DEVICES", "TPU_VISIBLE_CHIPS"):
+    raw = source_env.get(var, "")
+    tokens = [chip.strip() for chip in raw.split(",") if chip.strip()]
+    if tokens and all(chip.isascii() and chip.isdigit() for chip in tokens):
+      chips = tuple(dict.fromkeys(tokens))
+      return chips[:device_count] if device_count > 0 else chips
+  if device_count > 0:
+    return tuple(str(i) for i in range(device_count))
+  return ()
+
+
+def _signal_process_group(
+    proc: subprocess.Popen[bytes], signum: signal.Signals
+) -> None:
+  """Sends `signum` to the process group led by `proc`."""
+  try:
+    os.killpg(proc.pid, signum)
+  except ProcessLookupError:
+    # The process group has already exited; nothing left to signal.
+    pass
+
+
+def _terminate_processes(
+    procs_cond: threading.Condition,
+    active_procs: Set[subprocess.Popen[bytes]],
+) -> None:
+  """Sends SIGTERM then SIGKILL to active process groups until drained."""
+  with procs_cond:
+    for proc in active_procs:
+      _signal_process_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + _PROC_TERMINATE_TIMEOUT_S
+    while active_procs:
+      remaining = deadline - time.monotonic()
+      if remaining <= 0:
+        break
+      procs_cond.wait(timeout=remaining)
+    for proc in active_procs:
+      _signal_process_group(proc, signal.SIGKILL)
+
+
+def _run_cov_binary(
+    test_path: str,
+    env: Mapping[str, str],
+    label: str,
+    *,
+    procs_cond: threading.Condition | None = None,
+    active_procs: MutableSet[subprocess.Popen[bytes]] | None = None,
+    cancelled: threading.Event | None = None,
+) -> str:
+  """Runs one coverage test binary and returns its stdout."""
+  logging.info("Running test executable (%s): %s", label, test_path)
+  start = time.monotonic()
+  with procs_cond if procs_cond is not None else contextlib.nullcontext():
+    if cancelled is not None and cancelled.is_set():
+      return ""
+    # Lead a new session/process group so terminating a stalled shard kills any
+    # child workers (e.g. `mp.spawn`) holding stdout/stderr pipes open.
+    proc = subprocess.Popen(
+        [test_path, "--test_mode=cov"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=True,
+    )
+    if active_procs is not None:
+      active_procs.add(proc)
+  try:
+    raw_stdout, raw_stderr = proc.communicate()
+  finally:
+    if procs_cond is not None and active_procs is not None:
+      with procs_cond:
+        active_procs.discard(proc)
+        procs_cond.notify_all()
+  elapsed = time.monotonic() - start
+  stdout = raw_stdout.decode("utf-8")
+  if proc.returncode != 0:
+    if cancelled is not None and cancelled.is_set():
+      return ""
+    raise RuntimeError(
+        f"{test_path} ({label}) failed with return code {proc.returncode}.\n"
+        f"STDOUT:\n{stdout}\nSTDERR:\n{raw_stderr.decode('utf-8')}"
+    )
+  logging.info(
+      "%s (%s) finished in %.1fs (%d bytes stdout, %d bytes stderr).",
+      test_path,
+      label,
+      elapsed,
+      len(raw_stdout),
+      len(raw_stderr),
+  )
+  return stdout
+
+
+def run_cov_tests(
+    repo_root: str,
+    *,
+    visible_tpu_chips: Sequence[str] = (),
+) -> str:
   """Runs the error tests in coverage mode and returns their stdout.
+
+  When `visible_tpu_chips` provides at least one chip per single-chip suite,
+  the multi-chip collective suite runs first with full visibility and the
+  single-chip suites are then run concurrently (and sharded when 4+ chips are
+  available) across distinct chips.
 
   Args:
     repo_root: The repository root in the runfiles, which contains
       `COV_TEST_BINARIES`.
+    visible_tpu_chips: Visible TPU chip IDs to partition single-chip runs
+      across.
 
   Returns:
     The combined stdout of all the error tests.
@@ -696,13 +837,7 @@ def run_cov_tests(repo_root: str) -> str:
     FileNotFoundError: If an error test isn't in the runfiles.
     RuntimeError: If an error test fails.
   """
-  env = {
-      name: value
-      for name, value in os.environ.items()
-      if name not in _PARENT_TEST_RUNNER_ENV_VARS
-  }
-  env.update(COV_ENV)
-  outputs = []
+  test_paths: dict[str, str] = {}
   for binary in COV_TEST_BINARIES:
     test_path = os.path.join(repo_root, binary)
     if not os.path.exists(test_path):
@@ -710,26 +845,84 @@ def run_cov_tests(repo_root: str) -> str:
           f"Test executable not found: {test_path!r}. Check the data"
           " dependencies of the target."
       )
-    logging.info("Running test executable: %s", test_path)
-    ret = subprocess.run(
-        [test_path, "--test_mode=cov"],
-        capture_output=True,
-        check=False,
-        env=env,
+    test_paths[binary] = test_path
+
+  base_env = {
+      name: value
+      for name, value in os.environ.items()
+      if name not in _PARENT_TEST_RUNNER_ENV_VARS
+  }
+  base_env.update(COV_ENV)
+
+  max_parallel = min(len(visible_tpu_chips), _MAX_SINGLE_CHIP_WORKERS)
+  if max_parallel < len(_SINGLE_CHIP_COV_TEST_BINARIES):
+    return "".join(
+        _run_cov_binary(test_paths[binary], base_env, "serial")
+        for binary in COV_TEST_BINARIES
     )
-    stdout = ret.stdout.decode("utf-8")
-    if ret.returncode != 0:
-      raise RuntimeError(
-          f"{test_path} failed with return code {ret.returncode}.\n"
-          f"STDOUT:\n{stdout}\nSTDERR:\n{ret.stderr.decode('utf-8')}"
+
+  outputs = [
+      _run_cov_binary(
+          test_paths[_COLLECTIVE_COV_TEST_BINARY], base_env, "collective"
       )
-    logging.info(
-        "%s printed %d bytes to stdout and %d bytes to stderr.",
-        test_path,
-        len(ret.stdout),
-        len(ret.stderr),
-    )
-    outputs.append(stdout)
+  ]
+
+  shards_per_binary = max_parallel // len(_SINGLE_CHIP_COV_TEST_BINARIES)
+  tasks: list[tuple[str, dict[str, str], str]] = []
+  with tempfile.TemporaryDirectory(
+      dir=base_env.get("TEST_TMPDIR") or None
+  ) as tmp_root:
+    chip_idx = 0
+    for binary in _SINGLE_CHIP_COV_TEST_BINARIES:
+      for shard_idx in range(shards_per_binary):
+        chip = visible_tpu_chips[chip_idx]
+        chip_idx += 1
+        shard_tmp = os.path.join(tmp_root, f"chip_{chip}")
+        os.makedirs(shard_tmp, exist_ok=True)
+        task_env = dict(base_env)
+        task_env["TPU_VISIBLE_DEVICES"] = chip
+        task_env["TPU_VISIBLE_CHIPS"] = chip
+        task_env["TEST_TMPDIR"] = shard_tmp
+        task_env["TMPDIR"] = shard_tmp
+        task_env["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(
+            shard_tmp, "torchinductor"
+        )
+        if shards_per_binary > 1:
+          task_env["TEST_TOTAL_SHARDS"] = str(shards_per_binary)
+          task_env["TEST_SHARD_INDEX"] = str(shard_idx)
+        label = f"shard {shard_idx + 1}/{shards_per_binary} on chip {chip}"
+        tasks.append((test_paths[binary], task_env, label))
+
+    procs_cond = threading.Condition()
+    active_procs: set[subprocess.Popen[bytes]] = set()
+    cancelled = threading.Event()
+    shard_outputs = [""] * len(tasks)
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=len(tasks)
+    ) as executor:
+      future_to_idx = {
+          executor.submit(
+              _run_cov_binary,
+              test_path,
+              task_env,
+              label,
+              procs_cond=procs_cond,
+              active_procs=active_procs,
+              cancelled=cancelled,
+          ): idx
+          for idx, (test_path, task_env, label) in enumerate(tasks)
+      }
+      try:
+        for future in concurrent.futures.as_completed(future_to_idx):
+          idx = future_to_idx[future]
+          shard_outputs[idx] = future.result()
+      except BaseException:
+        with procs_cond:
+          cancelled.set()
+        _terminate_processes(procs_cond, active_procs)
+        raise
+    outputs.extend(shard_outputs)
+
   return "".join(outputs)
 
 

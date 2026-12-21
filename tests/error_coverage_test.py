@@ -30,6 +30,7 @@ import os
 from absl import flags
 from absl import logging
 from absl.testing import absltest
+import torch
 from torch_tpu._internal.utils import annotations
 from tests import error_coverage_lib
 from tests import repo_paths
@@ -86,7 +87,12 @@ class ErrorCoverageTest(
           " --print_coverage_data on the latest supported PyTorch version so"
           " version-gated baseline entries and counts are not truncated."
       )
-    stdout_str = error_coverage_lib.run_cov_tests(repo_root)
+    visible_tpu_chips = error_coverage_lib.get_visible_tpu_chips(
+        device_count=torch.accelerator.device_count()
+    )
+    stdout_str = error_coverage_lib.run_cov_tests(
+        repo_root, visible_tpu_chips=visible_tpu_chips
+    )
     covered_locs = error_coverage_lib.parse_cov_output(stdout_str)
     per_file_coverage = error_coverage_lib.get_per_file_coverage(
         scan.file_to_locs, covered_locs

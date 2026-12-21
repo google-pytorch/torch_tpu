@@ -47,8 +47,6 @@ def apply(
     ):
       if not hasattr(gm, "_processed_constant_attrs"):
         gm._processed_constant_attrs = set()  # pyrefly: ignore[missing-attribute]
-      if attr_target in gm._processed_constant_attrs:  # pyrefly: ignore[missing-attribute]
-        continue
       if tpu_torch_compile.is_constant_tensor(target):
         gm._processed_constant_attrs.add(attr_target)  # pyrefly: ignore[missing-attribute]
         continue

@@ -25,6 +25,7 @@
 #include "absl/types/span.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/fingerprint_utils.h"
+#include "csrc/common/libtpu_version.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/experimental/precompiled_kernels/mosaic_custom_call.h"
@@ -172,6 +173,29 @@ TEST(KernelUtilsTest, MakeKernelInputTypeTransform) {
     EXPECT_TRUE(xla::Shape::Equal()(operands[0]->shape(), expected))
         << operands[0]->shape();
   }
+
+  // Non-zero operand_idx bitcasts only the targeted operand.
+  const xla::Shape f32_input =
+      MakeUnboundedShape(xla::F32, /*rank=*/1, {xla::Tile({kTile})});
+  const xla::Shape pred_input =
+      MakeUnboundedShape(xla::PRED, /*rank=*/1, {xla::Tile({kTile})});
+  xla::HloComputation::Builder builder("main");
+  xla::HloInstruction* const p0 = builder.AddInstruction(
+      xla::HloInstruction::CreateParameter(0, f32_input, "p0"));
+  xla::HloInstruction* const p1 = builder.AddInstruction(
+      xla::HloInstruction::CreateParameter(1, pred_input, "p1"));
+  std::vector<xla::HloInstruction*> operands = {p0, p1};
+  OperandsTransform transform =
+      MakeKernelInputTypeTransform(xla::PRED, /*operand_idx=*/1);
+  ASSERT_NE(transform, nullptr);
+  transform(builder, absl::MakeSpan(operands));
+  EXPECT_EQ(operands[0], p0);
+  ASSERT_EQ(operands[1]->opcode(), xla::HloOpcode::kBitcast);
+  EXPECT_EQ(operands[1]->operand(0), p1);
+  xla::Shape expected = pred_input;
+  expected.set_element_type(xla::U8);
+  EXPECT_TRUE(xla::Shape::Equal()(operands[1]->shape(), expected))
+      << operands[1]->shape();
 }
 
 TEST(KernelUtilsTest, UnaryOpExtentlessKeyDistinguishesSignature) {
@@ -211,6 +235,50 @@ TEST(KernelUtilsTest,
                                                      /*id_key=*/1));
   EXPECT_NE(base,
             MakeUnboundedDynamicKernelCacheKey(base_extentless, /*id_key=*/2));
+}
+
+class UnboundedDynamicBitcastTest : public testing::Test {
+ protected:
+  void SetUp() override { ResetLibtpuVersionForTesting(); }
+  void TearDown() override { ResetLibtpuVersionForTesting(); }
+};
+
+TEST_F(UnboundedDynamicBitcastTest, SupportedWithoutLibtpuVersion) {
+  // An unset libtpu version is `Version::Max()`.
+  EXPECT_TRUE(IsUnboundedDynamicBitcastSupported());
+}
+
+TEST_F(UnboundedDynamicBitcastTest, UnsupportedBeforeLibtpu0054Dev20261125) {
+  SetLibtpuVersion("0.0.54.dev20261124");
+  EXPECT_FALSE(IsUnboundedDynamicBitcastSupported());
+}
+
+TEST_F(UnboundedDynamicBitcastTest, SupportedFromLibtpu0054Dev20261125) {
+  SetLibtpuVersion("0.0.54.dev20261125");
+  EXPECT_TRUE(IsUnboundedDynamicBitcastSupported());
+}
+
+TEST(KernelUtilsTest, IsUnaryRequestWithoutOpParams) {
+  const std::vector<Shape> one = {Shape({4}, ElementType::F32)};
+  const std::vector<Shape> two = {Shape({4}, ElementType::F32),
+                                  Shape({4}, ElementType::F32)};
+  const OpParamCacheKeys empty_params = OpParamCacheKeys::Empty();
+  TT_ASSERT_OK_AND_ASSIGN(
+      const OpParamCacheKeys params,
+      *OpParamCacheKeysBuilder().SetParam("dim", int64_t{0}));
+  const auto is_unary = [](const std::vector<Shape>& inputs,
+                           const std::vector<Shape>& outputs,
+                           const OpParamCacheKeys* op_params) {
+    return IsUnaryRequestWithoutOpParams({.op_name = OpName::kNonzero,
+                                          .input_shapes = inputs,
+                                          .output_shapes = outputs,
+                                          .op_param_cache_keys = op_params});
+  };
+  EXPECT_TRUE(is_unary(one, one, nullptr));
+  EXPECT_TRUE(is_unary(one, one, &empty_params));
+  EXPECT_FALSE(is_unary(one, one, &params));
+  EXPECT_FALSE(is_unary(two, one, nullptr));
+  EXPECT_FALSE(is_unary(one, two, nullptr));
 }
 
 TEST(KernelUtilsDeathTest,

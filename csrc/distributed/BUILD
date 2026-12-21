@@ -12,14 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# cbasile-g
-# jparkerh
-# ghpvnist
-# zhanyong-wan
-# salkan0
-# benawilson
-
 load("//build_files:build_defs.bzl", "torch_tpu_cc_library", "torch_tpu_cc_test", "torch_tpu_package_end")
 
 package(
@@ -37,11 +29,13 @@ torch_tpu_cc_library(
         "//csrc/common:error_utils",
         "//csrc/common:macro_utils",
         "//csrc/eager:device_buffer",
+        "//csrc/eager:host_allocator",
         "//csrc/eager:structured_log_buffer",
         "//csrc/eager:tensor_to_buffer",
         "//csrc/pjrt:pjrt_transfer",
         "//shims/torch:aten_headers",
         "//shims/torch:torch_headers",
+        "//shims/torch/c10/core:base_headers",
         "//shims/torch/c10/util:base_headers",
         "@com_google_absl//absl/status",
         "@xla//xla:future",

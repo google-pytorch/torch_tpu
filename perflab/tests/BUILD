@@ -12,13 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# gjh8
-# lukeboyer
-# cbasile-g
-# zhanyong-wan
-# agarwalt
-
 load(
     "//build_files:build_defs.bzl",
     "if_oss",
@@ -71,7 +64,9 @@ torch_tpu_py_test(
     deps = [
         "//perflab:batch_sweep_benchmarks",
         "//perflab:export",
+        "//perflab:flags",
         "//perflab:measure",
+        "//perflab:mode",
         "//perflab:target",
         "//perflab:workload",
         "//shims/absl_py/testing:absltest",
@@ -735,8 +730,10 @@ torch_tpu_py_test(
         "//perflab:context",
         "//perflab:registry",
         "//perflab:target",
+        "//perflab:workload",
         "//perflab/distributed_models:llama",
         "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//tests:seed_test_utils",
     ],

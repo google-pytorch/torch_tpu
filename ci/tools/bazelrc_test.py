@@ -272,6 +272,21 @@ def test_no_rbe_composes_cleanly_before_public_remote_cache(
   assert last_flag_value(flags, "google_default_credentials") == "true"
 
 
+def test_kokoro_wheel_release_rbe_disables_remote_cache_reads(
+    repo_bazelrc: ParsedBazelrc,
+) -> None:
+  flags = expand_flags(
+      repo_bazelrc, "build", ("wheel_release", "kokoro_wheel_release_rbe")
+  )
+  assert last_flag_value(flags, "remote_accept_cached") == "false"
+  assert last_flag_value(flags, "disk_cache") == ""
+  assert last_flag_value(flags, "remote_upload_local_results") == "false"
+  assert (
+      last_flag_value(flags, "remote_executor")
+      == "grpcs://remotebuildexecution.googleapis.com"
+  )
+
+
 def test_no_vestigial_executor_define(repo_bazelrc: ParsedBazelrc) -> None:
   for cfg in sorted(repo_bazelrc.defined_configs):
     flags = expand_flags(repo_bazelrc, "build", (cfg,))

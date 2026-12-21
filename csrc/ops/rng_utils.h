@@ -18,12 +18,12 @@
 #define TORCH_TPU_CSRC_OPS_RNG_UTILS_H_
 
 #include <cstdint>
-#include <mutex>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "ATen/core/Generator.h"
+#include "ATen/core/TensorBody.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -32,6 +32,7 @@
 #include "csrc/common/error_utils.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_gen_impl.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 
@@ -42,15 +43,18 @@ struct RngUsage {
   int64_t bit_width = -1;
 };
 
-inline absl::StatusOr<DeviceGeneratorImplBase*> GetDeviceGeneratorImpl(
-    const c10::optional<at::Generator>& generator) {
-  if (generator.has_value() && generator->defined()) {
-    return at::check_generator<DeviceGeneratorImplBase>(*generator);
+// Returns a tensor holding `rng_state`'s current contents for the backward
+// pass: eager generators update their state tensor in place, whereas FX
+// graph (export-mode) generators replace it and tracing must keep the original
+// placeholder tensor.
+inline absl::StatusOr<at::Tensor> SnapshotRngStateForBackward(
+    const at::Tensor& rng_state) {
+  if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+    return rng_state;
   }
-  TT_ASSIGN_OR_RETURN(at::Generator * default_gen, GetDefaultDeviceGenerator());
-  return at::check_generator<DeviceGeneratorImplBase>(*default_gen);
+  TT_ASSIGN_OR_RETURN(DeviceBufferRef rng_state_buf, GetBuffer(rng_state));
+  return MakeTensor(std::move(rng_state_buf), rng_state.device().index());
 }
-
 // Dispatches an RNG operation, handling locking, state retrieval, and
 // advancement. `dispatch_func` must use the provided state tensor and return
 // the output buffers. If `usage` is not provided, the RNG advancement
@@ -62,9 +66,7 @@ absl::StatusOr<std::vector<DeviceBufferRef>> DispatchRngOpGeneral(
     c10::optional<at::Generator> generator, DispatchFunc dispatch_func,
     const std::optional<RngUsage>& usage = std::nullopt) {
   TT_ASSIGN_OR_RETURN(auto* gen, GetDeviceGeneratorImpl(generator));
-
-  // NOLINTNEXTLINE(build/c++11) - std::mutex required by PyTorch
-  std::scoped_lock<std::mutex> lock(gen->mutex_);
+  ScopedGeneratorLock lock(*gen);
   TT_ASSIGN_OR_RETURN(auto results_array,
                       std::move(dispatch_func)(gen->DeviceStateTensor()));
 
@@ -127,8 +129,7 @@ absl::Status DispatchRngOpOut(
     mlir::ElementType out_dtype, DispatchFunc dispatch_func,
     const std::optional<RngUsage>& usage = std::nullopt) {
   TT_ASSIGN_OR_RETURN(auto* gen, GetDeviceGeneratorImpl(generator));
-
-  std::scoped_lock<std::mutex> lock(gen->mutex_);
+  ScopedGeneratorLock lock(*gen);
   TT_RETURN_IF_ERROR(std::move(dispatch_func)(gen->DeviceStateTensor()));
 
   int64_t num_elements = usage.has_value() ? usage->num_elements : out.numel();

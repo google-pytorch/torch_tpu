@@ -12,15 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# basioli-k
-# tudorpip
-# arfaian
-# agarwalt
-# mkhanna15
-# cbasile-g
-# adivinpatel04
-
 load(
     "//build_files:build_defs.bzl",
     "torch_tpu_package_end",
@@ -63,6 +54,7 @@ torch_tpu_py_library(
         "//shims/absl_py/logging",
         "//shims/torch:pytorch",
         "//src/torch_tpu/_internal:env",
+        "//src/torch_tpu/_internal:errors",
         "//src/torch_tpu/_internal/compile/fx_passes:clone_mutated_returned_placeholders",
         "//src/torch_tpu/_internal/compile/fx_passes:force_collectives_output",
         "//src/torch_tpu/_internal/compile/fx_passes:mark_embedded_constants",
@@ -84,6 +76,7 @@ torch_tpu_py_library(
         ":tpu_torch_compile",
         "//shims/absl_py/logging",
         "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal:errors",
     ],
 )
 
@@ -104,6 +97,7 @@ torch_tpu_py_library(
         ":nested_compile_region",
         ":scan",
         ":tpu_backend",
+        ":while_loop",
         "//shims/torch:pytorch",
     ],
 )
@@ -210,6 +204,22 @@ torch_tpu_py_library(
     ],
 )
 
+torch_tpu_py_library(
+    name = "while_loop",
+    srcs = ["while_loop.py"],
+    deps = [
+        ":tpu_torch_compile",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal:errors",
+        "//src/torch_tpu/_internal/compile/fx_passes:mark_embedded_constants",
+        "//src/torch_tpu/_internal/device:_device_ops_backend",
+        "//src/torch_tpu/_internal/execution_mode",
+        "//src/torch_tpu/_internal/export",
+        "//src/torch_tpu/_internal/sync:sync_lib",
+        "//src/torch_tpu/_internal/utils:fx_utils",
+    ],
+)
+
 pybind_extension(
     name = "tpu_torch_compile",
     srcs = ["//csrc/internal/compile:tpu_torch_compile.cc"],
@@ -233,6 +243,7 @@ pybind_extension(
         "//csrc/common:dtype",
         "//csrc/common:env_vars",
         "//csrc/common:error_utils",
+        "//csrc/common:layout_utils",
         "//csrc/common:pybind_error_utils",
         "//csrc/common:shape",
         "//csrc/common:to_string",
@@ -241,7 +252,10 @@ pybind_extension(
         "//csrc/distributed:handshake",
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_gen_impl",
+        "//csrc/eager:graph_capture_state",
+        "//csrc/eager:graph_capture_storage",
         "//csrc/eager:tensor_to_buffer",
+        "//csrc/eager:traversal",
         "//csrc/internal/compile:compiled_mode",
         "//csrc/internal/compile:dispatch_scan",
         "//csrc/internal/compile:dispatch_while_loop",
@@ -262,6 +276,7 @@ pybind_extension(
         "//shims/torch/c10/util:base_headers",
         "//shims/torch/torch/headeronly:torch_headeronly",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",

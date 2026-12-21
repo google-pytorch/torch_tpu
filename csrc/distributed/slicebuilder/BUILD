@@ -12,10 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# yilingyuan
-# zhanyong-wan
-
 # Defines a library that wraps the internal PJRT client.
 # This is a workaround to avoid depending on internal components
 # directly from the main torch_tpu library.
@@ -35,6 +31,7 @@ torch_tpu_cc_library(
         "//csrc/common:env_vars",
         "//csrc/common:error_utils",
         "//shims/torch:torch_headers",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",

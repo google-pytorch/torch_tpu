@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <optional>
 #include <string>
 
 #include "absl/log/absl_log.h"
@@ -33,11 +34,14 @@
 namespace torch_tpu {
 namespace {
 
-using absl_testing::StatusIs;
-using testing::AllOf;
-using testing::ExitedWithCode;
-using testing::HasSubstr;
-using testing::Not;
+using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
+using ::testing::AllOf;
+using ::testing::Eq;
+using ::testing::ExitedWithCode;
+using ::testing::HasSubstr;
+using ::testing::Not;
+using ::testing::Optional;
 
 TEST(DiscoveryDeathTest, GetDistributedWorkerConfigurationMissingAllVars) {
   EXPECT_EXIT(
@@ -178,6 +182,81 @@ TEST(DiscoveryDeathTest, GetDistributedWorkerConfigurationMultislice) {
           _exit(2);
         }
         _exit(0);
+      },
+      ExitedWithCode(0), "");
+}
+
+TEST(ParseAddressPortTest, ParsesValidAddresses) {
+  EXPECT_THAT(ParseAddressPort("host0:54321"), Optional(Eq("54321")));
+  EXPECT_THAT(ParseAddressPort("/bns/foo/bar/0:slicebuilder"),
+              Optional(Eq("slicebuilder")));
+  EXPECT_THAT(ParseAddressPort("[2001:db8::1]:8070"), Optional(Eq("8070")));
+  EXPECT_THAT(ParseAddressPort("[::1]:54321"), Optional(Eq("54321")));
+}
+
+TEST(ParseAddressPortTest, RejectsInvalidAddresses) {
+  for (const char* const addr : {
+           "",
+           "invalid_address",
+           "2001:db8::1:8070",
+           "[2001:db8::1]",
+           "[2001:db8::1]:",
+           "[]:8070",
+           "[2001:db8::1:8070",
+           "[2001:db8::1]8070",
+           "[2001:db8::1]:8070:1",
+           "[[2001:db8::1]]:8070",
+           ":8070",
+           "host:",
+       }) {
+    EXPECT_EQ(ParseAddressPort(addr), std::nullopt) << addr;
+  }
+}
+
+TEST(DiscoveryDeathTest, GetDistributedWorkerConfigurationBracketedIpv6) {
+  EXPECT_EXIT(
+      {
+        setenv(kRankEnvVar, "3", 1);
+        setenv(kLocalRankEnvVar, "0", 1);
+        setenv(kWorldSizeEnvVar, "4", 1);
+        setenv(kMasterAddrEnvVar, "::1", 1);
+        setenv(kMasterPortEnvVar, "12345", 1);
+        setenv(kTorchTpuSlicebuilderAddressesEnvVar,
+               "[2001:db8::1]:8070,[2001:db8::2]:8071", 1);
+        setenv(kTorchTpuTopologyEnvVar, "1x1x1", 1);
+
+        const absl::StatusOr<DistributedWorkerConfiguration> config =
+            GetDistributedWorkerConfiguration();
+        EXPECT_THAT(config.status(), IsOk());
+        if (config.ok()) {
+          EXPECT_EQ(config->sb_port, "8071");
+          EXPECT_EQ(config->sb_addrs, "[2001:db8::1]:8070,[2001:db8::2]:8071");
+        }
+        _exit(testing::Test::HasFailure() ? 1 : 0);
+      },
+      ExitedWithCode(0), "");
+}
+
+TEST(DiscoveryDeathTest,
+     GetDistributedWorkerConfigurationRejectsUnbracketedIpv6) {
+  EXPECT_EXIT(
+      {
+        setenv(kRankEnvVar, "0", 1);
+        setenv(kLocalRankEnvVar, "0", 1);
+        setenv(kWorldSizeEnvVar, "2", 1);
+        setenv(kMasterAddrEnvVar, "localhost", 1);
+        setenv(kMasterPortEnvVar, "12345", 1);
+        setenv(kTorchTpuSlicebuilderAddressesEnvVar, "2001:db8::1:8070", 1);
+        setenv(kTorchTpuTopologyEnvVar, "1x1x1", 1);
+
+        EXPECT_THAT(
+            GetDistributedWorkerConfiguration().status(),
+            StatusIs(
+                error::kFailedPrecondition,
+                HasSubstr("expected the TORCH_TPU_SLICEBUILDER_ADDRESSES "
+                          "environment variable to be in the '<host>:<port>' "
+                          "or '[<ipv6>]:<port>' format for rank 0")));
+        _exit(testing::Test::HasFailure() ? 1 : 0);
       },
       ExitedWithCode(0), "");
 }

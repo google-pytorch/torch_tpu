@@ -12,15 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# zacmustin
-# zhanyong-wan
-# ghpvnist
-# basioli-k
-# haifeng-jin
-# minospapa
-# lukeboyer
-
 load(
     "//build_files:build_defs.bzl",
     "REQUIRES_V5_MULTI_DEVICE",
@@ -198,6 +189,38 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "while_loop_collectives_test",
+    timeout = "long",
+    srcs = ["while_loop_collectives_test.py"],
+    oss_presubmit_tpu_generation = tpu_gen(
+        "v7",
+        reason = "Only multi-core-per-chip TPU v7x has a non-identity rank-to-device mapping",
+    ),
+    tags = if_oss(
+        ["exclusive"],
+        [],
+    ) + [
+        "noasan",  # TODO(b/497035517): fix the test in asan mode.
+        "nomsan",  # TODO(b/497035517): fix the test in msan mode.
+        "notsan",  # TODO(b/497035517): fix the test in tsan mode.
+        "ok-to-wait-for-v7x-in-presubmit",
+        "requires-tpu-v7x:4",
+    ],
+    deps = [
+        ":continuous_test_utils",
+        "//shims/absl_py/testing:absltest",
+        "//shims/jax:pallas",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/distributed:multiprocessing",
+        "//src/torch_tpu/_internal/execution_mode",
+        "//src/torch_tpu/_internal/pallas",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "@pypi//jax",
+    ],
+)
+
+torch_tpu_py_test(
     name = "sparse_core_collectives_test",
     timeout = "long",
     srcs = ["sparse_core_collectives_test.py"],
@@ -339,15 +362,19 @@ torch_tpu_py_test(
 )
 
 # Like collective_ops_test, but uses a remote filesystem for the tier-3 cache.
+# The cache code path does not depend on the collective, so
+# TORCH_TPU_INTERNAL_COLLECTIVE_OPS_REMOTE_CACHE_SUBSET makes this run only the
+# cases marked `@_remote_cache_case` (one per collective kind) and skip the
+# rest, which collective_ops_test covers.
 torch_tpu_py_test(
     name = "collective_ops_remote_cache_test",
     timeout = "long",
     srcs = ["collective_ops_test.py"],
     env = {
         "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "gs://torchtpu-shared/collective_ops_remote_cache_test",
+        "TORCH_TPU_INTERNAL_COLLECTIVE_OPS_REMOTE_CACHE_SUBSET": "1",
     },
     main = "collective_ops_test.py",
-    shard_count = 6,
     tags = if_oss(
         [
             "exclusive",

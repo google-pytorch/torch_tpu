@@ -19,6 +19,7 @@
 #include <optional>
 
 #include "ATen/core/Reduction.h"
+#include "absl/algorithm/container.h"
 #include "absl/status/statusor.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/error_utils.h"
@@ -31,6 +32,7 @@
 #include "csrc/ops/scatter/scatter.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Types.h"
+#include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
@@ -42,19 +44,45 @@ namespace {
 // a sum over the class dimension 1 of `self` with every other class set to 0.
 absl::StatusOr<mlir::MlirOp> SelectTargetByMaskedSum(mlir::MlirOp self,
                                                      mlir::MlirOp safe_target) {
-  const int64_t rank = GetTensorTypeOrDie(self).getRank();
-  // Class indices fit in 32 bits, and 64-bit compares are emulated on TPU.
-  const mlir::Type i32_type =
-      mlir::getElementType(self.getContext(), mlir::ElementType::I32);
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp class_iota, Iota(self, 1, i32_type));
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp target_i32,
-                      CastIfNeeded(safe_target, mlir::ElementType::I32));
+  const mlir::RankedTensorType self_type = GetTensorTypeOrDie(self);
+  const int64_t rank = self_type.getRank();
+  const int64_t num_classes_bound = GetStaticShape(self)[1];
+  // Class indices fit in 32 bits when num_classes_bound <= INT32_MAX, and
+  // 64-bit compares are emulated on TPU. Range-check `safe_target` in i64
+  // before narrowing so out-of-range 64-bit targets cannot alias valid classes
+  // mod 2^32.
+  const bool use_i32 = num_classes_bound >= 0 &&
+                       num_classes_bound <= std::numeric_limits<int32_t>::max();
+  mlir::MlirOp compare_target = safe_target;
+  if (use_i32) {
+    const mlir::Type i64_type =
+        mlir::getElementType(self.getContext(), mlir::ElementType::I64);
+    mlir::MlirOp num_classes_i64 = GetNumElements(self, i64_type, {1});
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp upper_bound,
+                        BroadcastIfNeeded(num_classes_i64, safe_target, {}));
+    mlir::MlirOp zero_i64 = MakeConstantLike(safe_target, int64_t{0});
+    mlir::MlirOp ge_zero = mlir::stablehlo::Compare(
+        safe_target, zero_i64, mlir::stablehlo::ComparisonDirection::GE);
+    mlir::MlirOp lt_classes = mlir::stablehlo::Compare(
+        safe_target, upper_bound, mlir::stablehlo::ComparisonDirection::LT);
+    mlir::MlirOp in_range = mlir::stablehlo::And(ge_zero, lt_classes);
+    mlir::MlirOp neg_one_i64 = MakeConstantLike(safe_target, int64_t{-1});
+    mlir::MlirOp guarded_target =
+        mlir::stablehlo::Select(in_range, safe_target, neg_one_i64);
+    TT_ASSIGN_OR_RETURN(compare_target,
+                        CastIfNeeded(guarded_target, mlir::ElementType::I32));
+  }
+  const mlir::Type compare_type =
+      mlir::getElementType(self.getContext(), use_i32 ? mlir::ElementType::I32
+                                                      : mlir::ElementType::I64);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp class_iota, Iota(self, 1, compare_type));
   Dimensions target_dims = {0};
   for (int64_t i = 2; i < rank; ++i) {
     target_dims.push_back(i);
   }
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp target_bcast,
-                      BroadcastIfNeeded(target_i32, class_iota, target_dims));
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp target_bcast,
+      BroadcastIfNeeded(compare_target, class_iota, target_dims));
   mlir::MlirOp is_target = mlir::stablehlo::Compare(
       class_iota, target_bcast, mlir::stablehlo::ComparisonDirection::EQ);
   mlir::MlirOp zero = MakeConstantLike(self, 0.0);
@@ -113,8 +141,8 @@ absl::StatusOr<MlirOpResults<2>> BuildNllLossForwardOutShlo(
   TT_ASSIGN_OR_RETURN(const mlir::ElementType compute_dtype,
                       InferComputationDtype(orig_self_dtype));
 
-  if (orig_self_type.getNumElements() == 0 ||
-      orig_target_type.getNumElements() == 0) {
+  if (absl::c_linear_search(orig_self_type.getShape(), 0) ||
+      absl::c_linear_search(orig_target_type.getShape(), 0)) {
     mlir::MlirOp loss_output;
     switch (static_cast<at::Reduction::Reduction>(reduction)) {
       case at::Reduction::None:
@@ -253,8 +281,8 @@ absl::StatusOr<mlir::MlirOp> BuildNllLossBackwardGradInputShlo(
   TT_ASSIGN_OR_RETURN(const mlir::ElementType compute_dtype,
                       InferComputationDtype(orig_self_dtype));
 
-  if (orig_self_type.getNumElements() == 0 ||
-      orig_target_type.getNumElements() == 0) {
+  if (absl::c_linear_search(orig_self_type.getShape(), 0) ||
+      absl::c_linear_search(orig_target_type.getShape(), 0)) {
     return MakeConstantLike(self, 0.0, orig_self_dtype);
   }
 

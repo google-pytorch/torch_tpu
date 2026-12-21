@@ -19,7 +19,10 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 from torch._subclasses import fake_tensor
+from torch_tpu._internal import execution_mode
+from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.device import _device_ops_backend
+from torch_tpu._internal.device_utils import annotations as layout_annotations
 from torch_tpu._internal.utils import annotations
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
@@ -200,6 +203,51 @@ class RngTest(seed_test_utils.RepeatableTest):
       self.assertEqual(state2.dtype, torch.uint8)
       self.assertEqual(state2.shape, (16,))
 
+  def test_generator_set_state_unaligned_slice_and_layout_context(self):
+    device = torch.device("tpu")
+    g = torch.Generator(device=device)
+    g.manual_seed(42)
+    g.set_offset(128)
+    state = g.get_state()
+
+    # Slice starting at byte offset 1 is contiguous but not 8-byte aligned.
+    padded = torch.zeros(17, dtype=torch.uint8)
+    padded[1:].copy_(state)
+    unaligned_state = padded[1:]
+
+    # Setting state, seeding, or constructing a generator inside a 2D
+    # LayoutContext must ignore the ambient layout for the internal 1D RNG state
+    # tensor.
+    col_major_2d = layout_annotations.TpuLayout(minor_to_major=[0, 1])
+    with layout_annotations.LayoutContext(col_major_2d):
+      g2 = torch.Generator(device=device)
+      g2.manual_seed(7)
+      g2.set_state(unaligned_state)
+    self.assertEqual(g2.initial_seed(), 42)
+    self.assertEqual(g2.get_offset(), 128)
+    self.assertTrue(torch.equal(g2.get_state(), state))
+
+  def test_generator_created_and_cloned_in_inference_mode(self):
+    device = torch.device("tpu")
+    with torch.inference_mode():
+      g = torch.Generator(device=device)
+      g.manual_seed(42)
+      g_clone = g.clone_state()
+
+    self.assertFalse(
+        tpu_torch_compile.get_device_state_tensor(g).is_inference()
+    )
+    self.assertFalse(
+        tpu_torch_compile.get_device_state_tensor(g_clone).is_inference()
+    )
+    a = torch.randn(8, device=device, generator=g)
+    b = torch.randn(8, device=device, generator=g_clone)
+    utils.assert_close(a.cpu(), b.cpu())
+    g.manual_seed(99)
+    g_clone.manual_seed(99)
+    self.assertEqual(g.initial_seed(), 99)
+    self.assertEqual(g_clone.initial_seed(), 99)
+
   def test_generator_graphsafe_get_set_state(self):
     device = torch.device("tpu")
     g = torch.Generator(device=device)
@@ -238,7 +286,7 @@ class RngTest(seed_test_utils.RepeatableTest):
     # the visible ones.
     self.assertLen(
         torch.tpu.default_generators,
-        _device_ops_backend._get_addressable_device_count(),  # pylint: disable=protected-access
+        _device_ops_backend.get_addressable_device_count(),
     )
     self.assertIsInstance(torch.tpu.default_generators[0], torch.Generator)
 
@@ -463,6 +511,65 @@ class RngTest(seed_test_utils.RepeatableTest):
     self.assertTrue(torch.equal(base_cpu[:4], torch.zeros(4)))
     self.assertTrue(torch.equal(base_cpu[4:12], torch.full((8,), 5.0)))
     self.assertTrue(torch.equal(base_cpu[12:], torch.zeros(4)))
+
+  def test_export_mode_generator_scope(self):
+    outer_gen = _device_ops_backend.make_export_mode_placeholder_generator(0)
+    inner_gen = _device_ops_backend.make_export_mode_placeholder_generator(0)
+    outer_ptr = tpu_torch_compile.get_device_state_tensor(outer_gen).data_ptr()
+    inner_ptr = tpu_torch_compile.get_device_state_tensor(inner_gen).data_ptr()
+
+    try:
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH  # pylint: disable=protected-access
+      ):
+        # Empty entry clears any override installed inside the scope on exit.
+        with tpu_torch_compile.ExportModeGeneratorScope():
+          tpu_torch_compile.set_export_mode_default_device_generator(
+              inner_gen, 0
+          )
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+            RuntimeError, "expected export mode default generator to be set"
+        ):
+          _ = _device_ops_backend.get_default_generator(0)
+
+        # Nested scopes clear on entry and restore each outer level on normal
+        # exit and on exception exit.
+        tpu_torch_compile.set_export_mode_default_device_generator(outer_gen, 0)
+        with tpu_torch_compile.ExportModeGeneratorScope():
+          with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+              RuntimeError, "expected export mode default generator to be set"
+          ):
+            _ = _device_ops_backend.get_default_generator(0)
+          tpu_torch_compile.set_export_mode_default_device_generator(
+              inner_gen, 0
+          )
+
+          with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+              ValueError, "boom"
+          ):
+            with tpu_torch_compile.ExportModeGeneratorScope():
+              with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+                  RuntimeError,
+                  "expected export mode default generator to be set",
+              ):
+                _ = _device_ops_backend.get_default_generator(0)
+              raise ValueError("boom")
+
+          self.assertEqual(
+              tpu_torch_compile.get_device_state_tensor(
+                  _device_ops_backend.get_default_generator(0)
+              ).data_ptr(),
+              inner_ptr,
+          )
+
+        self.assertEqual(
+            tpu_torch_compile.get_device_state_tensor(
+                _device_ops_backend.get_default_generator(0)
+            ).data_ptr(),
+            outer_ptr,
+        )
+    finally:
+      tpu_torch_compile.clear_export_mode_default_device_generators()
 
 
 if __name__ == "__main__":

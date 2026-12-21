@@ -42,6 +42,8 @@ from absl.testing import parameterized
 from scipy import stats
 import torch
 from torch._dynamo import testing as dynamo_testing
+from torch._dynamo.backends import common as dynamo_common
+from torch._functorch import aot_autograd as functorch_aot
 from torch._functorch import config as functorch_config
 from torch._subclasses import fake_tensor
 from torch.fx.experimental import symbolic_shapes
@@ -61,6 +63,11 @@ from tests import op_testing
 from tests import ops_test_data
 from tests import oss_utils
 from tests import quantize_utils
+
+if utils.get_torch_version() >= (2, 14) and hasattr(
+    torch.nn, "LinearCrossEntropyOptions"
+):
+  importlib.import_module("torch.nn.modules.linear_cross_entropy")
 
 # In this file, we use the following naming convention for variables:
 # - golden_*: a value for the device used for computing the golden results
@@ -5201,6 +5208,117 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     )
     self.assertEqual(out.shape, (16, 16))
 
+    out_buf = torch.empty((16, 16), dtype=out.dtype, device="tpu")
+    old_ver = out_buf._version
+    ret = torch._scaled_mm_v2(
+        self_tpu,
+        mat2_tpu,
+        scale_a_tpu,
+        recipe_a,
+        swizzle_a,
+        scale_b_tpu,
+        recipe_b,
+        swizzle_b,
+        None,
+        None,
+        contraction_dim=[1, 0],
+        out=out_buf,
+    )
+    self.assertIs(ret, out_buf)
+    self.assertEqual(out_buf._version, old_ver + 1)
+
+  def test_scaled_mm_v2_empty_defer_and_fuse_dynamic_m_n_bias(self):
+    """Tests empty _scaled_mm_v2 preserves dynamic bounds in DEFER_AND_FUSE."""
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      device = "tpu"
+      sa = torch.ones((1,), dtype=torch.float32, device=device)
+      sb = torch.ones((1,), dtype=torch.float32, device=device)
+
+      # M == 0 with non-zero dynamic N (runtime 8 < upper_bound 32) and
+      # dynamic bias: exercises mat2_dims[1].boundOp propagation.
+      with self.subTest(case="m0_dynamic_n_and_bias"):
+        mat1 = torch.empty((0, 16), dtype=torch.float8_e4m3fn, device=device)
+        mat2 = (
+            torch.ones((16, 8), dtype=torch.float32)
+            .to(torch.float8_e4m3fn)
+            .to(device)
+        )
+        bias = torch.randn(8, dtype=torch.bfloat16).to(device)
+        dynamism.mark_dynamic(mat2, dimension=1, lower_bound=2, upper_bound=32)
+        dynamism.mark_dynamic(bias, dimension=0, lower_bound=2, upper_bound=32)
+        out = torch._scaled_mm_v2(
+            mat1, mat2, [sa], [0], [0], [sb], [0], [0], bias, torch.bfloat16
+        )
+        self.assertEqual(out.shape, torch.Size([0, 8]))
+        utils.assert_close(
+            out.cpu(), torch.empty((0, 8), dtype=torch.bfloat16), rtol=0, atol=0
+        )
+
+      # N == 0 with non-zero dynamic M (runtime 6 < upper_bound 32):
+      # exercises self_dims[0].boundOp propagation.
+      with self.subTest(case="n0_dynamic_m"):
+        mat1 = (
+            torch.ones((6, 16), dtype=torch.float32)
+            .to(torch.float8_e4m3fn)
+            .to(device)
+        )
+        mat2 = torch.empty((16, 0), dtype=torch.float8_e4m3fn, device=device)
+        dynamism.mark_dynamic(mat1, dimension=0, lower_bound=2, upper_bound=32)
+        out = torch._scaled_mm_v2(
+            mat1, mat2, [sa], [0], [0], [sb], [0], [0], None, torch.bfloat16
+        )
+        self.assertEqual(out.shape, torch.Size([6, 0]))
+        utils.assert_close(
+            out.cpu(), torch.empty((6, 0), dtype=torch.bfloat16), rtol=0, atol=0
+        )
+
+    # K == 0 with row-major FP4 mat2 unpacked along dynamic N: physical upper
+    # bound 2*N_max=32 must be halved back to logical N_max=16 so bias
+    # broadcasts and output carries #stablehlo.bounds<16, 16>.
+    with self.subTest(case="k0_fp4_row_major_dynamic_n_mlir"):
+      mat1_ph = tpu_torch_compile.dynamic_placeholder(
+          [6, 0],
+          torch.float4_e2m1fn_x2,
+          tpu_torch_compile.TensorBounds(([0], [16])),
+      )
+      mat2_ph = tpu_torch_compile.dynamic_placeholder(
+          [0, 16],
+          torch.float4_e2m1fn_x2,
+          tpu_torch_compile.TensorBounds(([1], [32])),
+      )
+      bias_ph = tpu_torch_compile.dynamic_placeholder(
+          [8],
+          torch.bfloat16,
+          tpu_torch_compile.TensorBounds(([0], [16])),
+      )
+      sa_ph = tpu_torch_compile.placeholder([1], torch.float32, False)
+      sb_ph = tpu_torch_compile.placeholder([1], torch.float32, False)
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+      ):
+        out_ph = torch._scaled_mm_v2(
+            mat1_ph,
+            mat2_ph,
+            [sa_ph],
+            [0],
+            [0],
+            [sb_ph],
+            [0],
+            [0],
+            bias_ph,
+            torch.bfloat16,
+        )
+      mlir_text = tpu_torch_compile.serialize_mlir_text(
+          tpu_torch_compile.build_mlir(
+              [out_ph],
+              [mat1_ph, mat2_ph, sa_ph, sb_ph, bias_ph],
+              use_stablehlo_bounds=True,
+          )
+      )
+      self.assertIn("-> tensor<?x?xbf16, #stablehlo.bounds<16, 16>>", mlir_text)
+      self.assertIn("stablehlo.divide", mlir_text)
+      self.assertIn("stablehlo.set_dimension_size", mlir_text)
+
   def test_scaled_mm_v2_use_fast_accum(self):
     """Tests torch._scaled_mm_v2 with use_fast_accum=True."""
     (
@@ -5809,6 +5927,511 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         atol=1e-2,
         rtol=1e-2,
     )
+
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.scaled_addmm")
+  def test_scaled_addmm_tpu_only_rowwise(self):
+    """Tests CUDA-unsupported RowWise scaled_addmm paths (1D scales, e5m2xe5m2).
+
+    Standard 2D RowWise scaling (e4m3xe4m3 and e5m2xe4m3) is covered against
+    real Hopper GPU goldens in ops_test.py::test_scaled_addmm_rowwise.
+    """
+    scaling_type = torch.nn.functional.ScalingType
+    device = "tpu"
+    m, k, n = 64, 48, 32
+    alpha, beta = 1.25, -0.5
+
+    # 1. 1D RowWise scales (rejected by CUDA) match 2D (M, 1)/(1, N) bit-for-bit.
+    inp = torch.randn(m, n, dtype=torch.bfloat16, device=device)
+    mat1_e4 = torch.randn(m, k, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2_e4 = torch.randn(k, n, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    sa_1d = torch.rand(m, dtype=torch.float32, device=device) + 0.5
+    sb_1d = torch.rand(n, dtype=torch.float32, device=device) + 0.5
+    ref_2d = torch.nn.functional.scaled_addmm(
+        inp,
+        mat1_e4,
+        mat2_e4,
+        sa_1d.unsqueeze(1),
+        scaling_type.RowWise,
+        sb_1d.unsqueeze(0),
+        scaling_type.RowWise,
+        beta=beta,
+        alpha=alpha,
+    )
+    actual_1d = torch.nn.functional.scaled_addmm(
+        inp,
+        mat1_e4,
+        mat2_e4,
+        sa_1d,
+        scaling_type.RowWise,
+        sb_1d,
+        scaling_type.RowWise,
+        beta=beta,
+        alpha=alpha,
+    )
+    utils.assert_close(actual_1d.cpu(), ref_2d.cpu(), rtol=0, atol=0)
+
+    # 2. e5m2 x e5m2 RowWise (rejected unconditionally by cuBLASLt).
+    inp_cpu = torch.randn(m, n, dtype=torch.bfloat16)
+    mat1_cpu = torch.randn(m, k, dtype=torch.float32).to(torch.float8_e5m2)
+    mat2_cpu = torch.randn(k, n, dtype=torch.float32).to(torch.float8_e5m2)
+    sa_cpu = torch.rand(m, 1, dtype=torch.float32) + 0.5
+    sb_cpu = torch.rand(n, dtype=torch.float32) + 0.5
+    expected = (
+        beta * inp_cpu.float()
+        + alpha
+        * (
+            (mat1_cpu.float() * sa_cpu)
+            @ (mat2_cpu.float() * sb_cpu.reshape(1, n))
+        )
+    ).to(torch.bfloat16)
+    inp_e5, mat1_e5, mat2_e5, sa_e5, sb_e5 = (
+        t.to(device) for t in (inp_cpu, mat1_cpu, mat2_cpu, sa_cpu, sb_cpu)
+    )
+    inp_before = inp_e5.clone()
+
+    actual = torch.nn.functional.scaled_addmm(
+        inp_e5,
+        mat1_e5,
+        mat2_e5,
+        sa_e5,
+        scaling_type.RowWise,
+        sb_e5,
+        scaling_type.RowWise,
+        beta=beta,
+        alpha=alpha,
+    )
+    utils.assert_close(inp_e5.cpu(), inp_before.cpu(), rtol=0, atol=0)
+    utils.assert_close(
+        actual.cpu().float(), expected.float(), rtol=2e-2, atol=5e-2
+    )
+
+    inp_mut = inp_e5.clone()
+    ret_mut = torch.nn.functional.scaled_addmm_(
+        inp_mut,
+        mat1_e5,
+        mat2_e5,
+        sa_e5,
+        scaling_type.RowWise,
+        sb_e5,
+        scaling_type.RowWise,
+        beta=beta,
+        alpha=alpha,
+    )
+    self.assertIs(ret_mut, inp_mut)
+    utils.assert_close(
+        inp_mut.cpu().float(), expected.float(), rtol=2e-2, atol=5e-2
+    )
+
+    out_buf = torch.empty(m, n, dtype=torch.bfloat16, device=device)
+    ret_out = torch.ops.aten._scaled_addmm.out(
+        inp_e5,
+        mat1_e5,
+        mat2_e5,
+        [sa_e5],
+        [scaling_type.RowWise.value],
+        [],
+        [sb_e5],
+        [scaling_type.RowWise.value],
+        [],
+        beta=beta,
+        alpha=alpha,
+        out=out_buf,
+    )
+    self.assertIs(ret_out, out_buf)
+    utils.assert_close(
+        out_buf.cpu().float(), expected.float(), rtol=2e-2, atol=5e-2
+    )
+
+  @parameterized.named_parameters(
+      ("e8m0_bf16", "float8_e8m0fnu", torch.bfloat16),
+      ("f32_fp32", "float32", torch.float32),
+  )
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.scaled_addmm")
+  def test_scaled_addmm_blockwise_1x32(self, scale_dtype_name, output_dtype):
+    """Tests scaled_addmm with unswizzled BlockWise1x32 scales."""
+    scaling_type = torch.nn.functional.ScalingType
+    swizzle_type = torch.nn.functional.SwizzleType
+    device = "tpu"
+    m, k, n = 48, 96, 64
+    k_blocks = k // 32
+    alpha, beta = 1.5, -0.25
+    scale_dtype = getattr(torch, scale_dtype_name)
+
+    inp_cpu = torch.randn(m, n, dtype=output_dtype)
+    mat1_cpu = torch.randn(m, k, dtype=torch.float32).to(torch.float8_e4m3fn)
+    mat2_cpu = torch.randn(k, n, dtype=torch.float32).to(torch.float8_e4m3fn)
+    if scale_dtype_name == "float8_e8m0fnu":
+      sa_cpu = (
+          2.0 ** torch.randint(-1, 2, (m, k_blocks), dtype=torch.float32)
+      ).to(scale_dtype)
+      sb_cpu = (
+          2.0 ** torch.randint(-1, 2, (k_blocks, n), dtype=torch.float32)
+      ).to(scale_dtype)
+    else:
+      sa_cpu = torch.rand(m, k_blocks, dtype=torch.float32) + 0.5
+      sb_cpu = torch.rand(k_blocks, n, dtype=torch.float32) + 0.5
+
+    expected = (
+        beta * inp_cpu.float()
+        + alpha
+        * (
+            (mat1_cpu.float() * sa_cpu.float().repeat_interleave(32, dim=1))
+            @ (mat2_cpu.float() * sb_cpu.float().repeat_interleave(32, dim=0))
+        )
+    ).to(output_dtype)
+
+    old_precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+      inp, mat1, mat2, sa, sb = (
+          t.to(device) for t in (inp_cpu, mat1_cpu, mat2_cpu, sa_cpu, sb_cpu)
+      )
+      actual = torch.nn.functional.scaled_addmm(
+          inp,
+          mat1,
+          mat2,
+          sa,
+          scaling_type.BlockWise1x32,
+          sb,
+          scaling_type.BlockWise1x32,
+          swizzle_a=swizzle_type.NO_SWIZZLE,
+          swizzle_b=swizzle_type.NO_SWIZZLE,
+          beta=beta,
+          alpha=alpha,
+      )
+      utils.assert_close(
+          actual.cpu().float(), expected.float(), rtol=2e-2, atol=5e-2
+      )
+      inp_mut = inp.clone()
+      ret_mut = torch.nn.functional.scaled_addmm_(
+          inp_mut,
+          mat1,
+          mat2,
+          sa,
+          scaling_type.BlockWise1x32,
+          sb,
+          scaling_type.BlockWise1x32,
+          swizzle_a=swizzle_type.NO_SWIZZLE,
+          swizzle_b=swizzle_type.NO_SWIZZLE,
+          beta=beta,
+          alpha=alpha,
+      )
+      self.assertIs(ret_mut, inp_mut)
+      utils.assert_close(
+          inp_mut.cpu().float(), expected.float(), rtol=2e-2, atol=5e-2
+      )
+    finally:
+      torch.set_float32_matmul_precision(old_precision)
+
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.scaled_addmm")
+  def test_scaled_addmm_single_fp32_accumulation(self):
+    """Verifies single FP32 accumulation without intermediate bf16 rounding."""
+    scaling_type = torch.nn.functional.ScalingType
+    device = "tpu"
+    m, k, n = 16, 32, 16
+    # Exact FP32 product 16 * 16.0 + 0.75 = 256.75; unfused bf16(-256) + bf16(256.75)
+    # rounds to 0.0, while fused FP32 accumulation yields 0.75 exactly.
+    mat1_cpu = torch.zeros(m, k, dtype=torch.float32)
+    mat1_cpu[:, :16] = 16.0
+    mat1_cpu[:, 16] = 0.75
+    mat2_cpu = torch.zeros(k, n, dtype=torch.float32)
+    mat2_cpu[:17, :] = 1.0
+    mat1 = mat1_cpu.to(torch.float8_e4m3fn).to(device)
+    mat2 = mat2_cpu.to(torch.float8_e4m3fn).to(device)
+    inp = torch.full((m, n), -256.0, dtype=torch.bfloat16, device=device)
+    s = torch.ones((1,), dtype=torch.float32, device=device)
+    expected = torch.full((m, n), 0.75, dtype=torch.bfloat16)
+
+    actual = torch.nn.functional.scaled_addmm(
+        inp, mat1, mat2, s, scaling_type.TensorWise, s, scaling_type.TensorWise
+    )
+    utils.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    inp_mut = inp.clone()
+    torch.nn.functional.scaled_addmm_(
+        inp_mut,
+        mat1,
+        mat2,
+        s,
+        scaling_type.TensorWise,
+        s,
+        scaling_type.TensorWise,
+    )
+    utils.assert_close(inp_mut.cpu(), expected, rtol=0, atol=0)
+
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.scaled_addmm")
+  def test_scaled_addmm_scalar_promotion_and_cache_reuse(self):
+    """Tests uint64 scalar handling and scalar-promotion executable cache reuse."""
+    scaling_type = torch.nn.functional.ScalingType
+    device = "tpu"
+    m, k, n = 32, 32, 32
+    inp_cpu = torch.randn(m, n, dtype=torch.bfloat16)
+    inp = inp_cpu.to(device)
+    mat1 = torch.ones((m, k), dtype=torch.float8_e4m3fn, device=device)
+    mat2 = torch.ones((k, n), dtype=torch.float8_e4m3fn, device=device)
+    sa = torch.ones((1,), dtype=torch.float32, device=device)
+    sb = torch.ones((1,), dtype=torch.float32, device=device)
+
+    # Large uint64 scalar (> INT64_MAX) must not overflow IsZero/IsOne.
+    u64_out = torch.nn.functional.scaled_addmm(
+        inp,
+        torch.zeros_like(mat1),
+        torch.zeros_like(mat2),
+        sa,
+        scaling_type.TensorWise,
+        sb,
+        scaling_type.TensorWise,
+        beta=1.0,
+        alpha=2**63,
+    )
+    utils.assert_close(u64_out.cpu(), inp_cpu, rtol=0, atol=0)
+
+    # Repeated general (alpha, beta) calls reuse the compiled executable.
+    _ = torch.nn.functional.scaled_addmm(
+        inp,
+        mat1,
+        mat2,
+        sa,
+        scaling_type.TensorWise,
+        sb,
+        scaling_type.TensorWise,
+        beta=0.75,
+        alpha=0.25,
+    )
+    torch.accelerator.synchronize()
+    misses_before = torch.tpu._get_cache_misses()
+    for alpha, beta in ((-1.5, 2.25), (3.0, -0.125), (0.5, 1.5)):
+      actual = torch.nn.functional.scaled_addmm(
+          inp,
+          mat1,
+          mat2,
+          sa,
+          scaling_type.TensorWise,
+          sb,
+          scaling_type.TensorWise,
+          beta=beta,
+          alpha=alpha,
+      )
+      expected = (beta * inp_cpu.float() + alpha * float(k)).to(torch.bfloat16)
+      utils.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    self.assertEqual(torch.tpu._get_cache_misses() - misses_before, 0)
+
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.scaled_addmm")
+  def test_scaled_addmm_inplace_and_out_contracts(self):
+    """Tests storage-offset slice in-place, out aliasing self, and FakeTensor meta."""
+    scaling_type = torch.nn.functional.ScalingType
+    device = "tpu"
+    m, k, n = 32, 32, 32
+    alpha, beta = 1.25, -0.5
+
+    inp = torch.randn(m, n, dtype=torch.bfloat16, device=device)
+    mat1 = torch.randn(m, k, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = torch.randn(k, n, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    sa = torch.tensor([1.5], dtype=torch.float32, device=device)
+    sb = torch.tensor([0.5], dtype=torch.float32, device=device)
+    expected = torch.nn.functional.scaled_addmm(
+        inp,
+        mat1,
+        mat2,
+        sa,
+        scaling_type.TensorWise,
+        sb,
+        scaling_type.TensorWise,
+        beta=beta,
+        alpha=alpha,
+    )
+
+    with self.subTest("storage_offset_slice_inplace_and_beta0_nan"):
+      offset = 16 // inp.element_size()
+      base = torch.full(
+          (inp.numel() + offset,), 7.0, dtype=torch.bfloat16, device=device
+      )
+      sliced = base[offset:].view_as(inp)
+      sliced.copy_(inp)
+      old_ptr, old_ver = sliced.data_ptr(), sliced._version
+      ret = torch.nn.functional.scaled_addmm_(
+          sliced,
+          mat1,
+          mat2,
+          sa,
+          scaling_type.TensorWise,
+          sb,
+          scaling_type.TensorWise,
+          beta=beta,
+          alpha=alpha,
+      )
+      self.assertIs(ret, sliced)
+      self.assertEqual(sliced.data_ptr(), old_ptr)
+      self.assertEqual(sliced._version, old_ver + 1)
+      utils.assert_close(sliced.cpu(), expected.cpu(), rtol=0, atol=0)
+      utils.assert_close(
+          base[:offset].cpu(),
+          torch.full((offset,), 7.0, dtype=torch.bfloat16),
+          rtol=0,
+          atol=0,
+      )
+      sliced.fill_(float("nan"))
+      torch.nn.functional.scaled_addmm_(
+          sliced,
+          mat1,
+          mat2,
+          sa,
+          scaling_type.TensorWise,
+          sb,
+          scaling_type.TensorWise,
+          beta=0.0,
+          alpha=alpha,
+      )
+      expected_b0 = torch.nn.functional.scaled_addmm(
+          inp,
+          mat1,
+          mat2,
+          sa,
+          scaling_type.TensorWise,
+          sb,
+          scaling_type.TensorWise,
+          beta=0.0,
+          alpha=alpha,
+      )
+      utils.assert_close(sliced.cpu(), expected_b0.cpu(), rtol=0, atol=0)
+
+    with self.subTest("out_aliases_self"):
+      aliased = inp.clone()
+      old_ptr, old_ver = aliased.data_ptr(), aliased._version
+      ret = torch.ops.aten._scaled_addmm.out(
+          aliased,
+          mat1,
+          mat2,
+          [sa],
+          [scaling_type.TensorWise.value],
+          [],
+          [sb],
+          [scaling_type.TensorWise.value],
+          [],
+          beta=beta,
+          alpha=alpha,
+          out=aliased,
+      )
+      self.assertIs(ret, aliased)
+      self.assertEqual(aliased.data_ptr(), old_ptr)
+      self.assertEqual(aliased._version, old_ver + 1)
+      utils.assert_close(aliased.cpu(), expected.cpu(), rtol=0, atol=0)
+
+    with self.subTest("fake_tensor_out_meta"):
+      with torch._subclasses.fake_tensor.FakeTensorMode():
+        f_inp = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+        f_m1 = torch.empty((m, 64), dtype=torch.float8_e4m3fn, device=device)
+        f_m2 = torch.empty((64, n), dtype=torch.float8_e4m3fn, device=device)
+        f_sa = torch.empty((m, 2), dtype=torch.float8_e8m0fnu, device=device)
+        f_sb = torch.empty((2, n), dtype=torch.float8_e8m0fnu, device=device)
+        f_out = torch.empty(0, dtype=torch.bfloat16, device=device)
+        ret_fake = torch.ops.aten._scaled_addmm.out(
+            f_inp,
+            f_m1,
+            f_m2,
+            [f_sa],
+            [scaling_type.BlockWise1x32.value],
+            [],
+            [f_sb],
+            [scaling_type.BlockWise1x32.value],
+            [],
+            beta=beta,
+            alpha=alpha,
+            out=f_out,
+        )
+        self.assertIs(ret_fake, f_out)
+        self.assertEqual(f_out.shape, torch.Size([m, n]))
+        self.assertEqual(f_out.dtype, torch.bfloat16)
+
+        f_bad_out = torch.empty((m, n), dtype=torch.float32, device=device)
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Tests Python Meta kernel FakeTensorMode validation, not C++ kernel errors.
+            RuntimeError, "Expected out tensor to have dtype"
+        ):
+          torch.ops.aten._scaled_addmm.out(
+              f_inp,
+              f_m1,
+              f_m2,
+              [f_sa],
+              [scaling_type.BlockWise1x32.value],
+              [],
+              [f_sb],
+              [scaling_type.BlockWise1x32.value],
+              [],
+              out=f_bad_out,
+          )
+
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.scaled_addmm")
+  def test_scaled_addmm_compile_and_functionalize(self):
+    """Tests torch.compile(fullgraph=True) and torch.func.functionalize."""
+    torch._dynamo.reset()
+    scaling_type = torch.nn.functional.ScalingType
+    device = "tpu"
+    m, k, n = 32, 32, 32
+    alpha, beta = 1.25, -0.5
+
+    inp = torch.randn(m, n, dtype=torch.bfloat16, device=device)
+    mat1 = torch.randn(m, k, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    mat2 = torch.randn(k, n, dtype=torch.float32, device=device).to(
+        torch.float8_e4m3fn
+    )
+    sa = torch.tensor([1.5], dtype=torch.float32, device=device)
+    sb = torch.tensor([0.5], dtype=torch.float32, device=device)
+
+    def fn(x, a, b, s_a, s_b):
+      return torch.nn.functional.scaled_addmm(
+          x,
+          a,
+          b,
+          s_a,
+          scaling_type.TensorWise,
+          s_b,
+          scaling_type.TensorWise,
+          beta=beta,
+          alpha=alpha,
+      )
+
+    def fn_(x, a, b, s_a, s_b):
+      return torch.nn.functional.scaled_addmm_(
+          x,
+          a,
+          b,
+          s_a,
+          scaling_type.TensorWise,
+          s_b,
+          scaling_type.TensorWise,
+          beta=beta,
+          alpha=alpha,
+      )
+
+    expected = fn(inp, mat1, mat2, sa, sb)
+    utils.assert_close(
+        torch.compile(fn, backend="tpu", fullgraph=True)(
+            inp, mat1, mat2, sa, sb
+        ).cpu(),
+        expected.cpu(),
+        rtol=0,
+        atol=0,
+    )
+    inp_mut = inp.clone()
+    actual_mut = torch.compile(fn_, backend="tpu", fullgraph=True)(
+        inp_mut, mat1, mat2, sa, sb
+    )
+    self.assertIs(actual_mut, inp_mut)
+    utils.assert_close(inp_mut.cpu(), expected.cpu(), rtol=0, atol=0)
+
+    inp_func = inp.clone()
+    func_out = torch.func.functionalize(fn_)(inp_func, mat1, mat2, sa, sb)
+    utils.assert_close(func_out.cpu(), expected.cpu(), rtol=0, atol=0)
+    utils.assert_close(inp_func.cpu(), expected.cpu(), rtol=0, atol=0)
 
   @parameterized.parameters(
       (2, 32, 64, 32, torch.bfloat16),
@@ -20681,6 +21304,65 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(run, rtol=4e-6, atol=1e-6)
 
+  def test_logaddexp(self):
+    inf = float("inf")
+    a_data = [0.0, 1.0, -1.0, 100.0, -100.0, inf, -inf, inf, float("nan")]
+    b_data = [0.0, -1.0, 1.0, -100.0, 100.0, inf, -inf, -inf, 1.0]
+
+    def compute(device):
+      a = torch.tensor(a_data, device=device)
+      b = torch.tensor(b_data, device=device)
+      out = torch.empty_like(a)
+      torch.logaddexp(a, b, out=out)
+      return torch.logaddexp(a, b), out
+
+    self.assert_close_tpu_vs_cpu(compute)
+
+  @parameterized.named_parameters(
+      ("complex64", torch.complex64, 1.1e-4, 1.2e-4),
+      ("complex128", torch.complex128, None, None),
+  )
+  def test_logaddexp_complex(self, dtype, rtol, atol):
+    inf = float("inf")
+    nan = float("nan")
+    a_data = [
+        0.0 + 0.0j,
+        1.0 + 2.0j,
+        -1.0 - 0.5j,
+        complex(inf, 0.5),
+        complex(inf, 0.5),
+        complex(inf, 0.5),
+        complex(inf, 0.5),
+        complex(inf, inf),
+        complex(inf, -inf),
+        complex(-inf, 1.0),
+        complex(inf, 0.25),
+        complex(nan, 1.0),
+    ]
+    b_data = [
+        0.0 + 0.0j,
+        1.0 - 1.5j,
+        2.0 + 0.5j,
+        complex(inf, 0.5),
+        complex(inf, -0.5),
+        complex(inf, 2.5),
+        complex(inf, 0.5 + math.pi),
+        complex(inf, 0.0),
+        complex(inf, 0.0),
+        complex(-inf, -2.0),
+        complex(-inf, 0.0),
+        1.0 + 1.0j,
+    ]
+
+    def compute(device):
+      a = torch.tensor(a_data, device=device, dtype=dtype)
+      b = torch.tensor(b_data, device=device, dtype=dtype)
+      res = torch.logaddexp(a, b)
+      # Compare real and imag separately so (inf, nan) vs (nan, nan) is caught.
+      return res.real, res.imag
+
+    self.assert_close_tpu_vs_cpu(compute, rtol=rtol, atol=atol)
+
   def test_xlogy(self):
     x_data = [0.0, 0.0, 1.0, 0.0, 2.0, -1.0]
     y_data = [0.0, -1.0, float("nan"), float("nan"), 2.0, 3.0]
@@ -26067,6 +26749,157 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         tpu_torch_compile.build_mlir([out_tpu], [])
     )
     self.assertNotEmpty(mlir_text)
+
+  @parameterized.named_parameters(
+      ("drop_dim", False),
+      ("keep_dim", True),
+  )
+  def test_median_out_matching_shape(self, keepdim):
+    # OpInfo('median') sets supports_out=False, so ops_test.py does not cover
+    # out=(values, indices) variants.
+    x_cpu = torch.tensor(
+        [[5.0, 1.0, 4.0, 2.0], [9.0, 3.0, 7.0, 6.0], [8.0, 0.0, 2.0, 4.0]]
+    )
+    x_tpu = x_cpu.to("tpu")
+    expected_vals, expected_inds = torch.median(x_cpu, dim=1, keepdim=keepdim)
+    out_vals = torch.empty_like(expected_vals, device="tpu")
+    out_inds = torch.empty_like(expected_inds, device="tpu")
+    ret_vals, ret_inds = torch.median(
+        x_tpu, dim=1, keepdim=keepdim, out=(out_vals, out_inds)
+    )
+    self.assertIs(ret_vals, out_vals)
+    self.assertIs(ret_inds, out_inds)
+    self.assert_close(
+        golden_result=expected_vals, torch_tpu_result=out_vals.cpu()
+    )
+    self.assert_close(
+        golden_result=expected_inds, torch_tpu_result=out_inds.cpu()
+    )
+
+  @parameterized.named_parameters(
+      ("float32", torch.float32),
+      ("int32", torch.int32),
+  )
+  def test_median_duplicates_first_index(self, dtype):
+    x_tpu = torch.tensor(
+        [[5, 2, 2, 2, 9], [2, 2, 2, 8, 9], [9, 8, 2, 2, 1]],
+        dtype=dtype,
+        device="tpu",
+    )
+    vals_tpu, inds_tpu = torch.median(x_tpu, dim=1)
+    self.assert_close(
+        golden_result=torch.tensor([2, 2, 2], dtype=dtype),
+        torch_tpu_result=vals_tpu.cpu(),
+    )
+    self.assert_close(
+        golden_result=torch.tensor([1, 0, 2], dtype=torch.int64),
+        torch_tpu_result=inds_tpu.cpu(),
+    )
+
+  def test_median_bool_global(self):
+    # OpInfo('median') excludes torch.bool.
+    for values, expected in (
+        ([True, False, True, False], False),
+        ([True, False, True], True),
+    ):
+      x_tpu = torch.tensor(values, dtype=torch.bool, device="tpu")
+      median = torch.median(x_tpu).cpu()
+      self.assertEqual(median.shape, torch.Size([]))
+      self.assertEqual(median.dtype, torch.bool)
+      self.assertEqual(median.item(), expected)
+
+  @parameterized.named_parameters(
+      ("float32", torch.float32),
+      ("bfloat16", torch.bfloat16),
+      ("float16", torch.float16),
+      ("float64", torch.float64),
+      ("bool", torch.bool),
+  )
+  def test_median_empty_global(self, dtype):
+    median = torch.median(torch.empty((0,), dtype=dtype, device="tpu")).cpu()
+    self.assertEqual(median.shape, torch.Size([]))
+    self.assertEqual(median.dtype, dtype)
+    if dtype == torch.bool:
+      self.assertTrue(median.item())
+    else:
+      self.assertTrue(torch.isnan(median).item())
+
+  @parameterized.named_parameters(
+      ("float32", torch.float32),
+      ("bool", torch.bool),
+  )
+  def test_median_runtime_empty_bounded_dynamic_dim(self, dtype):
+    x_tpu = torch.zeros((4,), dtype=dtype, device="tpu")
+    size_zero = torch.tensor(0, dtype=torch.int32, device="tpu")
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      x_dyn = torch.ops.tpu._set_dimension_logical_size(x_tpu, 0, size_zero)
+      median = torch.median(x_dyn)
+    median_cpu = median.cpu()
+    self.assertEqual(median_cpu.shape, torch.Size([]))
+    self.assertEqual(median_cpu.dtype, dtype)
+    if dtype == torch.bool:
+      self.assertTrue(median_cpu.item())
+    else:
+      self.assertTrue(torch.isnan(median_cpu).item())
+
+  @parameterized.named_parameters(
+      ("drop_dim", False),
+      ("keep_dim", True),
+  )
+  def test_median_empty_non_reduced_dim(self, keepdim):
+    empty_cpu = torch.empty((0, 4), dtype=torch.float32)
+    vals_cpu, inds_cpu = torch.median(empty_cpu, dim=1, keepdim=keepdim)
+    vals_tpu, inds_tpu = torch.median(
+        empty_cpu.to("tpu"), dim=1, keepdim=keepdim
+    )
+    self.assertEqual(vals_tpu.shape, vals_cpu.shape)
+    self.assertEqual(inds_tpu.shape, inds_cpu.shape)
+    self.assertEqual(vals_tpu.dtype, torch.float32)
+    self.assertEqual(inds_tpu.dtype, torch.int64)
+
+  @parameterized.named_parameters(
+      ("float32", torch.float32),
+      ("bfloat16", torch.bfloat16),
+      ("float16", torch.float16),
+      ("float64", torch.float64),
+  )
+  def test_median_nan_inf_signed_zero(self, dtype):
+    nan = float("nan")
+    neg_nan = -float("nan")
+    inf = float("inf")
+    ninf = float("-inf")
+    x_tpu = torch.tensor(
+        [
+            [1.0, nan, 3.0, nan],
+            [neg_nan, 2.0, 3.0, 4.0],
+            [ninf, 1.0, inf, 2.0],
+            [ninf, ninf, inf, inf],
+            [0.0, -0.0, 1.0, 2.0],
+        ],
+        dtype=dtype,
+        device="tpu",
+    )
+    self.assertTrue(torch.isnan(torch.median(x_tpu).cpu()).item())
+    vals_tpu, inds_tpu = torch.median(x_tpu, dim=1)
+    vals_cpu = vals_tpu.cpu()
+    self.assertTrue(torch.isnan(vals_cpu[0]).item())
+    self.assertTrue(torch.isnan(vals_cpu[1]).item())
+    self.assertEqual(vals_cpu[2].item(), 1.0)
+    self.assertEqual(vals_cpu[3].item(), ninf)
+    self.assertEqual(vals_cpu[4].item(), 0.0)
+    self.assertGreater(math.copysign(1.0, vals_cpu[4].item()), 0)
+    self.assert_close(
+        golden_result=torch.tensor([1, 0, 1, 0, 0], dtype=torch.int64),
+        torch_tpu_result=inds_tpu.cpu(),
+    )
+
+    signed_zero_tpu = torch.tensor([0.0, -0.0], dtype=dtype, device="tpu")
+    signed_zero_value, signed_zero_index = torch.median(signed_zero_tpu, dim=0)
+    self.assertEqual(signed_zero_value.cpu().item(), 0.0)
+    # TPU X64 (f32, f32) float64 emulation does not preserve -0.0 signbits.
+    if dtype != torch.float64:
+      self.assertLess(math.copysign(1.0, signed_zero_value.cpu().item()), 0)
+    self.assertEqual(signed_zero_index.cpu().item(), 0)
 
 
 class OpsCustomOpUnitTest(TorchTpuVsCpuTestBase):
@@ -33273,6 +34106,148 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
     )
     self.assertNotIn("stablehlo.gather", mlir_text)
 
+  def test_cross_entropy_oob_int64_targets_no_i32_aliasing(self):
+    g = torch.Generator().manual_seed(42)
+    num_classes = 6
+    oob_targets = [
+        1 << 32,
+        (1 << 32) + 2,
+        -(1 << 32) + 3,
+        1 << 31,
+        -(1 << 63),
+        (1 << 63) - 1,
+        num_classes,
+        -1,
+    ]
+    all_targets = [0, 3, *oob_targets]
+    logits_2d = torch.randn(len(all_targets), num_classes, generator=g)
+    weight = torch.tensor([0.5, 1.0, 1.5, 2.0, 0.75, 1.25])
+
+    for use_weight in (False, True):
+      w_cpu = weight if use_weight else None
+      w_tpu = weight.to("tpu") if use_weight else None
+      t_tensor = torch.tensor(all_targets, dtype=torch.int64, device="tpu")
+      loss_tpu = torch.nn.functional.cross_entropy(
+          logits_2d.to("tpu"),
+          t_tensor,
+          weight=w_tpu,
+          reduction="none",
+          ignore_index=-100,
+      ).cpu()
+      ref_valid = torch.nn.functional.cross_entropy(
+          logits_2d[:2],
+          torch.tensor(all_targets[:2], dtype=torch.int64),
+          weight=w_cpu,
+          reduction="none",
+          ignore_index=-100,
+      )
+      self.assert_close(
+          golden_result=ref_valid,
+          torch_tpu_result=loss_tpu[:2],
+          rtol=1e-4,
+          atol=1e-4,
+      )
+      self.assertEqual(loss_tpu[2:].tolist(), [0.0] * len(oob_targets))
+
+    # 1D and 3D inputs and custom ignore_index interactions (`-1`, `0`, `1 << 32`).
+    logits_1d = torch.randn(num_classes, generator=g)
+    loss_1d = torch.nn.functional.cross_entropy(
+        logits_1d.to("tpu"),
+        torch.tensor(1 << 32, dtype=torch.int64, device="tpu"),
+        ignore_index=-100,
+    ).cpu()
+    self.assertEqual(loss_1d.item(), 0.0)
+
+    logits_3d = torch.randn(2, num_classes, 2, generator=g)
+    t_3d = torch.tensor(
+        [[0, 1 << 32], [(1 << 32) + 2, -1]], dtype=torch.int64, device="tpu"
+    )
+    loss_3d = torch.nn.functional.cross_entropy(
+        logits_3d.to("tpu"), t_3d, reduction="none", ignore_index=-100
+    ).cpu()
+    ref_3d_00 = torch.nn.functional.cross_entropy(
+        logits_3d[:1, :, :1],
+        torch.tensor([[0]], dtype=torch.int64),
+        reduction="none",
+    )
+    self.assert_close(
+        golden_result=ref_3d_00[0, 0],
+        torch_tpu_result=loss_3d[0, 0],
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    self.assertEqual(loss_3d[0, 1].item(), 0.0)
+    self.assertEqual(loss_3d[1, 0].item(), 0.0)
+    self.assertEqual(loss_3d[1, 1].item(), 0.0)
+
+    for ignore_idx, tgt_list in (
+        (-1, [0, -1, 1 << 32, 3]),
+        (0, [0, 2, 1 << 32, 3]),
+        (1 << 32, [0, 1 << 32, -1, 3]),
+    ):
+      x = logits_2d[:4]
+      got_none = torch.nn.functional.cross_entropy(
+          x.to("tpu"),
+          torch.tensor(tgt_list, dtype=torch.int64, device="tpu"),
+          reduction="none",
+          ignore_index=ignore_idx,
+      ).cpu()
+      expected_indices = [
+          i
+          for i, v in enumerate(tgt_list)
+          if 0 <= v < num_classes and v != ignore_idx
+      ]
+      for idx in expected_indices:
+        ref_elem = torch.nn.functional.cross_entropy(
+            x[idx : idx + 1],
+            torch.tensor([tgt_list[idx]], dtype=torch.int64),
+            reduction="none",
+        )
+        self.assert_close(
+            golden_result=ref_elem[0],
+            torch_tpu_result=got_none[idx],
+            rtol=1e-4,
+            atol=1e-4,
+        )
+      for idx in range(4):
+        if idx not in expected_indices:
+          self.assertEqual(got_none[idx].item(), 0.0)
+
+    # Verify custom ignore_index = 1 << 32 excludes the row from the mean
+    # denominator (divisor is 2, not 3).
+    ref_mean_ignored = torch.nn.functional.cross_entropy(
+        logits_2d[[0, 3]],
+        torch.tensor([0, 3], dtype=torch.int64),
+        reduction="mean",
+    )
+    got_mean_ignored = torch.nn.functional.cross_entropy(
+        logits_2d[[0, 1, 3]].to("tpu"),
+        torch.tensor([0, 1 << 32, 3], dtype=torch.int64, device="tpu"),
+        reduction="mean",
+        ignore_index=1 << 32,
+    ).cpu()
+    self.assert_close(
+        golden_result=ref_mean_ignored,
+        torch_tpu_result=got_mean_ignored,
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+    # Confirm the masked-sum path still avoids stablehlo.gather.
+    x_comp = logits_2d.to("tpu")
+    y_comp = torch.tensor(all_targets, dtype=torch.int64, device="tpu")
+    with torch.no_grad():
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+      ):
+        loss_comp = torch.nn.functional.cross_entropy(
+            x_comp, y_comp, reduction="none"
+        )
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([loss_comp], [x_comp, y_comp])
+    )
+    self.assertNotIn("stablehlo.gather", mlir_text)
+
   @parameterized.product(
       shape=[(100,), (0,), (2, 10, 5), (2, 2, 2, 2), (1, 0, 2)],
       return_inverse=[True, False],
@@ -35297,6 +36272,12 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         ).parameters
     ):
       self.skipTest("PyTorch flex_attention does not support out_dtype.")
+    if compiled:
+      self.skipTest(
+          "torch.compile on upstream flex_attention fails during FX lowering"
+          " because inline `torch.tensor(-inf)` literals inside the HOP are"
+          " not lifted into constants."
+      )
     if compiled:
       torch._dynamo.reset()
     q, k, v = (
@@ -41024,6 +42005,1057 @@ class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
       )
 
     self.assert_close_tpu_vs_cpu(test_fn)
+
+
+@utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.quantize_tensor")
+class QuantizeTensorTest(TorchTpuVsCpuTestBase):
+  """Tests for torch.nn.functional.quantize_tensor and quantize_tensor_dual."""
+
+  def _quantize(
+      self,
+      tensor: torch.Tensor,
+      *,
+      dim: tuple[int, int] = (-2, -1),
+      swizzled: bool = True,
+      square: bool = False,
+      dual: bool = False,
+  ):
+    nn_functional = torch.nn.functional
+    op = (
+        nn_functional.quantize_tensor_dual
+        if dual
+        else nn_functional.quantize_tensor
+    )
+    return op(
+        tensor,
+        dim=dim,
+        scaling_type=nn_functional.ScalingType.BlockWise1x32,
+        qdata_dtype=torch.float8_e4m3fn,
+        scaling_algorithm=nn_functional.ScalingAlgorithm.MXFP_E8M0_RU,
+        swizzle_type=(
+            nn_functional.SwizzleType.SWIZZLE_32_4_4
+            if swizzled
+            else nn_functional.SwizzleType.NO_SWIZZLE
+        ),
+        scaling_type_use_square_block_size=square,
+    )
+
+  def _scaled_mm(
+      self,
+      qa: torch.Tensor,
+      qb_t: torch.Tensor,
+      sa: torch.Tensor,
+      sb: torch.Tensor,
+      *,
+      swizzled: bool,
+  ) -> torch.Tensor:
+    nn_functional = torch.nn.functional
+    swizzle = (
+        nn_functional.SwizzleType.SWIZZLE_32_4_4
+        if swizzled
+        else nn_functional.SwizzleType.NO_SWIZZLE
+    )
+    return nn_functional.scaled_mm(
+        qa,
+        qb_t,
+        sa,
+        nn_functional.ScalingType.BlockWise1x32,
+        sb if swizzled else sb.t(),
+        nn_functional.ScalingType.BlockWise1x32,
+        swizzle_a=swizzle,
+        swizzle_b=swizzle,
+        output_dtype=torch.float32,
+    )
+
+  def _assert_mxfp8_bit_exact(
+      self,
+      actual_qdata: torch.Tensor,
+      actual_scale: torch.Tensor,
+      expected_qdata: torch.Tensor,
+      expected_scale: torch.Tensor,
+  ) -> None:
+    self.assertEqual(actual_qdata.dtype, torch.float8_e4m3fn)
+    self.assertEqual(actual_scale.dtype, torch.float8_e8m0fnu)
+    self.assertEqual(actual_qdata.shape, expected_qdata.shape)
+    self.assertEqual(actual_scale.shape, expected_scale.shape)
+    # Canonicalize E4M3FN NaN encodings (0x7F and 0xFF) before bitwise check.
+    aq = actual_qdata.cpu().contiguous().view(torch.uint8)
+    eq = expected_qdata.cpu().contiguous().view(torch.uint8)
+    nan_u8 = torch.tensor(0x7F, dtype=torch.uint8)
+    utils.assert_close(
+        actual=torch.where((aq & 0x7F) == 0x7F, nan_u8, aq),
+        expected=torch.where((eq & 0x7F) == 0x7F, nan_u8, eq),
+        rtol=0,
+        atol=0,
+    )
+    utils.assert_close(
+        actual=actual_scale.cpu().contiguous().view(torch.uint8),
+        expected=expected_scale.cpu().contiguous().view(torch.uint8),
+        rtol=0,
+        atol=0,
+    )
+
+  def _assert_meta_layout_parity(
+      self,
+      actual_outputs: Sequence[torch.Tensor],
+      meta_outputs: Sequence[torch.Tensor],
+      *,
+      check_strides: bool = True,
+  ) -> None:
+    self.assertLen(actual_outputs, len(meta_outputs))
+    for actual, meta in zip(actual_outputs, meta_outputs, strict=True):
+      self.assertEqual(actual.dtype, meta.dtype)
+      self.assertEqual(actual.shape, meta.shape)
+      if check_strides:
+        self.assertEqual(actual.stride(), meta.stride())
+
+  def test_quantize_tensor_mxfp8_semantic_cases(self):
+    # pylint: disable=g-import-not-at-top
+    from torch.testing._internal import common_quantized
+    from torch.testing._internal import mxfp8_test_utils
+    # pylint: enable=g-import-not-at-top
+
+    no_swizzle = torch.nn.functional.SwizzleType.NO_SWIZZLE
+
+    with self.subTest("float32_semantic_and_rceil_boundaries"):
+      cases = mxfp8_test_utils.make_mxfp8_semantic_cases(
+          torch.float32, device="cpu"
+      )
+      qdata, scale = self._quantize(cases.inputs.to("tpu"), swizzled=False)
+      self._assert_mxfp8_bit_exact(
+          qdata,
+          scale,
+          cases.expected_data.view(torch.float8_e4m3fn),
+          cases.expected_scales.view(torch.float8_e8m0fnu),
+      )
+      boundary_hex = [
+          0x80000000,  # -0.0 -> scale 0, qdata 0x80
+          0xFFC00000,  # -NaN -> scale 255
+          0xFF800000,  # -Inf -> scale 255
+          0x04600000,  # 448 * 2^-127
+          0x04600001,  # +1 ULP -> scale 0
+          0x04600002,  # +2 ULPs -> scale 1
+          0x04DFFFFF,  # 448 * 2^-126 - 1 ULP
+          0x04E00000,  # 448 * 2^-126
+          0x04E00001,  # +1 ULP -> scale 2
+      ]
+      rows = (
+          torch.tensor(boundary_hex, dtype=torch.uint32)
+          .unsqueeze(1)
+          .expand(-1, 32)
+          .contiguous()
+          .view(torch.float32)
+      )
+      exp_scale, exp_qdata = common_quantized.to_mxfp(
+          rows, block_size=32, format="mxfp8", swizzle_type=no_swizzle
+      )
+      self._assert_mxfp8_bit_exact(
+          *self._quantize(rows.to("tpu"), swizzled=False), exp_qdata, exp_scale
+      )
+
+    # bfloat16: 17/20 normal cases bit-exact; 3 pure-BF16-subnormal magnitude
+    # cases flush to +-0.0 on TPU HW (b/562066667).
+    with self.subTest("bfloat16_semantic_cases"):
+      cases = mxfp8_test_utils.make_mxfp8_semantic_cases(
+          torch.bfloat16, device="cpu"
+      )
+      qdata, scale = self._quantize(cases.inputs.to("tpu"), swizzled=False)
+      ftz_cases = {
+          "positive_smallest_subnormal",
+          "negative_smallest_subnormal",
+          "bf16_subnormals",
+      }
+      normal_idx = [i for i, n in enumerate(cases.names) if n not in ftz_cases]
+      self._assert_mxfp8_bit_exact(
+          qdata.cpu()[normal_idx],
+          scale.cpu()[normal_idx],
+          cases.expected_data[normal_idx].view(torch.float8_e4m3fn),
+          cases.expected_scales[normal_idx].view(torch.float8_e8m0fnu),
+      )
+      sub_idx = [i for i, n in enumerate(cases.names) if n in ftz_cases]
+      self.assertTrue(
+          torch.all(scale.cpu()[sub_idx].view(torch.uint8) == 0).item()
+      )
+      sub_q = qdata.cpu()[sub_idx].view(torch.uint8)
+      self.assertTrue(torch.all((sub_q == 0x00) | (sub_q == 0x80)).item())
+
+    with self.subTest("float16_edge_cases"):
+      tiny = torch.tensor([1], dtype=torch.uint16).view(torch.float16).item()
+      torch.manual_seed(0)
+      fp16_rows = torch.stack(
+          [
+              torch.full((32,), v, dtype=torch.float16)
+              for v in (0.0, -0.0, 448.0, -65504.0, tiny)
+          ]
+          + [
+              torch.tensor([float("inf")] + [1.0] * 31, dtype=torch.float16),
+              torch.tensor([float("nan")] + [1.0] * 31, dtype=torch.float16),
+              torch.tensor([-tiny] + [1.0] * 31, dtype=torch.float16),
+              torch.randn(32, dtype=torch.float16) * 10.0,
+          ]
+      )
+      exp_scale, exp_qdata = common_quantized.to_mxfp(
+          fp16_rows, block_size=32, format="mxfp8", swizzle_type=no_swizzle
+      )
+      self._assert_mxfp8_bit_exact(
+          *self._quantize(fp16_rows.to("tpu"), swizzled=False),
+          exp_qdata,
+          exp_scale,
+      )
+
+  @parameterized.named_parameters(
+      ("no_swizzle_row", False, False),
+      ("swizzle_row", True, False),
+      ("swizzle_square", True, True),
+  )
+  def test_quantize_tensor_modes_and_shapes(self, swizzled: bool, square: bool):
+    # pylint: disable=g-import-not-at-top
+    from torch.testing._internal import common_quantized
+    # pylint: enable=g-import-not-at-top
+
+    swizzle_type = (
+        torch.nn.functional.SwizzleType.SWIZZLE_32_4_4
+        if swizzled
+        else torch.nn.functional.SwizzleType.NO_SWIZZLE
+    )
+    shapes = (
+        [(32, 32), (64, 128), (160, 192)]
+        if square
+        else [(1, 32), (64, 96), (129, 160), (256, 256)]
+    )
+    for dtype in (torch.float32, torch.bfloat16, torch.float16):
+      for shape in shapes:
+        with self.subTest(dtype=dtype, shape=shape):
+          torch.manual_seed(42)
+          x_cpu = torch.randn(shape, dtype=dtype) * 5.0
+          if square and shape == (64, 128) and dtype == torch.float32:
+            # Verify single NaN propagates to the entire 32x32 tile.
+            x_cpu[17, 19] = float("nan")
+          if square:
+            exp_qdata, exp_scale = common_quantized.mxfp8_32x32_swizzle_f(x_cpu)
+          else:
+            exp_scale, exp_qdata = common_quantized.to_mxfp(
+                x_cpu, block_size=32, format="mxfp8", swizzle_type=swizzle_type
+            )
+          qdata, scale = self._quantize(
+              x_cpu.to("tpu"), swizzled=swizzled, square=square
+          )
+          self._assert_mxfp8_bit_exact(qdata, scale, exp_qdata, exp_scale)
+          meta_in = torch.empty_strided(
+              x_cpu.shape, x_cpu.stride(), dtype=dtype, device="meta"
+          )
+          self._assert_meta_layout_parity(
+              (qdata, scale),
+              self._quantize(meta_in, swizzled=swizzled, square=square),
+          )
+
+  def test_quantize_tensor_nd_strides_and_reversed_axes(self):
+    # pylint: disable=g-import-not-at-top
+    from torch.testing._internal import common_quantized
+    # pylint: enable=g-import-not-at-top
+
+    torch.manual_seed(7)
+    cases = [
+        ("2d_rev", torch.randn(64, 96, dtype=torch.bfloat16), None, (-1, -2)),
+        (
+            "2d_transposed",
+            torch.randn(96, 64, dtype=torch.bfloat16),
+            lambda t: t.t(),
+            (-2, -1),
+        ),
+        (
+            "2d_strided_offset",
+            torch.randn(129, 193, dtype=torch.float32),
+            lambda t: t[1::2, 1::2],
+            (-2, -1),
+        ),
+        (
+            "3d_stride0_expand",
+            torch.randn(1, 64, 96, dtype=torch.bfloat16),
+            lambda t: t.expand(3, 64, 96),
+            (-2, -1),
+        ),
+        (
+            "3d_d0_d2",
+            torch.randn(64, 3, 96, dtype=torch.bfloat16),
+            None,
+            (0, 2),
+        ),
+        (
+            "3d_d2_d0",
+            torch.randn(64, 3, 96, dtype=torch.bfloat16),
+            None,
+            (2, 0),
+        ),
+        (
+            "3d_d1_d0",
+            torch.randn(64, 96, 3, dtype=torch.bfloat16),
+            None,
+            (1, 0),
+        ),
+        (
+            "4d_tied_batch_transposed",
+            torch.randn(4, 4, 64, 128, dtype=torch.bfloat16),
+            lambda t: t.transpose(0, 1),
+            (-2, -1),
+        ),
+        (
+            "5d_size1_axes",
+            torch.randn(2, 1, 64, 128, 1, dtype=torch.bfloat16),
+            None,
+            (2, 3),
+        ),
+    ]
+    for swizzled in (False, True):
+      swizzle_type = (
+          torch.nn.functional.SwizzleType.SWIZZLE_32_4_4
+          if swizzled
+          else torch.nn.functional.SwizzleType.NO_SWIZZLE
+      )
+      for name, base_cpu, view_fn, dim in cases:
+        with self.subTest(name=name, swizzled=swizzled):
+          x_cpu = view_fn(base_cpu) if view_fn is not None else base_cpu
+          base_tpu = base_cpu.to("tpu")
+          x_tpu = view_fn(base_tpu) if view_fn is not None else base_tpu
+          qdata, scale = self._quantize(x_tpu, dim=dim, swizzled=swizzled)
+          meta_in = torch.empty_strided(
+              x_cpu.shape, x_cpu.stride(), dtype=x_cpu.dtype, device="meta"
+          )
+          self._assert_meta_layout_parity(
+              (qdata, scale),
+              self._quantize(meta_in, dim=dim, swizzled=swizzled),
+          )
+          ndim = x_cpu.ndim
+          d0, d1 = (a if a >= 0 else a + ndim for a in dim)
+          perm = (*[a for a in range(ndim) if a not in (d0, d1)], d0, d1)
+          x_2d = (
+              x_cpu.permute(perm)
+              .contiguous()
+              .reshape(-1, x_cpu.size(d0), x_cpu.size(d1))
+          )
+          q_2d = (
+              qdata.cpu()
+              .permute(perm)
+              .contiguous()
+              .reshape(-1, *qdata.permute(perm).shape[-2:])
+          )
+          s_2d = (
+              scale.cpu()
+              .permute(perm)
+              .contiguous()
+              .reshape(-1, *scale.permute(perm).shape[-2:])
+          )
+          for batch_idx in range(x_2d.shape[0]):
+            exp_s, exp_q = common_quantized.to_mxfp(
+                x_2d[batch_idx],
+                block_size=32,
+                format="mxfp8",
+                swizzle_type=swizzle_type,
+            )
+            self._assert_mxfp8_bit_exact(
+                q_2d[batch_idx], s_2d[batch_idx], exp_q, exp_s
+            )
+
+  def test_quantize_tensor_dual(self):
+    torch.manual_seed(11)
+    cases = [
+        ("2d_bf16", torch.randn(64, 96, dtype=torch.bfloat16), (-2, -1)),
+        ("2d_fp32_rev", torch.randn(128, 160, dtype=torch.float32), (-1, -2)),
+        ("2d_fp16_t", torch.randn(96, 64, dtype=torch.float16).t(), (-2, -1)),
+        ("3d_bf16_rev", torch.randn(2, 64, 96, dtype=torch.bfloat16), (2, 1)),
+    ]
+    for name, x_cpu, dim in cases:
+      with self.subTest(name=name):
+        x_tpu = x_cpu.to("tpu")
+        q0, s0, q1, s1 = self._quantize(x_tpu, dim=dim, dual=True)
+        self._assert_mxfp8_bit_exact(q0, s0, *self._quantize(x_tpu, dim=dim))
+        self._assert_mxfp8_bit_exact(
+            q1, s1, *self._quantize(x_tpu, dim=(dim[1], dim[0]))
+        )
+        meta_in = torch.empty_strided(
+            x_cpu.shape, x_cpu.stride(), dtype=x_cpu.dtype, device="meta"
+        )
+        self._assert_meta_layout_parity(
+            (q0, s0, q1, s1), self._quantize(meta_in, dim=dim, dual=True)
+        )
+
+  def test_quantize_tensor_empty_tensors(self):
+    shapes = [(0, 32), (64, 0), (0, 0), (0, 64, 128), (2, 0, 0, 128)]
+    modes = [
+        (False, False, False),
+        (True, False, False),
+        (True, True, False),
+        (True, False, True),
+    ]
+    for shape in shapes:
+      for swizzled, square, dual in modes:
+        with self.subTest(
+            shape=shape, swizzled=swizzled, square=square, dual=dual
+        ):
+          tpu_out = self._quantize(
+              torch.empty(shape, dtype=torch.bfloat16, device="tpu"),
+              swizzled=swizzled,
+              square=square,
+              dual=dual,
+          )
+          meta_out = self._quantize(
+              torch.empty(shape, dtype=torch.bfloat16, device="meta"),
+              swizzled=swizzled,
+              square=square,
+              dual=dual,
+          )
+          # Empty-tensor strides are arbitrary in PyTorch (TensorUtils.cpp);
+          # check shape+dtype vs upstream meta and exact strides vs TPU FakeTensor.
+          self._assert_meta_layout_parity(
+              tpu_out, meta_out, check_strides=False
+          )
+          with fake_tensor.FakeTensorMode():
+            fake_out = self._quantize(
+                torch.empty(shape, dtype=torch.bfloat16, device="tpu"),
+                swizzled=swizzled,
+                square=square,
+                dual=dual,
+            )
+          self._assert_meta_layout_parity(tpu_out, fake_out, check_strides=True)
+
+  def test_quantize_tensor_compile_and_scaled_mm_e2e(self):
+    torch.manual_seed(13)
+
+    with self.subTest("compiled_single_and_dual"):
+      for swizzled, square, dim, transpose_in, dual in [
+          (False, False, (-2, -1), False, False),
+          (True, False, (-2, -1), False, False),
+          (True, True, (-2, -1), False, False),
+          (True, False, (-1, -2), False, False),
+          (True, False, (-2, -1), True, False),
+          (True, False, (-2, -1), False, True),
+      ]:
+        x = torch.randn(64, 96, dtype=torch.bfloat16, device="tpu")
+        if transpose_in:
+          x = x.t()
+
+        def fn(t, sw=swizzled, sq=square, d=dim, du=dual):
+          return self._quantize(t, dim=d, swizzled=sw, square=sq, dual=du)
+
+        eager_out = fn(x)
+        comp_out = torch.compile(fn, backend="tpu", fullgraph=True)(x)
+        for i in range(0, len(eager_out), 2):
+          self._assert_mxfp8_bit_exact(
+              comp_out[i], comp_out[i + 1], eager_out[i], eager_out[i + 1]
+          )
+        self._assert_meta_layout_parity(comp_out, eager_out)
+
+    with self.subTest("e2e_scaled_mm"):
+      lhs_in = torch.randn(128, 128, dtype=torch.bfloat16, device="tpu")
+      rhs_in = torch.randn(128, 128, dtype=torch.bfloat16, device="tpu")
+      ref_mm = (lhs_in.float() @ rhs_in.float()).cpu()
+
+      for swizzled, square in [(False, False), (True, False), (True, True)]:
+
+        def mxfp8_mm(lhs, rhs, sw=swizzled, sq=square):
+          qa, sa = self._quantize(lhs, swizzled=sw, square=sq)
+          qb, sb = self._quantize(rhs.t(), swizzled=sw, square=sq)
+          return self._scaled_mm(qa, qb.t(), sa, sb, swizzled=sw)
+
+        out_eager = mxfp8_mm(lhs_in, rhs_in).cpu()
+        out_comp = torch.compile(mxfp8_mm, backend="tpu", fullgraph=True)(
+            lhs_in, rhs_in
+        ).cpu()
+        utils.assert_close(
+            actual=out_comp, expected=out_eager, rtol=1e-3, atol=1e-3
+        )
+        sqnr_db = 10.0 * torch.log10(
+            ref_mm.pow(2).sum()
+            / (ref_mm - out_eager).pow(2).sum().clamp_min(1e-12)
+        )
+        self.assertGreater(sqnr_db.item(), 15.0)
+
+      def dual_mm(lhs, rhs):
+        qa0, sa0, qa1, sa1 = self._quantize(lhs, dual=True)
+        qb0, sb0, _, _ = self._quantize(rhs.t(), dual=True)
+        return (
+            self._scaled_mm(qa0, qb0.t(), sa0, sb0, swizzled=True),
+            self._scaled_mm(qa1.t(), qb0.t(), sa1, sb0, swizzled=True),
+        )
+
+      d_eager = dual_mm(lhs_in, rhs_in)
+      d_comp = torch.compile(dual_mm, backend="tpu", fullgraph=True)(
+          lhs_in, rhs_in
+      )
+      for act, exp in zip(d_comp, d_eager, strict=True):
+        utils.assert_close(
+            actual=act.cpu(), expected=exp.cpu(), rtol=1e-3, atol=1e-3
+        )
+
+
+@utils.skip_if_torch_lt((2, 14), require_attr="nn.LinearCrossEntropyOptions")
+class LinearCrossEntropyUnitTest(TorchTpuVsCpuTestBase):
+  """Unit tests for linear_cross_entropy TPU kernels and compilation."""
+
+  def _assert_chunked_matches_ref(
+      self,
+      x_cpu,
+      w_cpu,
+      t_cpu,
+      *,
+      b_cpu=None,
+      cw_cpu=None,
+      reduction="mean",
+      batch_chunk_size=2,
+      grad_out_cpu=None,
+      req_x=True,
+      req_w=True,
+      req_b=True,
+      use_chunked_ref=False,
+      rtol=1e-2,
+      atol=1e-2,
+  ):
+    options = torch.nn.LinearCrossEntropyOptions(
+        batch_chunk_size=batch_chunk_size
+    )
+    ref_options = options if use_chunked_ref else None
+    has_b = b_cpu is not None
+    x_ref = x_cpu.clone().requires_grad_(req_x)
+    w_ref = w_cpu.clone().requires_grad_(req_w)
+    b_ref = b_cpu.clone().requires_grad_(req_b) if has_b else None
+    loss_ref = torch.nn.functional.linear_cross_entropy(
+        x_ref,
+        w_ref,
+        t_cpu,
+        linear_bias=b_ref,
+        weight=cw_cpu,
+        reduction=reduction,
+        options=ref_options,
+    )
+
+    x_tpu = x_cpu.to("tpu").detach().requires_grad_(req_x)
+    w_tpu = w_cpu.to("tpu").detach().requires_grad_(req_w)
+    b_tpu = b_cpu.to("tpu").detach().requires_grad_(req_b) if has_b else None
+    loss_tpu = torch.nn.functional.linear_cross_entropy(
+        x_tpu,
+        w_tpu,
+        t_cpu.to("tpu"),
+        linear_bias=b_tpu,
+        weight=cw_cpu.to("tpu") if cw_cpu is not None else None,
+        reduction=reduction,
+        options=options,
+    )
+    any_req = req_x or req_w or (has_b and req_b)
+    self.assertEqual(loss_tpu.requires_grad, any_req)
+    self.assertEqual(loss_tpu.shape, loss_ref.shape)
+    self.assert_close(
+        golden_result=loss_ref,
+        torch_tpu_result=loss_tpu.cpu(),
+        rtol=rtol,
+        atol=atol,
+    )
+    if any_req:
+      if grad_out_cpu is None:
+        grad_out_cpu = (
+            torch.linspace(0.5, 1.5, x_cpu.shape[0], dtype=x_cpu.dtype)
+            if reduction == "none"
+            else torch.tensor(1.0, dtype=x_cpu.dtype)
+        )
+      loss_ref.backward(grad_out_cpu)
+      loss_tpu.backward(grad_out_cpu.to("tpu"))
+      pairs = [(req_x, x_tpu, x_ref), (req_w, w_tpu, w_ref)]
+      if has_b:
+        pairs.append((req_b, b_tpu, b_ref))
+      for req, t_tpu, t_ref in pairs:
+        if req:
+          self.assertEqual(t_tpu.grad.shape, t_ref.grad.shape)
+          self.assert_close(
+              golden_result=t_ref.grad,
+              torch_tpu_result=t_tpu.grad.cpu(),
+              rtol=rtol,
+              atol=atol,
+          )
+        else:
+          self.assertIsNone(t_tpu.grad)
+    return loss_tpu, x_tpu, w_tpu, b_tpu
+
+  def test_linear_cross_entropy_resolve_auto_acc_dtype_patch(self):
+    resolve = torch.nn.LinearCrossEntropyOptions._resolve_auto_acc_dtype  # pylint: disable=protected-access
+    self.assertEqual(resolve(torch.float16, torch.device("tpu")), torch.float32)
+    self.assertEqual(
+        resolve(torch.bfloat16, torch.device("tpu:0")), torch.float32
+    )
+    self.assertIsNone(resolve(torch.float32, torch.device("tpu")))
+    self.assertEqual(
+        resolve(torch.bfloat16, torch.device("cpu")), torch.float32
+    )
+    self.assertIsNone(resolve(torch.bfloat16, None))
+    adjusted = torch.nn.LinearCrossEntropyOptions(acc_policy="auto")._adjust(  # pylint: disable=protected-access
+        num_batches=8,
+        in_features=16,
+        num_classes=32,
+        dtype=torch.bfloat16,
+        device=torch.device("tpu"),
+    )
+    self.assertEqual(adjusted.acc_dtype, torch.float32)
+    self.assertEqual(adjusted.acc_policy, "compact")
+    explicit = torch.nn.LinearCrossEntropyOptions(acc_policy="compact")._adjust(  # pylint: disable=protected-access
+        num_batches=8,
+        in_features=16,
+        num_classes=32,
+        dtype=torch.bfloat16,
+        device=torch.device("tpu"),
+    )
+    self.assertEqual(explicit.acc_dtype, torch.bfloat16)
+
+  @parameterized.named_parameters(
+      ("index_mean", "mean", False),
+      ("index_sum", "sum", False),
+      ("index_none", "none", False),
+      ("prob_mean", "mean", True),
+  )
+  def test_linear_cross_entropy_empty_batch(
+      self, reduction: str, is_prob: bool
+  ):
+    d, c = 8, 5
+    t_cpu = (
+        torch.empty((0, c), dtype=torch.float32)
+        if is_prob
+        else torch.empty((0,), dtype=torch.int64)
+    )
+    self._assert_chunked_matches_ref(
+        torch.empty((0, d), dtype=torch.float32),
+        torch.randn((c, d), dtype=torch.float32),
+        t_cpu,
+        b_cpu=torch.randn((c,), dtype=torch.float32),
+        cw_cpu=torch.ones((c,), dtype=torch.float32),
+        reduction=reduction,
+        grad_out_cpu=(
+            torch.empty((0,), dtype=torch.float32)
+            if reduction == "none"
+            else torch.tensor(1.0, dtype=torch.float32)
+        ),
+        use_chunked_ref=True,
+    )
+
+  @parameterized.named_parameters(
+      ("mean_with_bias", "mean", True),
+      ("none_no_bias", "none", False),
+  )
+  def test_linear_cross_entropy_zero_in_features(
+      self, reduction: str, with_bias: bool
+  ):
+    torch.manual_seed(1)
+    n, c = 6, 5
+    self._assert_chunked_matches_ref(
+        torch.empty((n, 0), dtype=torch.float32),
+        torch.empty((c, 0), dtype=torch.float32),
+        torch.tensor([0, 2, -100, 4, 1, 3], dtype=torch.int64),
+        b_cpu=torch.randn((c,), dtype=torch.float32) if with_bias else None,
+        reduction=reduction,
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+  @parameterized.named_parameters(("mean", "mean"), ("sum", "sum"))
+  def test_linear_cross_entropy_all_ignored(self, reduction: str):
+    torch.manual_seed(2)
+    n, d, c = 6, 4, 5
+    loss_tpu, x_tpu, w_tpu, b_tpu = self._assert_chunked_matches_ref(
+        torch.randn((n, d), dtype=torch.float32) * 0.25,
+        torch.randn((c, d), dtype=torch.float32) * 0.25,
+        torch.full((n,), -100, dtype=torch.int64),
+        b_cpu=torch.randn((c,), dtype=torch.float32) * 0.25,
+        cw_cpu=torch.rand((c,), dtype=torch.float32) + 0.5,
+        reduction=reduction,
+        use_chunked_ref=True,
+    )
+    if reduction == "mean":
+      for tensor in (loss_tpu, x_tpu.grad, w_tpu.grad, b_tpu.grad):
+        self.assertTrue(torch.isnan(tensor.cpu()).all().item())
+    else:
+      for tensor in (loss_tpu, x_tpu.grad, w_tpu.grad, b_tpu.grad):
+        self.assertEqual(tensor.cpu().abs().max().item(), 0.0)
+
+  def test_linear_cross_entropy_inf_on_ignored_rows(self):
+    torch.manual_seed(3)
+    n, d, c = 6, 4, 5
+    x_clean = torch.randn((n, d), dtype=torch.float32) * 0.25
+    w_cpu = torch.randn((c, d), dtype=torch.float32) * 0.25
+    b_cpu = torch.randn((c,), dtype=torch.float32) * 0.25
+    t_cpu = torch.tensor([0, -100, 2, 3, -100, 1], dtype=torch.int64)
+    options = torch.nn.LinearCrossEntropyOptions(batch_chunk_size=2)
+
+    with self.subTest("inf_input_on_ignored_rows"):
+      x_inf = x_clean.clone()
+      x_inf[1], x_inf[4] = float("inf"), float("-inf")
+      x_ref = x_clean.clone().requires_grad_(True)
+      b_ref = b_cpu.clone().requires_grad_(True)
+      loss_ref = torch.nn.functional.linear_cross_entropy(
+          x_ref, w_cpu, t_cpu, linear_bias=b_ref, reduction="mean", options=None
+      )
+      loss_ref.backward()
+
+      x_tpu = x_inf.to("tpu").detach().requires_grad_(True)
+      b_tpu = b_cpu.to("tpu").detach().requires_grad_(True)
+      loss_tpu = torch.nn.functional.linear_cross_entropy(
+          x_tpu,
+          w_cpu.to("tpu"),
+          t_cpu.to("tpu"),
+          linear_bias=b_tpu,
+          reduction="mean",
+          options=options,
+      )
+      loss_tpu.backward()
+      self.assert_close(
+          golden_result=(loss_ref, x_ref.grad, b_ref.grad),
+          torch_tpu_result=(loss_tpu.cpu(), x_tpu.grad.cpu(), b_tpu.grad.cpu()),
+          rtol=1e-2,
+          atol=1e-2,
+      )
+
+    with self.subTest("inf_grad_output_on_ignored_rows"):
+      go_clean = torch.tensor([1.0, 0.0, 0.5, 2.0, 0.0, 1.5])
+      go_inf = go_clean.clone()
+      go_inf[1], go_inf[4] = float("inf"), float("-inf")
+      x_ref = x_clean.clone().requires_grad_(True)
+      w_ref = w_cpu.clone().requires_grad_(True)
+      b_ref = b_cpu.clone().requires_grad_(True)
+      torch.nn.functional.linear_cross_entropy(
+          x_ref, w_ref, t_cpu, linear_bias=b_ref, reduction="none", options=None
+      ).backward(go_clean)
+
+      x_tpu = x_clean.to("tpu").detach().requires_grad_(True)
+      w_tpu = w_cpu.to("tpu").detach().requires_grad_(True)
+      b_tpu = b_cpu.to("tpu").detach().requires_grad_(True)
+      torch.nn.functional.linear_cross_entropy(
+          x_tpu,
+          w_tpu,
+          t_cpu.to("tpu"),
+          linear_bias=b_tpu,
+          reduction="none",
+          options=options,
+      ).backward(go_inf.to("tpu"))
+      self.assert_close(
+          golden_result=(x_ref.grad, w_ref.grad, b_ref.grad),
+          torch_tpu_result=(
+              x_tpu.grad.cpu(),
+              w_tpu.grad.cpu(),
+              b_tpu.grad.cpu(),
+          ),
+          rtol=1e-2,
+          atol=1e-2,
+      )
+
+  @parameterized.named_parameters(("index", False), ("prob", True))
+  def test_linear_cross_entropy_fp16_large_vocab_sumexp_overflow(
+      self, is_prob: bool
+  ):
+    torch.manual_seed(0)
+    n, d, v = 4, 8, 1 << 17  # 131072 > fp16 max (65504)
+    x_cpu = (torch.randn((n, d), dtype=torch.float32) * 0.05).to(torch.float16)
+    w_cpu = (torch.randn((v, d), dtype=torch.float32) * 0.05).to(torch.float16)
+    if is_prob:
+      p_f32 = torch.rand((n, v), dtype=torch.float32)
+      t_cpu = (p_f32 / p_f32.sum(dim=1, keepdim=True)).to(torch.float16)
+    else:
+      t_cpu = torch.randint(0, v, (n,), dtype=torch.int64)
+
+    x_ref = x_cpu.double().requires_grad_(True)
+    w_ref = w_cpu.double().requires_grad_(True)
+    loss_ref = torch.nn.functional.linear_cross_entropy(
+        x_ref, w_ref, t_cpu.double() if is_prob else t_cpu, reduction="mean"
+    )
+    loss_ref.backward()
+
+    options = torch.nn.LinearCrossEntropyOptions(
+        batch_chunk_size=2, acc_policy="compact", acc_dtype=torch.float16
+    )
+    x_tpu = x_cpu.to("tpu").detach().requires_grad_(True)
+    w_tpu = w_cpu.to("tpu").detach().requires_grad_(True)
+    loss_tpu = torch.nn.functional.linear_cross_entropy(
+        x_tpu, w_tpu, t_cpu.to("tpu"), reduction="mean", options=options
+    )
+    loss_tpu.backward()
+
+    self.assertGreater(x_tpu.grad.cpu().abs().max().item(), 0.0)
+    self.assertGreater(w_tpu.grad.cpu().abs().max().item(), 0.0)
+    self.assert_close(
+        golden_result=loss_ref,
+        torch_tpu_result=loss_tpu.cpu().double(),
+        rtol=5e-3,
+        atol=0.05,
+    )
+    self.assert_close(
+        golden_result=(x_ref.grad, w_ref.grad),
+        torch_tpu_result=(
+            x_tpu.grad.cpu().double(),
+            w_tpu.grad.cpu().double(),
+        ),
+        rtol=5e-2,
+        atol=5e-3,
+    )
+
+  @parameterized.named_parameters(
+      ("bf16_mean", torch.bfloat16, "mean"),
+      ("bf16_none", torch.bfloat16, "none"),
+      ("fp16_mean", torch.float16, "mean"),
+      ("fp16_none", torch.float16, "none"),
+  )
+  def test_linear_cross_entropy_accurate_acc_policy(
+      self, dtype: torch.dtype, reduction: str
+  ):
+    torch.manual_seed(11)
+    n, d, c = 6, 8, 11
+    x_cpu = (torch.randn((n, d), dtype=torch.float32) * 0.25).to(dtype)
+    w_cpu = (torch.randn((c, d), dtype=torch.float32) * 0.25).to(dtype)
+    b_cpu = (torch.randn((c,), dtype=torch.float32) * 0.25).to(dtype)
+    t_cpu = torch.randint(0, c, (n,), dtype=torch.int64)
+    grad_out_cpu = (
+        torch.linspace(0.5, 1.5, n, dtype=dtype)
+        if reduction == "none"
+        else torch.tensor(1.0, dtype=dtype)
+    )
+
+    x_ref = x_cpu.double().requires_grad_(True)
+    w_ref = w_cpu.double().requires_grad_(True)
+    b_ref = b_cpu.double().requires_grad_(True)
+    loss_ref = torch.nn.functional.linear_cross_entropy(
+        x_ref, w_ref, t_cpu, linear_bias=b_ref, reduction=reduction
+    )
+    loss_ref.backward(grad_out_cpu.double())
+
+    options = torch.nn.LinearCrossEntropyOptions(
+        batch_chunk_size=2, acc_policy="accurate", acc_dtype=torch.float32
+    )
+    x_tpu = x_cpu.to("tpu").detach().requires_grad_(True)
+    w_tpu = w_cpu.to("tpu").detach().requires_grad_(True)
+    b_tpu = b_cpu.to("tpu").detach().requires_grad_(True)
+    loss_tpu = torch.nn.functional.linear_cross_entropy(
+        x_tpu,
+        w_tpu,
+        t_cpu.to("tpu"),
+        linear_bias=b_tpu,
+        reduction=reduction,
+        options=options,
+    )
+    loss_tpu.backward(grad_out_cpu.to("tpu"))
+
+    self.assertEqual(loss_tpu.dtype, dtype)
+    self.assertEqual(x_tpu.grad.dtype, dtype)
+    self.assertEqual(w_tpu.grad.dtype, dtype)
+    self.assertEqual(b_tpu.grad.dtype, dtype)
+    tol = 2e-2 if dtype == torch.bfloat16 else 5e-3
+    self.assert_close(
+        golden_result=(loss_ref, x_ref.grad, w_ref.grad, b_ref.grad),
+        torch_tpu_result=(
+            loss_tpu.cpu().double(),
+            x_tpu.grad.cpu().double(),
+            w_tpu.grad.cpu().double(),
+            b_tpu.grad.cpu().double(),
+        ),
+        rtol=tol,
+        atol=tol,
+    )
+
+  @parameterized.named_parameters(
+      ("mean_none", "mean", False, False, False),
+      ("mean_x_only", "mean", True, False, False),
+      ("none_w_only", "none", False, True, False),
+      ("none_b_only", "none", False, False, True),
+  )
+  def test_linear_cross_entropy_requires_grad_masks(
+      self, reduction: str, req_x: bool, req_w: bool, req_b: bool
+  ):
+    torch.manual_seed(4)
+    n, d, c = 6, 4, 7
+    self._assert_chunked_matches_ref(
+        torch.randn((n, d), dtype=torch.float32) * 0.25,
+        torch.randn((c, d), dtype=torch.float32) * 0.25,
+        torch.randint(0, c, (n,), dtype=torch.int64),
+        b_cpu=torch.randn((c,), dtype=torch.float32) * 0.25,
+        reduction=reduction,
+        req_x=req_x,
+        req_w=req_w,
+        req_b=req_b,
+    )
+
+  def test_linear_cross_entropy_no_reduction_ad_and_functorch_guards(self):
+    torch.manual_seed(7)
+    n, d, c = 6, 4, 8
+    x = torch.randn((n, d), dtype=torch.float32, device="tpu") * 0.25
+    w = torch.randn((c, d), dtype=torch.float32, device="tpu") * 0.25
+    t = torch.randint(0, c, (n,), dtype=torch.int64, device="tpu")
+    tx, tw = torch.randn_like(x), torch.randn_like(w)
+    options = torch.nn.LinearCrossEntropyOptions(
+        batch_chunk_size=2, allow_retain_graph=True
+    )
+
+    def fn(inp, weight):
+      return torch.nn.functional.linear_cross_entropy(
+          inp, weight, t, reduction="none", options=options
+      )
+
+    with torch.autograd.forward_ad.dual_level():
+      x_dual = torch.autograd.forward_ad.make_dual(x, tx)
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Verifies forward AD raises instead of silently dropping tangents.
+          RuntimeError,
+          r"jvp is not implemented for the c\+\+ API of custom Function",
+      ):
+        fn(x_dual, w)
+
+    functorch_msg = r"cannot use C\+\+ torch::autograd::Function with functorch"
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Verifies torch.func.jvp raises instead of silently dropping tangents.
+        RuntimeError, functorch_msg
+    ):
+      torch.func.jvp(fn, (x, w), (tx, tw))
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Verifies torch.func.grad raises instead of silently dropping grads.
+        RuntimeError, functorch_msg
+    ):
+      torch.func.grad(
+          lambda inp, weight: fn(inp, weight).sum(), argnums=(0, 1)
+      )(x, w)
+
+  @parameterized.named_parameters(("mean", "mean"), ("none", "none"))
+  def test_linear_cross_entropy_compiled_fx_graph_native_ops(
+      self, reduction: str
+  ):
+    torch.manual_seed(8)
+    n, d, c = 7, 5, 9
+    x = (torch.randn((n, d), device="tpu") * 0.25).detach().requires_grad_(True)
+    w = (torch.randn((c, d), device="tpu") * 0.25).detach().requires_grad_(True)
+    b = (torch.randn((c,), device="tpu") * 0.25).detach().requires_grad_(True)
+    t = torch.randint(0, c, (n,), dtype=torch.int64, device="tpu")
+    options = torch.nn.LinearCrossEntropyOptions(
+        batch_chunk_size=3, allow_retain_graph=True
+    )
+    fw_targets: list[Any] = []
+    bw_targets: list[Any] = []
+
+    def make_recorder(sink):
+      def compiler(gm, example_inputs):
+        del example_inputs
+        sink.extend(
+            node.target for node in gm.graph.nodes if node.op == "call_function"
+        )
+        return functorch_aot.make_boxed_func(gm.forward)
+
+      return compiler
+
+    torch._dynamo.reset()
+    capture_backend = dynamo_common.aot_autograd(
+        fw_compiler=make_recorder(fw_targets),
+        bw_compiler=make_recorder(bw_targets),
+    )
+    traced_fn = torch.compile(
+        lambda x, w, b, t: torch.nn.functional.linear_cross_entropy(
+            x, w, t, linear_bias=b, reduction=reduction, options=options
+        ),
+        backend=capture_backend,
+        fullgraph=True,
+    )
+    grad_out = (
+        torch.linspace(0.5, 1.5, n, device="tpu")
+        if reduction == "none"
+        else torch.tensor(1.0, device="tpu")
+    )
+    traced_fn(x, w, b, t).backward(grad_out)
+
+    self.assertNotIn(torch.ops.aten.mm.default, fw_targets + bw_targets)
+    self.assertNotIn(torch.ops.aten.index_add_.default, fw_targets + bw_targets)
+    if reduction == "none":
+      self.assertEqual(
+          fw_targets.count(
+              torch.ops.torch_nn._linear_cross_entropy_batch_chunked_no_reduction.default
+          ),
+          1,
+      )
+      self.assertEqual(
+          bw_targets.count(
+              torch.ops.tpu._linear_cross_entropy_batch_chunked_no_reduction_backward.default
+          ),
+          1,
+      )
+    else:
+      self.assertEqual(
+          fw_targets.count(
+              torch.ops.torch_nn._linear_cross_entropy_batch_chunked.default
+          ),
+          1,
+      )
+
+  @parameterized.named_parameters(
+      ("bf16_mean", torch.bfloat16, "mean"),
+      ("fp16_mean", torch.float16, "mean"),
+      ("bf16_none", torch.bfloat16, "none"),
+      ("fp16_none", torch.float16, "none"),
+  )
+  def test_linear_cross_entropy_mixed_bias_and_weight_dtypes(
+      self, in_dtype: torch.dtype, reduction: str
+  ):
+    """Verifies mixed float32 linear_bias and class weight with low-precision inputs."""
+    n, d, c = 10, 12, 16
+    gen = torch.Generator().manual_seed(17)
+    x_cpu = (torch.randn((n, d), generator=gen) * 0.25).to(in_dtype)
+    w_cpu = (torch.randn((c, d), generator=gen) * 0.25).to(in_dtype)
+    b_cpu = torch.randn((c,), generator=gen, dtype=torch.float32) * 0.25
+    cw_cpu = torch.rand((c,), generator=gen, dtype=torch.float32) + 0.5
+    t_cpu = torch.randint(0, c, (n,), generator=gen, dtype=torch.int64)
+    t_cpu[0] = -100
+
+    _, _, _, b_tpu = self._assert_chunked_matches_ref(
+        x_cpu,
+        w_cpu,
+        t_cpu,
+        b_cpu=b_cpu,
+        cw_cpu=cw_cpu,
+        reduction=reduction,
+        batch_chunk_size=3,
+        use_chunked_ref=True,
+        rtol=3e-2,
+        atol=3e-2,
+    )
+    self.assertEqual(b_tpu.grad.dtype, torch.float32)
+
+    # Verify raw kernel returns grad_linear_bias in input.dtype (matching upstream).
+    x_dev = x_cpu.to("tpu")
+    w_dev = w_cpu.to("tpu")
+    b_dev = b_cpu.to("tpu")
+    cw_dev = cw_cpu.to("tpu")
+    t_dev = t_cpu.to("tpu")
+    if reduction == "none":
+      grad_out = torch.ones((n,), dtype=in_dtype, device="tpu")
+      _, _, raw_gb = (
+          torch.ops.tpu._linear_cross_entropy_batch_chunked_no_reduction_backward(
+              grad_out,
+              x_dev,
+              w_dev,
+              t_dev,
+              b_dev,
+              cw_dev,
+              -100,
+              3,
+              "compact",
+              torch.float32,
+              False,
+              False,
+              True,
+          )
+      )
+    else:
+      _, _, _, raw_gb = torch.ops.torch_nn._linear_cross_entropy_batch_chunked(
+          x_dev,
+          w_dev,
+          t_dev,
+          b_dev,
+          cw_dev,
+          reduction,
+          -100,
+          0.0,
+          3,
+          "compact",
+          torch.float32,
+          False,
+          False,
+          False,
+          True,
+      )
+    self.assertEqual(raw_gb.dtype, in_dtype)
 
 
 if __name__ == "__main__":

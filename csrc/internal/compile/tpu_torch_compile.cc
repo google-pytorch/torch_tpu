@@ -32,6 +32,7 @@
 #include "ATen/core/TensorBody.h"
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
+#include "absl/base/optimization.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
@@ -42,6 +43,7 @@
 #include "absl/types/span.h"
 #include "c10/core/Device.h"
 #include "c10/core/DeviceGuard.h"
+#include "c10/core/GradMode.h"
 #include "c10/core/ScalarType.h"
 #include "c10/util/Optional.h"
 #include "csrc/common/cache_key.h"
@@ -54,6 +56,7 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/layout_utils.h"
 #include "csrc/common/pybind_error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/to_string.h"
@@ -62,7 +65,10 @@
 #include "csrc/distributed/handshake.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_gen_impl.h"
+#include "csrc/eager/graph_capture_state.h"
+#include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/tensor_to_buffer.h"
+#include "csrc/eager/traversal.h"
 #include "csrc/internal/compile/compiled_mode.h"
 #include "csrc/internal/compile/dispatch_scan.h"
 #include "csrc/internal/compile/dispatch_while_loop.h"
@@ -130,9 +136,8 @@ using PyLayout =
                std::vector<std::vector<int64_t>>,  // tiles, INT_VEC_OK
                int64_t>;                           // element_size_in_bits
 
-bool IsValidLayout(const std::vector<int64_t>& layout,  // INT_VEC_OK
-                   int64_t rank) {
-  if (layout.size() != rank) {
+bool IsValidLayout(absl::Span<const int64_t> layout, const int64_t rank) {
+  if (static_cast<int64_t>(layout.size()) != rank) {
     return false;
   }
   std::vector<bool> seen(rank, false);
@@ -164,37 +169,56 @@ void ParseTupleLayout(const py::tuple& t, CustomLayout& cl,
   }
 }
 
-CustomLayout ParseCustomLayout(const py::object& obj, const at::Tensor& tensor,
-                               size_t arg_index) {
-  CustomLayout cl;
+void ValidateCustomLayout(const CustomLayout& custom_layout,
+                          const at::Tensor& tensor, const int64_t arg_index) {
+  if (custom_layout.minor_to_major.empty() && custom_layout.tiles.empty() &&
+      custom_layout.element_size_in_bits == 0) {
+    return;
+  }
+
+  const absl::StatusOr<DeviceBufferRef> base = PeekBaseBuffer(tensor);
+  const absl::Span<const int64_t> shape =
+      base.ok() ? absl::Span<const int64_t>(base->shape().dimensions())
+                : absl::Span<const int64_t>(tensor.sizes());
+  const int64_t rank = static_cast<int64_t>(shape.size());
+  TT_CHECK_THROW(IsValidLayout(custom_layout.minor_to_major, rank),
+                 error::kInvalidArgument)
+      << "expected valid layout for argument " << arg_index << ", got layout "
+      << ToString(custom_layout.minor_to_major) << " for shape "
+      << ToString(shape);
+  TT_THROW_IF_ERROR(
+      ValidateLayoutTilingAndElementSize(ToXlaLayout(custom_layout), rank));
+}
+
+// Parses a layout from Python. Callers validate it with `ValidateCustomLayout`
+// against the tensor that it applies to.
+CustomLayout ParseCustomLayout(const py::object& obj) {
+  CustomLayout custom_layout;
   std::vector<int64_t> minor_to_major;  // INT_VEC_OK
 
   // Layouts from Python can be specified as:
   // 1. A tuple: (minor_to_major, tiles, [element_size_in_bits])
   // 2. A legacy list: [minor_to_major]
   if (py::isinstance<py::tuple>(obj)) {
-    ParseTupleLayout(obj.cast<py::tuple>(), cl, minor_to_major);
+    ParseTupleLayout(obj.cast<py::tuple>(), custom_layout, minor_to_major);
   } else if (py::isinstance<py::list>(obj)) {
     minor_to_major = obj.cast<std::vector<int64_t>>();  // INT_VEC_OK
   }
 
   if (!minor_to_major.empty()) {
-    int64_t rank = tensor.dim();
-    TT_CHECK_THROW(IsValidLayout(minor_to_major, rank), error::kInvalidArgument)
-        << "expected valid layout for argument " << arg_index << ", got layout "
-        << ToString(minor_to_major) << " for shape "
-        << ToString(tensor.sizes());
-    cl.minor_to_major = CopyIntVector(minor_to_major);
+    custom_layout.minor_to_major = CopyIntVector(minor_to_major);
   }
 
-  return cl;
+  return custom_layout;
 }
 
 bool PyIsPinnedHost(const at::Tensor& tensor) {
   if (!tensor.has_storage()) {
     return false;
   }
-  const auto buffer_ref = GetBuffer(tensor);
+  // Views inherit `is_pinned_host()` from their base buffer, so peeking at the
+  // base avoids creating view ops or recording graph-capture reads.
+  const absl::StatusOr<DeviceBufferRef> buffer_ref = PeekBaseBuffer(tensor);
   return buffer_ref.ok() && buffer_ref->is_pinned_host();
 }
 
@@ -229,9 +253,9 @@ at::Tensor PyMakeDynamicPlaceholder(
   return prepared_tensor;
 }
 
-at::Tensor PyMakePlaceholderLike(const at::Tensor& arg_tensor,
-                                 bool is_pinned_host,
-                                 const py::object& layout) {
+at::Tensor MakePlaceholderLikeImpl(const at::Tensor& arg_tensor,
+                                   bool is_pinned_host,
+                                   std::optional<CustomLayout> layout) {
   if (!is_pinned_host) {
     is_pinned_host = PyIsPinnedHost(arg_tensor);
   }
@@ -249,11 +273,11 @@ at::Tensor PyMakePlaceholderLike(const at::Tensor& arg_tensor,
                         arg_tensor.requires_grad(), is_pinned_host),
         _.SetPrepend() << "failed to create placeholder tensor: ");
     // If given, traced ops see the on-device layout of the argument.
-    if (!layout.is_none()) {
+    if (layout.has_value()) {
       TT_ASSIGN_OR_THROW(const DeviceBufferRef buffer_ref,
-                         GetBuffer(placeholder));
-      buffer_ref.set_layout(
-          ParseCustomLayout(layout, placeholder, /*arg_index=*/0));
+                         PeekBaseBuffer(placeholder));
+      ValidateCustomLayout(*layout, placeholder, /*arg_index=*/0);
+      buffer_ref.set_layout(std::move(*layout));
     }
     return placeholder;
   }
@@ -288,11 +312,11 @@ at::Tensor PyMakePlaceholderLike(const at::Tensor& arg_tensor,
       _.SetPrepend() << "failed to create placeholder tensor: ");
 
   // If given, traced ops see the on-device layout of the argument.
-  if (!layout.is_none()) {
+  if (layout.has_value()) {
     TT_ASSIGN_OR_THROW(const DeviceBufferRef buffer_ref,
-                       GetBuffer(base_tensor));
-    buffer_ref.set_layout(
-        ParseCustomLayout(layout, base_tensor, /*arg_index=*/0));
+                       PeekBaseBuffer(base_tensor));
+    ValidateCustomLayout(*layout, base_tensor, /*arg_index=*/0);
+    buffer_ref.set_layout(std::move(*layout));
   }
 
   // Finally, we create a view of the base tensor with the same striding as
@@ -305,6 +329,19 @@ at::Tensor PyMakePlaceholderLike(const at::Tensor& arg_tensor,
   }
 
   return view_tensor;
+}
+
+at::Tensor PyMakePlaceholderLike(const at::Tensor& arg_tensor,
+                                 const bool is_pinned_host,
+                                 const py::object& layout) {
+  std::optional<CustomLayout> custom_layout;
+  if (!layout.is_none()) {
+    // `MakePlaceholderLikeImpl` validates the layout against the placeholder
+    // that owns the buffer, which is the base tensor for views.
+    custom_layout = ParseCustomLayout(layout);
+  }
+  return MakePlaceholderLikeImpl(arg_tensor, is_pinned_host,
+                                 std::move(custom_layout));
 }
 
 PyLayout ToPyLayout(const xla::Layout& layout) {
@@ -346,6 +383,36 @@ std::optional<PyLayout> PyGetDeviceLayoutIfMaterialized(
   DeviceBufferRef buffer_ref = std::move(*buffer_ref_or).value();
   if (!buffer_ref.is_materializing()) {
     return std::nullopt;
+  }
+  // During graph capture, capture input placeholders, captured host inputs, and
+  // outputs of captured executables are `is_materializing()` but error-marked
+  // until replay, so awaiting them would throw
+  // TensorAccessedByGraphCaptureError().
+  if (std::optional<DeviceBufferRef> initial_buffer =
+          GetCapturedPlaceholderInitialBuffer(buffer_ref);
+      ABSL_PREDICT_FALSE(initial_buffer.has_value())) {
+    // A capture input placeholder stands for the buffer that the storage held
+    // before capture, so report that buffer's layout, as outside capture (the
+    // placeholder's `Shape` only carries explicitly requested layouts).
+    if (!initial_buffer->is_materializing()) {
+      return std::nullopt;
+    }
+    buffer_ref = *std::move(initial_buffer);
+  } else if (ABSL_PREDICT_FALSE(
+                 IsStorageTrackedByActiveGraphCapture(tensor.storage()))) {
+    // Captured host inputs and executable outputs report the layout recorded
+    // on the buffer's `Shape`, so layout-keyed caches (e.g.
+    // DynamicTpuCompiledExecutable) keep their warm-up keys.
+    const Shape& shape = buffer_ref.shape();
+    if (!shape.layout().has_value()) {
+      return std::nullopt;
+    }
+    const absl::StatusOr<std::vector<xla::Layout>> layouts =
+        ResolveXlaLayouts(absl::MakeConstSpan(&shape, 1));
+    if (!layouts.ok()) {
+      TT_THROW_TT_ERROR_(layouts.status(), TT_SOURCE_LOCATION);
+    }
+    return ToPyLayout((*layouts)[0]);
   }
 
   auto pjrt_buffer_or = buffer_ref.AwaitBuffer();
@@ -445,6 +512,12 @@ bool PyIsDeviceShapeDynamic(const at::Tensor& tensor) {
   return buffer_ref.has_value() && buffer_ref->on_device_shape_is_dynamic();
 }
 
+bool PyHasDynamicShape(const at::Tensor& tensor) {
+  TT_ASSIGN_OR_THROW(const bool has_dynamic_shape,
+                     HasDynamicShapeWithoutMaterializing(tensor));
+  return has_dynamic_shape;
+}
+
 std::vector<std::optional<PyLayout>> PyGetParameterLayouts(
     const xla::PjRtLoadedExecutable& executable) {
   TT_ASSIGN_OR_THROW(const auto& layouts, executable.GetParameterLayouts());
@@ -477,14 +550,9 @@ std::shared_ptr<ContextedModule> PyBuildMlir(
     const std::vector<at::Tensor>& result_tensors,
     const std::vector<at::Tensor>& argument_tensors,
     bool use_stablehlo_bounds) {  // INT_VEC_OK
-  TT_ASSIGN_OR_THROW(
-      ContextedModule module,
-      ContextedModule::Make([&]  // REF_CAPTURE_OK=called synchronously
-                            (mlir::MLIRContext& context) {
-                              return ExtractMlirFromGraph(
-                                  context, argument_tensors, result_tensors,
-                                  use_stablehlo_bounds);
-                            }));
+  TT_ASSIGN_OR_THROW(ContextedModule module,
+                     ExtractMlirFromGraph(argument_tensors, result_tensors,
+                                          use_stablehlo_bounds));
 
   mlir::BaseScopedDiagnosticHandler diag_handler(&module.context());
   if (failed(mlir::verify(module.get()))) {
@@ -677,13 +745,18 @@ SharedLoadedExecutableWithMetadata PyCompileMlir(
 
   // PJRT compilation can take minutes. Release the GIL after all Python
   // context capture and MLIR inspection so independent modules can compile
-  // concurrently from Python worker threads.
-  py::gil_scoped_release release;
-  TT_ASSIGN_OR_THROW(
-      auto executable,
-      CompileMlirExecutable(xla::MaybeOwningMlirModule(module->get()),
-                            std::move(compilation_spec.xla_compile_options)));
-  return executable;
+  // concurrently from Python worker threads. `CompileMlirExecutable`
+  // deserializes `module`'s bytecode into an isolated `MLIRContext`, so
+  // `module` and its cached fingerprint/bytecode stay unchanged.
+  absl::StatusOr<SharedLoadedExecutableWithMetadata> executable;
+  {
+    py::gil_scoped_release release;
+    executable = CompileMlirExecutable(
+        *module, std::move(compilation_spec.xla_compile_options));
+  }
+  TT_ASSIGN_OR_THROW(SharedLoadedExecutableWithMetadata result,
+                     std::move(executable));
+  return result;
 }
 
 std::vector<CustomLayout> ConvertArgumentLayouts(
@@ -702,9 +775,11 @@ std::vector<CustomLayout> ConvertArgumentLayouts(
 
   std::vector<CustomLayout> converted_layouts;
   converted_layouts.reserve(argument_layouts.size());
-  for (size_t i = 0; i < argument_layouts.size(); ++i) {
-    converted_layouts.push_back(
-        ParseCustomLayout(argument_layouts[i], argument_tensors[i], i));
+  const int64_t num_layouts = static_cast<int64_t>(argument_layouts.size());
+  for (int64_t i = 0; i < num_layouts; ++i) {
+    CustomLayout layout = ParseCustomLayout(argument_layouts[i]);
+    ValidateCustomLayout(layout, argument_tensors[i], i);
+    converted_layouts.push_back(std::move(layout));
   }
   return converted_layouts;
 }
@@ -815,8 +890,8 @@ at::Generator PyMakeExportModeDeviceGenerator(const at::Generator& orig_gen) {
 
   // Set placeholder tensor for export mode generator.
   const at::Tensor device_state_tensor = PyGetDeviceStateTensor(gen);
-  at::Tensor placeholder_tensor = PyMakePlaceholderLike(
-      device_state_tensor, /*is_pinned_host=*/false, /*layout=*/py::none());
+  at::Tensor placeholder_tensor = MakePlaceholderLikeImpl(
+      device_state_tensor, /*is_pinned_host=*/false, /*layout=*/std::nullopt);
   PySetDeviceStateTensor(gen, std::move(placeholder_tensor));
 
   return gen;
@@ -831,6 +906,51 @@ void PySetExportModeDefaultDeviceGenerator(c10::optional<at::Generator> gen,
 // Clears all registered export-mode default generator overrides.
 void PyClearExportModeDefaultDeviceGenerators() {
   ClearExportModeDefaultDeviceGenerators();
+}
+
+// Python context manager wrapping the RAII `ExportModeGeneratorScope`.
+class PyExportModeGeneratorScope {
+ public:
+  PyExportModeGeneratorScope() = default;
+  ~PyExportModeGeneratorScope() = default;
+
+  PyExportModeGeneratorScope(const PyExportModeGeneratorScope&) = delete;
+  PyExportModeGeneratorScope& operator=(const PyExportModeGeneratorScope&) =
+      delete;
+
+  void Enter() {
+    ABSL_CHECK(!scope_.has_value())  // CRASH_OK=internal context manager
+        << "cannot re-enter an active ExportModeGeneratorScope";
+    scope_.emplace();
+  }
+
+  void Exit() { scope_.reset(); }
+
+ private:
+  std::optional<ExportModeGeneratorScope> scope_;
+};
+
+// Swaps the active isolated export-mode generator guard and returns the
+// previous generator (or std::nullopt).
+c10::optional<at::Generator> PySwapIsolatedExportModeGenerator(
+    c10::optional<at::Generator> gen) {
+  return SwapIsolatedExportModeGenerator(std::move(gen));
+}
+
+// Returns whether `placeholder` is an input argument in the deferred graph
+// computing `result_tensors`.
+bool PyUsesPlaceholder(const std::vector<at::Tensor>& result_tensors,
+                       const at::Tensor& placeholder) {
+  TT_ASSIGN_OR_THROW(const DeviceBufferRef target_buf, GetBuffer(placeholder));
+  std::vector<DeviceBufferRef> result_bufs;
+  result_bufs.reserve(result_tensors.size());
+  for (const at::Tensor& t : result_tensors) {
+    TT_ASSIGN_OR_THROW(DeviceBufferRef buf, GetBuffer(t));
+    result_bufs.push_back(std::move(buf));
+  }
+  TT_ASSIGN_OR_THROW(std::unique_ptr<Traversal> traversal,
+                     Traversal::Create(std::move(result_bufs)));
+  return absl::c_linear_search(traversal->arguments(), target_buf);
 }
 
 namespace {
@@ -1454,9 +1574,11 @@ class MultiGeneratorLocker {
   // Extracts mutexes from generators, sorts them by address to prevent
   // deadlocks, and removes duplicates to prevent self-deadlocking.
   explicit MultiGeneratorLocker(std::vector<at::Generator>& generators) {
-    // Extract the underlying std::mutex pointers
+    // Extract the underlying std::mutex pointers. Address-sorted
+    // multi-generator locking releases the GIL before blocking in Enter().
     for (auto& gen : generators) {
-      sorted_unique_mutexes_.push_back(&gen.mutex());
+      sorted_unique_mutexes_.push_back(
+          &gen.mutex());  // GENERATOR_MUTEX_OK=see above
     }
 
     // Sort by memory address to prevent AB-BA deadlocks across threads.
@@ -1645,12 +1767,14 @@ class FxOutputReconstructor {
 
   FxOutputReconstructor(py::object output_map, py::object expected_layouts,
                         py::object spec,
-                        py::object dynamic_outputs = py::none())
+                        py::object dynamic_outputs = py::none(),
+                        py::object write_back_inputs = py::none())
       : spec_kind_(DetermineSpecKind(spec)),
         output_map_py_(std::move(output_map)),
         expected_layouts_py_(std::move(expected_layouts)),
         spec_py_(std::move(spec)),
-        dynamic_outputs_py_(std::move(dynamic_outputs)) {
+        dynamic_outputs_py_(std::move(dynamic_outputs)),
+        write_back_inputs_py_(std::move(write_back_inputs)) {
     for (py::handle item : output_map_py_) {
       entries_.push_back(ParseEntry(item));
     }
@@ -1671,6 +1795,38 @@ class FxOutputReconstructor {
     }
 
     InitExpectedLayouts();
+    InitWriteBackInputs();
+  }
+
+  void InitWriteBackInputs() {
+    if (write_back_inputs_py_.is_none()) {
+      return;
+    }
+    for (const py::handle pair : write_back_inputs_py_) {
+      const py::sequence seq = pair.cast<py::sequence>();
+      if (seq.size() != 2) {
+        throw py::value_error(  // For pybind11.
+            absl::StrCat("expected (input_idx, output_idx) pair, got length ",
+                         seq.size()));
+      }
+      const int input_idx = seq[0].cast<int>();
+      const int raw_output_idx = seq[1].cast<int>();
+      if (raw_output_idx < 0) {
+        throw py::index_error(  // For pybind11.
+            absl::StrCat("expected write-back output index >= 0, got ",
+                         raw_output_idx));
+      }
+      const size_t output_idx = static_cast<size_t>(raw_output_idx);
+      write_back_inputs_.push_back({input_idx, output_idx});
+      num_output_tensors_ = std::max(num_output_tensors_, output_idx + 1);
+    }
+  }
+
+  [[nodiscard]] FxOutputReconstructor WithWriteBackInputs(
+      py::object write_back_inputs) const {
+    return FxOutputReconstructor(output_map_py_, expected_layouts_py_, spec_py_,
+                                 dynamic_outputs_py_,
+                                 std::move(write_back_inputs));
   }
 
   void InitExpectedLayouts() {
@@ -1741,6 +1897,24 @@ class FxOutputReconstructor {
         << "expected the number of output tensors to be at least "
         << num_output_tensors_ << ", got " << deduped_outputs.size();
     const RawPyObjPtr inputs_ptr = inputs_handle.ptr();
+    if (!write_back_inputs_.empty()) {
+      // Write updated input values back before returning outputs. For a
+      // same-shape TPU tensor that owns its buffer, copy_ rebinds its buffer
+      // with no data copy.
+      const c10::NoGradGuard no_grad;
+      py::object fast_holder;
+      const RawPyObjPtr fast_inputs = AsFastSequence(inputs_ptr, &fast_holder);
+      for (const auto& [input_idx, output_idx] : write_back_inputs_) {
+        CheckInputIndex(PySequence_Fast_GET_SIZE(fast_inputs), input_idx);
+        const RawPyObjPtr item =
+            PySequence_Fast_GET_ITEM(fast_inputs, input_idx);
+        TT_CHECK_THROW(THPVariable_Check(item), error::kInvalidArgument)
+            << "expected tensor at mutated input index " << input_idx
+            << ", got " << Py_TYPE(item)->tp_name;
+        at::Tensor dst = THPVariable_Unpack(item);
+        dst.copy_(deduped_outputs[output_idx]);
+      }
+    }
     if (spec_kind_ == SpecKind::kLeaf && entries_.size() == 1) {
       return py::reinterpret_steal<py::object>(GetReconstructedLeafNewRef(
           0, inputs_ptr, deduped_outputs, outputs_are_fresh_pjrt));
@@ -1793,10 +1967,15 @@ class FxOutputReconstructor {
             .attr("FxOutputReconstructor");
     return py::make_tuple(
         cls, py::make_tuple(output_map_py_, expected_layouts_py_, spec_py_,
-                            dynamic_outputs_py_));
+                            dynamic_outputs_py_, write_back_inputs_py_));
   }
 
  private:
+  struct WriteBackInput {
+    int input_idx;
+    size_t output_idx;
+  };
+
   static void CheckInputIndex(const Py_ssize_t size, const int index) {
     TT_CHECK_THROW(index >= 0 && index < size, error::kPythonIndexError)
         << "expected input index to be in [0, " << size << "), got " << index;
@@ -1853,13 +2032,16 @@ class FxOutputReconstructor {
 
   std::vector<Entry> entries_;
   std::vector<ExpectedTensorLayout> layouts_;
-  // The number of deduplicated outputs that `entries_` read.
+  // The number of deduplicated outputs read by `entries_` and
+  // `write_back_inputs_`.
   size_t num_output_tensors_ = 0;
   SpecKind spec_kind_;
   py::object output_map_py_;
   py::object expected_layouts_py_;
   py::object spec_py_;
   py::object dynamic_outputs_py_;
+  py::object write_back_inputs_py_;
+  std::vector<WriteBackInput> write_back_inputs_;
 };
 
 // Dynamo's boxed calling convention passes compiled graph inputs as either
@@ -1979,8 +2161,10 @@ class ScopedGeneratorLocks {
       return;
     }
     absl::InlinedVector<std::mutex*, 2> unique_mutexes;
+    // Address-sorted multi-generator locking uses non-blocking try_lock() or
+    // releases the GIL before blocking.
     for (at::Generator& gen : generators) {
-      unique_mutexes.push_back(&gen.mutex());
+      unique_mutexes.push_back(&gen.mutex());  // GENERATOR_MUTEX_OK=see above
     }
     if (unique_mutexes.size() > 1) {
       std::sort(unique_mutexes.begin(), unique_mutexes.end());
@@ -2100,6 +2284,12 @@ class CompiledExecutableRunner {
     // current state tensors to the executable's input arguments, run PJRT
     // execution, and atomically update each generator's state tensor with the
     // trailing state outputs produced by the compiled graph.
+    const size_t num_gens = generators.size();
+    const size_t num_outputs = executable_->output_shapes().size();
+    TT_CHECK_THROW(num_outputs >= num_gens, error::kInvalidArgument)
+        << "expected compiled executable to return at least " << num_gens
+        << " generator state outputs, got " << num_outputs;
+
     std::vector<at::Tensor> outputs;
     size_t user_outputs_count = 0;
     {
@@ -2132,7 +2322,9 @@ class CompiledExecutableRunner {
       outputs = ExecuteCompiledModel(executable_, argument_tensor_ptrs,
                                      exec_output_shapes);
 
-      const size_t num_gens = generators.size();
+      ABSL_DCHECK_GE(outputs.size(), num_gens)
+          << "ExecuteCompiledModel returned fewer outputs than "
+             "executable_->output_shapes(). This is a TorchTPU bug.";
       user_outputs_count = outputs.size() - num_gens;
       for (size_t i = 0; i < num_gens; ++i) {
         PySetDeviceStateTensor(generators[i],
@@ -2155,9 +2347,17 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
       m, "FxOutputReconstructor",
       "Reconstructs original FX graph output structure from flattened MLIR "
       "outputs.")
-      .def(py::init<py::object, py::object, py::object, py::object>(),
+      .def(py::init<py::object, py::object, py::object, py::object,
+                    py::object>(),
            py::arg("output_map"), py::arg("expected_layouts"), py::arg("spec"),
-           py::arg("dynamic_outputs") = py::none())
+           py::arg("dynamic_outputs") = py::none(),
+           py::arg("write_back_inputs") = py::none())
+      .def(
+          "with_write_back_inputs",
+          [](const FxOutputReconstructor& self, py::object write_back_inputs) {
+            return self.WithWriteBackInputs(std::move(write_back_inputs));
+          },
+          py::arg("write_back_inputs"))
       .def(
           "__call__",
           [](const FxOutputReconstructor& self, py::handle inputs,
@@ -2169,6 +2369,20 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
            [](const FxOutputReconstructor& self) { return self.Reduce(); });
   m.attr("FxOutputReconstructor").attr("__module__") =
       "torch_tpu._internal.compile.tpu_torch_compile";
+
+  PyBindClass<DeviceBufferRef>(m, "BufferRef")
+      .def(
+          "__eq__",
+          [](const DeviceBufferRef& a, const DeviceBufferRef& b) {
+            return a == b;
+          },
+          py::is_operator());
+  m.def("base_buffer",
+        [](const at::Tensor& t) -> std::optional<DeviceBufferRef> {
+          absl::StatusOr<DeviceBufferRef> ref = PeekBaseBuffer(t);
+          return ref.ok() ? std::optional<DeviceBufferRef>(*std::move(ref))
+                          : std::nullopt;
+        });
 
   PyBindClass<TensorInfo>(m, "TensorInfo")
       .def(py::init([](const py::tuple& t) {
@@ -2275,7 +2489,13 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
                     << "failed to get executable unique identifier: ");
             return unique_identifier;
           },
-          "The unique identifier of the executable.");
+          "The unique identifier of the executable.")
+      .def_property_readonly(
+          "has_argument_indices",
+          [](const LoadedExecutableWithMetadata& executable) -> bool {
+            return !executable.argument_indices().empty();
+          },
+          "Whether execution remaps duplicate or aliased caller arguments.");
 
   PyBindClass<xla::PjRtLoadedExecutable,  // NOLINT(bugprone-unused-raii)
               std::shared_ptr<xla::PjRtLoadedExecutable>>(
@@ -2295,6 +2515,16 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
                           pybind11::handle exc_val, pybind11::handle exc_tb) {
         self.Exit(exc_type, exc_val, exc_tb);
       });
+
+  PyBindClass<PyExportModeGeneratorScope>(
+      m, "ExportModeGeneratorScope",
+      "Context manager that clears the current thread's export-mode default\n"
+      "generator overrides on entry and restores the previous overrides on\n"
+      "exit.")
+      .def(py::init<>())
+      .def("__enter__", [](PyExportModeGeneratorScope& self) { self.Enter(); })
+      .def("__exit__", [](PyExportModeGeneratorScope& self, py::handle,
+                          py::handle, py::handle) { self.Exit(); });
 
   m.def("execute", PyExecuteCompiledModel,
         // Type: PjRtLoadedExecutable
@@ -2345,6 +2575,9 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("get_default_layout", &PyGetDefaultLayout, py::arg("dtype"),
         py::arg("shape"));
   m.def("is_device_shape_dynamic", &PyIsDeviceShapeDynamic, py::arg("tensor"));
+  m.def("has_dynamic_shape", &PyHasDynamicShape, py::arg("tensor"),
+        "Returns whether `tensor` has a dynamic shape, including through its "
+        "deferred graph, without materializing it.");
   m.def("traverse_and_compile", PyTraverseAndCompile, py::arg("result_tensors"),
         py::arg("argument_tensors"), py::arg("fast_compile") = false,
         py::arg("build_mlir_module") = false,
@@ -2485,7 +2718,8 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("push_context_state_snapshot", &PushContextStateSnapshot,
         py::arg("snapshot"));
   m.def("pop_context_state_snapshot", &PopContextStateSnapshot);
-  m.def("serialize_executable", PySerializeExecutable, py::arg("executable"),
+  m.def("serialize_executable", PySerializeExecutable,
+        py::arg("executable").none(false),
         "Serializes a PjRtLoadedExecutable to bytes for caching.");
   m.def("load_serialized_executable", PyLoadSerializedExecutable,
         py::arg("serialized_bytes"), py::arg("subslice_origin") = py::none(),
@@ -2519,11 +2753,22 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("clear_export_mode_default_device_generators",
         &PyClearExportModeDefaultDeviceGenerators,
         "Clears all export-mode default generator overrides.");
+  m.def("swap_isolated_export_mode_generator",
+        &PySwapIsolatedExportModeGenerator, py::arg("generator") = std::nullopt,
+        "Swaps the active isolated export-mode generator guard and returns the"
+        " previous guard.");
+  m.def("uses_placeholder", &PyUsesPlaceholder, py::arg("result_tensors"),
+        py::arg("placeholder"),
+        "Returns whether `placeholder` is referenced in the deferred graph "
+        "computing `result_tensors`.");
   m.def("force_strides", PyForceStrides, py::arg("tensor"),
         py::arg("target_strides"), py::arg("target_storage_offset"),
         "Returns a tensor with equivalent logical values to the input tensor, "
         "but with the given strides and storage offset, copying "
         "data as necessary.");
+  m.def("is_graph_capture_active", &IsGraphCaptureActive,
+        "Returns whether a TPU graph capture is currently active in this "
+        "process.");
 
   py::native_enum<HandshakeStage>(
       // TODO(b/593055793): Pass GetPyBindHandle(m) directly.
@@ -2566,6 +2811,13 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         py::arg("body_module"),
         "Creates a deferred while_loop operation and returns the final carry "
         "tensors.");
+  m.def("create_while_loop_stack_chunk_op", &PyCreateWhileLoopStackChunkOp,
+        py::arg("carries"), py::arg("additional_inputs"),
+        py::arg("cond_module"), py::arg("body_module"), py::arg("max_steps"),
+        py::arg("num_stacked_carries"),
+        "Creates a deferred bounded-chunk while_loop operation that executes "
+        "up to max_steps iterations and returns [executed_steps, has_more, "
+        "*final_carries, *stacked_chunks].");
 }
 
 }  // namespace torch_tpu

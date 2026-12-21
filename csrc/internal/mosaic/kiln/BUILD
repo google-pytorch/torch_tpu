@@ -12,10 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# willfroom
-# thcmbs
-
 # A Pallas-shaped C++ kernel language (Kiln) for authoring Mosaic TPU kernels.
 
 load("//build_files:build_defs.bzl", "torch_tpu_cc_library", "torch_tpu_cc_test", "torch_tpu_package_end")
@@ -79,8 +75,10 @@ torch_tpu_cc_test(
         "//csrc/common:error_utils",
         "//csrc/common:oss_test_main",
         "//csrc/common:status_test_utils",
+        "//csrc/common:utils",
         "//csrc/experimental/precompiled_kernels:kernel_test_utils",
         "//csrc/internal/mosaic/kiln/mlir:stablehlo_splice",
+        "@com_google_absl//absl/base",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",

@@ -30,6 +30,7 @@
 
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
@@ -68,6 +69,26 @@ bool IsPinnedHostBuffer(const xla::PjRtBuffer* absl_nullable buffer) {
   }
   return buffer->memory_space()->kind() == "pinned_host";
 }
+
+namespace {
+
+// Returns whether a deferred `op_name` output records a static `Shape` but
+// lowers to a bounded-dynamic tensor via `stablehlo.set_dimension_size` or a
+// bounded `stablehlo.dynamic_reshape`.
+[[nodiscard]] bool LowersToBoundedDynamicTensor(const OpName op_name) {
+  switch (op_name) {
+    case OpName::kDynamicArange:
+    case OpName::kDynamicBroadcast:
+    case OpName::kDynamicReshape:
+    case OpName::kPadRealToStatic:
+    case OpName::kSetDimensionLogicalSize:
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
 
 DeviceBufferList::Data::Data(NoDataType no_data_type)
     : no_data_type_(no_data_type),
@@ -468,6 +489,16 @@ absl::StatusOr<std::vector<DeviceBufferRef>> DeviceBufferList::CreateDeferred(
     donated_indices = std::move(safe_donated_indices);
   }
 
+  bool has_bounded_dynamic_producer = LowersToBoundedDynamicTensor(op_name);
+  if (!has_bounded_dynamic_producer) {
+    for (const DeviceBufferRef& input : inputs) {
+      if (input.may_have_dynamic_on_device_shape()) {
+        has_bounded_dynamic_producer = true;
+        break;
+      }
+    }
+  }
+
   // Create the DeferredOp.
   auto op = std::make_unique<DeferredOp>(
       op_name, std::move(op_builder), std::move(inputs),
@@ -476,8 +507,8 @@ absl::StatusOr<std::vector<DeviceBufferRef>> DeviceBufferList::CreateDeferred(
 
   // Wrap the DeferredOp in a DeviceBufferList.
   // Can't use make_shared because the constructor is private.
-  auto device_buffer = std::shared_ptr<DeviceBufferList>(
-      new DeviceBufferList(std::move(op), std::move(output_shapes)));
+  auto device_buffer = std::shared_ptr<DeviceBufferList>(new DeviceBufferList(
+      std::move(op), std::move(output_shapes), has_bounded_dynamic_producer));
 
   // Construct one DeviceBufferRef for each output.
   std::vector<DeviceBufferRef> device_buffer_refs;
@@ -502,14 +533,15 @@ absl::StatusOr<DeviceBufferRef> DeviceBufferList::CreatePlaceholder(
 }
 
 absl::StatusOr<DeviceBufferRef> DeviceBufferList::CreatePendingExecution(
-    const Shape& shape, c10::DeviceIndex device_index,
-    c10::StreamId stream_id) {
+    const Shape& shape, c10::DeviceIndex device_index, c10::StreamId stream_id,
+    const PendingExecutionShapeKind shape_kind) {
   TT_RETURN_IF_ERROR(ValidateTensorByteSize(shape.dimensions(), shape.dtype()));
   // Can't use make_shared because the constructor is private.
-  auto device_buffer = std::shared_ptr<DeviceBufferList>(
-      new DeviceBufferList(shape, NoDataType::kPendingExecution,
-                           /*device_index_override=*/device_index,
-                           /*stream_id_override=*/stream_id));
+  auto device_buffer = std::shared_ptr<DeviceBufferList>(new DeviceBufferList(
+      shape, NoDataType::kPendingExecution,
+      /*device_index_override=*/device_index,
+      /*stream_id_override=*/stream_id,
+      shape_kind == PendingExecutionShapeKind::kBoundedDynamic));
   return DeviceBufferRef(std::move(device_buffer), 0);
 }
 
@@ -888,6 +920,17 @@ absl::Span<const BoundedDynamicDimension> DeviceBufferRef::dynamic_dimensions()
   return device_buffer_list()->dynamic_dimensions(index_);
 }
 
+bool DeviceBufferRef::may_have_dynamic_on_device_shape() const {
+  if (on_device_shape_is_dynamic() || !dynamic_dimensions().empty()) {
+    return true;
+  }
+  if (const xla::Shape* const known_shape = known_device_shape();
+      known_shape != nullptr) {
+    return known_shape->is_dynamic();
+  }
+  return device_buffer_list_->has_bounded_dynamic_producer();
+}
+
 void DeviceBufferRef::RecordChildOp(uint64_t child_index) const {
   device_buffer_list_->RecordChildOp(child_index);
 }
@@ -931,6 +974,35 @@ size_t DeferredOp::Hash() const {
   }
 
   return static_cast<size_t>(h);
+}
+
+bool MayHaveDynamicShapeInDeferredGraph(const DeviceBufferRef& buffer) {
+  if (buffer.may_have_dynamic_on_device_shape()) {
+    return true;
+  }
+  const std::shared_ptr<DeferredOp> root_deferred = buffer.deferred_op();
+  if (root_deferred == nullptr) {
+    return false;
+  }
+  std::vector<DeviceBufferRef> stack(root_deferred->inputs().begin(),
+                                     root_deferred->inputs().end());
+  absl::flat_hash_set<const DeviceBufferList*> visited{
+      buffer.device_buffer_list().get()};
+  while (!stack.empty()) {
+    const DeviceBufferRef cur = std::move(stack.back());
+    stack.pop_back();
+    if (cur.may_have_dynamic_on_device_shape()) {
+      return true;
+    }
+    const std::shared_ptr<DeferredOp> deferred = cur.deferred_op();
+    if (deferred == nullptr ||
+        !visited.insert(cur.device_buffer_list().get()).second) {
+      continue;
+    }
+    stack.insert(stack.end(), deferred->inputs().begin(),
+                 deferred->inputs().end());
+  }
+  return false;
 }
 
 }  // namespace torch_tpu

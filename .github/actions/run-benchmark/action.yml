@@ -32,7 +32,7 @@
 #   TORCH_TPU_BASELINE_SHA    instead of TORCH_TPU_WHEEL when the checked-out
 #                             repository HEAD matches TORCH_TPU_BASELINE_SHA.
 #   TORCH_TPU_PYTHON_VERSION  the interpreter for the benchmark environment.
-#                             Defaults to 3.12. Must be the Python the wheel
+#                             Defaults to 3.14. Must be the Python the wheel
 #                             was built for; the workflow passes one value to
 #                             both, and uv refuses a mismatched wheel loudly.
 
@@ -51,7 +51,7 @@ inputs:
       the choice to the resolver, which honours the wheel's own torch>= floor.
       An "==" pin is verified after installation.
     required: false
-    default: "torch==2.11.0"
+    default: "torch==2.15.0"
   torch_index:
     description: >-
       Extra index torch resolves from, e.g.
@@ -126,7 +126,7 @@ runs:
         # levels up is the repository root.
         REPO_ROOT="$(cd "$GITHUB_ACTION_PATH/../../.." && pwd)"
 
-        PYTHON_VERSION="${TORCH_TPU_PYTHON_VERSION:-3.12}"
+        PYTHON_VERSION="${TORCH_TPU_PYTHON_VERSION:-3.14}"
 
         {
           echo "BENCHMARK_REPO_ROOT=$REPO_ROOT"
@@ -307,6 +307,21 @@ runs:
         fi
 
         INSTALL_ARGS=()
+        LOCKFILE=""
+        if [[ "${TORCH_INDEX%/}" == "https://download.pytorch.org/whl/cpu" ]]; then
+          LOCKFILE="$BENCHMARK_REPO_ROOT/requirements/requirements_benchmark_${BENCHMARK_PYTHON_VERSION//./_}.txt"
+        elif [[ -z "$TORCH_INDEX" ]]; then
+          LOCKFILE="$BENCHMARK_REPO_ROOT/requirements/requirements_benchmark_cuda_${BENCHMARK_PYTHON_VERSION//./_}.txt"
+        fi
+        if [[ -n "$LOCKFILE" && -f "$LOCKFILE" ]]; then
+          echo "Using lockfile: $LOCKFILE"
+          INSTALL_ARGS+=(--constraint "$LOCKFILE")
+        elif [[ "$BENCHMARK_PYTHON_VERSION" == "3.14" && -n "$LOCKFILE" ]]; then
+          echo "error: expected benchmark lockfile not found: $LOCKFILE" >&2
+          exit 1
+        else
+          echo "::warning::No benchmark lockfile applied (Python $BENCHMARK_PYTHON_VERSION, torch_index='${TORCH_INDEX:-<pypi>}'); resolving dependencies unpinned."
+        fi
         if [[ -n "$TORCH_INDEX" ]]; then
           INSTALL_ARGS+=(--extra-index-url "$TORCH_INDEX")
           # Use 'unsafe-best-match' to prevent dependency conflicts (e.g. requests)
@@ -315,7 +330,11 @@ runs:
           INSTALL_ARGS+=(--index-strategy unsafe-best-match)
         fi
 
-        OVERRIDES_FILE="$BENCHMARK_REPO_ROOT/requirements/overrides_${BENCHMARK_PYTHON_VERSION//./_}.txt"
+        # Apply overrides_3_15.txt on all Python versions (matching
+        # requirements/lock_environments.sh): its Python-3.15-only lines carry
+        # python_version < '3.15' markers, while the torchax override is needed
+        # for PyTorch >= 2.15 on every Python version.
+        OVERRIDES_FILE="$BENCHMARK_REPO_ROOT/requirements/overrides_3_15.txt"
         if [[ -f "$OVERRIDES_FILE" ]]; then
           INSTALL_ARGS+=(--overrides "$OVERRIDES_FILE")
         fi

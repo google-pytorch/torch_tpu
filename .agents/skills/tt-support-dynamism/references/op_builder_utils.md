@@ -29,9 +29,16 @@ bounded operand.
     file-local helpers in `op_builder_utils.cc`). XLA's `DynamicPadder` handles
     out-of-bounds padding once dynamic dimensions are preserved, so do **not**
     mask out-of-bounds elements manually.
-*   **XLA rejects bounded inputs** for an op that reads or accumulates across
-    those dimensions (like `ConvolutionLike`): strip the inputs to static upper
-    bounds, zero the elements past runtime sizes, then re-bound the result.
+*   **XLA rejects bounded inputs**: avoid using `MakeStaticAtBounds` to work
+    around missing XLA support. First check whether XLA can support bounded
+    operands for the op; if so, recommend filing an XLA issue rather than adding
+    a TorchTPU workaround.
+*   **When `MakeStaticAtBounds` is genuinely required** (only for low-level
+    primitives in `op_builder_utils`, such as `BuildMaybeSlice`, or an urgent
+    workaround with a `TODO` linking the XLA issue — never in op files under
+    `csrc/ops/`): encapsulate it in `op_builder_utils.cc`, zero elements past
+    runtime sizes when reading or accumulating across bounded dims, and restore
+    dynamic dimension sizes on the result.
 *   Helpers in the anonymous namespace of `op_builder_utils.cc` are only for
     building new utilities in that file; never call them from op files.
 *   Cover every new utility in `csrc/ops/op_builder_utils_test.cc`.

@@ -40,6 +40,7 @@
 #include "c10/util/Optional.h"
 #include "csrc/common/dimension_types.h"  // IWYU pragma: export
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/fixed_size_span.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
@@ -223,6 +224,15 @@ mlir::MlirOp RestoreDynamicDimSizes(
     mlir::MlirOp operand,
     absl::Span<const std::optional<mlir::MlirOp>> runtime_sizes);
 
+// Sets `dim` of `operand` to `get_dimension_size(source_dim) / divisor` when
+// `source_dim` is bounded dynamic; returns `operand` unchanged when
+// `source_dim` is static. `divisor` must be positive, `source_dim.size` must
+// be divisible by `divisor`, and `operand`'s static upper bound along `dim`
+// must equal `source_dim.size / divisor`.
+mlir::MlirOp SetDividedDynamicDimSize(
+    mlir::MlirOp operand, int64_t dim,
+    const mlir::stablehlo::DimensionInfo& source_dim, int32_t divisor);
+
 // Slices `input` with static `start_indices`, `limit_indices`, and `strides`,
 // preserving bounded dynamism. When `input` has a static shape, calls
 // `mlir::stablehlo::Slice` directly; otherwise runs `Slice` at static upper
@@ -231,6 +241,17 @@ mlir::MlirOp Slice(
     mlir::MlirOp input, absl::Span<const int64_t> start_indices,
     absl::Span<const int64_t> limit_indices, absl::Span<const int64_t> strides,
     absl::Span<const std::optional<mlir::MlirOp>> out_runtime_sizes);
+
+// Slices `input` at runtime `start_indices` with static `slice_sizes` directly
+// via `mlir::stablehlo::DynamicSlice` (without lifting `input` to static upper
+// bounds), restoring bounded dynamic dimension sizes for dimensions where the
+// full upper bound (> 1) is retained. Dimensions sliced to size 1 (or smaller
+// than their upper bound) are left static, matching XLA's DynamicSlice
+// dimension inference (note XLA rejects partial slices of size > 1 on bounded
+// dimensions).
+mlir::MlirOp DynamicSlice(mlir::MlirOp input,
+                          absl::Span<const mlir::MlirOp> start_indices,
+                          absl::Span<const int64_t> slice_sizes);
 
 // Replaces elements of static `input` at indices >= `runtime_sizes[dim]`
 // with `fill_value` across every non-nullopt dimension in `runtime_sizes`.
@@ -255,6 +276,20 @@ mlir::MlirOp ResolveDynamicIndex(mlir::MlirOp operand, int64_t dim,
 // Returns `operand` unchanged when every dimension's upper bound is already
 // `<= target`'s upper bound.
 mlir::MlirOp ClampToTargetBounds(mlir::MlirOp operand, mlir::MlirOp target);
+
+// Computes a deterministic 64-bit fingerprint of `module` for compilation
+// cache keys without materializing a full MLIR string on the heap.
+//
+// Includes `module`'s `dlti` attribute, discardable module attributes, and all
+// body operations with full dense constants (never elided), while ignoring
+// `loc(...)` debug info and `ModuleOp`'s `sym_name` / `sym_visibility`
+// (`Traversal::BuildMlirModule` sets `sym_name` from the Python call site).
+// The fingerprint does not depend on MLIR's command-line printer options.
+//
+// Note: Top-level printing does not serialize external `dialect_resources`
+// blobs; TorchTPU currently emits no `dense_resource` attributes.
+[[nodiscard]] FingerprintType FingerprintModuleForCacheKey(
+    mlir::ModuleOp module);
 
 // Returns the bytecode of the module.
 absl::StatusOr<std::string> SerializeBytecode(mlir::ModuleOp module);
@@ -1022,13 +1057,15 @@ mlir::MlirOp SliceBatchDimensions(mlir::MlirOp self, int64_t dim,
 absl::StatusOr<mlir::MlirOp> PromoteFloatDtype(
     mlir::MlirOp op, mlir::ElementType min_precision = mlir::ElementType::F32);
 
-// Builds an MLIR op that updates the RNG state (Philox offset) based on the
-// number of elements generated and their bit width.
-// This is used for decoupling the state update from the actual random number
-// generation, making the state update resilient to failures in the generation.
-absl::StatusOr<mlir::MlirOp> BuildRngStateUpdateShlo(mlir::MlirOp state,
-                                                     int64_t num_elements,
-                                                     int64_t bit_width);
+// Computes the number of 128-bit Philox steps consumed by generating
+// `num_elements` values of width `bit_width` bits.
+absl::StatusOr<uint64_t> ComputePhiloxStepCount(int64_t num_elements,
+                                                int64_t bit_width);
+
+// Builds an MLIR op that increments the Philox RNG state offset (element 1 of
+// the `UI64[2]` state tensor) by `step_offset`.
+[[nodiscard]] mlir::MlirOp BuildRngStepOffsetShlo(mlir::MlirOp state,
+                                                  uint64_t step_offset);
 
 ////
 // Reshape Utilities

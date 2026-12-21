@@ -187,6 +187,9 @@ TEST(ToStringScalarTypeTest, ScalarTypes) {
 #if TT_TORCH_VERSION_GE(2, 16)
   EXPECT_EQ(ToString(at::ScalarType::Float8_e5m3fnu), "float8_e5m3fnu");
 #endif
+#if TT_HAS_FLOAT6_E2M3FN_X4
+  EXPECT_EQ(ToString(at::ScalarType::Float6_e2m3fn_x4), "float6_e2m3fn_x4");
+#endif
 }
 
 TEST(ToStringMlirShapeTest, FormatsStaticAndDynamicDimensions) {

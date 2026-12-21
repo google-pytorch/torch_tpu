@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -36,6 +37,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/barrier.h"
 #include "absl/types/span.h"
+#include "c10/core/Allocator.h"
 #include "csrc/common/macro_utils.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -50,9 +52,10 @@
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation_cache.h"
-#include "csrc/common/compile_options_key.h"
+#include "csrc/common/compilation_cache_test_utils.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
@@ -60,6 +63,7 @@
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
+#include "csrc/eager/device_gen_impl.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/materialize.h"
@@ -67,7 +71,7 @@
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/eager/tpu_hooks.h"
-#include "csrc/eager/traversal.h"
+#include "csrc/experimental/precompiled_kernels/kernel_utils.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
@@ -76,8 +80,6 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
-#include "xla/pjrt/pjrt_client.h"
-#include "xla/pjrt/pjrt_executable.h"
 
 namespace torch_tpu {
 namespace {
@@ -315,6 +317,233 @@ TEST_F(TpuGraphTest,
   EXPECT_EQ(restored_x, init_x);
 }
 
+TEST_F(TpuGraphTest,
+       StaleCaptureCleanupAfterClearAllStreamsPreservesNewCaptureRngSteps) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(at::Generator gen_holder,
+                          MakeDeviceGenerator(/*idx=*/0));
+  auto* gen = gen_holder.get<EagerModeDeviceGeneratorImpl>();
+  ASSERT_NE(gen, nullptr);
+  ASSERT_TRUE(gen->DeviceStateTensor().defined());
+
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  auto stale_graph = std::make_unique<TpuGraphImpl>();
+  stale_graph->capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  ASSERT_EQ(
+      gen->AdvanceDeviceStateTensor(/*num_elements=*/128, /*bit_width=*/32),
+      absl::OkStatus());
+
+  ClearAllStreams();
+
+  TpuGraphImpl fresh_graph;
+  fresh_graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  const at::Tensor base_state = gen->DeviceStateTensor();
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef base_ref_before,
+                          PeekBaseBuffer(base_state));
+  EXPECT_FALSE(base_ref_before.is_deferred());
+  ASSERT_EQ(
+      gen->AdvanceDeviceStateTensor(/*num_elements=*/128, /*bit_width=*/32),
+      absl::OkStatus());
+  ASSERT_EQ(
+      gen->AdvanceDeviceStateTensor(/*num_elements=*/128, /*bit_width=*/32),
+      absl::OkStatus());
+
+  // Destroying the stale pre-ClearAllStreams graph while `fresh_graph` is
+  // actively capturing must not clear `fresh_graph`'s accumulated RNG steps.
+  stale_graph.reset();
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef base_ref_after,
+                          PeekBaseBuffer(base_state));
+  EXPECT_NE(base_ref_after, base_ref_before);
+  EXPECT_FALSE(base_ref_after.is_deferred());
+  EXPECT_THAT(base_ref_after.AwaitBuffer().status(),
+              absl_testing::StatusIs(error::kFailedPrecondition));
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef shifted_after_stale_cleanup,
+                          PeekBaseBuffer(gen->DeviceStateTensor()));
+  EXPECT_NE(shifted_after_stale_cleanup, base_ref_after);
+  EXPECT_TRUE(shifted_after_stale_cleanup.is_deferred());
+  ASSERT_NE(shifted_after_stale_cleanup.deferred_op().get(), nullptr);
+  EXPECT_EQ(shifted_after_stale_cleanup.deferred_op()->split_mode(),
+            OpSplitMode::kNone);
+  EXPECT_TRUE(
+      shifted_after_stale_cleanup.deferred_op()->op_param_cache_keys().empty());
+  ASSERT_THAT(shifted_after_stale_cleanup.deferred_op()->inputs(),
+              testing::SizeIs(2));
+  EXPECT_EQ(shifted_after_stale_cleanup.deferred_op()->inputs()[0],
+            base_ref_after);
+  EXPECT_FALSE(
+      shifted_after_stale_cleanup.deferred_op()->inputs()[1].is_deferred());
+
+  fresh_graph.capture_end();
+  EXPECT_EQ(gen->get_offset(), 0u);
+
+  fresh_graph.replay();
+  // 256 32-bit elements = 8192 bits = 64 Philox steps (distinct from
+  // stale_graph's 128 * 32 / 128 = 32 steps).
+  EXPECT_EQ(gen->get_offset(), 64u);
+}
+
+TEST_F(TpuGraphTest,
+       CrossDeviceDeviceStateTensorDuringCaptureFailsWithoutRecording) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(at::Generator gen_holder,
+                          MakeDeviceGenerator(/*idx=*/0));
+  auto* gen = gen_holder.get<EagerModeDeviceGeneratorImpl>();
+  ASSERT_NE(gen, nullptr);
+  ASSERT_TRUE(gen->DeviceStateTensor().defined());
+
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  auto expect_cross_device_state_fails = [gen] {
+    const DeviceIndex prev_device = ExchangeCurrentDeviceIndex(1);
+    const absl::Cleanup restore_device = [prev_device] {
+      ExchangeCurrentDeviceIndex(prev_device);
+    };
+    try {
+      [[maybe_unused]] const at::Tensor unused = gen->DeviceStateTensor();
+      FAIL() << "Expected DeviceStateTensor() to fail on non-capturing device";
+    } catch (const TtError& e) {
+      EXPECT_THAT(e.status(),
+                  absl_testing::StatusIs(error::kPythonNotImplementedError,
+                                         testing::HasSubstr("device 1")));
+    }
+  };
+
+  {
+    TpuGraphImpl graph;
+    graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+    ASSERT_EQ(
+        gen->AdvanceDeviceStateTensor(/*num_elements=*/128, /*bit_width=*/32),
+        absl::OkStatus());
+    expect_cross_device_state_fails();
+    // Drain directly before aborting at scope exit to verify the failed call
+    // queued no captured device work; a fresh capture below then exercises
+    // normal `capture_end()` + `replay()`.
+    const std::vector<StreamWork> drained =
+        DrainCapturedDeviceWork(/*device_index=*/0);
+    ASSERT_EQ(drained.size(), 1u);
+    EXPECT_EQ(drained[0].stream_id, capture_stream);
+    EXPECT_THAT(drained[0].work_items, testing::IsEmpty());
+  }
+  EXPECT_EQ(gen->get_offset(), 0u);
+
+  TpuGraphImpl graph;
+  graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  ASSERT_EQ(
+      gen->AdvanceDeviceStateTensor(/*num_elements=*/128, /*bit_width=*/32),
+      absl::OkStatus());
+  expect_cross_device_state_fails();
+  graph.capture_end();
+  graph.replay();
+  EXPECT_EQ(gen->get_offset(), 32u);
+}
+
+TEST_F(TpuGraphTest, CapturedRngStepShiftsShareCompilationAcrossSplitSegments) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(at::Generator gen_holder,
+                          MakeDeviceGenerator(/*idx=*/0));
+  auto* gen = gen_holder.get<EagerModeDeviceGeneratorImpl>();
+  ASSERT_NE(gen, nullptr);
+  ASSERT_TRUE(gen->DeviceStateTensor().defined());
+
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  auto capture_split_shifts = [&](const int64_t elements_per_step) {
+    TpuGraphImpl graph;
+    std::vector<at::Tensor> retained_outputs;
+    graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+    ASSERT_EQ(gen->AdvanceDeviceStateTensor(elements_per_step,
+                                            /*bit_width=*/32),
+              absl::OkStatus());
+    TT_ASSERT_OK_AND_ASSIGN(
+        at::Tensor shifted_1,
+        CaptureDoubleOp(gen->DeviceStateTensor(), OpSplitMode::kSplitBoth));
+    retained_outputs.push_back(std::move(shifted_1));
+    ASSERT_EQ(gen->AdvanceDeviceStateTensor(elements_per_step,
+                                            /*bit_width=*/32),
+              absl::OkStatus());
+    TT_ASSERT_OK_AND_ASSIGN(
+        at::Tensor shifted_2,
+        CaptureDoubleOp(gen->DeviceStateTensor(), OpSplitMode::kSplitBoth));
+    retained_outputs.push_back(std::move(shifted_2));
+    ASSERT_EQ(gen->AdvanceDeviceStateTensor(elements_per_step,
+                                            /*bit_width=*/32),
+              absl::OkStatus());
+    graph.capture_end();
+    graph.replay();
+  };
+
+  // Warm up fused and standalone `kRngStateUpdate` executables across split
+  // capture segments (`128` 32-bit elements => 32 Philox steps per op).
+  capture_split_shifts(/*elements_per_step=*/128);
+  const int64_t compilations_after_warmup =
+      CompilationCache::GetInstance().GetCacheStats().num_compilations;
+
+  // Unseen cumulative offsets (`256` 32-bit elements/step => cumulative offsets
+  // 64, 128, and 192) must reuse the cached runtime-delta executables without
+  // recompiling.
+  capture_split_shifts(/*elements_per_step=*/256);
+  EXPECT_EQ(CompilationCache::GetInstance().GetCacheStats().num_compilations,
+            compilations_after_warmup);
+  EXPECT_EQ(gen->get_offset(), 288u);
+}
+
+TEST_F(TpuGraphTest,
+       AdvanceDeviceStateTensorValidatesOverflowBeforeInstallingPlaceholder) {
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(at::Generator gen_holder,
+                          MakeDeviceGenerator(/*idx=*/0));
+  auto* gen = gen_holder.get<EagerModeDeviceGeneratorImpl>();
+  ASSERT_NE(gen, nullptr);
+  const at::Tensor base_state = gen->DeviceStateTensor();
+  ASSERT_TRUE(base_state.defined());
+
+  EXPECT_THAT(gen->AdvanceDeviceStateTensor(std::numeric_limits<int64_t>::max(),
+                                            /*bit_width=*/64),
+              testing::Not(absl_testing::IsOk()));
+
+  const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
+  const StreamId prev_stream =
+      ExchangeCurrentStreamId(/*device_index=*/0, capture_stream);
+  const absl::Cleanup restore_stream = [prev_stream] {
+    ExchangeCurrentStreamId(/*device_index=*/0, prev_stream);
+  };
+
+  TpuGraphImpl graph;
+  graph.capture_begin(/*pool=*/{0, 0}, at::GraphCaptureMode::Default);
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef ref_before,
+                          PeekBaseBuffer(base_state));
+  EXPECT_THAT(gen->AdvanceDeviceStateTensor(std::numeric_limits<int64_t>::max(),
+                                            /*bit_width=*/64),
+              testing::Not(absl_testing::IsOk()));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef ref_after,
+                          PeekBaseBuffer(base_state));
+  EXPECT_EQ(ref_after, ref_before);
+
+  ASSERT_EQ(gen->AdvanceDeviceStateTensor(/*num_elements=*/0, /*bit_width=*/32),
+            absl::OkStatus());
+  graph.capture_end();
+  graph.replay();
+  EXPECT_EQ(gen->get_offset(), 0u);
+}
+
 TEST_F(TpuGraphTest, ConstantWriteSourcePinnedAgainstAutodonation) {
   ScopedPythonContextCapturer capturer(OpName::kAdd);
   TT_ASSERT_OK_AND_ASSIGN(at::Tensor dst, CreateFloatTensor({0.0f, 0.0f}));
@@ -363,9 +592,9 @@ TEST_F(TpuGraphTest, CrossSplitIntermediateCarriedAcrossOpSplitBoundary) {
   {
     // `t1` is consumed both within segment 0 (`t_intra`) and after the hard
     // `kSplitBoth` split (`out`), and its temporary tensor drops before
-    // `capture_end()` (`live_data_ptrs == 0`). `ExtractCapturedTraversals`
-    // must keep `t1` as a stage-0 output so stage 2 binds it via
-    // `StageOutputRef` instead of pinning a deferred op.
+    // `capture_end()` (`live_data_ptrs == 0`). `capture_end()` must keep `t1`
+    // as a stage-0 output so stage 2 binds it via `StageOutputRef` instead of
+    // pinning a deferred op.
     TT_ASSERT_OK_AND_ASSIGN(at::Tensor t1, CaptureDoubleOp(x));
     TT_ASSERT_OK_AND_ASSIGN(at::Tensor t_intra, CaptureDoubleOp(t1));
     TT_ASSERT_OK_AND_ASSIGN(at::Tensor t2,
@@ -433,49 +662,38 @@ TEST_F(TpuGraphTest, SingleOpGraphDisallowsUnboundedDynamicKernels) {
     return params;
   };
 
-  // Compute the ExtentlessKey for a single-op traversal using `unique_params`
-  // and register an always-enabled unbounded dynamic kernel that would fail if
-  // `InstantiateLocked()` passed `UnboundedKernelPolicy::kAllow`.
-  TT_ASSERT_OK_AND_ASSIGN(
-      const DeviceBufferRef placeholder_in,
-      DeviceBufferList::CreatePlaceholder({4}, mlir::ElementType::F32));
-  auto probe_builder = [](mlir::MlirBuilder&, absl::Span<mlir::MlirOp> inputs)
-      -> absl::StatusOr<DynamicMlirOpResults> {
-    return DynamicMlirOpResults{mlir::stablehlo::Add(inputs[0], inputs[0])};
+  // Register an always-enabled unbounded dynamic kernel for `OpName::kAdd` that
+  // fails if `InstantiateLocked()` passes `UnboundedKernelPolicy::kAllow`.
+  UnboundedDynamicKernelRegistry registry;
+  bool registry_queried = false;
+  ASSERT_THAT(
+      registry.RegisterKernel(KernelBuilderRegistration{
+          .op_name = OpName::kAdd,
+          .is_compatible =
+              [&registry_queried](const UnboundedDynamicKernelRequest&) {
+                registry_queried = true;
+                return true;
+              },
+          .builder = [](const UnboundedDynamicKernelRequest&)
+              -> std::optional<UnboundedDynamicKernel> {
+            return UnboundedDynamicKernel{
+                .key = MakeUnboundedDynamicKernelCacheKey(
+                    ExtentlessKey(FingerprintCat(
+                        OpName::kAdd,
+                        Fingerprint("tpu_graph_disallows_unbounded_kernel"))),
+                    /*id_key=*/0),
+                .build = CreateFailingExecutable,
+                .make_metadata = MakeDummyDynamicMetadata,
+                .enabled_by_default = true,
+            };
+          },
+      }),
+      absl_testing::IsOk());
+  CompilationCacheTestHelper::RestartWithRegistry(&registry);
+  const absl::Cleanup restore_cache = [] {
+    CompilationCache::Restart();
+    CompilationCache::GetInstance().SetOptions({});
   };
-  TT_ASSERT_OK_AND_ASSIGN(
-      const std::vector<DeviceBufferRef> probe_refs,
-      DeviceBufferList::CreateDeferred(OpName::kAdd, std::move(probe_builder),
-                                       {placeholder_in}, make_unique_params(),
-                                       {Shape({4}, mlir::ElementType::F32)}));
-  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> probe_tr,
-                          Traversal::Create({probe_refs[0]}));
-  const ExtentlessKey extentless_key =
-      probe_tr
-          ->GetCacheKey(CompileOptionsKey({}), /*argument_layouts=*/{},
-                        /*donated_inputs=*/{})
-          .graph_key()
-          .extentless_key();
-  const CompilationCacheKey kernel_key(
-      GraphKey(extentless_key, DimensionsKey({})), CompileOptionsKey({}),
-      /*id_key=*/0);
-  const absl::Status reg_status =
-      LegacyUnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
-          LegacyUnboundedDynamicKernelRegistration{
-              .kernel = LegacyUnboundedDynamicKernel{
-                  .build = [](xla::PjRtClient&,
-                              std::unique_ptr<xla::CompileOptions>)
-                      -> absl::StatusOr<
-                          std::unique_ptr<xla::PjRtLoadedExecutable>> {
-                    return TT_ERROR(error::kInternal)
-                           << "unexpected unbounded dynamic kernel build";
-                  },
-                  .metadata = {},
-                  .key = kernel_key,
-                  .enabled_by_default = true,
-              }});
-  ASSERT_TRUE(reg_status.ok() || absl::IsAlreadyExists(reg_status))
-      << reg_status;
 
   const c10::StreamId capture_stream = NextStreamId(/*device_index=*/0);
   const StreamId prev_stream =
@@ -494,6 +712,7 @@ TEST_F(TpuGraphTest, SingleOpGraphDisallowsUnboundedDynamicKernels) {
   graph.replay();
   TT_ASSERT_OK_AND_ASSIGN(std::vector<float> vals, ReadFloatTensor(out));
   EXPECT_THAT(vals, testing::ElementsAre(2.0f, 4.0f, 6.0f, 8.0f));
+  EXPECT_FALSE(registry_queried);
 }
 
 TEST_F(TpuGraphTest, EagerlyExecuteStreamInvalidatesActiveCapture) {

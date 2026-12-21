@@ -20,7 +20,6 @@ https://github.com/pytorch/pytorch/blob/main/docs/source/accelerator/testing.md.
 
 from collections.abc import Mapping, Sequence
 from typing import Final, TypeAlias, TypeVar
-import unittest
 
 import torch
 from torch.testing._internal.opinfo import core as opinfo_core
@@ -46,24 +45,6 @@ OP_OVERRIDES: Final[
     Mapping[str, Mapping[str, Sequence[opinfo_core.DecorateInfo]]]
 ] = {
     # go/keep-sorted start block=yes
-    "inductor/test_compiled_autograd": {
-        # `testlib::mutating_custom_op` has no TPU kernel.
-        "auto_functionalize.simple": [
-            opinfo_core.DecorateInfo(
-                unittest.expectedFailure,
-                "TestCompiledAutogradOpInfo",
-                "test_hops_in_bwd",
-            ),
-        ],
-        # Dynamo fails to trace a generator.
-        "scan.simple": [
-            opinfo_core.DecorateInfo(
-                unittest.expectedFailure,
-                "TestCompiledAutogradOpInfo",
-                "test_hops_in_bwd",
-            ),
-        ],
-    },
     # go/keep-sorted end
 }
 
@@ -157,6 +138,9 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
         "TestConstraintsDevice": ["test_constraint"],
     },
     "dynamo/test_activation_checkpointing": {
+        "ActivationCheckpointingRngStateTests": [
+            "test_compile_checkpoint_random_op_input_dim_matches_rng_state",
+        ],
         "ActivationCheckpointingViaTagsTests": [
             "test_autocast_flash_attention",
             "test_compile_selective_checkpoint_random_op",
@@ -396,7 +380,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_max_pool_nan_inf",
             "test_maxpool_indices_no_batch_dim",
             "test_pool_invalid_size",
-            "test_pooling_backward_overflow",
             "test_pooling_bfloat16",
             "test_pooling_zero_stride",
         ],
@@ -444,6 +427,7 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             # transposed views do not preserve packed-byte equality.
             "test_float4_e2m1fn_x2_bytes",
         ],
+        "TestFloat6E2M3FNx4": "*",
         "TestFloat8Dtype": {
             "test_cast_round_trip": "*",
             "test_cat": {"dtypes": _FLOAT8_E5M3FNU_DTYPES},
@@ -580,6 +564,7 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_index_put_error",
             "test_lstm",
             # Calls aten::upsample_trilinear3d.out, which is not yet implemented for TPU.
+            "test_upsample_channels_last_small_channels",
             "test_upsample_channels_last_view_with_size1_batch",
         ],
     },
@@ -638,7 +623,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
     },
     "test_legacy_vmap": {
         "TestVmapBatchedGradientLegacyDevice": [
-            "test_median",
             "test_sigmoid",
             "test_trace",
         ],
@@ -712,24 +696,29 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_invalid_reduction_strings": "*",
             "test_leaky_relu_inplace_with_neg_slope": "*",
             "test_linear_autograd": "*",
+            # TPU default bf16 MXU precision vs @tf32_on_and_off(0.005) (which
+            # does not widen tolerance on TPU).
             "test_linear_cross_entropy_batch_invariance": "*",
-            "test_linear_cross_entropy_linear_bias_chunked_matches_reference": (
-                "*"
-            ),
+            # TPU default bf16 MXU precision vs strict fp32 3*eps / ULP caps.
             "test_linear_cross_entropy_loss_default": "*",
-            "test_linear_cross_entropy_loss_no_grad": "*",
+            # Uses @parametrize_test("dtype", ...); fp16 exceeds 3*eps on bf16
+            # MXU and bf16 accurate bias=False exceeds 4-ULP cap.
             "test_linear_cross_entropy_loss_none_reduction_with_acc_dtype": "*",
+            # TPU default bf16 MXU precision vs strict fp32 3*eps / 16*eps caps.
             "test_linear_cross_entropy_loss_prob_target": "*",
             "test_linear_cross_entropy_loss_prob_target_none_reduction": "*",
+            # Uses @parametrize_test("dtype", ...); bf16 passes 6/6, fp16
+            # exceeds 3*eps on bf16 MXU.
             "test_linear_cross_entropy_loss_prob_target_none_reduction_with_acc_dtype": (
                 "*"
             ),
+            # Uses @parametrize_test("dtype", ...); fp16 exceeds 3*eps on bf16
+            # MXU and bf16 accurate bias=False exceeds ULP cap.
             "test_linear_cross_entropy_loss_prob_target_with_acc_dtype": "*",
             "test_linear_cross_entropy_loss_with_acc_dtype": "*",
-            "test_linear_cross_entropy_none_reduction_chunked_matches_reference": (
-                "*"
-            ),
-            "test_linear_cross_entropy_none_reduction_retain_graph": "*",
+            # Unchunked dtype-mismatch fallback delegates to
+            # aten::cross_entropy_loss(fp16_logits, fp32_prob_target), which
+            # currently returns fp16 instead of promoted fp32.
             "test_linear_cross_entropy_prob_target_dispatch": "*",
             "test_linear_inplace_activation": "*",
             "test_linear_sparse_inplace_activation": "*",
@@ -768,6 +757,7 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_type": "*",
             "test_unfold_invalid_arg": "*",
             "test_upsamplingBiMode2d": "*",
+            "test_upsamplingBiMode2d_aa_empty": "*",
             "test_upsamplingBiMode2d_consistency": "*",
             "test_upsamplingBiMode2d_nonsupported_dtypes": "*",
             "test_upsamplingNearest2d_launch_fail": "*",
@@ -835,18 +825,19 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_float32_output_errors_with_bias",
             "test_float8_error_messages",
             "test_float8_scale_fast_accum",
-            "test_scaled_addmm_contraction_dim",
+            # Uses torch.cuda.CUDAGraph.
             "test_scaled_addmm_cudagraph",
-            "test_scaled_addmm_empty",
+            # Asserts Inductor Triton codegen via run_and_get_code.
             "test_scaled_addmm_fullgraph",
-            "test_scaled_addmm_scalar_semantics",
-            "test_scaled_addmm_tensorwise",
+            # Asserts CUDA-specific ValueError regexes; covered in
+            # errors_test.py.
             "test_scaled_addmm_validation",
-            "test_scaled_addmm_wgrad_accumulation",
+            # TODO(https://github.com/pytorch/pytorch/issues/210109): remove
+            # once the upstream test computes its float32 reference on CPU.
+            *_if_tpu_v7(["test_scaled_addmm_wgrad_accumulation"], []),
             "test_scaled_mm_block_wise_numerics",
             "test_scaled_mm_change_stride",
             "test_scaled_mm_few_rows",
-            "test_scaled_mm_v2_contraction_dim",
             "test_scaled_mm_vs_emulated",
             "test_scaled_mm_vs_emulated_block_wise_verify_small_shapes",
             "test_scaled_mm_vs_emulated_row_wise",
@@ -927,7 +918,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_copy_all_dtypes_and_devices": "*",
             "test_copy_math_view": "*",
             "test_copy_mem_overlap": "*",
-            "test_copy_out_validation_order": "*",
             "test_copy_transpose_math_view": "*",
             "test_corrcoef": "*",
             "test_cov": "*",
@@ -963,6 +953,9 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_grad_scaling_state_dict": "*",
             "test_grad_scaling_unscale_sparse": "*",
             "test_grad_scaling_update_scale": "*",
+            **_if_tpu_v7(
+                {"test_gradient_all": {"dtypes": [torch.float32]}}, {}
+            ),
             "test_has_storage_data": "*",
             "test_index_add_all_dtypes": "*",
             "test_index_add_large_inputs": "*",
@@ -1062,9 +1055,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
         ],
     },
     "test_utils": {
-        "TestCheckpointDeviceType": [
-            "test_checkpoint_rng_accelerator",
-        ],
         "TestDeviceLazyInit": [
             "test_fork_poison_on_lazy_init",
         ],

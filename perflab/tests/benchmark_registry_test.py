@@ -28,7 +28,9 @@ from absl.testing import absltest
 from absl.testing import flagsaver
 from perflab import batch_sweep_benchmarks
 from perflab import export as export_lib
+from perflab import flags as flags_lib
 from perflab import measure as measure_lib
+from perflab import mode as mode_lib
 from perflab import target as target_lib
 from perflab import workload as workload_lib
 from tests import repo_paths
@@ -69,6 +71,7 @@ _BATCH_SWEEP_ENVIRONMENT = "gpu-b200"
 # The batch sweep flags of torch_benchmark_test.
 _BATCH_SWEEP_FLAG = "--batch_sweep"
 _BATCH_SWEEP_ONLY_FLAG = "--batch_sweep_only"
+_BATCH_SWEEP_RUN_MODES_FLAG = f"--{flags_lib.BATCH_SWEEP_RUN_MODES.name}"
 
 # With CUDA graphs, perflab under-reports the peak device memory of a case,
 # which the batch sweep compares across platforms.
@@ -97,6 +100,7 @@ _ACTION_INPUT_RE = re.compile(
     r'^\s+(?:workload_)?action_inputs \{ key: "(\w+)" value: "([^"]*)" \}$'
 )
 _ENVIRONMENT_RE = re.compile(r'^    id: "([^"]+)"$')
+_CONTAINER_IMAGE_RE = re.compile(r'^    container_image: "([^"]+)"$')
 
 
 @dataclasses.dataclass
@@ -125,6 +129,25 @@ def _suite(benchmark: _Benchmark) -> str | None:
   """Returns the sharded suite of `benchmark`, or None if it is not a shard."""
   match = _SHARD_NAME_RE.match(benchmark.name)
   return match.group(1) if match else None
+
+
+def _batch_sweep_run_modes(benchmark: _Benchmark) -> frozenset[str]:
+  """Returns the run modes that a batch sweep shard sweeps.
+
+  Those of its `--batch_sweep_run_modes`, or else the default of the flag.
+
+  Args:
+    benchmark: A batch sweep shard.
+  """
+  prefix = f"{_BATCH_SWEEP_RUN_MODES_FLAG}="
+  values = [
+      flag.removeprefix(prefix)
+      for flag in benchmark.runtime_flags
+      if flag.startswith(prefix)
+  ]
+  if not values:
+    return frozenset(flags_lib.BATCH_SWEEP_RUN_MODES.default)
+  return frozenset(values[-1].split(","))
 
 
 def _parse_registry(text: str) -> list[_Benchmark]:
@@ -355,11 +378,34 @@ class BenchmarkRegistryTest(seed_test_utils.RepeatableTest):
   def test_batch_sweep_shards_cover_every_index_once(self):
     self._assert_shards_cover_every_index_once(_BATCH_SWEEP_SUITE)
 
-  def test_batch_sweep_has_one_shard_per_swept_benchmark(self):
-    # perflab deals the sweep curves round-robin over the shards, so with one
-    # shard per swept benchmark, each shard runs exactly one curve.
+  def test_batch_sweep_sweeps_every_cuda_run_mode(self):
+    # The TPU-vs-GPU comparison pairs the curves of each run mode that both
+    # platforms run, so the B200 sweep sweeps every run mode of CUDA.
+    cuda_run_modes = {
+        mode.value
+        for mode in mode_lib.modes_for(
+            mode_lib.Framework.TORCH, target_lib.DeviceKind.CUDA
+        )
+    }
     shards = [b for b in self.benchmarks if _suite(b) == _BATCH_SWEEP_SUITE]
-    self.assertLen(shards, len(batch_sweep_benchmarks.BATCH_SWEEP_BENCHMARKS))
+    self.assertNotEmpty(shards)
+    for benchmark in shards:
+      with self.subTest(benchmark=benchmark.name):
+        self.assertSetEqual(_batch_sweep_run_modes(benchmark), cuda_run_modes)
+
+  def test_batch_sweep_has_one_shard_per_curve(self):
+    # perflab deals the sweep curves (one per swept benchmark and run mode)
+    # round-robin over the shards, so with one shard per curve, each shard runs
+    # exactly one curve.
+    shards = [b for b in self.benchmarks if _suite(b) == _BATCH_SWEEP_SUITE]
+    self.assertNotEmpty(shards)
+    run_modes = {_batch_sweep_run_modes(b) for b in shards}
+    self.assertLen(run_modes, 1)
+    (run_modes,) = run_modes
+    self.assertLen(
+        shards,
+        len(batch_sweep_benchmarks.BATCH_SWEEP_BENCHMARKS) * len(run_modes),
+    )
 
   def test_only_the_batch_sweep_runs_the_batch_sweep(self):
     for benchmark in self.benchmarks:
@@ -439,6 +485,18 @@ class BenchmarkRegistryTest(seed_test_utils.RepeatableTest):
             # distributed_runner, the only other script that
             # test_registry_is_parsed allows, runs on several devices.
             self.assertGreater(num_devices, 1)
+
+  def test_container_images_are_pinned_by_digest(self):
+    for benchmark in self.benchmarks:
+      for environment, lines in benchmark.environments.items():
+        with self.subTest(benchmark=benchmark.name, environment=environment):
+          images = [
+              match.group(1)
+              for line in lines
+              if (match := _CONTAINER_IMAGE_RE.match(line))
+          ]
+          self.assertLen(images, 1)
+          self.assertRegex(images[0], r"@sha256:[0-9a-f]{64}$")
 
 
 if __name__ == "__main__":

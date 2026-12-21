@@ -526,6 +526,10 @@ ACCURACY_OVERRIDES_VS_GPU = {
     "log_softmax": {
         torch.float32: {"rtol": 5.7e-5, "atol": 8.3e-5},
     },
+    "logaddexp": {
+        torch.complex64: {"rtol": 1.5e-5, "atol": 3.3e-5},
+        torch.float32: {"rtol": 9.8e-5, "atol": 8.1e-5},
+    },
     "logcumsumexp": {
         torch.bfloat16: {"atol": 3.7e-5},
         torch.float16: {"rtol": 1.2e-3, "atol": 5.9e-4},
@@ -615,6 +619,10 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.float16: {"rtol": 1.9e-2, "atol": 1.5e-2},
         torch.float32: {"rtol": 2.0e-2, "atol": 1.7e-2},
     },
+    "nn.functional.linear_cross_entropy": {
+        torch.float16: {"rtol": 9.1e-3, "atol": 1e-2},
+        torch.float32: {"rtol": 9.6e-3, "atol": 1.2e-2},
+    },
     "nn.functional.scaled_dot_product_attention": {
         torch.bfloat16: {"rtol": 3.3e-1, "atol": 4e-1},
         torch.float16: {"rtol": 5e-1, "atol": 5.4e-1},
@@ -654,6 +662,11 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.int64: {"atol": 3.6e-5},
         torch.int8: {"atol": 3.6e-5},
         torch.uint8: {"atol": 3.6e-5},
+    },
+    "torch._scaled_addmm": {
+        torch.bfloat16: {"atol": 9.4e-3},
+        torch.float16: {"rtol": 1.6e-3, "atol": 2.7e-3},
+        torch.float32: {"rtol": 1.9e-3, "atol": 2.7e-3},
     },
     "torch._scaled_grouped_mm": {
         torch.float8_e4m3fn: {"rtol": 9.4e-3, "atol": 4.7e-3},
@@ -834,6 +847,12 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.int64: {"rtol": 2.8e-5},
         torch.int8: {"rtol": 2.8e-5},
         torch.uint8: {"rtol": 2.8e-5},
+    },
+    # TODO(b/584809741): Investigate compiled addcdiv low-precision drift vs.
+    # Inductor decomposition (eager has no override).
+    "addcdiv": {
+        torch.bfloat16: {"rtol": 2e-2, "atol": 2.9e-2},
+        torch.float16: {"rtol": 4.9e-3, "atol": 6.5e-3},
     },
     "addcmul": {
         torch.float16: {"rtol": 1.4e-3, "atol": 1.2e-3},
@@ -1029,6 +1048,10 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
     "log_softmax": {
         torch.float32: {"rtol": 5.7e-5, "atol": 8.3e-5},
     },
+    "logaddexp": {
+        torch.complex64: {"rtol": 1.5e-5, "atol": 3.3e-5},
+        torch.float32: {"rtol": 9.8e-5, "atol": 8.1e-5},
+    },
     "logcumsumexp": {
         torch.bfloat16: {"atol": 3.7e-5},
         torch.float16: {"rtol": 1.2e-3, "atol": 5.9e-4},
@@ -1112,6 +1135,18 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.float16: {"rtol": 1.9e-2, "atol": 1.5e-2},
         torch.float32: {"rtol": 2e-2, "atol": 1.7e-2},
     },
+    "nn.functional.linear_cross_entropy": {
+        torch.bfloat16: {"atol": 9.4e-3},
+        torch.float16: {"rtol": 1.4e-2, "atol": 3.1e-3},
+        torch.float32: {"rtol": 1.2e-2, "atol": 5.4e-3},
+    },
+    # Mirrors eager ACCURACY_OVERRIDES_VS_GPU; op-wide key also applies to
+    # _math.
+    "nn.functional.scaled_dot_product_attention": {
+        torch.bfloat16: {"rtol": 5.8e-1, "atol": 6.7e-1},
+        torch.float16: {"rtol": 3.6e-1, "atol": 8.3e-1},
+        torch.float32: {"rtol": 4.9e-1, "atol": 6.5e-1},
+    },
     "norm": {
         torch.complex64: {"rtol": 5.7e-6},
         torch.float32: {"rtol": 4.9e-6},
@@ -1128,6 +1163,11 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
     },
     "sinh": {
         torch.complex64: {"rtol": 4.6e-6},
+    },
+    "torch._scaled_addmm": {
+        torch.bfloat16: {"atol": 9.4e-3},
+        torch.float16: {"rtol": 1.6e-3, "atol": 2.7e-3},
+        torch.float32: {"rtol": 1.9e-3, "atol": 2.7e-3},
     },
     "torch._scaled_mm": {
         torch.float8_e4m3fn: {"rtol": 9.4e-3, "atol": 4.7e-3},
@@ -1373,6 +1413,11 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
             torch.float16: {"rtol": 3.6e-3, "atol": 5.9e-3},
             torch.float32: {"rtol": 4.1e-3, "atol": 2.5e-3},
         },
+        "nn.functional.linear_cross_entropy": {
+            torch.bfloat16: {"atol": 1.1e-2},
+            torch.float16: {"rtol": 1.4e-2, "atol": 5e-2},
+            torch.float32: {"rtol": 1.9e-2, "atol": 1.9e-2},
+        },
         "nn.functional.pdist": {
             torch.float32: {"rtol": 1.5e-5, "atol": 2.6e-5},
         },
@@ -1595,17 +1640,6 @@ def _skip_logspace_sample(unused_variant: OpVariant, op_input: OpInput) -> bool:
 # TODO(wan): Fix these ops and make this empty.
 SYMBOLIC_SHAPES_KNOWN_FAILURES = {
     # go/keep-sorted start
-    # The CPU control of the fused RNN cells runs their Python reference
-    # (`OpInfo.ref`).
-    "_thnn_fused_gru_cell": (
-        "TorchTPU's autograd pins all input and hidden dims"
-    ),
-    "_thnn_fused_lstm_cell": (
-        "TorchTPU's autograd pins all input and hidden dims"
-    ),
-    "fft.fft": "TorchTPU's FFT pins all input dims",
-    "fft.ifft": "TorchTPU's FFT pins all input dims",
-    "fft.rfft": "TorchTPU's FFT pins all input dims with requires_grad",
     "nn.functional.max_pool1d": "TorchTPU's max_pool pins the channel dim",
     "nn.functional.max_pool2d": (
         "TorchTPU's max_pool pins the channel and spatial dims"
@@ -1615,13 +1649,17 @@ SYMBOLIC_SHAPES_KNOWN_FAILURES = {
     ),
     # go/keep-sorted end
 }
-if oss_utils.is_oss():
-  # The older PyTorch that OSS pins throws on symbolic dims on CPU for the
-  # samples that TorchTPU's FFT fails on, so the check skips those samples and
-  # these ops pass there.
-  del SYMBOLIC_SHAPES_KNOWN_FAILURES["fft.fft"]
-  del SYMBOLIC_SHAPES_KNOWN_FAILURES["fft.ifft"]
-  del SYMBOLIC_SHAPES_KNOWN_FAILURES["fft.rfft"]
+if test_utils.get_torch_version() < (2, 17, 0):
+  # The CPU control of the fused RNN cells runs their Python reference
+  # (`OpInfo.ref`).
+  SYMBOLIC_SHAPES_KNOWN_FAILURES.update({
+      "_thnn_fused_gru_cell": (
+          "TorchTPU's autograd pins all input and hidden dims"
+      ),
+      "_thnn_fused_lstm_cell": (
+          "TorchTPU's autograd pins all input and hidden dims"
+      ),
+  })
 
 
 def _if_tpu_vs_gpu_compiled(true_value: Any, false_value: Any) -> Any:
@@ -1746,7 +1784,36 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("add")
 
   def test_addcdiv(self):
-    self.do_test_op("addcdiv")
+    exclude_inplace_dtypes = _if_tpu_vs_gpu_compiled((torch.bool,), ())
+    if (
+        op_testing.is_tpu_vs_gpu_compiled()
+        and test_utils.get_torch_version() < (2, 12, 0)
+    ):
+      # TODO(b/576283069): Remove once minimum OSS PyTorch version is >= 2.12.0.
+      # Before PyTorch 2.12, Dynamo's TensorVariable.method_addcdiv_ decomposes
+      # addcdiv_ into self.add_(value * (tensor1 / tensor2)), whose FakeTensor
+      # meta check rejects float-to-int in-place promotion (2.12+ uses
+      # inductor_prims.fma + copy_).
+      exclude_inplace_dtypes += _INTEGER_DTYPES
+    self.do_test_op(
+        "addcdiv",
+        # Eager CUDA rejects bool (TorchTPU matches eager); compiled
+        # CUDA/Inductor widens via decomposition (see b/589910660).
+        exclude_dtypes=_if_tpu_vs_gpu_compiled((torch.bool,), ()),
+        exclude_inplace_dtypes=exclude_inplace_dtypes,
+        # Under torch.compile, integer addcdiv_ decomposes to float division
+        # and casts inf/nan from division by zero back to int (undefined
+        # overflow where CUDA and XLA diverge; see b/589923495).
+        skip_if=lambda variant, op_input: (
+            op_testing.is_tpu_vs_gpu_compiled()
+            and variant == OpVariant.INPLACE
+            and isinstance(op_input.input_value, torch.Tensor)
+            and op_input.input_value.dtype in _INTEGER_DTYPES
+            and len(op_input.args) >= 2
+            and isinstance(op_input.args[1], torch.Tensor)
+            and bool(torch.any(torch.eq(op_input.args[1], 0)))
+        ),
+    )
 
   def test_addcmul(self):
     self.do_test_op(
@@ -1871,7 +1938,10 @@ class TestOps(op_testing.OpInfoTestBase):
         # TODO: fix arange() succeeding for complex types (it should
         # fail).
         # TODO: fix arange() returning wrong results for uint8.
-        exclude_dtypes=(torch.uint8,) + COMPLEX_DTYPES,
+        exclude_dtypes=(torch.uint8,) + COMPLEX_DTYPES
+        # Eager CUDA rejects bool (TorchTPU matches eager); compiled
+        # CUDA/Inductor widens via decomposition (see b/589910660).
+        + _if_tpu_vs_gpu_compiled((torch.bool,), ()),
         # NOTE: the test sample contains torch.arange(5), which *should*
         # return a tensor on CPU. Therefore we don't check that the result
         # is on TPU.
@@ -2465,7 +2535,6 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_fill(self):
     self.do_test_op("fill")
 
-  @test_utils.skip_if_asan("b/585576468: Slow / times out in ASAN mode.")
   def test_flatten(self):
     # TODO: check flatten is being properly exercised.
     self.do_test_op("flatten")
@@ -3611,6 +3680,9 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_mean(self):
     self.do_test_op("mean")
 
+  def test_median(self):
+    self.do_test_op("median")
+
   def test_min(self):
     self.do_test_op("min")
 
@@ -3926,7 +3998,15 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("nn.functional.elu")
 
   def test_nn_functional_gelu(self):
-    self.do_test_op("nn.functional.gelu")
+    self.do_test_op(
+        "nn.functional.gelu",
+        # TODO(b/584809741): Eager CUDA rejects integral and complex dtypes
+        # (TorchTPU matches eager); compiled CUDA/Inductor widens via
+        # decomposition (see b/589910660).
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(
+            INTEGRAL_DTYPES + COMPLEX_DTYPES, ()
+        ),
+    )
 
   def test_nn_functional_glu(self):
     self.do_test_op(
@@ -4102,7 +4182,6 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_repeat(self):
     self.do_test_op("repeat")
 
-  @test_utils.skip_if_asan("b/585577001: Slow / times out in ASAN mode.")
   def test_repeat_interleave(self):
     self.do_test_op(
         "repeat_interleave",
@@ -4223,6 +4302,46 @@ class TestOps(op_testing.OpInfoTestBase):
         ),
         check_out_variant=False,
         check_grad=False,
+        max_samples_per_op_dtype=5,
+    )
+
+  @op_testing.min_torch_version(
+      (2, 16),
+      require_attr="_scaled_addmm",
+      require_opinfo="torch._scaled_addmm",
+  )
+  def test_scaled_addmm(self):
+    self.do_test_op(
+        "torch._scaled_addmm",
+        exclude_dtypes=(
+            *INTEGRAL_DTYPES,
+            *COMPLEX_DTYPES,
+            torch.float64,
+        ),
+        check_grad=False,
+        # Override _OSS_SAMPLE_LIMIT to cover all 12 scaled_addmm test samples.
+        max_samples_per_op_dtype=12,
+    )
+
+  # Recorded on Hopper as Blackwell rejects RowWise _scaled_addmm (no row-wise
+  # CUTLASS fallback), whereas Hopper cuBLASLt >= 12.9 supports 2D RowWise.
+  @op_testing.record_gpu_goldens_on(op_testing.GPU_SM90)
+  @op_testing.min_torch_version(
+      (2, 16),
+      require_attr="_scaled_addmm",
+      require_opinfo=("torch._scaled_addmm", "rowwise"),
+  )
+  def test_scaled_addmm_rowwise(self):
+    self.do_test_op(
+        "torch._scaled_addmm",
+        variant_test_name="rowwise",
+        exclude_dtypes=(
+            *INTEGRAL_DTYPES,
+            *COMPLEX_DTYPES,
+            torch.float64,
+        ),
+        check_grad=False,
+        # Override _OSS_SAMPLE_LIMIT to cover all 5 rowwise samples.
         max_samples_per_op_dtype=5,
     )
 
@@ -4961,6 +5080,12 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("_chunk_cat")
 
   @category("foreach")
+  @op_testing.min_torch_version((2, 17), require_opinfo="_foreach_clamp")
+  @op_testing.unimplemented_on_tpu
+  def test_foreach_clamp(self):
+    self.do_test_op("_foreach_clamp")
+
+  @category("foreach")
   @op_testing.unimplemented_on_tpu
   def test_foreach_clone(self):
     self.do_test_op("_foreach_clone")
@@ -5538,9 +5663,13 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_log_softmax_with_dtype(self):
     self.do_test_op("log_softmax", variant_test_name="with_dtype")
 
-  @op_testing.unimplemented_on_tpu
   def test_logaddexp(self):
-    self.do_test_op("logaddexp")
+    self.do_test_op(
+        "logaddexp",
+        # TODO(b/589910660): Eager CUDA rejects _INTEGER_DTYPES (TorchTPU
+        # matches eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(_INTEGER_DTYPES, ()),
+    )
 
   @op_testing.unimplemented_on_tpu
   def test_logaddexp2(self):
@@ -5681,10 +5810,6 @@ class TestOps(op_testing.OpInfoTestBase):
   @op_testing.unimplemented_on_tpu
   def test_max_pool2d_with_indices_backward(self):
     self.do_test_op("max_pool2d_with_indices_backward")
-
-  @op_testing.unimplemented_on_tpu
-  def test_median(self):
-    self.do_test_op("median")
 
   @op_testing.unimplemented_on_tpu
   def test_meshgrid_list_of_tensors(self):
@@ -5895,20 +6020,41 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_nn_functional_layer_norm(self):
     self.do_test_op("nn.functional.layer_norm")
 
-  @op_testing.unimplemented_on_tpu
+  # Upstream sample_inputs_linear_cross_entropy only generates floating-point
+  # samples.
+  @op_testing.min_torch_version(
+      (2, 13),
+      require_attr="nn.functional.linear_cross_entropy",
+      require_opinfo="nn.functional.linear_cross_entropy",
+  )
   def test_nn_functional_linear_cross_entropy(self):
-    self.do_test_op("nn.functional.linear_cross_entropy")
-
-  @op_testing.unimplemented_on_tpu
-  def test_nn_functional_linear_cross_entropy_chunked(self):
     self.do_test_op(
-        "nn.functional.linear_cross_entropy", variant_test_name="chunked"
+        "nn.functional.linear_cross_entropy",
+        exclude_dtypes=COMPLEX_DTYPES + INTEGRAL_DTYPES,
     )
 
-  @op_testing.unimplemented_on_tpu
+  @op_testing.min_torch_version(
+      (2, 14),
+      require_attr="nn.LinearCrossEntropyOptions",
+      require_opinfo=("nn.functional.linear_cross_entropy", "chunked"),
+  )
+  def test_nn_functional_linear_cross_entropy_chunked(self):
+    self.do_test_op(
+        "nn.functional.linear_cross_entropy",
+        variant_test_name="chunked",
+        exclude_dtypes=COMPLEX_DTYPES + INTEGRAL_DTYPES,
+    )
+
+  @op_testing.min_torch_version(
+      (2, 14),
+      require_attr="nn.LinearCrossEntropyOptions",
+      require_opinfo=("nn.functional.linear_cross_entropy", "chunked_none"),
+  )
   def test_nn_functional_linear_cross_entropy_chunked_none(self):
     self.do_test_op(
-        "nn.functional.linear_cross_entropy", variant_test_name="chunked_none"
+        "nn.functional.linear_cross_entropy",
+        variant_test_name="chunked_none",
+        exclude_dtypes=COMPLEX_DTYPES + INTEGRAL_DTYPES,
     )
 
   @op_testing.unimplemented_on_tpu

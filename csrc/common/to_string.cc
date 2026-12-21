@@ -316,6 +316,10 @@ std::string_view ToString(const at::ScalarType scalar_type) {
 #endif
     case at::ScalarType::Float4_e2m1fn_x2:
       return "float4_e2m1fn_x2";
+#if TT_HAS_FLOAT6_E2M3FN_X4
+    case at::ScalarType::Float6_e2m3fn_x4:
+      return "float6_e2m3fn_x4";
+#endif
     // These cases are listed for completeness but should never be reached.
     case at::ScalarType::Undefined:
       return "<undefined>";

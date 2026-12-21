@@ -17,9 +17,11 @@
 #include "csrc/ops/op_builder_utils.h"
 
 #include <algorithm>
+#include <array>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
@@ -47,6 +49,7 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/mlir_error_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
@@ -60,6 +63,7 @@
 #include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Utils/ReshapeOpsUtils.h"
+#include "mlir/IR/AsmState.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -86,6 +90,7 @@
 #include "torch/csrc/distributed/c10d/Types.hpp"
 #include "torch/headeronly/core/ScalarType.h"
 #include "torch/headeronly/util/complex.h"
+#include "tsl/platform/fingerprint.h"
 #include "tsl/platform/path.h"
 #include "xla/mlir/utils/error_util.h"
 #include "xla/pjrt/mlir_to_hlo.h"
@@ -96,20 +101,52 @@ namespace stablehlo = mlir::stablehlo;
 
 namespace {
 
+// Streaming raw_ostream that computes a deterministic 64-bit fingerprint over
+// fixed-size blocks so the result is independent of write chunking and avoids
+// materializing a full MLIR string on the heap.
+class FingerprintOstream final : public llvm::raw_ostream {
+ public:
+  FingerprintOstream() { SetUnbuffered(); }
+
+  [[nodiscard]] FingerprintType Finish() const {
+    FingerprintType fp = fp_;
+    if (buf_len_ > 0) {
+      fp = FingerprintCat(
+          fp,
+          tsl::Fingerprint64(
+              std::string_view(buf_.data(), buf_.size()).substr(0, buf_len_)));
+    }
+    return FingerprintCat(fp, total_bytes_);
+  }
+
+ private:
+  void write_impl(const char* ptr, size_t size) override {
+    total_bytes_ += size;
+    while (size > 0) {
+      const size_t copy_len = std::min(size, buf_.size() - buf_len_);
+      std::memcpy(buf_.data() + buf_len_, ptr, copy_len);
+      buf_len_ += copy_len;
+      ptr += copy_len;
+      size -= copy_len;
+      if (buf_len_ == buf_.size()) {
+        fp_ = FingerprintCat(fp_, tsl::Fingerprint64(std::string_view(
+                                      buf_.data(), buf_.size())));
+        buf_len_ = 0;
+      }
+    }
+  }
+
+  uint64_t current_pos() const override { return total_bytes_; }
+
+  std::array<char, 4096> buf_;
+  size_t buf_len_ = 0;
+  uint64_t total_bytes_ = 0;
+  FingerprintType fp_ = 0;
+};
+
 template <typename T>
 std::complex<T> ToStdComplex(const c10::complex<T>& complex_value) {
   return std::complex<T>(complex_value.real(), complex_value.imag());
-}
-
-[[nodiscard]] std::string FormatElementTypeForError(
-    const mlir::Type element_type) {
-  if (const absl::StatusOr<mlir::ElementType> converted_element_type =
-          ConvertTo<mlir::ElementType>(element_type);
-      converted_element_type.ok()) {
-    return std::string(
-        torch_tpu::FormatElementTypeForError(*converted_element_type));
-  }
-  return ToString(element_type);
 }
 
 [[nodiscard]] std::string FormatTensorForError(
@@ -505,6 +542,41 @@ mlir::MlirOp RestoreDynamicDimSizes(
   return operand;
 }
 
+mlir::MlirOp SetDividedDynamicDimSize(
+    mlir::MlirOp operand, const int64_t dim,
+    const mlir::stablehlo::DimensionInfo& source_dim, const int32_t divisor) {
+  ABSL_CHECK_GT(divisor, 0)  // CRASH_OK=internal invariant.
+      << "Expected positive divisor, got " << divisor
+      << ". This is a TorchTPU bug.";
+  const Dimensions operand_shape = GetStaticShape(operand);
+  ABSL_CHECK_GE(dim, 0)  // CRASH_OK=internal invariant.
+      << "Expected non-negative dim, got " << dim
+      << ". This is a TorchTPU bug.";
+  ABSL_CHECK_LT(  // CRASH_OK=internal invariant.
+      dim, static_cast<int64_t>(operand_shape.size()))
+      << "Expected dim < operand rank " << operand_shape.size() << ", got "
+      << dim << ". This is a TorchTPU bug.";
+  ABSL_CHECK_EQ(source_dim.size % divisor, 0)  // CRASH_OK=internal invariant.
+      << "Expected source_dim size " << source_dim.size
+      << " to be divisible by " << divisor << ". This is a TorchTPU bug.";
+  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+      operand_shape[dim], source_dim.size / divisor)
+      << "Expected operand dim " << dim << " bound " << operand_shape[dim]
+      << " to equal " << (source_dim.size / divisor)
+      << ". This is a TorchTPU bug.";
+  if (!source_dim.boundOp.has_value()) {
+    return operand;
+  }
+  mlir::MlirBuilder& builder = operand.getBuilder();
+  mlir::MlirOp bound_op(builder, *source_dim.boundOp);
+  mlir::MlirOp source_size =
+      mlir::stablehlo::GetDimensionSize(bound_op, source_dim.boundOpDim);
+  mlir::MlirOp divisor_op =
+      MakeScalarConstant(builder, divisor, mlir::ElementType::I32);
+  mlir::MlirOp divided_size = mlir::stablehlo::Div(source_size, divisor_op);
+  return mlir::stablehlo::SetDimensionSize(operand, divided_size, dim);
+}
+
 mlir::MlirOp Slice(
     mlir::MlirOp input, absl::Span<const int64_t> start_indices,
     absl::Span<const int64_t> limit_indices, absl::Span<const int64_t> strides,
@@ -526,6 +598,32 @@ mlir::MlirOp Slice(
   mlir::MlirOp sliced =
       mlir::stablehlo::Slice(static_input.op, starts, limits, slice_strides);
   return RestoreDynamicDimSizes(sliced, out_runtime_sizes);
+}
+
+mlir::MlirOp DynamicSlice(mlir::MlirOp input,
+                          absl::Span<const mlir::MlirOp> start_indices,
+                          absl::Span<const int64_t> slice_sizes) {
+  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
+  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+      static_cast<int64_t>(start_indices.size()), input_type.getRank())
+      << "Expected start_indices to match input rank. This is a TorchTPU bug.";
+  ABSL_CHECK_EQ(  // CRASH_OK=internal invariant.
+      static_cast<int64_t>(slice_sizes.size()), input_type.getRank())
+      << "Expected slice_sizes to match input rank. This is a TorchTPU bug.";
+  const llvm::ArrayRef<mlir::MlirOp> starts(start_indices.data(),
+                                            start_indices.size());
+  const llvm::ArrayRef<int64_t> sizes(slice_sizes.data(), slice_sizes.size());
+  mlir::MlirOp sliced = mlir::stablehlo::DynamicSlice(input, starts, sizes);
+  if (input_type.hasStaticShape()) {
+    return sliced;
+  }
+  stablehlo::Dimensions dims = GetDimensions(input);
+  for (int64_t dim = 0; dim < input_type.getRank(); ++dim) {
+    if (slice_sizes[dim] == 1 || slice_sizes[dim] != dims[dim].size) {
+      dims[dim].boundOp = std::nullopt;
+    }
+  }
+  return BoundFromDimensions(sliced, dims);
 }
 
 mlir::MlirOp FillPastRuntimeSizes(
@@ -628,6 +726,48 @@ std::string DebugString(mlir::Operation* absl_nonnull op,
       opts == DebugStringOptions::kEnableDebugInfo ? true : false;
   op->print(stream, mlir::OpPrintingFlags().enableDebugInfo(enable_debug_info));
   return result;
+}
+
+FingerprintType FingerprintModuleForCacheKey(mlir::ModuleOp module) {
+  FingerprintOstream os;
+  // `OpPrintingFlags()` applies MLIR's `llvm::cl` printer options once
+  // `mlir::registerAsmPrinterCLOptions()` has run, so pin every flag that
+  // changes the printed text: eliding constants or skipping regions would make
+  // distinct modules collide, and the others would make keys depend on
+  // locations or process-wide flags. `printLargeElementsAttrWithHex()` keeps
+  // MLIR's default hex threshold, and `assumeVerified(false)` keeps printing
+  // modules that fail verification in generic form.
+  mlir::OpPrintingFlags flags;
+  flags.elideLargeElementsAttrs(std::numeric_limits<int64_t>::max())
+      .printLargeElementsAttrWithHex()
+      .enableDebugInfo(false)
+      .printGenericOpForm(false)
+      .skipRegions(false)
+      .assumeVerified(false)
+      .printValueUsers(false)
+      .printUniqueSSAIDs(false)
+      .printNameLocAsPrefix(false)
+      .alwaysUseAliases(false);
+  mlir::AsmState state(module, flags);
+  os << "module";
+  if (const mlir::Attribute dlti = module.getDltiAttr()) {
+    os << " <{dlti = ";
+    dlti.print(os, state);
+    os << "}>";
+  }
+  const mlir::DictionaryAttr discardable_attrs =
+      module->getDiscardableAttrDictionary();
+  if (!discardable_attrs.empty()) {
+    os << " attributes ";
+    discardable_attrs.print(os, state);
+  }
+  os << " {\n";
+  for (mlir::Operation& op : module.getBody()->getOperations()) {
+    op.print(os, state);
+    os << '\n';
+  }
+  os << "}\n";
+  return os.Finish();
 }
 
 absl::StatusOr<std::string> SerializeBytecode(mlir::ModuleOp module) {
@@ -927,7 +1067,7 @@ absl::StatusOr<mlir::DenseElementsAttr> MakeConstantAttr(
   }
   return TT_ERROR(error::kInvalidArgument)
          << "unsupported scalar constant dtype "
-         << torch_tpu::FormatElementTypeForError(element_type);
+         << FormatElementTypeForError(element_type);
 }
 
 }  // namespace
@@ -2211,39 +2351,40 @@ absl::StatusOr<mlir::MlirOp> PromoteFloatDtype(
   return CastIfNeeded(op, min_precision);
 }
 
-absl::StatusOr<mlir::MlirOp> BuildRngStateUpdateShlo(mlir::MlirOp state,
-                                                     int64_t num_elements,
-                                                     int64_t bit_width) {
+absl::StatusOr<uint64_t> ComputePhiloxStepCount(const int64_t num_elements,
+                                                const int64_t bit_width) {
   ABSL_CHECK_GE(num_elements, 0)  // CRASH_OK
-      << "num_elements must be non-negative.";
-  ABSL_CHECK_GE(bit_width, 0) << "bit_width must be non-negative.";  // CRASH_OK
+      << "Expected num_elements >= 0. This is a TorchTPU bug.";
+  ABSL_CHECK_GE(bit_width, 0)  // CRASH_OK
+      << "Expected bit_width >= 0. This is a TorchTPU bug.";
 
   // Do the computation as unsigned numbers to match CUDA behavior.
   const uint64_t num_elements_u64 = static_cast<uint64_t>(num_elements);
   const uint64_t bit_width_u64 = static_cast<uint64_t>(bit_width);
-
-  auto& builder = state.getBuilder();
 
   // Note that num_bits = num_elements * bit_width.
   // Each Philox step consumes 128 bits of randomness and increments the offset
   // by 1.
   TT_ASSIGN_OR_RETURN(const uint64_t num_bits_u64,
                       SafeMultiply(num_elements_u64, bit_width_u64));
-  // Round up to the nearest multiple of 128. We deliberately want overflows to
-  // wrap around, matching CUDA behavior.
-  const uint64_t increment_val_u64 = (num_bits_u64 + 127u) / 128u;
+  // Ceiling division by 128 without overflowing `num_bits_u64 + 127` near
+  // `UINT64_MAX`.
+  return num_bits_u64 / 128u + (num_bits_u64 % 128u != 0 ? 1u : 0u);
+}
 
-  // Create a constant tensor [0, increment_val]
-  mlir::RankedTensorType tensor_ui64_type =
+mlir::MlirOp BuildRngStepOffsetShlo(mlir::MlirOp state,
+                                    const uint64_t step_offset) {
+  auto& builder = state.getBuilder();
+  const mlir::RankedTensorType tensor_ui64_type =
       mlir::makeTensorType(builder.getContext(), {2}, mlir::ElementType::UI64);
-  mlir::DenseElementsAttr value_attr = mlir::DenseElementsAttr::get(
-      tensor_ui64_type, llvm::ArrayRef<uint64_t>({0, increment_val_u64}));
+  const mlir::DenseElementsAttr value_attr = mlir::DenseElementsAttr::get(
+      tensor_ui64_type, llvm::ArrayRef<uint64_t>({0, step_offset}));
   mlir::MlirOp increment_tensor =
       mlir::stablehlo::Constant(builder, value_attr);
 
   // output_state[0] = initial_state[0] + 0
-  // output_state[1] = initial_state[1] + increment_val_u64
-  return {{mlir::stablehlo::Add(state, increment_tensor)}};
+  // output_state[1] = initial_state[1] + step_offset
+  return mlir::stablehlo::Add(state, increment_tensor);
 }
 
 //////

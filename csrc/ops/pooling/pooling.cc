@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -362,10 +363,60 @@ int64_t GetSingleDim(const int64_t in, const int64_t i,
 
 }  // namespace
 
+absl::Status ValidatePoolingParams(const int64_t spatial_dim_count,
+                                   at::IntArrayRef kernel_size,
+                                   at::IntArrayRef stride,
+                                   at::IntArrayRef padding,
+                                   at::IntArrayRef dilation) {
+  struct NamedParam {
+    const char* name;
+    at::IntArrayRef values;
+    bool allow_empty;
+  };
+  const NamedParam params[] = {
+      {"kernel_size", kernel_size, /*allow_empty=*/false},
+      {"stride", stride, /*allow_empty=*/true},
+      {"padding", padding, /*allow_empty=*/false},
+      {"dilation", dilation, /*allow_empty=*/false},
+  };
+  for (const NamedParam& param : params) {
+    const int64_t size = static_cast<int64_t>(param.values.size());
+    const bool valid_size = (param.allow_empty && size == 0) || size == 1 ||
+                            size == spatial_dim_count;
+    TT_RET_CHECK(valid_size, error::kInvalidArgument)
+        << "expected " << param.name << " to have size "
+        << (param.allow_empty ? "0, 1, or " : "1 or ") << spatial_dim_count
+        << ", got " << size;
+    for (const int64_t value : param.values) {
+      // TODO(b/563402379): Remove the parenthesized suffix once
+      // https://github.com/pytorch/pytorch/issues/209222 relaxes the
+      // assertRaisesRegex check in test/nn/test_pooling.py for PrivateUse1.
+      TT_RET_CHECK(value >= std::numeric_limits<int>::min() &&
+                       value <= std::numeric_limits<int>::max(),
+                   error::kInvalidArgument)
+          << "expected " << param.name << " element to fit in the int32 range ["
+          << std::numeric_limits<int>::min() << ", "
+          << std::numeric_limits<int>::max() << "], got " << value
+          << " (value cannot be converted to type int without overflow)";
+    }
+  }
+  for (const int64_t k : kernel_size) {
+    // TODO(b/563402379): Remove the parenthesized suffix once
+    // https://github.com/pytorch/pytorch/issues/209222 relaxes the
+    // assertRaisesRegex check in test/nn/test_pooling.py for PrivateUse1.
+    TT_RET_CHECK(k > 0, error::kInvalidArgument)
+        << "expected kernel_size element to be > 0, got " << k
+        << " (kernel size should be greater than zero)";
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<Dimensions> GetPoolingOutputSize(
     at::IntArrayRef input_size, at::IntArrayRef kernel_size,
     at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation,
     const bool ceil_mode, const int64_t spatial_dim_count) {
+  TT_RETURN_IF_ERROR(ValidatePoolingParams(spatial_dim_count, kernel_size,
+                                           stride, padding, dilation));
   const int64_t dims_num = input_size.size();
   TT_RET_CHECK(
       dims_num == spatial_dim_count + 1 || dims_num == spatial_dim_count + 2,

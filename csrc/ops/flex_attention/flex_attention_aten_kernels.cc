@@ -77,6 +77,9 @@ struct FlexAttnConfig {
   // StableHLO modules over one [q_block, kv_block] tile (empty: no mod).
   std::string score_mod_mlir;  // @main(score f32, b, h, q_idx, kv_idx) -> f32
   std::string mask_mod_mlir;   // @main(b, h, q_idx, kv_idx) -> i1
+  // The VJP of the score_mod, for the backward kernels. Empty if there is no
+  // score_mod. @main(score f32, b, h, q_idx, kv_idx, grad f32) -> f32
+  std::string score_mod_vjp_mlir;
 
   int64_t num_q_blocks() const { return q_len / q_block; }
   int64_t num_kv_blocks() const { return kv_len / kv_block; }
@@ -157,35 +160,64 @@ ForwardGridMaps MakeForwardGridMaps(const FlexAttnConfig& c) {
   };
 }
 
+// The index inputs of the mods (b, h, q_idx and kv_idx) for the tile of query
+// head `head`, query block `q_blk` and key block `kv_blk`.
+struct ModTile {
+  kiln::Tile b, h, q_idx, kv_idx;
+};
+ModTile MakeModTile(const FlexAttnConfig& c, kiln::Scalar head,
+                    kiln::Scalar q_blk, kiln::Scalar kv_blk) {
+  const llvm::SmallVector<int64_t, 2> shape = {c.q_block, c.kv_block};
+  return {
+      .b = kiln::Splat(kiln::ProgramId(kBatchAxis), shape),
+      .h = kiln::Splat(head, shape),
+      .q_idx = (kiln::Iota(kiln::i32(c.q_block, 1), 0) + q_blk * c.q_block)
+                   .BroadcastTo(shape),
+      .kv_idx = (kiln::Iota(kiln::i32(1, c.kv_block), 1) + kv_blk * c.kv_block)
+                    .BroadcastTo(shape),
+  };
+}
+
 // Applies the score / mask mods to the scores `s` (natural units) of the
 // tile of query head `head`, query block `q_blk` and key block `kv_blk`.
 absl::StatusOr<kiln::Tile> ApplyMods(const FlexAttnConfig& c, kiln::Tile s,
                                      kiln::Scalar head, kiln::Scalar q_blk,
                                      kiln::Scalar kv_blk) {
   if (c.score_mod_mlir.empty() && c.mask_mod_mlir.empty()) return s;
-  // The mods were traced at the full tile shape (see mod_to_mlir).
-  const llvm::ArrayRef<int64_t> shape = s.dims();
-  const kiln::Tile b = kiln::Splat(kiln::ProgramId(kBatchAxis), shape);
-  const kiln::Tile h = kiln::Splat(head, shape);
-  const kiln::Tile q_idx =
-      (kiln::Iota(kiln::i32(c.q_block, 1), 0) + q_blk * c.q_block)
-          .BroadcastTo(shape);
-  const kiln::Tile kv_idx =
-      (kiln::Iota(kiln::i32(1, c.kv_block), 1) + kv_blk * c.kv_block)
-          .BroadcastTo(shape);
+  const ModTile t = MakeModTile(c, head, q_blk, kv_blk);
   // s = score_mod(s, b, h, q_idx, kv_idx)
   if (!c.score_mod_mlir.empty()) {
     TT_ASSIGN_OR_RETURN(
-        s, kiln::SpliceStablehlo(c.score_mod_mlir, {s, b, h, q_idx, kv_idx}));
+        s, kiln::SpliceStablehlo(c.score_mod_mlir,
+                                 {s, t.b, t.h, t.q_idx, t.kv_idx}));
   }
   // s = mask_mod(b, h, q_idx, kv_idx) ? s : -inf
   if (!c.mask_mod_mlir.empty()) {
     TT_ASSIGN_OR_RETURN(
         const kiln::Tile keep,
-        kiln::SpliceStablehlo(c.mask_mod_mlir, {b, h, q_idx, kv_idx}));
+        kiln::SpliceStablehlo(c.mask_mod_mlir, {t.b, t.h, t.q_idx, t.kv_idx}));
     s = Select(keep, s, kiln::NInf(s.shape()));
   }
   return s;
+}
+
+// Returns the gradient of the raw `scores` of the tile, from the gradient of
+// the modded scores: ds_raw = ds_modded * d score_mod / d scores.
+absl::StatusOr<kiln::Tile> ScoreModVjp(const FlexAttnConfig& c,
+                                       kiln::Tile scores, kiln::Tile ds_modded,
+                                       kiln::Scalar head, kiln::Scalar q_blk,
+                                       kiln::Scalar kv_blk) {
+  if (c.score_mod_vjp_mlir.empty()) return ds_modded;
+  const ModTile t = MakeModTile(c, head, q_blk, kv_blk);
+  TT_ASSIGN_OR_RETURN(
+      const kiln::Tile ds_raw,
+      kiln::SpliceStablehlo(c.score_mod_vjp_mlir,
+                            {scores, t.b, t.h, t.q_idx, t.kv_idx, ds_modded}));
+  // Masked scores get no gradient: their ds_modded is 0. But the VJP multiplies
+  // it by the slope of the score_mod, and 0 * inf or 0 * NaN is NaN. This
+  // happens when the score_mod is only valid where the mask keeps the score.
+  // Without this select, one NaN would spread to a whole row of dQ or dK.
+  return Select(ds_modded == kiln::Zeros(ds_modded.shape()), 0.0, ds_raw);
 }
 
 // Flex attention forward: flash attention that visits only the KV blocks
@@ -309,18 +341,24 @@ absl::StatusOr<kiln::Kernel> BuildFlexAttentionKernel(const FlexAttnConfig& c) {
 }
 
 // P and dS of one [q_block, kv_block] tile, shared by the backward kernels.
-// `s` holds the scores after the mods, in log2 units; `d_out` is dO
-// [q_block, Dv], `v` is V [kv_block, Dv] and `nt` computes A B^T. Per query
+// The tile is the one of query head `head`, query block `q_blk` and key block
+// `kv_blk`. `d_out` is dO [q_block, Dv] and `nt` computes A B^T. Per query
 // row, lse = log2(sum_j 2^s_j) is the forward's softmax normalizer and
 // di = rowsum(dO * O).
 struct ProbsAndGrads {
   kiln::Tile p;   // P = softmax(S)
-  kiln::Tile ds;  // dS, the gradient of the scores
+  kiln::Tile ds;  // dS, the gradient of the raw scores
 };
-ProbsAndGrads RecomputeProbsAndGrads(const FlexAttnConfig& c, kiln::Tile s,
-                                     kiln::VmemRef lse_ref,
-                                     kiln::VmemRef di_ref, kiln::Tile d_out,
-                                     kiln::Tile v, const kiln::DotOptions& nt) {
+absl::StatusOr<ProbsAndGrads> RecomputeProbsAndGrads(
+    const FlexAttnConfig& c, kiln::Tile q, kiln::Tile k, kiln::Tile v,
+    kiln::Tile d_out, kiln::VmemRef lse_ref, kiln::VmemRef di_ref,
+    kiln::Scalar head, kiln::Scalar q_blk, kiln::Scalar kv_blk,
+    const kiln::DotOptions& nt) {
+  // Recompute the forward's scores S = Q K^T * scale, with the mods.
+  const kiln::Tile scores = kiln::Dot(q, k, nt) * c.scale;
+  TT_ASSIGN_OR_RETURN(const kiln::Tile modded,
+                      ApplyMods(c, scores, head, q_blk, kv_blk));
+  const kiln::Tile s = modded * kLog2e;  // log2 units, like lse
   // lse and di hold one value per query row: broadcast them across the KV
   // columns of the tile.
   const llvm::SmallVector<int64_t, 2> tile = {c.q_block, c.kv_block};
@@ -337,7 +375,10 @@ ProbsAndGrads RecomputeProbsAndGrads(const FlexAttnConfig& c, kiln::Tile s,
   const kiln::Tile dp = kiln::Dot(d_out, v, nt);
   // dS = P * (dP - di): back through the softmax, where
   // di = rowsum(dO * O) is the P-weighted mean of dP over the row.
-  return {p, p * (dp - di)};
+  // Then back through the score_mod.
+  TT_ASSIGN_OR_RETURN(const kiln::Tile ds, ScoreModVjp(c, scores, p * (dp - di),
+                                                       head, q_blk, kv_blk));
+  return ProbsAndGrads{p, ds};
 }
 
 // Grid axes of the dK / dV kernel.
@@ -472,25 +513,20 @@ absl::StatusOr<kiln::Kernel> BuildFlexAttentionDkvKernel(
           const kiln::Tile k = kiln::Load(k_ref(0, 0));
           const kiln::Tile v = kiln::Load(v_ref(0, 0));
           const kiln::Tile d_out = kiln::Load(do_ref(0, 0));  // dO
-          // Recompute the forward's scores S = Q K^T * scale, with the mask.
-          const kiln::Tile scores = kiln::Dot(q, k, nt) * c.scale;
-          absl::StatusOr<kiln::Tile> modded = ApplyMods(
-              c, scores, DkvQHead(c), CurrentQBlock(q_num_blocks, q_indices, c),
-              kiln::ProgramId(kKvBlockAxis));
-          if (!modded.ok()) {
-            mod_status = modded.status();
-            return;  // The kernel is discarded below.
+          absl::StatusOr<ProbsAndGrads> pg = RecomputeProbsAndGrads(
+              c, q, k, v, d_out, lse_ref, di_ref, DkvQHead(c),
+              CurrentQBlock(q_num_blocks, q_indices, c),
+              kiln::ProgramId(kKvBlockAxis), nt);
+          if (!pg.ok()) {
+            mod_status = pg.status();
+            return;  // Returned after CreateKernel, below.
           }
-          const kiln::Tile s = *modded * kLog2e;  // log2 units, like lse
-
-          const auto [p, ds] =
-              RecomputeProbsAndGrads(c, s, lse_ref, di_ref, d_out, v, nt);
           // dV += P^T dO and dK += dS^T Q * scale.
           kiln::Store(dv_acc, kiln::Load(dv_acc) +
-                                  kiln::Dot(p.AsType(c.dtype), d_out, tn));
+                                  kiln::Dot(pg->p.AsType(c.dtype), d_out, tn));
           kiln::Store(dk_acc,
                       kiln::Load(dk_acc) +
-                          kiln::Dot(ds.AsType(c.dtype), q, tn) * c.scale);
+                          kiln::Dot(pg->ds.AsType(c.dtype), q, tn) * c.scale);
         });
 
         // Last query block of the group's last head: the sums are complete.
@@ -568,23 +604,18 @@ absl::StatusOr<kiln::Kernel> BuildFlexAttentionDqKernel(
           const kiln::Tile k = kiln::Load(k_ref(0, 0));
           const kiln::Tile v = kiln::Load(v_ref(0, 0));
           const kiln::Tile d_out = kiln::Load(do_ref(0, 0));  // dO
-          // Recompute the forward's scores S = Q K^T * scale, with the mask.
-          const kiln::Tile scores = kiln::Dot(q, k, nt) * c.scale;
-          absl::StatusOr<kiln::Tile> modded =
-              ApplyMods(c, scores, kiln::ProgramId(kHeadAxis),
-                        kiln::ProgramId(kQBlockAxis),
-                        CurrentKvBlock(kv_num_blocks, kv_indices, c));
-          if (!modded.ok()) {
-            mod_status = modded.status();
-            return;  // The kernel is discarded below.
+          absl::StatusOr<ProbsAndGrads> pg = RecomputeProbsAndGrads(
+              c, q, k, v, d_out, lse_ref, di_ref, kiln::ProgramId(kHeadAxis),
+              kiln::ProgramId(kQBlockAxis),
+              CurrentKvBlock(kv_num_blocks, kv_indices, c), nt);
+          if (!pg.ok()) {
+            mod_status = pg.status();
+            return;  // Returned after CreateKernel, below.
           }
-          const kiln::Tile s = *modded * kLog2e;  // log2 units, like lse
-          const kiln::Tile ds =
-              RecomputeProbsAndGrads(c, s, lse_ref, di_ref, d_out, v, nt).ds;
           // dQ += dS K * scale.
           kiln::Store(dq_acc,
                       kiln::Load(dq_acc) +
-                          kiln::Dot(ds.AsType(c.dtype), k, nn) * c.scale);
+                          kiln::Dot(pg->ds.AsType(c.dtype), k, nn) * c.scale);
         });
 
         // Last KV block of the row: the sum is complete.
@@ -612,7 +643,7 @@ absl::StatusOr<FlexAttnConfig> MakeConfig(
     const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
     int64_t mask_batch, int64_t mask_heads, int64_t q_block, int64_t kv_block,
     double scale, std::string_view score_mod_mlir,
-    std::string_view mask_mod_mlir) {
+    std::string_view mask_mod_mlir, std::string_view score_mod_vjp_mlir) {
   TT_RET_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4,
                error::kInvalidArgument)
       << "expected 4D q, k and v, got " << q.dim() << "D, " << k.dim()
@@ -660,6 +691,7 @@ absl::StatusOr<FlexAttnConfig> MakeConfig(
       .scale = static_cast<float>(scale),
       .score_mod_mlir = std::string(score_mod_mlir),
       .mask_mod_mlir = std::string(mask_mod_mlir),
+      .score_mod_vjp_mlir = std::string(score_mod_vjp_mlir),
   };
   return c;
 }
@@ -698,6 +730,17 @@ absl::Status ValidateGradOut(const at::Tensor& grad_out, const at::Tensor& q,
   return absl::OkStatus();
 }
 
+// Checks that the backward gets the score_mod and its VJP together. With only
+// one of them, the gradients would be wrong.
+absl::Status ValidateScoreModVjp(const FlexAttnConfig& c) {
+  TT_RET_CHECK(c.score_mod_mlir.empty() == c.score_mod_vjp_mlir.empty(),
+               error::kInvalidArgument)
+      << "expected score_mod_mlir and score_mod_vjp_mlir to be both empty or "
+         "both set, got only "
+      << (c.score_mod_mlir.empty() ? "score_mod_vjp_mlir" : "score_mod_mlir");
+  return absl::OkStatus();
+}
+
 absl::StatusOr<std::tuple<at::Tensor, at::Tensor>> FlexAttentionFwdImpl(
     const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
     const at::Tensor& kv_num_blocks, const at::Tensor& kv_indices,
@@ -707,7 +750,7 @@ absl::StatusOr<std::tuple<at::Tensor, at::Tensor>> FlexAttentionFwdImpl(
   TT_ASSIGN_OR_RETURN(
       const FlexAttnConfig config,
       MakeConfig(q, k, v, mask_batch, mask_heads, q_block, kv_block, scale,
-                 score_mod_mlir, mask_mod_mlir));
+                 score_mod_mlir, mask_mod_mlir, /*score_mod_vjp_mlir=*/""));
   TT_RETURN_IF_ERROR(
       ValidateTables(kv_num_blocks, kv_indices,
                      mask_batch * mask_heads * config.num_q_blocks(),
@@ -768,14 +811,18 @@ absl::StatusOr<std::tuple<at::Tensor, at::Tensor>> FlexAttentionBwdDkvImpl(
     const at::Tensor& grad_out, const at::Tensor& lse, const at::Tensor& di,
     const at::Tensor& q_num_blocks, const at::Tensor& q_indices,
     int64_t mask_batch, int64_t mask_heads, int64_t q_block, int64_t kv_block,
-    double scale, std::string_view mask_mod_mlir, OpParamCacheKeys param_keys) {
-  TT_ASSIGN_OR_RETURN(const FlexAttnConfig config,
-                      MakeConfig(q, k, v, mask_batch, mask_heads, q_block,
-                                 kv_block, scale, "", mask_mod_mlir));
+    double scale, std::string_view score_mod_mlir,
+    std::string_view mask_mod_mlir, std::string_view score_mod_vjp_mlir,
+    OpParamCacheKeys param_keys) {
+  TT_ASSIGN_OR_RETURN(
+      const FlexAttnConfig config,
+      MakeConfig(q, k, v, mask_batch, mask_heads, q_block, kv_block, scale,
+                 score_mod_mlir, mask_mod_mlir, score_mod_vjp_mlir));
   TT_RETURN_IF_ERROR(ValidateTables(
       q_num_blocks, q_indices, mask_batch * mask_heads * config.num_kv_blocks(),
       config.num_q_blocks(), "q_num_blocks", "q_indices"));
   TT_RETURN_IF_ERROR(ValidateGradOut(grad_out, q, config));
+  TT_RETURN_IF_ERROR(ValidateScoreModVjp(config));
 
   const Dimensions dk_dims = {config.batch, config.kv_heads, config.kv_len,
                               config.qk_dim};
@@ -802,7 +849,8 @@ absl::StatusOr<std::tuple<at::Tensor, at::Tensor>> FlexAttentionBwdDkvImpl(
         CreateKilnCustomCallOp(
             builder.getOpBuilder(), builder.getLoc(), std::move(kernel),
             operands, result_types, VmemLimitBytes(),
-            /*needs_hlo_passes=*/!config.mask_mod_mlir.empty()));
+            /*needs_hlo_passes=*/!config.score_mod_mlir.empty() ||
+                !config.mask_mod_mlir.empty()));
     DynamicMlirOpResults results;
     results.push_back(mlir::MlirOp(builder, custom_call.getResult(0)));
     results.push_back(mlir::MlirOp(builder, custom_call.getResult(1)));
@@ -831,15 +879,19 @@ absl::StatusOr<at::Tensor> FlexAttentionBwdDqImpl(
     const at::Tensor& grad_out, const at::Tensor& lse, const at::Tensor& di,
     const at::Tensor& kv_num_blocks, const at::Tensor& kv_indices,
     int64_t mask_batch, int64_t mask_heads, int64_t q_block, int64_t kv_block,
-    double scale, std::string_view mask_mod_mlir, OpParamCacheKeys param_keys) {
-  TT_ASSIGN_OR_RETURN(const FlexAttnConfig config,
-                      MakeConfig(q, k, v, mask_batch, mask_heads, q_block,
-                                 kv_block, scale, "", mask_mod_mlir));
+    double scale, std::string_view score_mod_mlir,
+    std::string_view mask_mod_mlir, std::string_view score_mod_vjp_mlir,
+    OpParamCacheKeys param_keys) {
+  TT_ASSIGN_OR_RETURN(
+      const FlexAttnConfig config,
+      MakeConfig(q, k, v, mask_batch, mask_heads, q_block, kv_block, scale,
+                 score_mod_mlir, mask_mod_mlir, score_mod_vjp_mlir));
   TT_RETURN_IF_ERROR(
       ValidateTables(kv_num_blocks, kv_indices,
                      mask_batch * mask_heads * config.num_q_blocks(),
                      config.num_kv_blocks(), "kv_num_blocks", "kv_indices"));
   TT_RETURN_IF_ERROR(ValidateGradOut(grad_out, q, config));
+  TT_RETURN_IF_ERROR(ValidateScoreModVjp(config));
 
   const Dimensions dq_dims = {config.batch, config.q_heads, config.q_len,
                               config.qk_dim};
@@ -863,7 +915,8 @@ absl::StatusOr<at::Tensor> FlexAttentionBwdDqImpl(
         CreateKilnCustomCallOp(
             builder.getOpBuilder(), builder.getLoc(), std::move(kernel),
             operands, result_types, VmemLimitBytes(),
-            /*needs_hlo_passes=*/!config.mask_mod_mlir.empty()));
+            /*needs_hlo_passes=*/!config.score_mod_mlir.empty() ||
+                !config.mask_mod_mlir.empty()));
     DynamicMlirOpResults results;
     results.push_back(mlir::MlirOp(builder, custom_call.getResult(0)));
     return results;
@@ -911,39 +964,43 @@ std::tuple<at::Tensor, at::Tensor> FlexAttentionBwdDkv(
     const at::Tensor& grad_out, const at::Tensor& lse, const at::Tensor& di,
     const at::Tensor& q_num_blocks, const at::Tensor& q_indices,
     int64_t mask_batch, int64_t mask_heads, int64_t q_block, int64_t kv_block,
-    double scale, std::string_view mask_mod_mlir) {
-  TT_KERNEL(OpName::kFlexAttentionBwdDkv, param_keys,
-            (q, k, v, grad_out, lse, di, q_num_blocks, q_indices, mask_batch,
-             mask_heads, q_block, kv_block, scale, mask_mod_mlir),
-            {
-              TT_ASSIGN_OR_THROW(
-                  auto results,
-                  FlexAttentionBwdDkvImpl(
-                      q, k, v, grad_out, lse, di, q_num_blocks, q_indices,
-                      mask_batch, mask_heads, q_block, kv_block, scale,
-                      mask_mod_mlir, std::move(param_keys)));
-              return results;
-            });
+    double scale, std::string_view score_mod_mlir,
+    std::string_view mask_mod_mlir, std::string_view score_mod_vjp_mlir) {
+  TT_KERNEL(
+      OpName::kFlexAttentionBwdDkv, param_keys,
+      (q, k, v, grad_out, lse, di, q_num_blocks, q_indices, mask_batch,
+       mask_heads, q_block, kv_block, scale, score_mod_mlir, mask_mod_mlir,
+       score_mod_vjp_mlir),
+      {
+        TT_ASSIGN_OR_THROW(
+            auto results,
+            FlexAttentionBwdDkvImpl(
+                q, k, v, grad_out, lse, di, q_num_blocks, q_indices, mask_batch,
+                mask_heads, q_block, kv_block, scale, score_mod_mlir,
+                mask_mod_mlir, score_mod_vjp_mlir, std::move(param_keys)));
+        return results;
+      });
 }
 
-at::Tensor FlexAttentionBwdDq(const at::Tensor& q, const at::Tensor& k,
-                              const at::Tensor& v, const at::Tensor& grad_out,
-                              const at::Tensor& lse, const at::Tensor& di,
-                              const at::Tensor& kv_num_blocks,
-                              const at::Tensor& kv_indices, int64_t mask_batch,
-                              int64_t mask_heads, int64_t q_block,
-                              int64_t kv_block, double scale,
-                              std::string_view mask_mod_mlir) {
+at::Tensor FlexAttentionBwdDq(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+    const at::Tensor& grad_out, const at::Tensor& lse, const at::Tensor& di,
+    const at::Tensor& kv_num_blocks, const at::Tensor& kv_indices,
+    int64_t mask_batch, int64_t mask_heads, int64_t q_block, int64_t kv_block,
+    double scale, std::string_view score_mod_mlir,
+    std::string_view mask_mod_mlir, std::string_view score_mod_vjp_mlir) {
   TT_KERNEL(OpName::kFlexAttentionBwdDq, param_keys,
             (q, k, v, grad_out, lse, di, kv_num_blocks, kv_indices, mask_batch,
-             mask_heads, q_block, kv_block, scale, mask_mod_mlir),
+             mask_heads, q_block, kv_block, scale, score_mod_mlir,
+             mask_mod_mlir, score_mod_vjp_mlir),
             {
               TT_ASSIGN_OR_THROW(
                   auto result,
-                  FlexAttentionBwdDqImpl(q, k, v, grad_out, lse, di,
-                                         kv_num_blocks, kv_indices, mask_batch,
-                                         mask_heads, q_block, kv_block, scale,
-                                         mask_mod_mlir, std::move(param_keys)));
+                  FlexAttentionBwdDqImpl(
+                      q, k, v, grad_out, lse, di, kv_num_blocks, kv_indices,
+                      mask_batch, mask_heads, q_block, kv_block, scale,
+                      score_mod_mlir, mask_mod_mlir, score_mod_vjp_mlir,
+                      std::move(param_keys)));
               return result;
             });
 }

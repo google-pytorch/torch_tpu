@@ -14,9 +14,62 @@
 
 """Utility helpers for inspecting PyTorch FX graphs and GraphModules."""
 
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Set
 
 import torch
+
+_INTEGER_DTYPES: frozenset[torch.dtype] = frozenset({
+    torch.uint8,
+    torch.uint16,
+    torch.uint32,
+    torch.uint64,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+})
+
+
+def is_integer_dtype(dtype: torch.dtype) -> bool:
+  """Returns whether `dtype` is a signed or unsigned integer dtype."""
+  return dtype in _INTEGER_DTYPES
+
+
+def get_subgraph_modules(
+    module: torch.fx.GraphModule | None, node: torch.fx.Node
+) -> Iterator[torch.fx.GraphModule]:
+  """Yields `GraphModule` subgraphs referenced by a higher-order op `node`.
+
+  Args:
+    module: Owning `GraphModule` used to resolve `get_attr` subgraph targets, or
+      `None`, in which case no subgraphs are yielded.
+    node: FX `Node` whose higher-order op inputs are inspected.
+
+  Yields:
+    Each resolved `GraphModule` referenced by `node`.
+  """
+  if module is None or not isinstance(
+      node.target, torch._ops.HigherOrderOperator  # pylint: disable=protected-access
+  ):
+    return
+  for arg in node.all_input_nodes:
+    if arg.op != "get_attr" or not arg.target:
+      continue
+    try:
+      submod = module.get_submodule(str(arg.target))
+    except AttributeError:
+      continue
+    if isinstance(submod, torch.fx.GraphModule):
+      yield submod
+
+
+def _has_skipped_prefix(path: str, skip_targets: Set[str]) -> bool:
+  """Returns whether `path` or any dotted ancestor prefix is skipped."""
+  while path:
+    if path in skip_targets:
+      return True
+    path, _, _ = path.rpartition(".")
+  return False
 
 
 def iter_tensor_get_attrs(
@@ -31,7 +84,10 @@ def iter_tensor_get_attrs(
 
   Args:
     gm_or_graph: The root FX `GraphModule` or `Graph` to inspect.
-    skip_targets: `get_attr` target names to skip.
+    skip_targets: Module-qualified `get_attr` target paths or nested module
+      paths to skip (bare `attr_target` on root, `f"{mod_path}.{attr_target}"`
+      on nested modules; skipping a nested module path skips all attributes
+      under that module and its descendants).
 
   Yields:
     Tuples of `(gm, attr_target, target_tensor)`.
@@ -43,14 +99,20 @@ def iter_tensor_get_attrs(
   else:
     return
 
-  for gm in root.modules():
+  skip_target_set = frozenset(skip_targets)
+  for mod_path, gm in root.named_modules():
     if not isinstance(gm, torch.fx.GraphModule):
+      continue
+    if mod_path and _has_skipped_prefix(mod_path, skip_target_set):
       continue
     unique_attr_targets = dict.fromkeys(
         str(node.target) for node in gm.graph.find_nodes(op="get_attr")
     )
     for attr_target in unique_attr_targets:
-      if attr_target in skip_targets:
+      qualified_target = (
+          f"{mod_path}.{attr_target}" if mod_path else attr_target
+      )
+      if _has_skipped_prefix(qualified_target, skip_target_set):
         continue
       # pylint: disable-next=protected-access
       target = torch.fx.graph_module._get_attr(gm, attr_target)

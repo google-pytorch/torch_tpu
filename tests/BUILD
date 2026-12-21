@@ -12,15 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# haifeng-jin
-# minospapa
-# serina1218
-# ryo-not-rio
-# haitong
-# adivinpatel04
-# ghpvnist
-
 load(
     "//build_files:build_defs.bzl",
     "DEFAULT_TORCH_EXAMPLE_DEPS",
@@ -2121,6 +2112,7 @@ torch_tpu_py_test(
         ":seed_test_utils",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/utils:test_utils",
@@ -2198,6 +2190,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/distributed:multiprocessing",
         "//src/torch_tpu/_internal/pallas:tpu_torch_pallas",  # build_cleaner: keep
         "//src/torch_tpu/_internal/utils",
+        "//src/torch_tpu/_internal/utils:test_utils",
     ],
 )
 
@@ -2213,6 +2206,7 @@ torch_tpu_py_test(
         "TORCH_TPU_INTERNAL_BLOCK_ON_STREAM_EXIT": "0",
     },
     main = "tpu_errors_test.py",
+    shard_count = 2,
     tags = [
         "nosan",  # *san builds are low-value for error tests.
         "requires-tpu-v5lite",
@@ -2236,7 +2230,9 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/compile:compiler",
         "//src/torch_tpu/_internal/compile:flex_attention",
         "//src/torch_tpu/_internal/compile:split_compiler",
+        "//src/torch_tpu/_internal/compile:torch_tpu_compiled_executable",
         "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/device:_device_ops_backend",
         "//src/torch_tpu/_internal/distributed",
         "//src/torch_tpu/_internal/distributed:multiprocessing",
         "//src/torch_tpu/_internal/distributed:spmd_util",
@@ -2280,6 +2276,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/distributed:multiprocessing",
         "//src/torch_tpu/_internal/pallas:tpu_torch_pallas",  # build_cleaner: keep
         "//src/torch_tpu/_internal/utils",
+        "//src/torch_tpu/_internal/utils:test_utils",
     ],
 )
 
@@ -2312,7 +2309,9 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/compile:compiler",
         "//src/torch_tpu/_internal/compile:flex_attention",
         "//src/torch_tpu/_internal/compile:split_compiler",
+        "//src/torch_tpu/_internal/compile:torch_tpu_compiled_executable",
         "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/device:_device_ops_backend",
         "//src/torch_tpu/_internal/distributed",
         "//src/torch_tpu/_internal/distributed:multiprocessing",
         "//src/torch_tpu/_internal/distributed:spmd_util",
@@ -2364,6 +2363,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/distributed:multiprocessing",
         "//src/torch_tpu/_internal/pallas:tpu_torch_pallas",  # build_cleaner: keep
         "//src/torch_tpu/_internal/utils",
+        "//src/torch_tpu/_internal/utils:test_utils",
     ],
 )
 
@@ -2487,6 +2487,8 @@ torch_tpu_py_test(
         "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile:compiler",
+        "//src/torch_tpu/_internal/device:_device_ops_backend",
         "//src/torch_tpu/_internal/device_utils:annotations",
         "//src/torch_tpu/_internal/dynamism",
         "//src/torch_tpu/_internal/execution_mode",
@@ -2541,7 +2543,10 @@ torch_tpu_py_test(
         "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",
         "//src/torch_tpu/_internal/device:_device_ops_backend",
+        "//src/torch_tpu/_internal/device_utils:annotations",
+        "//src/torch_tpu/_internal/execution_mode",
         "//src/torch_tpu/_internal/utils:annotations",
         "//src/torch_tpu/_internal/utils:test_utils",
     ],
@@ -3320,6 +3325,31 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "while_loop_test",
+    srcs = ["while_loop_test.py"],
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":seed_test_utils",
+        "//shims/absl_py/logging",
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal:testing",
+        "//src/torch_tpu/_internal/compile:compiler",
+        "//src/torch_tpu/_internal/compile:debug",
+        "//src/torch_tpu/_internal/compile:split_compiler",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/compile:while_loop",
+        "//src/torch_tpu/_internal/device:_device_ops_backend",
+        "//src/torch_tpu/_internal/execution_mode",
+        "//src/torch_tpu/_internal/pallas",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "@pypi//jax",
+    ],
+)
+
+torch_tpu_py_test(
     name = "lstm_test",
     srcs = ["lstm_test.py"],
     shard_count = 4,
@@ -3579,10 +3609,22 @@ torch_tpu_py_test(
         "error_coverage_data.yaml",
         ":errors_test_cov",
         ":tpu_errors_test_cov",
-        "//csrc:all_cpp_files_recursive",
-        "//src/torch_tpu:all_py_files_recursive",
+        "//csrc:non_test_cpp_files_recursive",
+        "//src/torch_tpu:all_py_files",
+        "//src/torch_tpu/_internal:wheel_test_site_packages_recursive",
         "//tests/distributed:collective_errors_test_cov",
-    ],
+    ] + if_oss(
+        [],
+        [
+            # In OSS, Copybara moves these overlay files into csrc/common/ and
+            # src/torch_tpu/_internal/distributed/, where the recursive
+            # filegroups above already include them.
+            # LINT.IfChange(oss_error_coverage_overlays)
+            "//src/torch_tpu/oss/torch_tpu/_internal/distributed:wheel_test_site_packages",
+            "//src/torch_tpu/oss/torch_tpu/csrc/common:non_test_cpp_files",
+            # LINT.ThenChange(../copy.bara.sky:oss_root_moves)
+        ],
+    ),
     env = {
         "TORCH_TPU_INTERNAL_BLOCK_ON_STREAM_EXIT": "0",
     },
@@ -3610,6 +3652,7 @@ torch_tpu_py_test(
         "//shims/absl_py/flags",
         "//shims/absl_py/logging",
         "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/utils:annotations",
     ],

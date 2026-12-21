@@ -22,23 +22,28 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "ATen/core/TensorBody.h"
+#include "c10/core/Allocator.h"
+#include "c10/core/Storage.h"
 #include "c10/util/intrusive_ptr.h"
 #include "csrc/common/api_error_utils.h"
 #include "csrc/common/macro_utils.h"
 #include "csrc/pjrt/pjrt_transfer.h"
 #include "torch/csrc/distributed/c10d/Backend.hpp"
 #include "torch/csrc/distributed/c10d/Types.hpp"
+#include "xla/future.h"
 #if TT_TORCH_VERSION_GE(2, 14)
 #include "torch/csrc/distributed/c10d/Window.hpp"
 #endif
 #include "csrc/common/device_type.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/host_allocator.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "torch/csrc/distributed/c10d/Work.hpp"
@@ -161,9 +166,17 @@ c10::intrusive_ptr<c10d::Work> WindowTpu::PutDeviceToHostDma(
 
   TT_ASSIGN_OR_THROW(xla::Future<> dma_future,
                      TpuAsyncDmaCopyDtoH(buffer_ref, dst_ptr, copy_bytes));
+  // Hold pinned host memory in TpuPinnedAllocator until DMA completes (GIL-free
+  // and safe against untyped_storage().resize_(0)). Pageable host memory cannot
+  // be held, so complete synchronously, matching CopyTpuToCpu and
+  // cudaMemcpyAsync.
+  const bool wait_sync =
+      !asyncOp ||
+      !HoldPinnedPointerUntil(registered_tensor_->storage().data_ptr().get(),
+                              dma_future);
 
   auto work = c10::make_intrusive<WorkTpu>(std::move(dma_future));
-  if (!asyncOp) {
+  if (wait_sync) {
     work->wait(kNoTimeout);
   }
   return work;
@@ -179,7 +192,20 @@ c10::intrusive_ptr<c10d::Work> WindowTpu::PutHostToDeviceDma(
       tensor, targetOffsetNelems, registered_tensor_->nbytes());
   const int64_t copy_bytes = tensor.nbytes();
 
+  // Stage unpinned async H2D sources directly into TpuPinnedAllocator memory so
+  // HoldPinnedPointerUntil can retain the buffer GIL-free until DMA finishes,
+  // without dispatching through ATen/Autograd. Call data_ptr() before reading
+  // storage().data_ptr() so any copy-on-write CPU storage is materialized
+  // before we capture its backing buffer pointer.
+  c10::DataPtr staged_buf;
   const uint8_t* src_ptr = reinterpret_cast<const uint8_t*>(tensor.data_ptr());
+  const void* storage_ptr = tensor.storage().data_ptr().get();
+  if (asyncOp && copy_bytes > 0 && !IsTpuPinnedPtr(storage_ptr)) {
+    staged_buf = GetTpuPinnedAllocator()->allocate(copy_bytes);
+    std::memcpy(staged_buf.get(), src_ptr, copy_bytes);
+    storage_ptr = staged_buf.get();
+    src_ptr = reinterpret_cast<const uint8_t*>(staged_buf.get());
+  }
 
   TT_ASSIGN_OR_THROW(const DeviceBufferRef buffer_ref,
                      MaterializeAndReturn(*registered_tensor_,
@@ -188,9 +214,11 @@ c10::intrusive_ptr<c10d::Work> WindowTpu::PutHostToDeviceDma(
   TT_ASSIGN_OR_THROW(
       xla::Future<> dma_future,
       TpuAsyncDmaCopyHtoD(src_ptr, buffer_ref, dst_byte_offset, copy_bytes));
+  const bool wait_sync =
+      !asyncOp || !HoldPinnedPointerUntil(storage_ptr, dma_future);
 
   auto work = c10::make_intrusive<WorkTpu>(std::move(dma_future));
-  if (!asyncOp) {
+  if (wait_sync) {
     work->wait(kNoTimeout);
   }
   return work;

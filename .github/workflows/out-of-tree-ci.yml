@@ -15,7 +15,7 @@
 # PyTorch Out-of-Tree (OOT) / Cross-Repo CI Relay (CRCR) Integration (L2 & L3)
 #
 # Runs on:
-#   1. Daily schedule (`10:30 UTC`, `effective_scope=all`): skips the CPU diff
+#   1. Daily schedule (`02:30 AM`, `effective_scope=all`): skips the CPU diff
 #      job and builds/runs all enabled upstream PyTorch device-generic tests
 #      (`//tests/torch:all`) against the latest PyTorch nightly CPU wheel
 #      (`--config=local_torch` + `@pytorch_test`), warming the RBE build
@@ -40,7 +40,7 @@
 #      When 0 TPU targets are impacted, TPU VMs are never claimed and
 #      `completed` (`success`, 0 impacted) callbacks are posted to CRCR; if
 #      `compute_impacted` fails at any step (including timeout), `run_tests`
-#      fails closed by falling back to a full run across all TPU jobs.
+#      fails closed by falling back to a full run with nightly-only jobs excluded.
 #   3. Manual `workflow_dispatch` (`auto`, `diff`, or `all`) or `torch_tpu` PRs
 #      labeled `ci:crcr-nightly` (`all`). Manual `workflow_dispatch` runs only
 #      report to CRCR when `ref_name == 'main'` and `effective_scope == 'all'`
@@ -82,11 +82,17 @@ on:
       - main
     types: [opened, synchronize, reopened, labeled]
   schedule:
-    - cron: "30 10 * * *"  # Run once daily at 10:30 UTC.
+    - cron: "30 2 * * *"  # Run once daily at 02:30 AM.
+      timezone: "America/Los_Angeles"
 
 env:
   # Single source of truth for TPU test targets, runners, and Bazel configs.
-  TPU_JOBS_JSON: '[{"name":"TPU v5","runner":"linux-x86-ct5lp-224-8tpu","config":"ci_tpu_v5"},{"name":"TPU v7x","runner":"linux-x86-tpu7x-224-4tpu","config":"ci_tpu_v7"}]'
+  # Jobs with `"nightly_only": true` only run in full-suite executions.
+  TPU_JOBS_JSON: >-
+    [
+    {"name": "TPU v5", "runner": "linux-x86-ct5lp-224-8tpu", "config": "ci_tpu_v5"},
+    {"name": "TPU v7x", "runner": "linux-x86-tpu7x-224-4tpu", "config": "ci_tpu_v7", "nightly_only": true}
+    ]
 
 concurrency:
   # Upstream `push` events (opt-in via `CRCR_DIFF_PUSH_ENABLED=true`) share a
@@ -300,7 +306,14 @@ jobs:
             SHOULD_REPORT_CRCR="false"
           fi
 
-          echo "[INFO] Resolved wheel torch==${WHEEL_VERSION} (wheel_sha=${WHEEL_SHA}, diff_base_sha=${DIFF_BASE_SHA:-none}, target_sha=${PYTORCH_SHA}, checkout_sha=${CHECKOUT_SHA}, scope=${EFFECTIVE_SCOPE}, event_type=${CRCR_EVENT_TYPE:-client_payload}, report_crcr=${SHOULD_REPORT_CRCR})"
+          if [ "${EFFECTIVE_SCOPE}" = "all" ]; then
+            RUN_JOBS_JSON=$(jq -c . <<< "${TPU_JOBS_JSON}")
+          else
+            # Filter out `nightly_only` jobs in per-PR diff runs.
+            RUN_JOBS_JSON=$(jq -c '[.[] | select(.nightly_only != true)]' <<< "${TPU_JOBS_JSON}")
+          fi
+
+          echo "[INFO] Resolved wheel torch==${WHEEL_VERSION} (wheel_sha=${WHEEL_SHA}, diff_base_sha=${DIFF_BASE_SHA:-none}, target_sha=${PYTORCH_SHA}, checkout_sha=${CHECKOUT_SHA}, scope=${EFFECTIVE_SCOPE}, event_type=${CRCR_EVENT_TYPE:-client_payload}, report_crcr=${SHOULD_REPORT_CRCR}, jobs=${RUN_JOBS_JSON})"
           {
             echo "python_version=${PYTHON_VERSION}"
             echo "torch_pip_spec=torch==${WHEEL_VERSION}"
@@ -312,8 +325,17 @@ jobs:
             echo "crcr_event_type=${CRCR_EVENT_TYPE}"
             echo "delivery_id=${DELIVERY_ID}"
             echo "should_report_crcr=${SHOULD_REPORT_CRCR}"
-            echo "all_jobs=${TPU_JOBS_JSON}"
+            echo "all_jobs=${RUN_JOBS_JSON}"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Report resolve in_progress to CRCR
+        if: failure() && github.event_name == 'repository_dispatch' && github.event.client_payload.delivery_id != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@28dee7456d0348d74a5faa85098bb028b263ee2b  # main
+        with:
+          status: in_progress
+          job-name: "Resolve upstream PyTorch nightly wheel and SHA"
 
       - name: Report resolve failure to CRCR
         if: failure() && github.event_name == 'repository_dispatch' && github.event.client_payload.delivery_id != ''
@@ -396,6 +418,7 @@ jobs:
         id: plan
         env:
           DIFF_OUTCOME: ${{ steps.diff.outcome }}
+          ALL_JOBS: ${{ needs.resolve_sha.outputs.all_jobs }}
         run: |
           python3 - << 'EOF' >> "$GITHUB_OUTPUT"
           import json
@@ -403,7 +426,7 @@ jobs:
           import pathlib
           import sys
 
-          all_jobs = json.loads(os.environ["TPU_JOBS_JSON"])
+          all_jobs = json.loads(os.environ["ALL_JOBS"])
           target_file = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "impacted_targets.txt"
           if os.environ.get("DIFF_OUTCOME") != "success" or not target_file.is_file():
             print(
@@ -455,6 +478,19 @@ jobs:
       matrix:
         job_info: ${{ fromJSON(needs.compute_impacted.outputs.skipped_jobs) }}
     steps:
+      # PyTorch's CRCR relay rejects `completed` without a prior `in_progress`
+      # callback for the same `job-name` on `repository_dispatch` (HTTP 400).
+      - name: Report 0-impacted build in_progress to CRCR
+        if: github.event_name == 'repository_dispatch'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@28dee7456d0348d74a5faa85098bb028b263ee2b  # main
+        with:
+          status: in_progress
+          job-name: "Build PyTorch tests on ${{ matrix.job_info.name || matrix.job_info.runner }}"
+          delivery-id: ${{ needs.resolve_sha.outputs.delivery_id }}
+          event-type: ${{ needs.resolve_sha.outputs.crcr_event_type }}
+
       - name: Report 0-impacted build as success to CRCR
         continue-on-error: true
         timeout-minutes: 5
@@ -463,6 +499,17 @@ jobs:
           status: completed
           conclusion: success
           job-name: "Build PyTorch tests on ${{ matrix.job_info.name || matrix.job_info.runner }}"
+          delivery-id: ${{ needs.resolve_sha.outputs.delivery_id }}
+          event-type: ${{ needs.resolve_sha.outputs.crcr_event_type }}
+
+      - name: Report 0-impacted tests in_progress to CRCR
+        if: github.event_name == 'repository_dispatch'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@28dee7456d0348d74a5faa85098bb028b263ee2b  # main
+        with:
+          status: in_progress
+          job-name: "PyTorch tests on ${{ matrix.job_info.name || matrix.job_info.runner }}"
           delivery-id: ${{ needs.resolve_sha.outputs.delivery_id }}
           event-type: ${{ needs.resolve_sha.outputs.crcr_event_type }}
 
@@ -586,6 +633,17 @@ jobs:
         with:
           name: impacted-targets
           path: .
+
+      - name: Report build in_progress to CRCR
+        if: github.event_name == 'repository_dispatch'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: ./.crcr-relay/.github/actions/cross-repo-ci-relay-callback
+        with:
+          status: in_progress
+          job-name: "Build PyTorch tests on ${{ matrix.job_info.name || matrix.job_info.runner }}"
+          delivery-id: ${{ needs.resolve_sha.outputs.delivery_id }}
+          event-type: ${{ needs.resolve_sha.outputs.crcr_event_type }}
 
       - name: Build PyTorch Device-Generic Tests
         id: build

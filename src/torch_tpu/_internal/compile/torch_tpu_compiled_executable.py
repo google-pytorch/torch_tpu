@@ -19,6 +19,7 @@ import atexit
 from collections.abc import Callable, Sequence
 import concurrent.futures
 import operator
+import pickle
 import threading
 from typing import Any, TypeAlias
 import weakref
@@ -27,6 +28,7 @@ from absl import logging
 import torch
 from torch._inductor.output_code import OutputCode
 from torch._inductor.utils import InputType
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal.compile import tpu_torch_compile
 
 _UNSET_GRAPH_HELPER_STR = (
@@ -193,6 +195,7 @@ class CompiledArtifact(abc.ABC, OutputCode):
 # weak references. Tracking at the module level keeps instance registration and
 # the atexit teardown hook simple and decoupled from the class definition.
 _COMPILED_EXECUTABLES: list[weakref.ref["TorchTpuCompiledExecutable"]] = []
+_COMPILED_EXECUTABLES_LOCK = threading.Lock()
 
 
 def clear_compiled_executables() -> None:
@@ -210,12 +213,13 @@ def clear_compiled_executables() -> None:
   ensures all executables are released while the PJRT client runtime is still
   alive and valid.
   """
-  global _COMPILED_EXECUTABLES
-  for ref in _COMPILED_EXECUTABLES:
+  with _COMPILED_EXECUTABLES_LOCK:
+    refs = list(_COMPILED_EXECUTABLES)
+    _COMPILED_EXECUTABLES.clear()
+  for ref in refs:
     item = ref()
     if item is not None:
       item.release()
-  _COMPILED_EXECUTABLES.clear()
 
 
 atexit.register(clear_compiled_executables)
@@ -308,7 +312,6 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
     """  # fmt: skip
     super().__init__()
     self._executable = executable
-    _COMPILED_EXECUTABLES.append(weakref.ref(self))
     self._reconstruct_fx_outputs_fn = reconstruct_fx_outputs_fn
     self._tensor_arg_indices = None
     self._graph_module_debug_str: str | None = None
@@ -353,6 +356,8 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
     else:
       self._fast_runner = None
     self._has_generator_args: bool | None = None
+    with _COMPILED_EXECUTABLES_LOCK:
+      _COMPILED_EXECUTABLES.append(weakref.ref(self))
 
   @property
   def unique_output_indices(self) -> Sequence[int] | None:
@@ -621,6 +626,19 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
       A tuple (callable, args_tuple) used by the pickle module to
       serialize the object.
     """  # fmt: skip
+    if self._executable is None:
+      raise tt_errors.tt_error(
+          pickle.PicklingError,
+          "cannot pickle a released TorchTpuCompiledExecutable",
+      )
+    # `LoadSerializedExecutableImpl` resets `argument_indices` to empty, so
+    # executables with deduplicated or aliased input buffers cannot round-trip.
+    if self._executable.has_argument_indices:
+      raise tt_errors.tt_error(
+          pickle.PicklingError,
+          "cannot pickle a compiled executable with duplicate or aliased input "
+          "buffers",
+      )
     serialized = tpu_torch_compile.serialize_executable(self._executable)
     subslice_origin = self._executable.subslice_origin()
     return (

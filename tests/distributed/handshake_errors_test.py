@@ -15,8 +15,11 @@
 """Tests for distributed handshake protocol error handling."""
 
 import asyncio
+from collections.abc import Mapping
+import dataclasses
 import json
 import socket
+from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
@@ -31,6 +34,7 @@ from tests import seed_test_utils
 import zmq
 
 _ExpectedHandshakeClaim = handshake_consensus._ExpectedHandshakeClaim
+_PendingClusterPart = handshake_consensus._PendingClusterPart
 _ProcessGroupState = handshake_consensus._ProcessGroupState
 _CollectiveHandshakeConsensus = handshake._CollectiveHandshakeConsensus
 _CollectiveHandshakeRequestZMQEnvelope = (
@@ -67,6 +71,45 @@ def _make_request(
       executable_unique_identifier=fingerprint,
       rank=rank,
   )
+
+
+class ProcessGroupIdWireErrorsTest(seed_test_utils.RepeatableTest):
+  """Unit tests for ProcessGroupId.from_wire error handling."""
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="empty_dict",
+          wire={},
+          exc=KeyError,
+          expected_regex="range",
+      ),
+      dict(
+          testcase_name="range_missing_step",
+          wire={"range": [0, 4]},
+          exc=TypeError,
+          expected_regex="missing 1 required positional argument: 'step'",
+      ),
+      dict(
+          testcase_name="range_zero_step",
+          wire={"range": [0, 4, 0]},
+          exc=ValueError,
+          expected_regex="arg 3 must not be zero",
+      ),
+      dict(
+          testcase_name="range_negative_step",
+          wire={"range": [4, 0, -1]},
+          exc=ValueError,
+          expected_regex="ranks must be sorted in ascending order",
+      ),
+  )
+  def test_from_wire_rejects_malformed_wire(
+      self,
+      wire: Mapping[str, Any],
+      exc: type[Exception],
+      expected_regex: str,
+  ) -> None:
+    with self.assertRaisesRegex(exc, expected_regex):
+      ProcessGroupId.from_wire(wire)
 
 
 class ProcessGroupCollectiveCountTest(seed_test_utils.RepeatableTest):
@@ -182,6 +225,11 @@ class CollectiveHandshakeResponseTest(seed_test_utils.RepeatableTest):
   def test_from_bytes_invalid_payloads(self) -> None:
     with self.assertRaises(ValueError):
       CollectiveHandshakeResponse.from_bytes(b"invalid")
+
+  def test_response_is_immutable(self) -> None:
+    resp = CollectiveHandshakeResponse(success=True)
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      setattr(resp, "success", False)
 
 
 class GetHandshakeTimeoutMsTest(seed_test_utils.RepeatableTest):
@@ -336,13 +384,16 @@ class HandshakeConsensusProcessGroupStateTest(seed_test_utils.RepeatableTest):
 
   def test_claimants_have_to_make_the_same_claim(self) -> None:
     state = _ProcessGroupState(ProcessGroupId([0, 1, 2]))
-    state.add_claimant(0, _ExpectedHandshakeClaim(0, 2, "a"))
+    part = _PendingClusterPart([])
+    state.set_claim(_ExpectedHandshakeClaim(0, 2, "a"), part)
 
-    with self.assertRaisesRegex(ValueError, "rank 1 cannot claim"):
-      state.add_claimant(1, _ExpectedHandshakeClaim(0, 2, "b"))
-    with self.assertRaisesRegex(ValueError, "rank 1 cannot claim"):
-      state.add_claimant(1, _ExpectedHandshakeClaim(0, 1, "a"))
-    self.assertCountEqual(state.claimants, [0])
+    with self.assertRaisesRegex(ValueError, "cannot claim"):
+      state.set_claim(_ExpectedHandshakeClaim(0, 2, "b"), part)
+    with self.assertRaisesRegex(ValueError, "cannot claim"):
+      state.set_claim(_ExpectedHandshakeClaim(0, 1, "a"), part)
+    self.assertFalse(
+        state.mismatch_rule_applies(_ExpectedHandshakeClaim(0, 2, "a"))
+    )
 
 
 class GetValidatedHandshakePortTest(seed_test_utils.RepeatableTest):
@@ -457,7 +508,14 @@ class HandshakeServerTest(seed_test_utils.RepeatableTest):
           testcase_name="non_integer_rank",
           payload=(
               b'{"executable_unique_identifier": "fp", "rank": 1.5,'
-              b' "pg_collective_counts": [[{"start": 0, "stop": 2}, 0, 2]]}'
+              b' "pg_collective_counts": [[{"range": [0, 2, 1]}, 0, 2]]}'
+          ),
+      ),
+      dict(
+          testcase_name="malformed_pg_range",
+          payload=(
+              b'{"executable_unique_identifier": "fp", "rank": 0,'
+              b' "pg_collective_counts": [[{"range": [0, 2, 0]}, 0, 2]]}'
           ),
       ),
       dict(

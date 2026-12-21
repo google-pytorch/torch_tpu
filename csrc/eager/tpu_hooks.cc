@@ -499,7 +499,21 @@ bool TpuDeviceGuardImpl::IsStreamCapturing(const c10::Stream& stream) const {
   return torch_tpu::IsStreamCapturing(stream.device_index(), stream.id());
 }
 
-C10_REGISTER_GUARD_IMPL(PrivateUse1, TpuDeviceGuardImpl);
+namespace {
+
+const c10::impl::DeviceGuardImplInterface* GetTpuDeviceGuard() {
+  static const absl::NoDestructor<TpuDeviceGuardImpl> kGuard;
+  return kGuard.get();
+}
+
+// Keep the guard in static storage instead of C10_REGISTER_GUARD_IMPL (which
+// allocates with `new`). Under FakeTensorMode when deviceCount() == 0,
+// PyTorch's ensureDeviceGuardSet() overwrites the non-owning registry slot with
+// FakeGuardImpl, which would orphan a heap-allocated guard under LeakSanitizer.
+const c10::impl::DeviceGuardImplRegistrar kTpuDeviceGuardRegistrar(
+    GetPrivateUse1DeviceType(), GetTpuDeviceGuard());
+
+}  // namespace
 
 struct TORCH_API TpuHooksInterface : public at::PrivateUse1HooksInterface {
   ~TpuHooksInterface() override = default;

@@ -12,13 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# benawilson
-# salkan0
-# yilingyuan
-# cbasile-g
-# jparkerh
-
 load(
     "//build_files:build_defs.bzl",
     "REQUIRES_V5_MULTI_DEVICE",

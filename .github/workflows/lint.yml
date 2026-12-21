@@ -57,26 +57,40 @@ jobs:
       - name: "Validate Commit Messages"
         if: (success() || failure()) && github.event_name == 'pull_request'
         shell: "bash"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EXPECTED_COMMITS: ${{ github.event.pull_request.commits }}
         run: |
-          # Fix dubious ownership issue in Actions
-          git config --global --add safe.directory '*'
+          # Query the GitHub API rather than running `git log base..head` on a
+          # shallow checkout, which leaks base-branch commits when main advances.
+          if ! commits_json=$(gh api --paginate --slurp \
+            "repos/${GH_REPO}/pulls/${PR_NUMBER}/commits"); then
+            echo "::error::Failed to fetch PR commits from GitHub API."
+            exit 1
+          fi
 
-          # Get the exact number of commits in the PR to minimize git fetch depth
-          PR_COMMITS="${{ github.event.pull_request.commits }}"
-          PR_COMMITS="${PR_COMMITS:-0}"
+          # EXPECTED_COMMITS is captured at webhook time while `gh api` queries
+          # live PR state; a mid-run push can transiently mismatch, which is
+          # harmless because concurrency cancel-in-progress cancels stale runs.
+          fetched_count=$(jq -e '[.[][]] | length' <<< "$commits_json")
+          if [[ ! "$EXPECTED_COMMITS" =~ ^[0-9]+$ ]] || [[ ! "$fetched_count" =~ ^[0-9]+$ ]] || \
+            [ "$fetched_count" -eq 0 ] || [ "$fetched_count" -ne "$EXPECTED_COMMITS" ]; then
+            hint=""
+            if [[ "$EXPECTED_COMMITS" =~ ^[0-9]+$ ]] && [ "$EXPECTED_COMMITS" -gt 250 ]; then
+              hint=" (REST API caps at 250 commits)"
+            fi
+            echo "::error::Fetched ${fetched_count} PR commit(s) from GitHub API, expected ${EXPECTED_COMMITS}${hint}."
+            exit 1
+          fi
 
-          # Fetch the PR branch head and the base commit to establish the commit range
-          git fetch --no-tags --depth=$((PR_COMMITS + 1)) origin "${{ github.event.pull_request.head.sha }}"
-          git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
-
-          # Get commit messages between base and head of the pull request
-          commit_msgs=$(git log "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" --format=%B)
-
-          if echo "$commit_msgs" | grep -qF "[NO DESCRIPTION SET]"; then
+          commit_msgs=$(jq -r '.[][].commit.message' <<< "$commits_json")
+          if grep -qF "[NO DESCRIPTION SET]" <<< "$commit_msgs"; then
             echo "::error::Found '[NO DESCRIPTION SET]' in one or more commit messages."
             exit 1
           fi
-          echo "Commit messages look good."
+          echo "Commit messages look good (${fetched_count} commit(s) checked)."
 
   run_code_linters:
     name: "Run code linters"

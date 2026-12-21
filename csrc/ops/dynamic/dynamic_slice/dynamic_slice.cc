@@ -41,8 +41,9 @@
 
 namespace torch_tpu {
 
-at::Tensor DynamicSlice(const at::Tensor& input, at::TensorList start_indices,
-                        at::IntArrayRef slice_sizes) {
+at::Tensor DynamicSliceKernel(const at::Tensor& input,
+                              at::TensorList start_indices,
+                              at::IntArrayRef slice_sizes) {
   TT_KERNEL(
       OpName::kDynamicSlice, param_keys, (input, start_indices, slice_sizes), {
         const size_t input_dims = input.dim();

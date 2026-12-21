@@ -12,15 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# nvgrw
-# cbasile-g
-# benawilson
-# zhanyong-wan
-# haifeng-jin
-# jparkerh
-# arfaian
-
 load("//build_files:build_defs.bzl", "torch_tpu_cc_library", "torch_tpu_cc_test", "torch_tpu_package_end")
 
 package(
@@ -51,7 +42,9 @@ torch_tpu_cc_library(
         "//csrc/eager:device_assignment",
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_buffer_utils",
+        "//csrc/eager:graph_capture_state",
         "//csrc/eager:materialize",
+        "//csrc/eager:op_dispatcher",
         "//csrc/eager:split_traversal",
         "//csrc/eager:structured_log_buffer",
         "//csrc/eager:tensor_to_buffer",
@@ -61,6 +54,7 @@ torch_tpu_cc_library(
         "//csrc/ops:python_context",
         "//csrc/ops/view_decomposition:decomposition",
         "//csrc/ops/view_decomposition:strided_layout",
+        "//csrc/pjrt:pjrt_execute",
         "//csrc/pjrt:pjrt_state",
         "//shims/torch:aten_headers",
         "//shims/torch:torch_headers",
@@ -69,6 +63,8 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
@@ -109,6 +105,7 @@ torch_tpu_cc_library(
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
+        "//csrc/common:layout_utils",
         "//csrc/common:pybind_error_utils",
         "//csrc/common:shape",
         "//csrc/common:to_string",
@@ -117,7 +114,10 @@ torch_tpu_cc_library(
         "//csrc/distributed:handshake",
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_gen_impl",
+        "//csrc/eager:graph_capture_state",
+        "//csrc/eager:graph_capture_storage",
         "//csrc/eager:tensor_to_buffer",
+        "//csrc/eager:traversal",
         "//csrc/internal/dynamism:dynamism_ops",
         "//csrc/ops:op_builder_utils",
         "//csrc/ops:op_names",
@@ -136,6 +136,7 @@ torch_tpu_cc_library(
         "//shims/torch/c10/util:base_headers",
         "//shims/torch/torch/headeronly:torch_headeronly",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -219,6 +220,7 @@ torch_tpu_cc_library(
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
+        "//csrc/common:fingerprint_utils",
         "//csrc/common:shape",
         "//csrc/common:utils",
         "//csrc/eager:device_buffer",
@@ -260,14 +262,16 @@ torch_tpu_cc_library(
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
-        "//csrc/common:fingerprint_utils",
         "//csrc/common:mlir_error_utils",
         "//csrc/common:shape",
         "//csrc/common:to_string",
+        "//csrc/common:utils",
         "//csrc/eager:current_stream",
         "//csrc/eager:device_assignment",
+        "//csrc/eager:device_assignment_pipeline",
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_buffer_utils",
+        "//csrc/eager:op_dispatcher",
         "//csrc/eager:tensor_to_buffer",
         "//csrc/ops:op_builder_utils",
         "//csrc/ops:op_names",
@@ -290,8 +294,6 @@ torch_tpu_cc_library(
         "@stablehlo//:stablehlo_ops",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
         "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
-        "@tsl//tsl/platform:fingerprint",
-        "@xla//xla:shape_util",
         "@xla//xla/mlir/utils:error_util",
     ],
 )
@@ -349,18 +351,27 @@ torch_tpu_cc_test(
     },
     requires_libtpu = True,
     deps = [
+        ":compiled_mode",
         ":dispatch_scan",
         "//csrc/common:cache_key",
         "//csrc/common:compilation",
+        "//csrc/common:compile_options_key",
         "//csrc/common:dimension_types",
         "//csrc/common:error_test_utils",
         "//csrc/common:error_utils",
         "//csrc/common:fingerprint_utils",
         "//csrc/common:oss_test_main",
+        "//csrc/common:shape",
         "//csrc/common:status_test_utils",
+        "//csrc/eager:device_assignment",
         "//csrc/eager:device_buffer",
+        "//csrc/eager:device_buffer_utils",
         "//csrc/eager:eager_mode",
         "//csrc/eager:tensor_to_buffer",
+        "//csrc/eager:traversal",
+        "//csrc/ops:op_builder_utils",
+        "//csrc/ops:op_names",
+        "//csrc/ops:python_context",
         "//csrc/ops:scan_builder",
         "//shims/torch",
         "//shims/torch:aten",
@@ -381,6 +392,7 @@ torch_tpu_cc_test(
         "@stablehlo//:stablehlo_ops",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
         "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
+        "@stablehlo//stablehlo/integrations/cpp/builder:stablehlo_builder",
         "@xla//xla/mlir/utils:error_util",
     ],
 )
@@ -393,6 +405,7 @@ torch_tpu_cc_test(
     },
     requires_libtpu = True,
     deps = [
+        ":compiled_mode",
         ":dispatch_while_loop",
         "//csrc/common:api_error_utils",
         "//csrc/common:cache_key",
@@ -408,14 +421,18 @@ torch_tpu_cc_test(
         "//csrc/eager:current_stream",
         "//csrc/eager:device_assignment",
         "//csrc/eager:device_buffer",
+        "//csrc/eager:device_buffer_utils",
         "//csrc/eager:eager_mode",
         "//csrc/eager:tensor_to_buffer",
         "//csrc/eager:traversal",
         "//csrc/ops:op_builder_utils",
+        "//csrc/ops:op_names",
+        "//csrc/ops:python_context",
         "//shims/torch:aten_headers",
         "//shims/torch/c10/core:base_headers",
         "//shims/torch/c10/util:base_headers",
         "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",

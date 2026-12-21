@@ -23,6 +23,7 @@
 #include "absl/strings/str_split.h"    // IWYU pragma: keep for macro
 #include "absl/strings/string_view.h"  // IWYU pragma: keep for macro
 #include "torch/csrc/api/include/torch/version.h"  // IWYU pragma: keep for macro
+#include "torch/headeronly/core/ScalarType.h"  // IWYU pragma: keep for macro
 
 // Preprocessor utilities for making macro implementations more readable.
 
@@ -89,6 +90,17 @@
 #define TT_TORCH_VERSION_GE(major, minor) \
   (TORCH_VERSION_MAJOR > (major) ||       \
    (TORCH_VERSION_MAJOR == (major) && TORCH_VERSION_MINOR >= (minor)))
+
+// True in an #if when PyTorch defines c10::ScalarType::Float6_e2m3fn_x4
+// (added in pytorch/pytorch#202851).
+// TT_TORCH_VERSION_GE(2, 17) is not enough because Google3 and pinned OSS 2.17
+// nightly wheels still predate PR #202851.
+// TODO(b/596943177): Replace with TT_TORCH_VERSION_GE(2, 17) once all 2.17 pins
+// include Float6_e2m3fn_x4.
+#define TT_COUNT_SCALAR_TYPE_(_1, _2) +1
+#define TT_HAS_FLOAT6_E2M3FN_X4                                                \
+  ((0 AT_FORALL_SCALAR_TYPES_WITH_COMPLEX_AND_QINTS(TT_COUNT_SCALAR_TYPE_)) >= \
+   49)
 
 namespace torch_tpu {
 namespace internal {

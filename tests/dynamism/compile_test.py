@@ -15,7 +15,9 @@
 """Test demonstrating dynamic execution through torch.compile()."""
 
 from collections.abc import Callable, Sequence
+import functools
 import itertools
+import math
 from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -693,6 +695,130 @@ class CompileTest(seed_test_utils.RepeatableTest):
     out = compiled(x)
     expected = torch.full((2, 3), 4.0, device="cpu")
     utils.assert_close(out.cpu(), expected)
+
+  def _quantize_mxfp8(
+      self,
+      tensor: torch.Tensor,
+      *,
+      swizzled: bool,
+      square: bool = False,
+      dual: bool = False,
+  ):
+    nn_functional = torch.nn.functional
+    op = (
+        nn_functional.quantize_tensor_dual
+        if dual
+        else nn_functional.quantize_tensor
+    )
+    return op(
+        tensor,
+        dim=(-2, -1),
+        scaling_type=nn_functional.ScalingType.BlockWise1x32,
+        qdata_dtype=torch.float8_e4m3fn,
+        scaling_algorithm=nn_functional.ScalingAlgorithm.MXFP_E8M0_RU,
+        swizzle_type=(
+            nn_functional.SwizzleType.SWIZZLE_32_4_4
+            if swizzled
+            else nn_functional.SwizzleType.NO_SWIZZLE
+        ),
+        scaling_type_use_square_block_size=square,
+    )
+
+  def _assert_quantize_outputs_equal(
+      self,
+      actual: Sequence[torch.Tensor],
+      expected: Sequence[torch.Tensor],
+      *,
+      check_strides: bool,
+  ) -> None:
+    for act, exp in zip(actual, expected, strict=True):
+      self.assertEqual(act.shape, exp.shape)
+      self.assertEqual(act.dtype, exp.dtype)
+      if check_strides:
+        self.assertEqual(act.stride(), exp.stride())
+      utils.assert_close(
+          actual=act.cpu().contiguous().view(torch.uint8),
+          expected=exp.cpu().contiguous().view(torch.uint8),
+          rtol=0,
+          atol=0,
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="no_swizzle", swizzled=False, square=False, dual=False
+      ),
+      dict(
+          testcase_name="swizzle_row", swizzled=True, square=False, dual=False
+      ),
+      dict(
+          testcase_name="swizzle_square", swizzled=True, square=True, dual=False
+      ),
+      dict(testcase_name="dual", swizzled=True, square=False, dual=True),
+  )
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.quantize_tensor")
+  def test_quantize_tensor_dynamic_batch(
+      self, *, swizzled: bool, square: bool, dual: bool
+  ) -> None:
+    """Tests bounded dynamic batch dim across compact, swizzled, square, and dual."""
+
+    def fn(t):
+      return self._quantize_mxfp8(
+          t, swizzled=swizzled, square=square, dual=dual
+      )
+
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled = torch.compile(fn, backend=compile_counter, dynamic=None)
+    for batch in (2, 3, 4):
+      torch.manual_seed(batch)
+      x = torch.randn((batch, 64, 96), dtype=torch.bfloat16, device=self.device)
+      expected = fn(x)
+      torch._dynamo.mark_dynamic(x, 0, min=2, max=4)
+      # DynamicExecutable materializes bounded-dynamic outputs contiguously;
+      # exact transposed dual strides under static compile are verified in
+      # ops_unit_test.py.
+      self._assert_quantize_outputs_equal(
+          compiled(x), expected, check_strides=not dual
+      )
+    self.assertEqual(compile_counter.frame_count, 1)
+
+  @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.quantize_tensor")
+  def test_quantize_tensor_dynamic_m_no_swizzle_and_scaled_mm(self) -> None:
+    """Tests dynamic M crossing 128-multiples without SymInt+SymBool guards."""
+    nn_functional = torch.nn.functional
+    rhs = torch.randn((128, 128), dtype=torch.bfloat16, device=self.device)
+    qb, sb = self._quantize_mxfp8(rhs.t(), swizzled=False)
+
+    def fn(x: torch.Tensor):
+      qa, sa = self._quantize_mxfp8(x, swizzled=False)
+      mm = nn_functional.scaled_mm(
+          qa,
+          qb.t(),
+          sa,
+          nn_functional.ScalingType.BlockWise1x32,
+          sb.t(),
+          nn_functional.ScalingType.BlockWise1x32,
+          swizzle_a=nn_functional.SwizzleType.NO_SWIZZLE,
+          swizzle_b=nn_functional.SwizzleType.NO_SWIZZLE,
+          output_dtype=torch.float32,
+      )
+      return qa, sa, mm
+
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled = torch.compile(fn, backend=compile_counter, dynamic=None)
+    # Cross 128-multiple and non-multiple M values; must compile exactly once.
+    for num_rows in (64, 128, 192, 256):
+      torch.manual_seed(num_rows)
+      x = torch.randn((num_rows, 128), dtype=torch.bfloat16, device=self.device)
+      exp_qa, exp_sa, exp_mm = fn(x)
+      torch._dynamo.mark_dynamic(x, 0, min=32, max=256)
+      act_qa, act_sa, act_mm = compiled(x)
+      self._assert_quantize_outputs_equal(
+          (act_qa, act_sa), (exp_qa, exp_sa), check_strides=True
+      )
+      utils.assert_close(
+          actual=act_mm.cpu(), expected=exp_mm.cpu(), rtol=1e-3, atol=1e-3
+      )
+    self.assertEqual(compile_counter.frame_count, 1)
 
 
 class SymIntArithmeticTest(seed_test_utils.RepeatableTest):
@@ -2992,6 +3118,289 @@ class DynamicAvgPoolTest(seed_test_utils.RepeatableTest):
     check(3, 6, mark=True)
     with torch._dynamo.config.patch(error_on_recompile=True):
       check(5, 9, mark=False)
+
+
+@utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.scaled_addmm")
+class DynamicScaledAddmmTest(seed_test_utils.RepeatableTest):
+
+  def setUp(self):
+    super().setUp()
+    if not torch.accelerator.is_available():
+      self.skipTest("TPU accelerator not available in this test environment.")
+    tt_testing.reset_eager_state()
+    torch._dynamo.reset()
+    self.device = torch.accelerator.current_accelerator()
+
+  @parameterized.named_parameters(
+      ("tensorwise_functional", "tensorwise", False),
+      ("tensorwise_inplace", "tensorwise", True),
+      ("rowwise_2d_functional", "rowwise_2d", False),
+      ("blockwise_1x32_inplace", "blockwise_1x32", True),
+      ("zero_alpha_beta_nan_inplace", "zero_nan", True),
+  )
+  def test_scaled_addmm_dynamic(self, mode: str, inplace: bool):
+    scaling_type = torch.nn.functional.ScalingType
+    swizzle_type = torch.nn.functional.SwizzleType
+    is_zero = mode == "zero_nan"
+    is_bw = mode == "blockwise_1x32"
+    alpha, beta = (0.0, 0.0) if is_zero else (1.25, -0.5)
+    recipe = {
+        "tensorwise": scaling_type.TensorWise,
+        "zero_nan": scaling_type.TensorWise,
+        "rowwise_2d": scaling_type.RowWise,
+        "blockwise_1x32": scaling_type.BlockWise1x32,
+    }[mode]
+
+    def fn(inp, mat1, mat2, scale_a, scale_b):
+      op = (
+          torch.nn.functional.scaled_addmm_
+          if inplace
+          else torch.nn.functional.scaled_addmm
+      )
+      extra = (
+          dict(
+              swizzle_a=swizzle_type.NO_SWIZZLE,
+              swizzle_b=swizzle_type.NO_SWIZZLE,
+          )
+          if is_bw
+          else {}
+      )
+      return op(
+          inp,
+          mat1,
+          mat2,
+          scale_a,
+          recipe,
+          scale_b,
+          recipe,
+          beta=beta,
+          alpha=alpha,
+          **extra,
+      )
+
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled = torch.compile(fn, backend=compile_counter, fullgraph=True)
+
+    shapes = (
+        ((8, 64, 12), (16, 64, 24))
+        if is_bw
+        else (
+            ((6, 16, 16), (14, 16, 16))
+            if is_zero
+            else ((8, 12, 16), (16, 20, 8))
+        )
+    )
+    for m, k, n in shapes:
+      with self.subTest(m=m, k=k, n=n):
+        if is_zero:
+          inp = torch.full(
+              (m, n), float("nan"), dtype=torch.bfloat16, device=self.device
+          )
+          mat1 = torch.full(
+              (m, k),
+              float("nan"),
+              dtype=torch.float8_e4m3fn,
+              device=self.device,
+          )
+          mat2 = torch.full(
+              (k, n),
+              float("nan"),
+              dtype=torch.float8_e4m3fn,
+              device=self.device,
+          )
+          sa = torch.full(
+              (1,), float("nan"), dtype=torch.float32, device=self.device
+          )
+          sb = torch.full(
+              (1,), float("nan"), dtype=torch.float32, device=self.device
+          )
+          expected = torch.zeros((m, n), dtype=torch.bfloat16)
+          torch._dynamo.mark_dynamic(inp, 0, min=2, max=32)
+          torch._dynamo.mark_dynamic(mat1, 0, min=2, max=32)
+        else:
+          inp_cpu = torch.randn(m, n, dtype=torch.bfloat16)
+          mat1_cpu = torch.randn(m, k, dtype=torch.float32).to(
+              torch.float8_e4m3fn
+          )
+          mat2_cpu = torch.randn(k, n, dtype=torch.float32).to(
+              torch.float8_e4m3fn
+          )
+          if mode == "tensorwise":
+            sa_cpu = torch.tensor([1.5], dtype=torch.float32)
+            sb_cpu = torch.tensor([0.5], dtype=torch.float32)
+            mm_ref = (mat1_cpu.float() * sa_cpu) @ (mat2_cpu.float() * sb_cpu)
+          elif mode == "rowwise_2d":
+            sa_cpu = torch.rand(m, 1, dtype=torch.float32) + 0.5
+            sb_cpu = torch.rand(1, n, dtype=torch.float32) + 0.5
+            mm_ref = (mat1_cpu.float() * sa_cpu) @ (mat2_cpu.float() * sb_cpu)
+          else:
+            k_blk = k // 32
+            sa_cpu = (
+                2.0 ** torch.randint(-1, 2, (m, k_blk), dtype=torch.float32)
+            ).to(torch.float8_e8m0fnu)
+            sb_cpu = (
+                2.0 ** torch.randint(-1, 2, (k_blk, n), dtype=torch.float32)
+            ).to(torch.float8_e8m0fnu)
+            mm_ref = (
+                mat1_cpu.float() * sa_cpu.float().repeat_interleave(32, dim=1)
+            ) @ (mat2_cpu.float() * sb_cpu.float().repeat_interleave(32, dim=0))
+          expected = (beta * inp_cpu.float() + alpha * mm_ref).to(
+              torch.bfloat16
+          )
+          inp, mat1, mat2, sa, sb = (
+              t.to(self.device)
+              for t in (inp_cpu, mat1_cpu, mat2_cpu, sa_cpu, sb_cpu)
+          )
+          for t, dim in ((inp, 0), (inp, 1), (mat1, 0), (mat2, 1)):
+            torch._dynamo.mark_dynamic(t, dim, min=4, max=32)
+          if not is_bw:
+            torch._dynamo.mark_dynamic(mat1, 1, min=4, max=32)
+            torch._dynamo.mark_dynamic(mat2, 0, min=4, max=32)
+          if mode in ("rowwise_2d", "blockwise_1x32"):
+            torch._dynamo.mark_dynamic(sa, 0, min=4, max=32)
+            torch._dynamo.mark_dynamic(sb, 1, min=4, max=32)
+
+        actual = compiled(inp, mat1, mat2, sa, sb)
+        if inplace:
+          self.assertIs(actual, inp)
+        utils.assert_close(
+            actual.cpu().float(),
+            expected.float(),
+            atol=0 if is_zero else 5e-2,
+            rtol=0 if is_zero else 2e-2,
+        )
+
+    self.assertEqual(compile_counter.frame_count, 1)
+
+  def test_scaled_mm_v2_empty_k_dynamic_m_n_bias(self):
+    def fn(mat1_full, mat2_full, scale_a, scale_b, bias):
+      return torch._scaled_mm_v2(
+          mat1_full[:, :0],
+          mat2_full[:0, :],
+          [scale_a],
+          [0],
+          [0],
+          [scale_b],
+          [0],
+          [0],
+          bias,
+          torch.bfloat16,
+      )
+
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled = torch.compile(fn, backend=compile_counter, fullgraph=True)
+
+    for m, n in ((6, 8), (14, 20)):
+      with self.subTest(m=m, n=n):
+        mat1_full = torch.empty(
+            (m, 4), dtype=torch.float8_e4m3fn, device=self.device
+        )
+        mat2_full = torch.empty(
+            (4, n), dtype=torch.float8_e4m3fn, device=self.device
+        )
+        sa = torch.ones((1,), dtype=torch.float32, device=self.device)
+        sb = torch.ones((1,), dtype=torch.float32, device=self.device)
+        bias_cpu = torch.randn(n, dtype=torch.bfloat16)
+        bias = bias_cpu.to(self.device)
+        torch._dynamo.mark_dynamic(mat1_full, 0, min=2, max=32)
+        torch._dynamo.mark_dynamic(mat2_full, 1, min=2, max=32)
+        torch._dynamo.mark_dynamic(bias, 0, min=2, max=32)
+
+        actual = compiled(mat1_full, mat2_full, sa, sb, bias)
+        self.assertEqual(actual.shape, torch.Size([m, n]))
+        utils.assert_close(
+            actual.cpu(),
+            bias_cpu.unsqueeze(0).expand(m, n).contiguous(),
+            rtol=0,
+            atol=0,
+        )
+
+    self.assertEqual(compile_counter.frame_count, 1)
+
+
+class DynamicMedianTest(seed_test_utils.RepeatableTest):
+
+  def setUp(self):
+    super().setUp()
+    if not torch.accelerator.is_available():
+      self.skipTest("TPU accelerator not available in this test environment.")
+    tt_testing.reset_eager_state()
+    self.device = torch.accelerator.current_accelerator()
+
+  @parameterized.named_parameters(
+      ("unary_two_bounded", ((3, 3), (5, 6)), (0, 1), None, False),
+      ("middle_dim_drop", ((3, 5, 3), (5, 5, 6)), (0, 2), 1, False),
+      ("all_three_bounded_drop", ((3, 3, 3), (5, 6, 7)), (0, 1, 2), 2, False),
+      ("all_three_bounded_keep", ((3, 3, 3), (5, 6, 7)), (0, 1, 2), 2, True),
+  )
+  def test_median_multi_bounded_dynamic_dims(
+      self, shapes, dynamic_dims, reduce_dim, keepdim
+  ):
+    if reduce_dim is None:
+      fn = torch.median
+    else:
+      fn = functools.partial(torch.median, dim=reduce_dim, keepdim=keepdim)
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled_fn = torch.compile(fn, backend=compile_counter, fullgraph=True)
+
+    for shape in shapes:
+      x_cpu = (
+          torch.randperm(math.prod(shape), dtype=torch.int64)
+          .to(torch.float32)
+          .reshape(shape)
+      )
+      x_tpu = x_cpu.to(self.device)
+      for dim in dynamic_dims:
+        torch._dynamo.mark_dynamic(x_tpu, dim, min=2, max=8)
+      if reduce_dim is None:
+        utils.assert_close(compiled_fn(x_tpu).cpu(), fn(x_cpu))
+      else:
+        expected_vals, expected_inds = fn(x_cpu)
+        vals_tpu, inds_tpu = compiled_fn(x_tpu)
+        utils.assert_close(vals_tpu.cpu(), expected_vals)
+        utils.assert_close(inds_tpu.cpu(), expected_inds)
+    self.assertEqual(compile_counter.frame_count, 1)
+
+  def test_median_bounded_dynamic_ninf_and_nan(self):
+    nan = float("nan")
+    inf = float("inf")
+    ninf = float("-inf")
+    compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    compiled_fn = torch.compile(
+        functools.partial(torch.median, dim=1),
+        backend=compile_counter,
+        fullgraph=True,
+    )
+    cases = (
+        (
+            [
+                [ninf, ninf, 1.0, 2.0],
+                [1.0, nan, 3.0, 4.0],
+                [ninf, 1.0, inf, 2.0],
+            ],
+            [0, 1, 1],
+        ),
+        (
+            [
+                [ninf, ninf, ninf, 1.0, 2.0],
+                [1.0, 3.0, nan, 4.0, 5.0],
+                [ninf, 0.0, 1.0, inf, 2.0],
+            ],
+            [0, 2, 2],
+        ),
+    )
+    for rows, expected_inds in cases:
+      x_tpu = torch.tensor(rows, dtype=torch.float32, device=self.device)
+      torch._dynamo.mark_dynamic(x_tpu, 1, min=2, max=8)
+      vals_tpu, inds_tpu = compiled_fn(x_tpu)
+      vals_cpu = vals_tpu.cpu()
+      self.assertEqual(vals_cpu[0].item(), ninf)
+      self.assertTrue(torch.isnan(vals_cpu[1]).item())
+      self.assertEqual(vals_cpu[2].item(), 1.0)
+      utils.assert_close(
+          inds_tpu.cpu(), torch.tensor(expected_inds, dtype=torch.int64)
+      )
+    self.assertEqual(compile_counter.frame_count, 1)
 
 
 if __name__ == "__main__":

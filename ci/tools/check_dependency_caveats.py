@@ -33,7 +33,6 @@ from collections.abc import Mapping, Sequence
 import dataclasses
 import enum
 import logging  # PYTHON_LOGGING_OK=CI utility script running in standard Python environment
-import os
 import subprocess
 import sys
 from typing import Final
@@ -92,28 +91,9 @@ CAVEATS_BY_PYTHON_VERSION: Final[Mapping[str, Sequence[DependencyCaveat]]] = {
             requirement="tensorflow-datasets>=4.9.9",
         ),
         DependencyCaveat(
-            name="flax",
-            requirement="flax>=0.12.3",
-            extra_args=("--only-binary", ":all:"),
-            extra_remediation=(
-                "remove the is_python_3.15 target_compatible_with select() in"
-                " shims/flax/BUILD.bazel,"
-            ),
-        ),
-        DependencyCaveat(
             name="dm-tree",
             requirement="dm-tree>=0.1.10",
             extra_args=("--only-binary", ":all:"),
-        ),
-        DependencyCaveat(
-            name="ortools",
-            requirement="ortools>=9.15",
-            extra_args=("--only-binary", ":all:"),
-            extra_remediation=(
-                "drop the python_version < '3.15' marker on 'ortools>=9.15' in"
-                " pyproject.toml, replace //shims/ortools with @pypi//ortools"
-                " (and remove shims/ortools/BUILD.bazel),"
-            ),
         ),
         DependencyCaveat(
             name="torchax",
@@ -142,8 +122,6 @@ def build_uv_command(
       "--resolution",
       "highest",
       *caveat.extra_args,
-      "--output-file",
-      os.devnull,
   )
 
 

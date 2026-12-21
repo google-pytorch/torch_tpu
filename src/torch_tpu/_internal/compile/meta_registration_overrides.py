@@ -14,7 +14,9 @@
 
 """Overrides for upstream PyTorch Meta kernel registrations on TPU."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+import functools
+import importlib
 import inspect
 import math
 from typing import Any
@@ -685,6 +687,278 @@ def _patch_linalg_qr_meta() -> None:
   # pylint: enable=protected-access
 
 
+@decompositions.out_wrapper()
+def _tpu_fft_c2c_meta(
+    self: torch.Tensor,
+    dim: Sequence[int | torch.SymInt],
+    normalization: int,
+    forward: bool,
+) -> torch.Tensor:
+  """TPU Meta kernel for `_fft_c2c` avoiding stride sorting."""
+  del dim, normalization, forward
+  torch._check(self.dtype.is_complex)  # pylint: disable=protected-access
+  return self.new_empty(self.size())
+
+
+@decompositions.out_wrapper()
+def _tpu_fft_r2c_meta(
+    self: torch.Tensor,
+    dim: Sequence[int],
+    normalization: int,
+    onesided: bool,
+) -> torch.Tensor:
+  """TPU Meta kernel for `_fft_r2c` computing symbolic output shape."""
+  del normalization
+  # pylint: disable=protected-access
+  torch._check(self.dtype.is_floating_point)
+  torch._check(
+      len(dim) > 0,
+      lambda: "expected at least 1 transform dimension, got 0",
+  )
+  # pylint: enable=protected-access
+  out_sizes = list(self.size())
+  if onesided:
+    out_sizes[dim[-1]] = out_sizes[dim[-1]] // 2 + 1
+  output_dtype = torch.float32 if self.dtype == torch.bfloat16 else self.dtype
+  return self.new_empty(
+      out_sizes,
+      dtype=_meta_registrations.utils.corresponding_complex_dtype(output_dtype),
+  )
+
+
+@decompositions.out_wrapper()
+def _tpu_fft_c2r_meta(
+    self: torch.Tensor,
+    dim: Sequence[int],
+    normalization: int,
+    lastdim: int | torch.SymInt,
+) -> torch.Tensor:
+  """TPU Meta kernel for `_fft_c2r` setting symbolic `lastdim` size."""
+  del normalization
+  # pylint: disable=protected-access
+  torch._check(self.dtype.is_complex)
+  torch._check(
+      len(dim) > 0,
+      lambda: "expected at least 1 transform dimension, got 0",
+  )
+  # pylint: enable=protected-access
+  out_sizes = list(self.size())
+  out_sizes[dim[-1]] = lastdim
+  return self.new_empty(
+      out_sizes, dtype=_meta_registrations.toRealValueType(self.dtype)
+  )
+
+
+def _patch_fft_meta(meta_lib: torch.library.Library) -> None:
+  """Overrides FFT Meta kernels to preserve symbolic shapes on TPU.
+
+  Upstream FFT Meta kernels already early-return `new_empty` for some native
+  devices (e.g., MPS and CPU without MKL) just as `_tpu_fft_*_meta` does.
+  Otherwise, devices including TPU fall through to `_exec_fft`, which calls
+  `permute()`; because `aten.permute` has no `SymInt` kernel, it specializes
+  all `SymInt`s of the input tensor.
+
+  This function replaces both `.default` and `.out` Meta dispatch entries for
+  `aten._fft_c2c`, `aten._fft_r2c`, and `aten._fft_c2r`. Each wrapper routes
+  tensors hinting at `"tpu"` to its module-level `_tpu_fft_*_meta` kernel and
+  delegates all other devices to the saved upstream Meta kernel.
+  """
+  # pylint: disable=protected-access
+  meta_key = torch._C.DispatchKey.Meta
+
+  def _install_fft_override(
+      op: torch._ops.OpOverload,
+      tpu_impl: Callable[..., torch.Tensor],
+  ) -> None:
+    upstream_impl = op.py_kernels.pop(meta_key, None)
+    assert upstream_impl is not None, f"Missing upstream Meta kernel for {op}"
+
+    def _meta_wrapper(
+        self: torch.Tensor, *args: Any, **kwargs: Any
+    ) -> torch.Tensor:
+      if _meta_registrations.device_hint(self) == "tpu":
+        return tpu_impl(self, *args, **kwargs)
+      return upstream_impl(self, *args, **kwargs)
+
+    _decomp.meta_table[op] = _meta_wrapper
+    meta_lib.impl(op, _meta_wrapper, allow_override=True)
+    op.py_impl(meta_key)(_meta_wrapper)
+
+  for op_packet, tpu_impl in (
+      (torch.ops.aten._fft_c2c, _tpu_fft_c2c_meta),
+      (torch.ops.aten._fft_r2c, _tpu_fft_r2c_meta),
+      (torch.ops.aten._fft_c2r, _tpu_fft_c2r_meta),
+  ):
+    for op in (op_packet.default, op_packet.out):
+      _install_fft_override(op, tpu_impl)
+  # pylint: enable=protected-access
+
+
+def _tpu_quantize_meta(
+    input_tensor: torch.Tensor,
+    dim: list[int],
+    scaling_type: int,
+    qdata_dtype: torch.dtype,
+    scaling_algorithm: int,
+    swizzle_type: int,
+    scaling_type_use_square_block_size: bool = False,
+    *,
+    qval: Any,
+    dual: bool,
+) -> list[torch.Tensor]:
+  """Meta implementation for TPU `_quantize_tensor` / `_quantize_tensor_dual`."""
+  # pylint: disable=protected-access
+  is_swizzled = (
+      swizzle_type == torch.nn.functional.SwizzleType.SWIZZLE_32_4_4.value
+  )
+  op_label = "quantize_tensor_dual" if dual else "quantize_tensor"
+  torch._check_value(
+      input_tensor.dtype in (torch.float16, torch.bfloat16, torch.float32),
+      lambda: f"{op_label} supports only fp16, bf16, and fp32 input",
+  )
+  quant_format = qval._get_quant_format(
+      qdata_dtype, scaling_algorithm, scaling_type
+  )
+  validate_fn = (
+      qval._quantize_tensor_dual_validate_inputs
+      if dual
+      else qval._quantize_tensor_validate_inputs
+  )
+  d0, d1 = validate_fn(
+      quant_format,
+      input_tensor,
+      dim,
+      swizzle_type,
+      scaling_type_use_square_block_size,
+  )
+  if not dual:
+    torch._check_value(
+        not scaling_type_use_square_block_size or is_swizzled,
+        lambda: "compact scales do not support square scaling",
+    )
+
+  m_dim = input_tensor.shape[d0]
+  k_dim = input_tensor.shape[d1]
+  torch._check_value(
+      k_dim % 32 == 0,
+      lambda: f"expected quantized dim size divisible by 32, got {k_dim}",
+  )
+  if scaling_type_use_square_block_size or dual:
+    torch._check_value(
+        m_dim % 32 == 0,
+        lambda: f"expected matrix dim size divisible by 32, got {m_dim}",
+    )
+  # pylint: enable=protected-access
+
+  ndim = input_tensor.ndim
+  raw_batch_axes = tuple(axis for axis in range(ndim) if axis not in (d0, d1))
+  batch_axes = (
+      raw_batch_axes
+      if len(raw_batch_axes) <= 1
+      else tuple(
+          sorted(raw_batch_axes, key=lambda axis: -input_tensor.stride(axis))
+      )
+  )
+  batch_shape = tuple(input_tensor.shape[axis] for axis in batch_axes)
+
+  def _make_pair(
+      row_ax: int, quant_ax: int
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    outer = input_tensor.shape[row_ax]
+    inner = input_tensor.shape[quant_ax]
+    perm = (*batch_axes, row_ax, quant_ax)
+    inv_perm = tuple(perm.index(i) for i in range(ndim))
+    if is_swizzled:
+      # Pure-SymInt ceil_div avoids SymInt + SymBool Dynamo guards.
+      s_outer, s_inner = (
+          1,
+          ((outer + 127) // 128) * ((inner // 32 + 3) // 4) * 512,
+      )
+    else:
+      s_outer, s_inner = outer, inner // 32
+    q = torch.empty(
+        (*batch_shape, outer, inner),
+        dtype=qdata_dtype,
+        device=input_tensor.device,
+    ).permute(inv_perm)
+    s = torch.empty(
+        (*batch_shape, s_outer, s_inner),
+        dtype=torch.float8_e8m0fnu,
+        device=input_tensor.device,
+    ).permute(inv_perm)
+    return q, s
+
+  out = list(_make_pair(d0, d1))
+  if dual:
+    out.extend(_make_pair(d1, d0))
+  return out
+
+
+def _patch_quantize_tensor_meta() -> None:
+  """Registers TPU Meta overrides for `_quantize_tensor` and `_quantize_tensor_dual`.
+
+  Upstream `meta_quantize_tensor[_dual]` rejects non-CUDA devices and calls
+  `infer_blockscaled_tma_outputs`, which evaluates `M // 128 + (M % 128 != 0)`
+  (emitting a `SymInt + SymBool` guard even for `NO_SWIZZLE`) and `fast % 16`.
+  This override delegates non-TPU devices unchanged and allocates exact-stride
+  fake outputs for TPU using pure-`SymInt` arithmetic.
+  """
+  if not hasattr(torch.nn.functional, "quantize_tensor"):
+    return
+  # Fail loudly on PyTorch 2.16+ if upstream moves or renames this module.
+  qval = importlib.import_module("torch.utils._quantize_tensor_validation")
+  register_meta_override(
+      "_quantize_tensor",
+      functools.partial(_tpu_quantize_meta, qval=qval, dual=False),
+      tpu_only=True,
+  )
+  register_meta_override(
+      "_quantize_tensor_dual",
+      functools.partial(_tpu_quantize_meta, qval=qval, dual=True),
+      tpu_only=True,
+  )
+
+
+def _scaled_addmm_inplace_meta(
+    self: torch.Tensor, *args: Any, **kwargs: Any
+) -> torch.Tensor:
+  """Meta kernel for `aten._scaled_addmm_.default`."""
+  # pylint: disable=protected-access
+  _meta_registrations.meta_scaled_addmm(self, *args, **kwargs)
+  # pylint: enable=protected-access
+  return self
+
+
+def _patch_scaled_addmm_meta() -> None:
+  """Registers Meta kernels for `_scaled_addmm_` and `_scaled_addmm.out`.
+
+  Upstream PyTorch registers Python `meta_scaled_addmm` only on
+  `aten._scaled_addmm.default`, leaving `_scaled_addmm_` and `_scaled_addmm.out`
+  on C++ `TORCH_META_FUNC(_scaled_addmm)`, whose `unswizzled` check hardcodes
+  `is_xpu() || is_mps()` and rejects TPU-native `NO_SWIZZLE` blockwise scales
+  during `torch.compile` and `FakeTensorMode` tracing.
+
+  TODO(adivinpatel): Remove once upstream PyTorch registers Python meta kernels
+  for `aten._scaled_addmm_.default` and `aten._scaled_addmm.out` (or relaxes the
+  C++ `TORCH_META_FUNC(_scaled_addmm)` unswizzled check for `PrivateUse1`).
+  """
+  # pylint: disable=protected-access
+  if not hasattr(_meta_registrations, "meta_scaled_addmm"):
+    return
+  out_meta = decompositions.out_wrapper(exact_dtype=True)(
+      _meta_registrations.meta_scaled_addmm
+  )
+  for op_name, overload, fn in (
+      ("_scaled_addmm_", "default", _scaled_addmm_inplace_meta),
+      ("_scaled_addmm", "out", out_meta),
+  ):
+    op = getattr(getattr(torch.ops.aten, op_name, None), overload, None)
+    if op is not None and op in _decomp.meta_table:
+      continue
+    register_meta_override(op_name, fn, overload=overload)
+  # pylint: enable=protected-access
+
+
 def register() -> None:
   """Registers TPU Meta kernel overrides."""
   global _registered
@@ -698,3 +972,6 @@ def register() -> None:
   _patch_fused_dropout_meta()
   _patch_lu_unpack_meta()
   _patch_linalg_qr_meta()
+  _patch_fft_meta(meta_lib)
+  _patch_quantize_tensor_meta()
+  _patch_scaled_addmm_meta()

@@ -12,10 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# tudorpip
-# ryo-not-rio
-
 # Sorting building blocks for precompiled unbounded dynamic kernels.
 
 load(
@@ -42,11 +38,14 @@ torch_tpu_cc_library(
         "//csrc/common:compilation_spec",
         "//csrc/common:dimension_types",
         "//csrc/common:error_utils",
+        "//csrc/common:fingerprint_utils",
         "//csrc/common:shape",
         "//csrc/common:unbounded_dynamic_kernel_registry",
         "//csrc/experimental/precompiled_kernels:kernel_utils",
         "//csrc/internal/mosaic/kiln",
         "//csrc/ops:op_names",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
@@ -67,10 +66,16 @@ torch_tpu_cc_test(
     tags = ["requires-tpu-v5lite"],
     deps = [
         ":sort",
+        "//csrc/common:cache_key",
         "//csrc/common:dimension_types",
+        "//csrc/common:fingerprint_utils",
         "//csrc/common:oss_test_main",
         "//csrc/common:shape",
         "//csrc/common:unbounded_dynamic_kernel_registry",
+        "//csrc/experimental/precompiled_kernels:kernel_utils",
+        "//csrc/ops:op_names",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status:statusor",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
     ],
 )

@@ -12,10 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# chizhang529
-# cota
-
 load(
     "//build_files:build_defs.bzl",
     "if_oss",
@@ -274,6 +270,11 @@ torch_tpu_torch_test(
 )
 
 torch_tpu_torch_test(
+    name = "distributed_transport_fake_test",
+    torch_test_module = "distributed/test_transport_fake",
+)
+
+torch_tpu_torch_test(
     name = "distributions_constraints_test",
     torch_test_module = "distributions/test_constraints",
 )
@@ -525,12 +526,6 @@ torch_tpu_torch_test(
     name = "higher_order_ops_with_effects_test",
     notap = "b/563402379",
     torch_test_module = "higher_order_ops/test_with_effects",
-)
-
-torch_tpu_torch_test(
-    name = "inductor_compiled_autograd_test",
-    notap = if_oss(None, "Inductor CPU backend requires a C++ compiler."),
-    torch_test_module = "inductor/test_compiled_autograd",
 )
 
 torch_tpu_torch_test(

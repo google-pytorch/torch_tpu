@@ -192,7 +192,7 @@ def _is_tracing_enabled() -> bool:
   return bool(trace_log.handlers)
 
 
-def _has_is_pinned_host_attr(tensor: torch.Tensor) -> bool:
+def has_is_pinned_host_attr(tensor: torch.Tensor) -> bool:
   """Returns whether `tensor` or its base has `_is_pinned_host` set."""
   current = tensor
   while current is not None:
@@ -207,7 +207,7 @@ def is_pinned_host_tensor(t: Any) -> bool:
   if not isinstance(t, torch.Tensor) or t.device.type != "tpu":
     return False
 
-  if _has_is_pinned_host_attr(t):
+  if has_is_pinned_host_attr(t):
     return True
 
   try:
@@ -230,7 +230,7 @@ def get_non_default_device_layout(t: Any) -> Any | None:
       not isinstance(t, torch.Tensor)
       or t.device.type != "tpu"
       or isinstance(t, FakeTensor)
-      or _has_is_pinned_host_attr(t)
+      or has_is_pinned_host_attr(t)
   ):
     return None
   try:
@@ -384,17 +384,34 @@ class StaticCompiler(Compiler):
       max_workers=8, thread_name_prefix="tpu_async_compile"
   )
 
-  def __init__(self, *args, async_compile: bool = False, **kwargs):
+  @classmethod
+  def shutdown_async_compile_executor(cls) -> None:
+    """Drains and shuts down `_async_compile_executor`."""
+    cls._async_compile_executor.shutdown(wait=True)
+
+  def __init__(
+      self,
+      *args,
+      async_compile: bool = False,
+      write_back_mutated_inputs: bool = True,
+      **kwargs,
+  ):
     """Initializes a StaticCompiler instance.
 
     Args:
       *args: Positional arguments forwarded to the base Compiler class.
       async_compile: Whether to offload MLIR lowering and PjRt compilation to a
         background thread pool, returning an AsyncCompiledArtifact proxy.
+      write_back_mutated_inputs: Whether to propagate in-place writes on graph
+        inputs back to the caller's tensors after each execution. Callers that
+        already functionalize input mutations (such as `torch.compile` via
+        `SplitCompiler`) or replace inputs from returned outputs (such as
+        `SingleTraceTrainer`) should set this to False.
       **kwargs: Keyword arguments forwarded to the base Compiler class.
     """
     super().__init__(*args, **kwargs)
     self._async_compile = async_compile
+    self._write_back_mutated_inputs = write_back_mutated_inputs
 
   def _compile(
       self,
@@ -475,6 +492,7 @@ class StaticCompiler(Compiler):
               dynamic_outputs=dynamic_outputs,
               donated_inputs=donated_inputs,
               module_name=module_name,
+              write_back_mutated_inputs=self._write_back_mutated_inputs,
           )
 
       if exported_mlir.is_noop:

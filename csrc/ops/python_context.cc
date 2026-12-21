@@ -295,13 +295,10 @@ ScopedPythonContextCapturer::ScopedPythonContextCapturer(
     const std::string_view op_name) {
   op_names_.push_back(std::string(op_name));
   if (GetNumAliveForThread() == 1) {
-    ABSL_CHECK(traceback_ == nullptr)  // CRASH_OK
+    ABSL_CHECK(!traceback_.has_value())  // CRASH_OK
         << "While creating the first alive ScopedPythonContextCapturer, we "
            "found an element in the context capturer stack. This is a "
            "torch_tpu bug.";
-    if (GetTracebackMode() == TracebackMode::kEnabled) {
-      traceback_ = CaptureCurrentPythonTrackback();
-    }
   }
   ABSL_VLOG(1) << "[ScopedPythonContextCapturer] Created for op: " << op_name;
   ABSL_VLOG(3) << "[ScopedPythonContextCapturer] Current call chain: "
@@ -325,7 +322,23 @@ ScopedPythonContextCapturer::~ScopedPythonContextCapturer() {
          "when the context capturer stack is empty. This is a torch_tpu bug.";
   op_names_.pop_back();
   if (op_names_.empty()) {
-    traceback_ = nullptr;
+    traceback_.reset();
+  }
+}
+
+void CapturePythonTracebackIfNeeded() {
+  if (ScopedPythonContextCapturer::op_names_.empty() ||
+      ScopedPythonContextCapturer::traceback_.has_value()) {
+    return;
+  }
+  // Write the nullptr sentinel before symbolizing: torch::symbolize() acquires
+  // the GIL, allocates Python objects, and calls
+  // PyCodeCache.stack_frames_for_code() per frame, which can trigger CPython
+  // GC/finalizers that dispatch a nested TPU op on this thread. The sentinel
+  // makes any re-entrant call return immediately instead of recursing.
+  ScopedPythonContextCapturer::traceback_ = nullptr;
+  if (GetTracebackMode() == TracebackMode::kEnabled) {
+    ScopedPythonContextCapturer::traceback_ = CaptureCurrentPythonTrackback();
   }
 }
 
@@ -335,12 +348,14 @@ PythonContext ScopedPythonContextCapturer::GetContext() {
          "ScopedPythonContextCapturer is alive. This is a torch_tpu bug. Make "
          "sure a ScopedPythonContextCapturer object is defined "
          "somewhere up the stack. See go/catto-design for details.";
-  return PythonContext(op_names_, traceback_, GetActiveNameScopes(op_names_));
+  CapturePythonTracebackIfNeeded();
+  return PythonContext(op_names_, traceback_.value_or(nullptr),
+                       GetActiveNameScopes(op_names_));
 }
 
 std::optional<PythonContext> ScopedPythonContextCapturer::MaybeGetContext() {
   if (op_names_.empty()) return std::nullopt;
-  return PythonContext(op_names_, traceback_, GetActiveNameScopes(op_names_));
+  return GetContext();
 }
 
 void PyAppendNameScope(std::string scope) {
@@ -380,7 +395,8 @@ thread_local  // CPP_THREAD_LOCAL_OK=needed only in the dispatching thread.
     std::vector<std::string>
         ScopedPythonContextCapturer::op_names_;  // NOLINT
 thread_local  // CPP_THREAD_LOCAL_OK=needed only in the dispatching thread.
-    MaybeSharedTraceback ScopedPythonContextCapturer::traceback_;  // NOLINT
+    std::optional<MaybeSharedTraceback>
+        ScopedPythonContextCapturer::traceback_;  // NOLINT
 
 ScopedPythonContextProvider::ScopedPythonContextProvider(
     PythonContext context, mlir::MlirBuilder* absl_nullable const builder) {
@@ -405,9 +421,8 @@ std::string GetRootOpName(const std::optional<OpName> current_op_name) {
       context.has_value()) {
     return context->op_call_chain().front();
   }
-  if (const auto& context = ScopedPythonContextCapturer::MaybeGetContext();
-      context.has_value()) {
-    return context->op_call_chain().front();
+  if (!ScopedPythonContextCapturer::op_names_.empty()) {
+    return ScopedPythonContextCapturer::op_names_.front();
   }
 
   // No ScopedPythonContextProvider or ScopedPythonContextCapturer is alive.

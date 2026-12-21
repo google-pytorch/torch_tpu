@@ -539,6 +539,8 @@ enum class OpName {
   kLinalgVectorNormOut,
   kLinear,
   kLinearBackward,
+  kLinearCrossEntropyBatchChunked,
+  kLinearCrossEntropyBatchChunkedNoReduction,
   kLinearOut,
   kLinspaceOut,
   kLocalScalarDense,
@@ -552,6 +554,7 @@ enum class OpName {
   kLogSigmoidForwardOut,
   kLogSoftmaxBackwardDataOut,
   kLogSoftmaxOut,
+  kLogaddexpOut,
   kLogcumsumexp,
   kLogcumsumexpOut,
   kLogicalAndOut,
@@ -608,6 +611,8 @@ enum class OpName {
   kMaximum,
   kMaximumOut,
   kMeanOut,
+  kMedian,
+  kMedianDimValues,
   kMin,
   kMinDimMin,
   kMinUnaryOut,
@@ -702,6 +707,8 @@ enum class OpName {
   kProd,
   kProdDimOut,
   kPut_,
+  kQuantizeTensor,
+  kQuantizeTensorDual,
   kRaggedAllToAll,
   kRaggedAllToAllOut,
   kRaggedDot,
@@ -760,6 +767,9 @@ enum class OpName {
   kRsub,
   kRsubTensor,
   kScalarTensor,
+  kScaledAddmm,
+  kScaledAddmmOut,
+  kScaledAddmm_,
   kScaledDotProductFlashAttention,
   kScaledDotProductFlashAttentionBackward,
   kScaledDotProductFusedAttentionOverrideable,
@@ -865,6 +875,7 @@ enum class OpName {
   kTpuGruInput,
   kTpuGruInputBackward,
   kTpuGruInputForwardCached,
+  kTpuLinearCrossEntropyBatchChunkedNoReductionBackward,
   kTpuLstmInput,
   kTpuLstmInputBackward,
   kTpuLstmInputForwardCached,
@@ -1969,6 +1980,10 @@ ToString(  // NOLINT(google-readability-function-size)
       return "linear";
     case OpName::kLinearBackward:
       return "linear_backward";
+    case OpName::kLinearCrossEntropyBatchChunked:
+      return "_linear_cross_entropy_batch_chunked";
+    case OpName::kLinearCrossEntropyBatchChunkedNoReduction:
+      return "_linear_cross_entropy_batch_chunked_no_reduction";
     case OpName::kLinearOut:
       return "linear.out";
     case OpName::kLinspaceOut:
@@ -1995,6 +2010,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "_log_softmax_backward_data.out";
     case OpName::kLogSoftmaxOut:
       return "_log_softmax.out";
+    case OpName::kLogaddexpOut:
+      return "logaddexp.out";
     case OpName::kLogcumsumexp:
       return "_logcumsumexp";
     case OpName::kLogcumsumexpOut:
@@ -2107,6 +2124,10 @@ ToString(  // NOLINT(google-readability-function-size)
       return "maximum.out";
     case OpName::kMeanOut:
       return "mean.out";
+    case OpName::kMedian:
+      return "median";
+    case OpName::kMedianDimValues:
+      return "median.dim_values";
     case OpName::kMin:
       return "min";
     case OpName::kMinDimMin:
@@ -2295,6 +2316,10 @@ ToString(  // NOLINT(google-readability-function-size)
       return "prod.int_out";
     case OpName::kPut_:
       return "put_";
+    case OpName::kQuantizeTensor:
+      return "_quantize_tensor";
+    case OpName::kQuantizeTensorDual:
+      return "_quantize_tensor_dual";
     case OpName::kRaggedAllToAll:
       return "_ragged_all_to_all";
     case OpName::kRaggedAllToAllOut:
@@ -2411,6 +2436,12 @@ ToString(  // NOLINT(google-readability-function-size)
       return "rsub.Tensor";
     case OpName::kScalarTensor:
       return "scalar_tensor";
+    case OpName::kScaledAddmm:
+      return "_scaled_addmm";
+    case OpName::kScaledAddmmOut:
+      return "_scaled_addmm.out";
+    case OpName::kScaledAddmm_:
+      return "_scaled_addmm_";
     case OpName::kScaledDotProductFlashAttention:
       // We use the cudnn name as the pytorch logic calls the CPU version for
       // flash_attention rather than our implementation on non-CUDA devices, see
@@ -2625,6 +2656,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "_gru_input_backward";
     case OpName::kTpuGruInputForwardCached:
       return "_gru_input_forward_cached";
+    case OpName::kTpuLinearCrossEntropyBatchChunkedNoReductionBackward:
+      return "_linear_cross_entropy_batch_chunked_no_reduction_backward";
     case OpName::kTpuLstmInput:
       return "_lstm_input";
     case OpName::kTpuLstmInputBackward:

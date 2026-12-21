@@ -170,9 +170,6 @@ class OutputModifyTest(seed_test_utils.RepeatableTest):
     self.assertLen(results, 3)
     utils.assert_close(actual=results[0], expected=results[2])
 
-  # TODO(b/591862164): Remove once StaticCompiler propagates raw in-place writes
-  # on input placeholders.
-  @absltest.expectedFailure
   def test_static_compiler_raw_input_mutation(self):
     def fn(counts: torch.Tensor, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
       counts.add_(x)

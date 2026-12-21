@@ -5,10 +5,10 @@ description: >-
   operations (ops) on TorchTPU. Use when implementing a new op (together with
   tt-implement-ops, which covers op scaffolding) or writing or debugging a
   StableHLO op lowering that must handle bounded shapes, fixing failing ops in
-  DYNAMISM_DENY_LISTS (COMPILE, COMPILE_GRAD, or EAGER for compile-skipped ops),
-  extending the torch.compile dynamic FX passes, adding reusable dynamism
-  utilities to op_builder_utils, or orchestrating dynamism fixes across a batch
-  of ops. Don't use for static-shape dtype exclusions (use tt-support-dtypes).
+  DYNAMISM_DENY_LISTS (COMPILE and COMPILE_GRAD), extending the torch.compile
+  dynamic FX passes, adding reusable dynamism utilities to op_builder_utils, or
+  orchestrating dynamism fixes across a batch of ops. Don't use for static-shape
+  dtype exclusions (use tt-support-dtypes).
 ---
 
 # TorchTPU Bounded Dynamism Support
@@ -20,20 +20,35 @@ Playbook for supporting bounded dynamism in TorchTPU op lowerings and
 ## Core Principles
 
 *   **Keep op files free of ad-hoc dynamism**: Ops under `csrc/ops/` must not
-    contain `GetDimensionSize` / `SetDimensionSize`, bounds plumbing, or manual
-    pad/slice sequences. Call an existing utility from `op_builder_utils.h` (see
+    contain `GetDimensionSize` / `SetDimensionSize`, `MakeStaticAtBounds`,
+    bounds plumbing, or manual pad/slice sequences. Call an existing utility
+    from `op_builder_utils.h` (see
     [op_builder_utils.md](references/op_builder_utils.md)); if none fits, add a
     general one with tests in `csrc/ops/op_builder_utils_test.cc`.
+*   **Avoid `MakeStaticAtBounds`; prefer XLA support**: Do not work around
+    missing bounded-dynamism support in XLA by calling `MakeStaticAtBounds` to
+    make MLIR ops static. First check XLA's
+    `xla/hlo/transforms/dynamic_padder.cc` and
+    `xla/service/dynamic_dimension_inference.cc` to see whether XLA can add
+    bounded-dynamism support for the op; if XLA support is possible, recommend
+    filing an XLA issue (and keep the op filtered in `DYNAMISM_DENY_LISTS` with
+    that issue) instead of working around it in TorchTPU. Only add a temporary
+    workaround if there is an urgent need, and include a `TODO` linking the XLA
+    issue. Whether for an urgent workaround or a genuine low-level primitive
+    (e.g., `BuildMaybeSlice`), keep any `MakeStaticAtBounds` use inside
+    `op_builder_utils` rather than in op code under `csrc/ops/`.
 *   **Fix where the root cause lives**: StableHLO lowering failures (§3 Cases
     A–C) are fixed via `op_builder_utils` utilities; `torch.compile` graph
     failures (Cases D–E) in the FX passes under
     `src/torch_tpu/_internal/compile/dynamic/`.
 *   **Target `COMPILE` and `COMPILE_GRAD`, not `EAGER`**: Eager dynamism is not
-    a goal (e.g., view ops cannot support it). *Exception*: for ops skipped in
-    `COMPILE` mode (`_COMPILED_DENY_LIST` / `_is_compiled_deny_listed()` in
-    `tests/op_testing.py`, or `exclude_dtypes` / `skip_if` in
-    `tests/ops_test.py`), reproduce C++ lowering fixes in `EAGER` mode, or
-    enable `COMPILE` mode first if feasible.
+    a goal on its own, so do not add new `EAGER` dynamism tests by default. If
+    an op is not properly exercised in `COMPILE` mode and a failure only
+    surfaces in `EAGER`, prefer enhancing `ops_test` so `COMPILE` mode detects
+    it (adding a targeted `EAGER` test only if `COMPILE` cannot yet cover it).
+    When a `COMPILE` lowering fix also fixes `EAGER`, remove `EAGER` from
+    `DYNAMISM_DENY_LISTS` as well; keep `{EAGER}` only when the fix is
+    `torch.compile`-only (see §5).
 *   **Never query static sizes on dynamic MLIR types or symbolic ATen tensors**:
     *   MLIR: `RankedTensorType::getDimSize(i)` and `getShape()` return
         `ShapedType::kDynamic` (`INT64_MIN`, `-9223372036854775808`) on bounded
@@ -78,7 +93,8 @@ the op, and new lowerings must support bounded shapes from the start:
 Find the op in `DYNAMISM_DENY_LISTS` and note its failing modes and triage
 reason. In `tests/ops_test.py`, find `test_<op>` and check whether `COMPILE` is
 filtered there or via `_COMPILED_DENY_LIST` (`_is_compiled_deny_listed()` in
-`tests/op_testing.py`).
+`tests/op_testing.py`); if it is, enable `COMPILE` mode first if feasible,
+otherwise note that dynamism is blocked on `COMPILE` support.
 
 ## 2. Run the Reproducer (TDD)
 
@@ -86,8 +102,7 @@ Temporarily remove the target mode(s) for the op from `DYNAMISM_DENY_LISTS`,
 then run the scoped target:
 
 ```bash
-# Use ops_test_dynamic_compiled_grad_tpu-v5lite for COMPILE_GRAD, and
-# ops_test_dynamic_tpu-v5lite for EAGER (only for compile-skipped ops).
+# Use ops_test_dynamic_compiled_grad_tpu-v5lite for COMPILE_GRAD.
 bazel test -c opt //tests:ops_test_dynamic_compiled_tpu-v5lite \
   --test_filter=TestOps.test_{op_name} --test_output=all --test_sharding_strategy=disabled
 ```
@@ -117,11 +132,14 @@ bazel test -c opt //tests:ops_test_dynamic_compiled_tpu-v5lite \
     `BroadcastIfNeeded` and `Unsqueeze` / `Squeeze` / `Flatten` /
     `ReshapeToStaticDimensions`, or extend those utilities.
 *   **Case C: Missing bounded support or dropped `#stablehlo.bounds`** (garbage
-    values, buffer/bound mismatch, MLIR bounds-rank assertion). A builder needs
-    a static result type, type inference drops `TypeExtensionsAttr`, or XLA
-    rejects bounded operands. Propagate bounds or restore runtime sizes in a
-    shared `op_builder_utils` helper (see "Adding a New Utility" in
-    [op_builder_utils.md](references/op_builder_utils.md)).
+    values, buffer/bound mismatch, MLIR bounds-rank assertion).
+    *   *Builder needs a static result type or type inference drops
+        `TypeExtensionsAttr`*: propagate bounds or restore runtime sizes in a
+        shared `op_builder_utils` helper (see "Adding a New Utility" in
+        [op_builder_utils.md](references/op_builder_utils.md)).
+    *   *XLA rejects bounded operands*: follow the "Avoid `MakeStaticAtBounds`;
+        prefer XLA support" Core Principle and
+        [op_builder_utils.md](references/op_builder_utils.md).
 *   **Case D: Unhandled `SymInt` / `SymInt[]` args** (`DetectSymIntUsagesPass`
     raises `NotImplementedError`, or `local_scalar_dense` during tracing).
     `DynamicCompiler` hands static upper-bound tensors to `StaticCompiler`, so
@@ -166,19 +184,32 @@ bazel test -c opt //tests:ops_test_dynamic_compiled_tpu-v5lite \
     rewrites that reuse existing ops need no `op_builder_utils` change unless
     the new graph hits a lowering failure; a new `_dynamic_*` op needs its C++
     lowering as for Cases A–C.
-2.  **Add Python tests only for net-new coverage**: `ops_test_dynamic_compiled*`
-    already test `OpInfo` samples across valid marking plans. Add a dedicated
-    test only for scenarios it misses (e.g., symbolic `x.shape[i]` arguments,
-    specific multi-dim combinations, or while an op mode remains in
+2.  **Add Python tests only when `ops_test_dynamic_compiled*` can't cover it**:
+    `ops_test_dynamic_compiled` and `ops_test_dynamic_compiled_grad` already
+    test `OpInfo` samples across valid marking plans. If enabling the op in
+    those targets covers the fix, do **not** add a redundant test under
+    `tests/dynamism/`. Add a dedicated test only for scenarios `ops_test` cannot
+    test (e.g., symbolic `x.shape[i]` / `SymInt` arguments, ops without `OpInfo`
+    coverage, multi-op/model interactions, or while an op mode remains in
     `DYNAMISM_DENY_LISTS`). Place TPU-only dynamic-dimension error tests in
     `tests/tpu_errors_test.py` via
     [tt-write-error-tests](../tt-write-error-tests/SKILL.md).
 
-    *   **`COMPILE`**: add to `tests/dynamism/compile_test.py`, or group related
-        ops in a category file under `tests/dynamism/` (like
-        `generative_ops_test.py` or `dynamic_view_test.py`). For new
-        `tests/dynamism/BUILD` targets, follow
-        [tt-write-tests](../tt-write-tests/SKILL.md).
+    *   **Choose the right file (avoid bloating `compile_test.py`)**:
+        `tests/dynamism/compile_test.py` is already very large — do not default
+        to appending new tests there.
+        *   First check for an existing topic file under `tests/dynamism/` that
+            matches the area (e.g., `dynamic_view_test.py`,
+            `dynamic_slice_test.py`, `generative_ops_test.py`,
+            `sym_expr_arg_test.py`, `model_test.py`).
+        *   If adding multiple tests for an op family, a new FX pass, or a
+            distinct feature with no existing file, create a new focused
+            `tests/dynamism/<topic>_test.py` file and follow
+            [tt-write-tests](../tt-write-tests/SKILL.md) for
+            `tests/dynamism/BUILD`.
+        *   Add to `tests/dynamism/compile_test.py` only for a small, one-off
+            general `torch.compile` regression test that does not fit an
+            existing file or warrant a new topic file.
     *   Keep setup minimal and compute `expected` on CPU, so TPU eager bugs
         don't mask `torch.compile` bugs:
 
@@ -198,9 +229,6 @@ bazel test -c opt //tests:ops_test_dynamic_compiled_tpu-v5lite \
           torch._dynamo.mark_dynamic(x_tpu, 1, min=2, max=16)
           utils.assert_close(compiled(x_tpu), expected)
         ```
-
-    *   **`EAGER`** (compile-skipped ops only): add a minimal test in
-        `tests/dynamism_test.py` if `ops_test_dynamic` is not enough.
 
 ## 5. Verify and Update `DYNAMISM_DENY_LISTS`
 

@@ -2365,6 +2365,56 @@ class ModuleRegistryTest(seed_test_utils.RepeatableTest):
         }),
         module_registry.Modality.AUDIO,
     )
+    # Standalone AudioFlamingo3 encoder is AUDIO, not MULTIMODAL.
+    self.assertEqual(
+        module_registry._determine_modality({
+            "model_type": "audioflamingo3_encoder",
+        }),
+        module_registry.Modality.AUDIO,
+    )
+    # Audio codecs and BigVGAN resolve to AUDIO, not MULTIMODAL or text.
+    for audio_model_type in (
+        "qwen2_5_omni_bigvgan",
+        "neucodec",
+        "wavtokenizer",
+    ):
+      self.assertEqual(
+          module_registry._determine_modality({"model_type": audio_model_type}),
+          module_registry.Modality.AUDIO,
+      )
+
+  def test_determine_modality_asr_and_pe_video(self):
+    cases = (
+        ("canary", {"model_type": "canary"}, module_registry.Modality.AUDIO),
+        (
+            "fun_asr_nano",
+            {"model_type": "fun_asr_nano"},
+            module_registry.Modality.AUDIO,
+        ),
+        ("omniasr", {"model_type": "omniasr"}, module_registry.Modality.AUDIO),
+        (
+            "vibevoice",
+            {"model_type": "vibevoice"},
+            module_registry.Modality.AUDIO,
+        ),
+        (
+            "pe_video",
+            {
+                "model_type": "pe_video",
+                "text_config": {"vocab_size": 1000},
+                "video_config": {"vision_config": {}},
+            },
+            module_registry.Modality.VISION,
+        ),
+        (
+            "pe_video_encoder",
+            {"model_type": "pe_video_encoder"},
+            module_registry.Modality.VISION,
+        ),
+    )
+    for name, cfg, expected in cases:
+      with self.subTest(name=name):
+        self.assertEqual(module_registry._determine_modality(cfg), expected)
 
   def test_sanitize_transformers_config_dict(self):
     raw_config = {
@@ -3884,6 +3934,52 @@ class ModuleRegistryTest(seed_test_utils.RepeatableTest):
         self.assertTrue(
             module_registry._is_vision(model_type, "", False, False)
         )
+
+  def test_apply_model_patches_preserves_weights_when_load_weights(self):
+    cfg = {"model_type": "tapas"}
+    x = torch.ones(1, 2)
+
+    m_loaded = torch.nn.Linear(2, 2, bias=False)
+    torch.nn.init.ones_(m_loaded.weight)
+    module_registry._apply_model_patches(m_loaded, cfg, load_weights=True)
+    m_loaded(x)
+    self.assertTrue(torch.all(m_loaded.weight == 1.0))
+
+    m_synthetic = torch.nn.Linear(2, 2, bias=False)
+    torch.nn.init.ones_(m_synthetic.weight)
+    module_registry._apply_model_patches(m_synthetic, cfg, load_weights=False)
+    m_synthetic(x)
+    self.assertTrue(torch.all(m_synthetic.weight == 0.0))
+
+  def test_delegate_missing_forward_deepcopy_and_instance_override(self):
+    class _Child(torch.nn.Module):
+
+      def __init__(self, scale: float):
+        super().__init__()
+        self.scale = scale
+
+      def forward(self, input_ids):
+        return input_ids * self.scale
+
+    class _Container(torch.nn.Module):
+
+      def __init__(self):
+        super().__init__()
+        self.sub = _Child(2.0)
+
+    # Instance-bound forward must not be overwritten.
+    patched = _Container()
+    patched.forward = types.MethodType(lambda self, x: x + 1, patched)
+    module_registry._delegate_missing_forward(patched)
+    self.assertEqual(patched(torch.tensor(3.0)).item(), 4.0)
+
+    # Delegated forward must resolve the cloned child after deepcopy.
+    orig = _Container()
+    module_registry._delegate_missing_forward(orig)
+    cloned = copy.deepcopy(orig)
+    cloned.sub.scale = 5.0
+    self.assertEqual(orig(torch.tensor(3.0)).item(), 6.0)
+    self.assertEqual(cloned(torch.tensor(3.0)).item(), 15.0)
 
 
 if __name__ == "__main__":

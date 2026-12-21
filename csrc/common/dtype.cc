@@ -36,6 +36,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Support/DebugStringHelper.h"
+#include "mlir/Support/LLVM.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "torch/headeronly/core/ScalarType.h"
 #include "xla/shape_util.h"
@@ -181,6 +182,10 @@ absl::StatusOr<mlir::ElementType> ToElementType(
 // Float8_e5m3fnu was added in PyTorch 2.16 (PR #201269).
 #if TT_TORCH_VERSION_GE(2, 16)
     case at::ScalarType::Float8_e5m3fnu:
+#endif
+// Float6_e2m3fn_x4 was added in PyTorch 2.17 (PR #202851).
+#if TT_HAS_FLOAT6_E2M3FN_X4
+    case at::ScalarType::Float6_e2m3fn_x4:
 #endif
       // These cases should never happen.
     // go/keep-sorted start
@@ -646,6 +651,35 @@ std::string_view FormatElementTypeForError(
   }
 }
 
+std::string FormatElementTypeForError(const mlir::Type element_type) {
+  if (!element_type) {
+    return "unsupported dtype";
+  }
+  if (const auto int_type = mlir::dyn_cast<mlir::IntegerType>(element_type);
+      int_type != nullptr &&
+      int_type.isSigned()) {  // MLIR_SIGNED_INT_OK=format non-canonical siN
+    const absl::StatusOr<mlir::ElementType> signless_dtype =
+        ConvertTo<mlir::ElementType>(mlir::IntegerType::get(
+            element_type.getContext(), int_type.getWidth()));
+    if (!signless_dtype.ok()) {
+      return "unsupported dtype";
+    }
+    return absl::StrCat("non-canonical ",
+                        FormatElementTypeForError(*signless_dtype));
+  }
+  const absl::StatusOr<mlir::ElementType> dtype =
+      ConvertTo<mlir::ElementType>(element_type);
+  if (!dtype.ok()) {
+    return "unsupported dtype";
+  }
+  const std::string_view dtype_str = FormatElementTypeForError(*dtype);
+  if (element_type !=
+      mlir::getElementType(*element_type.getContext(), *dtype)) {
+    return absl::StrCat("non-canonical ", dtype_str);
+  }
+  return std::string(dtype_str);
+}
+
 namespace {
 
 bool IsSupportedBufferType(mlir::ElementType type) {
@@ -893,6 +927,9 @@ at::ScalarType ToAccumulateType(at::ScalarType type) {
     case at::ScalarType::Float4_e2m1fn_x2:
 #if TT_TORCH_VERSION_GE(2, 16)
     case at::ScalarType::Float8_e5m3fnu:
+#endif
+#if TT_HAS_FLOAT6_E2M3FN_X4
+    case at::ScalarType::Float6_e2m3fn_x4:
 #endif
       return at::ScalarType::Float;
 #if TT_TORCH_VERSION_GE(2, 14)

@@ -32,15 +32,20 @@
 
 namespace torch_tpu {
 
-xla::MaybeOwningMlirModule MakeSumOfArgumentsModule(const int num_arguments) {
+xla::MaybeOwningMlirModule MakeSumOfArgumentsModule(
+    const int num_arguments, const int donated_argument) {
   ABSL_CHECK_GE(num_arguments, 2);  // CRASH_OK
   constexpr std::string_view kType = "tensor<128x128xf32>";
-  std::string arguments =
-      absl::StrCat("%arg0: ", kType, " {jax.buffer_donor = true}");
+  const auto argument = [donated_argument, kType](const int i) {
+    return absl::StrCat(
+        "%arg", i, ": ", kType,
+        i == donated_argument ? " {jax.buffer_donor = true}" : "");
+  };
+  std::string arguments = argument(0);
   std::string body;
   std::string sum = "%arg0";
   for (int i = 1; i < num_arguments; ++i) {
-    absl::StrAppend(&arguments, ", %arg", i, ": ", kType);
+    absl::StrAppend(&arguments, ", ", argument(i));
     absl::StrAppend(&body, "    %sum", i, " = stablehlo.add ", sum, ", %arg", i,
                     " : ", kType, "\n");
     sum = absl::StrCat("%sum", i);

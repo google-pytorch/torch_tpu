@@ -16,7 +16,9 @@
 
 #include "csrc/eager/device_gen_impl.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <optional>
 #include <string>
@@ -28,17 +30,20 @@
 #include "ATen/core/Generator.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
+#include "absl/base/optimization.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
 #include "c10/core/Device.h"
 #include "c10/core/DeviceGuard.h"
-#include "c10/core/DeviceType.h"
 #include "c10/core/DispatchKey.h"
 #include "c10/core/DispatchKeySet.h"
 #include "c10/core/GeneratorImpl.h"
+#include "c10/core/InferenceMode.h"
 #include "c10/core/ScalarType.h"
 #include "c10/core/TensorImpl.h"
 #include "c10/core/impl/DeviceGuardImplInterface.h"
@@ -52,6 +57,8 @@
 #include "csrc/common/device_type.h"
 #include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fixed_size_span.h"
+#include "csrc/common/op_name_stack.h"
 #include "csrc/common/to_string.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/eager_mode.h"
@@ -61,6 +68,8 @@
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
+#include "csrc/ops/copy_from/copy_common.h"
+#include "csrc/ops/copy_from/tpu_to_cpu.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
@@ -122,14 +131,27 @@ absl::StatusOr<DeviceBufferRef> UpdateDeviceRngOffset(at::Tensor rng_state,
   return UpdateDeviceRngState(rng_state, value, /*position=*/1);
 }
 
-// TODO(cbasile): Support random number generation in graph capture by updating
-// generator state in place so that every replay advances the offset, like CUDA
-// graphs.
-absl::Status ValidateNotCapturingGraphForRng() {
-  TT_RET_CHECK(!IsGraphCaptureActive(), error::kPythonNotImplementedError)
-      << "random number generation while capturing a graph is not supported "
-         "yet";
-  return absl::OkStatus();
+// Creates a `{first, second}` `UI64[2]` tensor on `device_index` via an H2D
+// transfer on the calling thread's current device and stream.
+absl::StatusOr<at::Tensor> CreateUi64PairTensorOnCurrentDevice(
+    const c10::DeviceIndex device_index, const uint64_t first,
+    const uint64_t second) {
+  const c10::InferenceMode inference_guard(false);
+  TT_RET_CHECK(GetEagerMode() != EagerMode::kInternalCompileFxGraph,
+               error::kFailedPrecondition)
+      << "cannot initialize or seed a TPU generator inside "
+         "`set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH)`; move "
+         "generator creation or seeding outside this context";
+  const uint64_t host_data[2] = {first, second};
+  std::vector<uint8_t> host_data_bytes(
+      reinterpret_cast<const uint8_t*>(host_data),
+      reinterpret_cast<const uint8_t*>(host_data) + sizeof(host_data));
+  auto transfer = HostToDeviceTransfer::FromBytesVectorWithLayout(
+      std::move(host_data_bytes), mlir::ElementType::UI64, /*dimensions=*/{2},
+      /*layout=*/std::nullopt);
+  TT_ASSIGN_OR_RETURN(auto rng_state_buffer,
+                      ScheduleHostToDeviceTransfer(std::move(transfer)));
+  return MakeTensor(std::move(rng_state_buffer), device_index);
 }
 
 // Allocates and initializes the 1D uint64 RNG state tensor ({seed, offset})
@@ -151,28 +173,15 @@ absl::StatusOr<at::Tensor> CreateDeviceRngStateTensor(c10::Device device,
                                                       uint64_t seed,
                                                       uint64_t offset) {
   // Ensure H2D allocation and memory copy target the intended TPU device
-  // rather than the calling thread's currently active device.
-  c10::DeviceGuard guard(device);
-  TT_RET_CHECK(GetEagerMode() != EagerMode::kInternalCompileFxGraph,
-               error::kFailedPrecondition)
-      << "cannot initialize or seed a TPU generator inside "
-         "`set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH)`; move "
-         "generator creation or seeding outside this context";
-  TT_RETURN_IF_ERROR(ValidateNotCapturingGraphForRng());
-  const uint64_t host_data[2] = {seed, offset};
-  std::vector<uint8_t> host_data_bytes(
-      reinterpret_cast<const uint8_t*>(host_data),
-      reinterpret_cast<const uint8_t*>(host_data) + sizeof(host_data));
-  auto transfer = HostToDeviceTransfer::FromBytesVector(
-      std::move(host_data_bytes), mlir::ElementType::UI64, /*dimensions=*/{2});
-  TT_ASSIGN_OR_RETURN(auto rng_state_buffer,
-                      ScheduleHostToDeviceTransfer(std::move(transfer)));
-  return MakeTensor(std::move(rng_state_buffer), device.index());
+  // rather than the calling thread's currently active device, and never create
+  // the internal state tensor as an inference tensor.
+  const c10::DeviceGuard guard(device);
+  return CreateUi64PairTensorOnCurrentDevice(device.index(), seed, offset);
 }
 
-// A modifiable string that can be used to force the next InitDefaultGenerator()
-// call to fail. This is non-sticky: only the next call is affected. Used for
-// testing.
+// A modifiable string that can be used to force the next default generator
+// initialization to fail. This is non-sticky: only the next call is affected.
+// Used for testing.
 [[nodiscard]] std::string& GetInjectedInitDefaultGeneratorFailure() {
   static absl::NoDestructor<std::string> msg;
   return *msg;
@@ -186,18 +195,210 @@ GetExportModeDefaultGenerators() {
   return kInstance;
 }
 
-}  // namespace
-
-absl::Status InitDefaultGenerator(DeviceGeneratorImpl* gen_impl,
-                                  uint64_t seed) {
-  auto& failure_msg = GetInjectedInitDefaultGeneratorFailure();
-  if (!failure_msg.empty()) {
-    std::string err = std::move(failure_msg);
-    failure_msg.clear();
-    return TT_ERROR(error::kInternal) << err;
-  }
-  return gen_impl->state_->WriteStateToDevice(seed, 0);
+c10::optional<at::Generator>& GetIsolatedExportModeGenerator() {
+  thread_local  // CPP_THREAD_LOCAL_OK=Subgraph tracing isolation is
+                // per-thread.
+      c10::optional<at::Generator>
+          kIsolatedGenerator;
+  return kIsolatedGenerator;
 }
+
+struct CapturedGeneratorEntry {
+  c10::intrusive_ptr<DeviceGeneratorState> state;
+  uint64_t accumulated_steps = 0;
+};
+
+void OnGraphCaptureGeneratorsCleared(
+    const std::optional<uint64_t> cleared_capture_id) {
+  // Drop captured `DeviceGeneratorState` references immediately on stream
+  // clear rather than waiting for any live aborted `TpuGraphImpl` to be
+  // destroyed.
+  if (cleared_capture_id.has_value()) {
+    DiscardActiveGraphCaptureGenerators(*cleared_capture_id);
+  }
+}
+
+class ActiveCaptureGeneratorTable {
+ public:
+  ActiveCaptureGeneratorTable() {
+    internal::RegisterGraphCaptureClearHook(&OnGraphCaptureGeneratorsCleared);
+  }
+
+  void ResetAccumulatedSteps(const uint64_t capture_id,
+                             const DeviceGeneratorState* state)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (active_capture_id_ != capture_id) {
+      return;
+    }
+    for (CapturedGeneratorEntry& entry : entries_) {
+      if (entry.state.get() == state) {
+        entry.accumulated_steps = 0;
+        break;
+      }
+    }
+  }
+
+  [[nodiscard]] uint64_t GetAccumulatedSteps(
+      const uint64_t capture_id, const DeviceGeneratorState* state) const
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    if (active_capture_id_ != capture_id) {
+      return 0;
+    }
+    for (const CapturedGeneratorEntry& entry : entries_) {
+      if (entry.state.get() == state) {
+        return entry.accumulated_steps;
+      }
+    }
+    return 0;
+  }
+
+  void AccumulateSteps(const uint64_t capture_id,
+                       const c10::intrusive_ptr<DeviceGeneratorState>& state,
+                       const uint64_t step_delta) ABSL_LOCKS_EXCLUDED(mu_) {
+    // Release dropped `DeviceGeneratorState` refs outside `mu_`.
+    std::vector<CapturedGeneratorEntry> dropped;
+    {
+      absl::MutexLock lock(mu_);
+      if (active_capture_id_ != capture_id) {
+        if (capture_id <= max_capture_id_) {
+          return;
+        }
+        dropped = std::move(entries_);
+        entries_.clear();
+        max_capture_id_ = capture_id;
+        active_capture_id_ = capture_id;
+      }
+      for (CapturedGeneratorEntry& entry : entries_) {
+        if (entry.state.get() == state.get()) {
+          entry.accumulated_steps += step_delta;
+          return;
+        }
+      }
+      entries_.push_back(CapturedGeneratorEntry{
+          .state = state,
+          .accumulated_steps = step_delta,
+      });
+    }
+  }
+
+  [[nodiscard]] std::vector<CapturedGeneratorEntry> TakeEntries(
+      const uint64_t capture_id) ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    max_capture_id_ = std::max(max_capture_id_, capture_id);
+    if (active_capture_id_ != capture_id) {
+      return {};
+    }
+    active_capture_id_.reset();
+    std::vector<CapturedGeneratorEntry> entries = std::move(entries_);
+    entries_.clear();
+    return entries;
+  }
+
+  void Discard(const uint64_t capture_id) ABSL_LOCKS_EXCLUDED(mu_) {
+    // Release dropped `DeviceGeneratorState` refs outside `mu_`.
+    std::vector<CapturedGeneratorEntry> dropped;
+    {
+      absl::MutexLock lock(mu_);
+      max_capture_id_ = std::max(max_capture_id_, capture_id);
+      if (active_capture_id_ != capture_id) {
+        return;
+      }
+      active_capture_id_.reset();
+      dropped = std::move(entries_);
+      entries_.clear();
+    }
+  }
+
+ private:
+  mutable absl::Mutex mu_;
+  std::optional<uint64_t> active_capture_id_ ABSL_GUARDED_BY(mu_);
+  uint64_t max_capture_id_ ABSL_GUARDED_BY(mu_) = 0;
+  std::vector<CapturedGeneratorEntry> entries_ ABSL_GUARDED_BY(mu_);
+};
+
+ActiveCaptureGeneratorTable& GetActiveCaptureGeneratorTable() {
+  static absl::NoDestructor<ActiveCaptureGeneratorTable> table;
+  return *table;
+}
+
+[[nodiscard]] std::optional<uint64_t> ActiveEagerGraphCaptureId() {
+  if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+    return std::nullopt;
+  }
+  return GetActiveGraphCaptureId();
+}
+
+absl::StatusOr<at::Tensor> DispatchRngStepOffset(
+    const at::Tensor& rng_input_state, const uint64_t step_offset,
+    const c10::DeviceIndex device_index) {
+  std::optional<ScopedPythonContextCapturer> capturer;
+  if (!ScopedPythonContextCapturer::MaybeGetContext().has_value()) {
+    capturer.emplace(OpName::kRngStateUpdate);
+  }
+  std::optional<internal::ScopedOpName> op_name_scope;
+  const std::optional<OpName> current_op_name =
+      internal::OpNameStack::MaybeTop();
+  if (!current_op_name.has_value()) {
+    op_name_scope.emplace(OpName::kRngStateUpdate);
+  }
+  const std::optional<OpName> override_op_name =
+      (!current_op_name.has_value() ||
+       *current_op_name == OpName::kRngStateUpdate)
+          ? std::nullopt
+          : std::make_optional(OpName::kRngStateUpdate);
+  if (ActiveEagerGraphCaptureId().has_value()) {
+    // Validate capture stream/storage access first so invalid cross-device or
+    // cross-stream calls fail closed before scheduling any H2D transfer.
+    // Passing cumulative `step_offset` as a runtime `UI64[2]` delta buffer
+    // avoids baking per-step constants into cache keys across split capture
+    // segments and keeps `kSplitBoth` disabled so capture fusion stays intact.
+    TT_RETURN_IF_ERROR(GetBuffer(rng_input_state).status());
+    TT_ASSIGN_OR_RETURN(at::Tensor step_delta_tensor,
+                        CreateUi64PairTensorOnCurrentDevice(
+                            device_index, /*first=*/0, /*second=*/step_offset));
+    auto runtime_state_op_builder =
+        [](const FixedSizeSpan<mlir::MlirOp, 2> inputs)
+        -> absl::StatusOr<mlir::MlirOp> {
+      return {{mlir::stablehlo::Add(inputs[0], inputs[1])}};
+    };
+    TT_ASSIGN_OR_RETURN(
+        DeviceBufferRef output_buf,
+        (DispatchOp<2>(std::move(runtime_state_op_builder),
+                       {rng_input_state, std::move(step_delta_tensor)},
+                       {.op_name = override_op_name,
+                        .out_dtype = mlir::ElementType::UI64,
+                        .out_dims = {2},
+                        .op_param_cache_keys = OpParamCacheKeys::Empty(),
+                        .split_mode = OpSplitMode::kNone})));
+    return MakeTensor(std::move(output_buf), device_index);
+  }
+
+  auto state_op_builder =
+      [step_offset](mlir::MlirOp state) -> absl::StatusOr<mlir::MlirOp> {
+    return {{BuildRngStepOffsetShlo(state, step_offset)}};
+  };
+  TT_ASSIGN_OR_RETURN(auto state_param_keys,
+                      TT_MAKE_OP_PARAM_CACHE_KEYS(step_offset));
+  const OpSplitMode split_mode =
+      (!IsGraphCaptureActive() &&
+       GetBooleanEnvOnce<kTorchTpuInternalSplitRngStateUpdate>().value_or(
+           false))
+          ? OpSplitMode::kSplitBoth
+          : OpSplitMode::kNone;
+  TT_ASSIGN_OR_RETURN(
+      DeviceBufferRef output_buf,
+      DispatchOp<1>(std::move(state_op_builder), {rng_input_state},
+                    {.op_name = override_op_name,
+                     .out_dtype = mlir::ElementType::UI64,
+                     .out_dims = {2},
+                     .op_param_cache_keys = std::move(state_param_keys),
+                     .split_mode = split_mode}));
+  return MakeTensor(std::move(output_buf), device_index);
+}
+
+}  // namespace
 
 // A singleton that holds one generator per device. The generators are lazily
 // initialized.
@@ -280,10 +481,10 @@ absl::StatusOr<c10::DeviceIndex> NormalizeDeviceIndex(c10::DeviceIndex idx) {
 absl::Status DeviceGeneratorState::MaybeMaterializeDeviceStateTensor(
     bool force_materialization) {
   const auto eager_mode = GetEagerMode();
-  if (eager_mode == EagerMode::kInternalCompileFxGraph) {
-    // In FX graph compilation mode, fully bypass materialization, including
-    // updating the state counter, and ignore force_materialization as no
-    // materialization is possible.
+  if (ABSL_PREDICT_FALSE(eager_mode == EagerMode::kInternalCompileFxGraph ||
+                         IsGraphCaptureActive())) {
+    // In FX graph compilation mode or graph capture, bypass materialization,
+    // including updating the state counter, as materialization is not allowed.
     return absl::OkStatus();
   }
 
@@ -314,24 +515,48 @@ absl::Status DeviceGeneratorState::MaybeMaterializeDeviceStateTensor(
 }
 
 absl::Status DeviceGeneratorState::SetDeviceStateTensor(
-    at::Tensor device_state_tensor) {
-  device_state_tensor_ = std::move(device_state_tensor);
+    const at::Tensor& device_state_tensor,
+    const std::optional<uint64_t> new_seed) {
+  ABSL_DCHECK(device_state_tensor_.defined())
+      << "DeviceGeneratorState::device_state_tensor_ must be defined. This is "
+         "a TorchTPU bug.";
+  TT_ASSIGN_OR_RETURN(DeviceBufferRef buf, GetBuffer(device_state_tensor));
+  // The state tensor is internal to the generator and never saved by autograd.
+  TT_RETURN_IF_ERROR(AssignBufferToAtTensor(
+      std::move(buf), device_state_tensor_, /*enable_autodonation=*/false,
+      /*bump_version=*/false));
+  if (new_seed.has_value()) {
+    seed_ = *new_seed;
+  }
+  // During graph capture, precompiled `@torch.compile` RNG executables write
+  // their updated device RNG state tensor here directly (since the host does
+  // not know the compiled step count). Reset accumulated eager steps so later
+  // eager RNG ops build on the new state.
+  if (const std::optional<uint64_t> capture_id = ActiveEagerGraphCaptureId();
+      ABSL_PREDICT_FALSE(capture_id.has_value())) {
+    GetActiveCaptureGeneratorTable().ResetAccumulatedSteps(*capture_id, this);
+  }
   TT_RETURN_IF_ERROR(MaybeMaterializeDeviceStateTensor());
   return absl::OkStatus();
 }
 
-absl::Status DeviceGeneratorState::WriteStateToDevice(uint64_t seed,
-                                                      uint64_t offset) {
-  TT_ASSIGN_OR_RETURN(
-      auto new_rng_state,
-      CreateDeviceRngStateTensor(device_state_tensor_.device(), seed, offset));
-  return SetDeviceStateTensor(std::move(new_rng_state));
+absl::Status DeviceGeneratorState::WriteStateToDevice(const uint64_t seed,
+                                                      const uint64_t offset) {
+  ABSL_DCHECK(!IsGraphCaptureActive())
+      << "WriteStateToDevice must not run while capturing a graph. This is a "
+         "TorchTPU bug.";
+  const c10::Device device = DeviceStateTensor().device();
+  TT_ASSIGN_OR_RETURN(const at::Tensor new_rng_state,
+                      CreateDeviceRngStateTensor(device, seed, offset));
+  return SetDeviceStateTensor(new_rng_state, seed);
 }
 
 c10::intrusive_ptr<DeviceGeneratorState> DeviceGeneratorState::clone() const {
-  TT_THROW_IF_ERROR(ValidateNotCapturingGraphForRng());
-  auto new_state =
-      c10::make_intrusive<DeviceGeneratorState>(device_state_tensor_.clone());
+  TT_CHECK_THROW(!IsGraphCaptureActive(), error::kFailedPrecondition)
+      << "cannot clone a generator while capturing a graph";
+  const c10::InferenceMode inference_guard(false);
+  auto new_state = c10::make_intrusive<DeviceGeneratorState>(
+      device_state_tensor_.clone(), seed_);
   TT_THROW_IF_ERROR(new_state->MaybeMaterializeDeviceStateTensor(
       /*force_materialization=*/true));
   return new_state;
@@ -383,26 +608,25 @@ DeviceGenerators::GetEagerDefaultGenerator(at::DeviceIndex idx) {
   ABSL_VLOG(1) << "[DeviceGenerators::GetEagerDefaultGenerator] idx: "
                << static_cast<int>(idx);
   TT_ASSIGN_OR_RETURN(idx, NormalizeDeviceIndex(idx));
-  TT_RETURN_IF_ERROR(ValidateNotCapturingGraphForRng());
+  TT_RET_CHECK(
+      !IsGraphCaptureActive() || generator_init_flags_[idx].test_once(),
+      error::kFailedPrecondition)
+      << "cannot initialize the default generator while capturing a graph";
 
   auto& generator = generators_[idx];
-  c10::call_once(generator_init_flags_[idx],
-                 [&] {  // REF_CAPTURE_OK=called synchronously
-                   absl::StatusOr<at::Generator> gen =
-                       EagerModeDeviceGeneratorImpl::Create(idx);
-                   if (!gen.ok()) {
-                     generator = gen.status();
-                     return;
-                   }
-                   auto* gen_impl = gen->get<EagerModeDeviceGeneratorImpl>();
-                   auto random = c10::detail::getNonDeterministicRandom(false);
-                   auto status = InitDefaultGenerator(gen_impl, random);
-                   if (!status.ok()) {
-                     generator = status;
-                   } else {
-                     generator = std::move(*gen);
-                   }
-                 });
+  c10::call_once(
+      generator_init_flags_[idx],
+      [&] {  // REF_CAPTURE_OK=called synchronously
+        auto& failure_msg = GetInjectedInitDefaultGeneratorFailure();
+        if (!failure_msg.empty()) {
+          const std::string err = std::move(failure_msg);
+          failure_msg.clear();
+          generator = TT_ERROR(error::kInternal) << err;
+          return;
+        }
+        const uint64_t random = c10::detail::getNonDeterministicRandom(false);
+        generator = EagerModeDeviceGeneratorImpl::Create(idx, random);
+      });
 
   // IMPORTANT: if the generator failed to initialize before, we must fail now
   // instead of returning an uninitialized generator.
@@ -471,46 +695,16 @@ absl::Status DeviceGeneratorImplBase::ValidateDeviceStateTensor(
 }
 
 absl::Status DeviceGeneratorImplBase::AdvanceDeviceStateTensor(
-    int64_t num_elements, int64_t bit_width) {
-  ABSL_CHECK_GE(num_elements, 0)  // CRASH_OK
-      << "num_elements must be non-negative.";
-  ABSL_CHECK_GE(bit_width, 0) << "bit_width must be non-negative.";  // CRASH_OK
-
-  auto rng_input_state = DeviceStateTensor();
-  if (num_elements == 0 || bit_width == 0) {
+    const int64_t num_elements, const int64_t bit_width) {
+  TT_ASSIGN_OR_RETURN(const uint64_t step_offset,
+                      ComputePhiloxStepCount(num_elements, bit_width));
+  if (step_offset == 0) {
     return absl::OkStatus();
   }
-
-  // Snapshot the original buffer so that we can return it after updating the
-  // state.
-  TT_ASSIGN_OR_RETURN(DeviceBufferRef original_buf, GetBuffer(rng_input_state));
-
-  // Dispatch the state update.
-  TT_ASSIGN_OR_RETURN(auto state_param_keys,
-                      TT_MAKE_OP_PARAM_CACHE_KEYS(num_elements, bit_width));
-  auto state_op_builder = [num_elements,
-                           bit_width](mlir::MlirOp rng_input_state) {
-    return BuildRngStateUpdateShlo(rng_input_state, num_elements, bit_width);
-  };
-  const OpSplitMode split_mode =
-      GetBooleanEnvOnce<kTorchTpuInternalSplitRngStateUpdate>().value_or(false)
-          ? OpSplitMode::kSplitBoth
-          : OpSplitMode::kNone;
-
-  TT_ASSIGN_OR_RETURN(
-      auto rng_output_state_buf,
-      (DispatchOp<1>(std::move(state_op_builder), {rng_input_state},
-                     // Override the op name as this is a subroutine rather than
-                     // a top-level op.
-                     {.op_name = OpName::kRngStateUpdate,
-                      .out_dtype = mlir::ElementType::UI64,
-                      .out_dims = {2},
-                      .op_param_cache_keys = std::move(state_param_keys),
-                      .split_mode = split_mode})));
-
-  // Give back the updated state to the generator.
-  auto rng_output_state =
-      MakeTensor(std::move(rng_output_state_buf), this->device().index());
+  const at::Tensor rng_input_state = DeviceStateTensor();
+  TT_ASSIGN_OR_RETURN(at::Tensor rng_output_state,
+                      DispatchRngStepOffset(rng_input_state, step_offset,
+                                            this->device().index()));
   TT_RETURN_IF_ERROR(ValidateDeviceStateTensor(rng_output_state));
   TT_RETURN_IF_ERROR(SetDeviceStateTensor(std::move(rng_output_state)));
 
@@ -521,11 +715,32 @@ absl::Status DeviceGeneratorImplBase::AdvanceDeviceStateTensor(
 // EagerModeDeviceGeneratorImpl (non-export mode)
 // ============================================================================
 
+namespace {
+
+// Reads the offset (element 1) of a {seed, offset} uint64 TPU RNG state tensor
+// without signed int64 overflow.
+absl::StatusOr<uint64_t> ReadDeviceOffset(const at::Tensor& state_tensor) {
+  TT_ASSIGN_OR_RETURN(DeviceBufferRef state_buf, GetBuffer(state_tensor));
+  uint64_t state[2] = {0, 0};
+  ABSL_CHECK_EQ(state_buf.size_bytes(), sizeof(state))  // CRASH_OK
+      << "Expected 16-byte RNG state buffer, got " << state_buf.size_bytes()
+      << ". This is a TorchTPU bug.";
+  TT_RETURN_IF_ERROR(CopyDeviceBufferRefToCpuPtr(
+      state_buf, state, GetTransferSyncMode(/*non_blocking=*/false)));
+  return state[1];
+}
+
+}  // namespace
+
 absl::StatusOr<at::Generator> EagerModeDeviceGeneratorImpl::Create(
-    const c10::DeviceIndex device_index) {
+    const c10::DeviceIndex device_index, const uint64_t seed) {
+  TT_RET_CHECK(!IsGraphCaptureActive(), error::kFailedPrecondition)
+      << "cannot construct a new generator while capturing a graph";
   const c10::Device dev(c10::DeviceType::PrivateUse1, device_index);
-  TT_ASSIGN_OR_RETURN(at::Tensor tensor, CreateDeviceRngStateTensor(dev, 0, 0));
-  auto state = c10::make_intrusive<DeviceGeneratorState>(std::move(tensor));
+  TT_ASSIGN_OR_RETURN(at::Tensor tensor,
+                      CreateDeviceRngStateTensor(dev, seed, /*offset=*/0));
+  auto state =
+      c10::make_intrusive<DeviceGeneratorState>(std::move(tensor), seed);
   return at::make_generator<EagerModeDeviceGeneratorImpl>(device_index,
                                                           std::move(state));
 }
@@ -536,20 +751,97 @@ EagerModeDeviceGeneratorImpl::EagerModeDeviceGeneratorImpl(
     : DeviceGeneratorImplBase(device_index), state_(std::move(state)) {}
 
 at::Tensor EagerModeDeviceGeneratorImpl::DeviceStateTensor() const {
-  TT_THROW_IF_ERROR(ValidateNotCapturingGraphForRng());
-  return state_->DeviceStateTensor();
+  const at::Tensor base_tensor = state_->DeviceStateTensor();
+  const std::optional<uint64_t> capture_id = ActiveEagerGraphCaptureId();
+  if (ABSL_PREDICT_TRUE(!capture_id.has_value())) {
+    return base_tensor;
+  }
+  const uint64_t accumulated_steps =
+      GetActiveCaptureGeneratorTable().GetAccumulatedSteps(*capture_id,
+                                                           state_.get());
+  if (accumulated_steps == 0) {
+    return base_tensor;
+  }
+  TT_ASSIGN_OR_THROW(at::Tensor shifted_tensor,
+                     DispatchRngStepOffset(base_tensor, accumulated_steps,
+                                           this->device().index()));
+  return shifted_tensor;
 }
 
-absl::Status EagerModeDeviceGeneratorImpl::SetDeviceStateTensor(at::Tensor t) {
+absl::Status EagerModeDeviceGeneratorImpl::AdvanceDeviceStateTensor(
+    const int64_t num_elements, const int64_t bit_width) {
+  const std::optional<uint64_t> capture_id = ActiveEagerGraphCaptureId();
+  if (ABSL_PREDICT_TRUE(!capture_id.has_value())) {
+    return DeviceGeneratorImplBase::AdvanceDeviceStateTensor(num_elements,
+                                                             bit_width);
+  }
+  TT_ASSIGN_OR_RETURN(const uint64_t step_delta,
+                      ComputePhiloxStepCount(num_elements, bit_width));
+  if (step_delta == 0) {
+    return absl::OkStatus();
+  }
+  const at::Tensor base_tensor = state_->DeviceStateTensor();
+  // Ensure the preexisting state storage has its capture placeholder installed
+  // even when a shifted state tensor was passed to DispatchOp.
+  TT_RETURN_IF_ERROR(GetBuffer(base_tensor).status());
+  GetActiveCaptureGeneratorTable().AccumulateSteps(*capture_id, state_,
+                                                   step_delta);
+  return absl::OkStatus();
+}
+
+absl::Status FinalizeActiveGraphCaptureGenerators(const uint64_t capture_id) {
+  // `TakeEntries()` drains `entries_` and releases `mu_` before dispatching so
+  // `DispatchOp` / `SetDeviceStateTensor` cannot invert lock ordering with
+  // stream or active-capture locks. Reading and updating each generator's
+  // `device_state_tensor_` here does not race because graph capture is
+  // capture-exclusive and `CaptureEndImpl()` runs before `capture_id` ends.
+  std::vector<CapturedGeneratorEntry> entries =
+      GetActiveCaptureGeneratorTable().TakeEntries(capture_id);
+  for (CapturedGeneratorEntry& entry : entries) {
+    if (entry.accumulated_steps == 0) {
+      continue;
+    }
+    const at::Tensor base_tensor = entry.state->DeviceStateTensor();
+    TT_ASSIGN_OR_RETURN(
+        at::Tensor final_tensor,
+        DispatchRngStepOffset(base_tensor, entry.accumulated_steps,
+                              base_tensor.device().index()));
+    TT_RETURN_IF_ERROR(
+        entry.state->SetDeviceStateTensor(std::move(final_tensor)));
+  }
+  return absl::OkStatus();
+}
+
+void DiscardActiveGraphCaptureGenerators(const uint64_t capture_id) {
+  GetActiveCaptureGeneratorTable().Discard(capture_id);
+}
+
+absl::Status EagerModeDeviceGeneratorImpl::SetDeviceStateTensor(
+    const at::Tensor t) {
   TT_RETURN_IF_ERROR(ValidateDeviceStateTensor(t));
-  return state_->SetDeviceStateTensor(std::move(t));
+  return state_->SetDeviceStateTensor(t);
+}
+
+absl::Status EagerModeDeviceGeneratorImpl::SetCurrentSeedStatus(
+    const uint64_t seed) {
+  const c10::DeviceGuard device_guard(device());
+  if (IsGraphCaptureActive()) {
+    // Like on CUDA, setting the current seed is a no-op during capture, which
+    // keeps the offset. Writing the state would make every replay restart from
+    // the same state.
+    TT_RET_CHECK(state_->seed() == seed, error::kFailedPrecondition)
+        << "cannot set the seed of a generator while capturing a graph, except "
+           "to its current seed";
+    return absl::OkStatus();
+  }
+  return state_->WriteStateToDevice(seed, 0);
 }
 
 void EagerModeDeviceGeneratorImpl::set_current_seed(uint64_t seed) {
   // set_current_seed() is invoked by PyTorch and behaves like an op.
   TT_KERNEL(OpName::kRngSetSeed, _,
-            (IgnoreInCacheKey(seed, "delegates to WriteStateToDevice")),
-            { TT_THROW_IF_ERROR(state_->WriteStateToDevice(seed, 0)); });
+            (IgnoreInCacheKey(seed, "updates device RNG state directly")),
+            { TT_THROW_IF_ERROR(SetCurrentSeedStatus(seed)); });
 }
 
 void EagerModeDeviceGeneratorImpl::set_offset(uint64_t offset) {
@@ -557,9 +849,14 @@ void EagerModeDeviceGeneratorImpl::set_offset(uint64_t offset) {
   TT_KERNEL(
       OpName::kRngSetOffset, _,
       (IgnoreInCacheKey(offset, "delegates to UpdateRngOffset()")), {
-        TT_ASSIGN_OR_THROW(auto rng_state_buffer,
-                           UpdateDeviceRngOffset(DeviceStateTensor(), offset));
-        auto new_rng_state =
+        TT_CHECK_THROW(!IsGraphCaptureActive(), error::kFailedPrecondition)
+            << "cannot set the offset of a generator while capturing a "
+               "graph";
+        const c10::DeviceGuard device_guard(device());
+        TT_ASSIGN_OR_THROW(
+            DeviceBufferRef rng_state_buffer,
+            UpdateDeviceRngOffset(state_->DeviceStateTensor(), offset));
+        at::Tensor new_rng_state =
             MakeTensor(std::move(rng_state_buffer), this->device().index());
         TT_THROW_IF_ERROR(ValidateDeviceStateTensor(new_rng_state));
         TT_THROW_IF_ERROR(SetDeviceStateTensor(std::move(new_rng_state)));
@@ -567,20 +864,29 @@ void EagerModeDeviceGeneratorImpl::set_offset(uint64_t offset) {
 }
 
 uint64_t EagerModeDeviceGeneratorImpl::get_offset() const {
-  return RunWithApiErrorHandling("get_offset", [this]() -> uint64_t {
-    return DeviceStateTensor()[1].item<int64_t>();
-  });
+  return RunWithApiErrorHandling(
+      "get_offset", &EagerModeDeviceGeneratorImpl::GetOffsetImpl, this);
+}
+
+uint64_t EagerModeDeviceGeneratorImpl::GetOffsetImpl() const {
+  TT_CHECK_THROW(!IsGraphCaptureActive(), error::kFailedPrecondition)
+      << "cannot read the offset of a generator while capturing a graph";
+  const c10::DeviceGuard device_guard(device());
+  TT_ASSIGN_OR_THROW(const uint64_t offset,
+                     ReadDeviceOffset(state_->DeviceStateTensor()));
+  return offset;
 }
 
 uint64_t EagerModeDeviceGeneratorImpl::current_seed() const {
-  return RunWithApiErrorHandling("current_seed", [this]() -> uint64_t {
-    return DeviceStateTensor()[0].item<int64_t>();
-  });
+  return state_->seed();
 }
 
 uint64_t EagerModeDeviceGeneratorImpl::seed() {
   // seed() is invoked by PyTorch and behaves like an op.
   TT_KERNEL(OpName::kRngSeed, _, (), {
+    TT_CHECK_THROW(!IsGraphCaptureActive(), error::kFailedPrecondition)
+        << "cannot seed a generator randomly while capturing a graph";
+    const c10::DeviceGuard device_guard(device());
     auto random = c10::detail::getNonDeterministicRandom(false);
     TT_THROW_IF_ERROR(state_->WriteStateToDevice(random, 0));
     return random;
@@ -590,14 +896,23 @@ uint64_t EagerModeDeviceGeneratorImpl::seed() {
 c10::intrusive_ptr<c10::TensorImpl> EagerModeDeviceGeneratorImpl::get_state()
     const {
   return RunWithApiErrorHandling(
-      "get_state", [this]() -> c10::intrusive_ptr<c10::TensorImpl> {
-        ABSL_VLOG(1) << "[get_state]";
-        c10::impl::ExcludeDispatchKeyGuard guard(c10::DispatchKey::Python);
-        return DeviceStateTensor()
-            .view(at::kByte)
-            .to(at::kCPU)
-            .getIntrusivePtr();
-      });
+      "get_state", &EagerModeDeviceGeneratorImpl::GetStateImpl, this);
+}
+
+c10::intrusive_ptr<c10::TensorImpl> EagerModeDeviceGeneratorImpl::GetStateImpl()
+    const {
+  ABSL_VLOG(1) << "[get_state]";
+  // Unlike on CUDA, the offset is only on the device, which cannot be read
+  // during capture (so torch.utils.checkpoint(preserve_rng_state=True) and
+  // torch.random.fork_rng() are also unsupported during capture).
+  TT_CHECK_THROW(!IsGraphCaptureActive(), error::kFailedPrecondition)
+      << "cannot read the state of a generator while capturing a graph";
+  const c10::DeviceGuard device_guard(device());
+  c10::impl::ExcludeDispatchKeyGuard guard(c10::DispatchKey::Python);
+  return state_->DeviceStateTensor()
+      .view(at::kByte)
+      .to(at::kCPU)
+      .getIntrusivePtr();
 }
 
 void EagerModeDeviceGeneratorImpl::set_state(
@@ -611,8 +926,11 @@ void EagerModeDeviceGeneratorImpl::SetStateImpl(
     const c10::TensorImpl& new_state_impl) {
   ABSL_VLOG(1) << "[EagerModeDeviceGeneratorImpl::set_state]"
                << new_state_impl.dtype();
-  TT_THROW_IF_ERROR(ValidateNotCapturingGraphForRng());
-  c10::impl::ExcludeDispatchKeyGuard guard(c10::DispatchKey::Python);
+  // Unlike on CUDA, the offset is on the device, so a captured graph would
+  // restore it on every replay.
+  TT_CHECK_THROW(!IsGraphCaptureActive(), error::kFailedPrecondition)
+      << "cannot set the state of a generator while capturing a graph";
+  const c10::DeviceGuard device_guard(device());
 
   auto impl_ptr = c10::intrusive_ptr<c10::TensorImpl>::reclaim_copy(
       const_cast<c10::TensorImpl*>(&new_state_impl));
@@ -634,20 +952,29 @@ void EagerModeDeviceGeneratorImpl::SetStateImpl(
   TT_CHECK_THROW(new_state.sizes() == c10::IntArrayRef({16}),
                  error::kFailedPrecondition)
       << "expected rng state to have shape [16], got " << new_state.sizes();
-  at::Tensor state_tensor = new_state.view(at::kUInt64).to(device());
-  TT_THROW_IF_ERROR(ValidateDeviceStateTensor(state_tensor));
-  TT_THROW_IF_ERROR(SetDeviceStateTensor(std::move(state_tensor)));
+  // The state is {seed, offset}.
+  uint64_t state[2] = {0, 0};
+  // `new_state.dtype()` is uint8, so `storage_offset()` is in bytes.
+  const size_t storage_nbytes =
+      new_state.has_storage() ? new_state.storage().nbytes() : 0;
+  const int64_t storage_offset = new_state.storage_offset();
+  TT_CHECK_THROW(new_state.has_storage() && storage_offset >= 0 &&
+                     storage_nbytes >= sizeof(state) &&
+                     static_cast<size_t>(storage_offset) <=
+                         storage_nbytes - sizeof(state) &&
+                     new_state.storage().data() != nullptr,
+                 error::kFailedPrecondition)
+      << "expected rng state storage to hold at least " << sizeof(state)
+      << " bytes at offset " << storage_offset << ", got " << storage_nbytes
+      << " bytes";
+  std::memcpy(state, new_state.const_data_ptr(), sizeof(state));
+  TT_THROW_IF_ERROR(state_->WriteStateToDevice(state[0], state[1]));
 }
 
 c10::intrusive_ptr<c10::GeneratorImpl>
 EagerModeDeviceGeneratorImpl::graphsafe_get_state() const {
-  return RunWithApiErrorHandling(
-      "graphsafe_get_state",
-      [this]() -> c10::intrusive_ptr<c10::GeneratorImpl> {
-        TT_THROW_IF_ERROR(ValidateNotCapturingGraphForRng());
-        return c10::make_intrusive<EagerModeDeviceGeneratorImpl>(
-            device().index(), state_);
-      });
+  return c10::make_intrusive<EagerModeDeviceGeneratorImpl>(device().index(),
+                                                           state_);
 }
 
 void EagerModeDeviceGeneratorImpl::graphsafe_set_state(
@@ -659,18 +986,19 @@ void EagerModeDeviceGeneratorImpl::graphsafe_set_state(
 
 void EagerModeDeviceGeneratorImpl::GraphsafeSetStateImpl(
     const c10::intrusive_ptr<c10::GeneratorImpl>& state) {
-  TT_THROW_IF_ERROR(ValidateNotCapturingGraphForRng());
   if (const auto* eager_other =
           dynamic_cast<const EagerModeDeviceGeneratorImpl*>(state.get())) {
+    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Requires multi-TPU host.
+        eager_other->device() == device(), error::kInvalidArgument)
+        << "expected generator on device " << device() << ", got "
+        << eager_other->device();
     state_ = eager_other->state_;
     return;
   }
-  if (const auto* base_other =
-          dynamic_cast<const DeviceGeneratorImplBase*>(state.get())) {
-    at::Tensor state_tensor = base_other->DeviceStateTensor();
-    TT_THROW_IF_ERROR(SetDeviceStateTensor(std::move(state_tensor)));
-    return;
-  }
+  TT_CHECK_THROW(dynamic_cast<const ExportModeDeviceGeneratorImpl*>(
+                     state.get()) == nullptr,
+                 error::kInvalidArgument)
+      << "cannot set an eager TPU generator to an export-mode generator state";
   TT_CHECK_THROW(false, error::kInvalidArgument)
       << "expected a TPU generator, got "
       << (state ? GetDeviceTypeName(state->device().type()) : "null")
@@ -716,8 +1044,9 @@ ExportModeDeviceGeneratorImpl::ExportModeDeviceGeneratorImpl(
     DeviceGeneratorImplBase& eager_base)
     : DeviceGeneratorImplBase(eager_base.device().index()) {
   // Ensure the eager state tensor clone is allocated on the generator's
-  // device.
-  c10::DeviceGuard guard(eager_base.device());
+  // device and not as an inference tensor.
+  const c10::DeviceGuard guard(eager_base.device());
+  const c10::InferenceMode inference_guard(false);
   export_state_ = c10::make_intrusive<ExportModeDeviceGeneratorState>(
       eager_base.DeviceStateTensor().clone());
 }
@@ -829,8 +1158,10 @@ void ExportModeDeviceGeneratorImpl::GraphsafeSetStateImpl(
 }
 
 DeviceGeneratorImplBase* ExportModeDeviceGeneratorImpl::clone_impl() const {
-  // Ensure state tensor cloning occurs in the generator's device context.
-  c10::DeviceGuard guard(device());
+  // Ensure state tensor cloning occurs in the generator's device context and
+  // never creates an inference tensor.
+  const c10::DeviceGuard guard(device());
+  const c10::InferenceMode inference_guard(false);
   c10::impl::ExcludeDispatchKeyGuard no_python_guard(c10::DispatchKey::Python);
   return new ExportModeDeviceGeneratorImpl(device().index(),
                                            export_state_->clone());
@@ -870,6 +1201,16 @@ absl::Status InitializeTpuForSeeding() {
 
 }  // namespace
 
+absl::Status InitializeAllDefaultDeviceGenerators() {
+  TT_ASSIGN_OR_RETURN(DeviceGenerators* const instances,
+                      DeviceGenerators::GetDefaultInstance());
+  const int num_devices = instances->num_devices();
+  for (int i = 0; i < num_devices; ++i) {
+    TT_RETURN_IF_ERROR(instances->GetEagerDefaultGenerator(i).status());
+  }
+  return absl::OkStatus();
+}
+
 absl::Status SetManualSeed(uint64_t seed, c10::DeviceIndex idx) {
   if (const absl::Status status = InitializeTpuForSeeding(); !status.ok()) {
     ABSL_LOG_FIRST_N(WARNING, 1) << status;
@@ -879,11 +1220,9 @@ absl::Status SetManualSeed(uint64_t seed, c10::DeviceIndex idx) {
                       DeviceGenerators::GetDefaultInstance());
   TT_ASSIGN_OR_RETURN(at::Generator* const gen,
                       instances->GetEagerDefaultGenerator(idx));
-  // Ensure state write targets the specified device even if called from
-  // a thread with a different active device context.
-  c10::DeviceGuard guard(gen->device());
-  return gen->get<EagerModeDeviceGeneratorImpl>()->state_->WriteStateToDevice(
-      seed, 0);
+  auto* const gen_impl = gen->get<EagerModeDeviceGeneratorImpl>();
+  const ScopedGeneratorLock lock(*gen_impl);
+  return gen_impl->SetCurrentSeedStatus(seed);
 }
 
 absl::Status SetManualSeedAll(uint64_t seed) {
@@ -922,11 +1261,53 @@ void ClearExportModeDefaultDeviceGenerators() {
   DeviceGenerators::ClearExportModeDefaultGenerators();
 }
 
+ExportModeGeneratorScope::ExportModeGeneratorScope()
+    : previous_(std::exchange(GetExportModeDefaultGenerators(), {})) {}
+
+ExportModeGeneratorScope::~ExportModeGeneratorScope() {
+  GetExportModeDefaultGenerators() = std::move(previous_);
+}
+
+c10::optional<at::Generator> SwapIsolatedExportModeGenerator(
+    c10::optional<at::Generator> gen) {
+  if (gen.has_value()) {
+    at::check_generator<ExportModeDeviceGeneratorImpl>(*gen);
+  }
+  return std::exchange(GetIsolatedExportModeGenerator(), std::move(gen));
+}
+
+bool HasIsolatedExportModeGenerator() {
+  return GetIsolatedExportModeGenerator().has_value();
+}
+
 absl::StatusOr<at::Generator* absl_nonnull> GetDefaultDeviceGenerator(
     c10::DeviceIndex idx) {
   TT_ASSIGN_OR_RETURN(DeviceGenerators* const instances,
                       DeviceGenerators::GetDefaultInstance());
   return instances->GetDefaultGenerator(idx);
+}
+
+absl::StatusOr<DeviceGeneratorImplBase*> GetDeviceGeneratorImpl(
+    const c10::optional<at::Generator>& generator) {
+  if (generator.has_value() && generator->defined()) {
+    DeviceGeneratorImplBase* const gen =
+        at::check_generator<DeviceGeneratorImplBase>(*generator);
+    const c10::optional<at::Generator>& isolated_gen =
+        GetIsolatedExportModeGenerator();
+    const bool allowed_in_compile =
+        gen->is_export_mode() &&
+        (!isolated_gen.has_value() ||
+         gen == isolated_gen->unsafeGetGeneratorImpl());
+    TT_RET_CHECK(GetEagerMode() != EagerMode::kInternalCompileFxGraph ||
+                     allowed_in_compile,
+                 error::kPythonNotImplementedError)
+        << "explicit TPU generator is not supported during graph tracing (e.g. "
+           "inside torch.while_loop or torch.compile)";
+    return gen;
+  }
+  TT_ASSIGN_OR_RETURN(at::Generator* const default_gen,
+                      GetDefaultDeviceGenerator());
+  return at::check_generator<DeviceGeneratorImplBase>(*default_gen);
 }
 
 absl::StatusOr<at::Generator> MakeExportModePlaceholderGenerator(

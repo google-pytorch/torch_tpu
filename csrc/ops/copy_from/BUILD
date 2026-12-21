@@ -12,10 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# benawilson
-# hotspur1997
-
 load(
     "//build_files:build_defs.bzl",
     "torch_tpu_cc_library",
@@ -46,6 +42,7 @@ torch_tpu_cc_library(
         "//csrc/common:layout_utils",
         "//csrc/common:shape",
         "//csrc/common:utils",
+        "//csrc/common:warnings",
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_buffer_utils",
         "//csrc/eager:eager_mode",

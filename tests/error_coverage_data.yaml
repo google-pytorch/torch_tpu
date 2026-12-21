@@ -17,7 +17,7 @@ _internal/compile/compiler.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/compile/dynamic/dynamic_executable.py: {not_covered: 6, total: 6, infeasible: 0}
 _internal/compile/dynamic/dynamic_view_pass.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/compile/dynamic/graph_transform_context.py: {not_covered: 3, total: 3, infeasible: 0}
-_internal/compile/dynamic/graph_transformations.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/compile/dynamic/graph_transformations.py: {total: 1, infeasible: 0}
 _internal/compile/dynamic/output_sym_shape.py: {not_covered: 3, total: 3, infeasible: 0}
 _internal/compile/dynamic/sym_bounds_manager.py: {not_covered: 3, total: 3, infeasible: 0}
 _internal/compile/dynamic/sym_utils.py: {not_covered: 1, total: 1, infeasible: 0}
@@ -28,11 +28,12 @@ _internal/compile/dynamic/wide_plane_bounds.py: {not_covered: 1, total: 1, infea
 _internal/compile/flex_attention.py: {total: 2, infeasible: 0}
 _internal/compile/fx_passes/mark_activation_checkpoints.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/compile/fx_passes/sink_get_attr_constants.py: {not_covered: 1, total: 1, infeasible: 0}
-_internal/compile/meta_registration_overrides.py: {not_covered: 1, total: 1, infeasible: 0}
+_internal/compile/meta_registration_overrides.py: {not_covered: 1, total: 2, infeasible: 1}
 _internal/compile/nested_compile_region.py: {not_covered: 2, total: 2, infeasible: 0}
 _internal/compile/scan.py: {not_covered: 4, total: 4, infeasible: 0}
 _internal/compile/split_compiler.py: {not_covered: 13, total: 14, infeasible: 0}
 _internal/compile/torch_tpu_compiled_executable.py: {not_covered: 2, total: 2, infeasible: 0}
+_internal/compile/while_loop.py: {total: 22, infeasible: 1}
 _internal/device/_device_module.py: {not_covered: 21, total: 24, infeasible: 0}
 _internal/device_utils/annotations.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/distributed/_distributed_module.py: {not_covered: 1, total: 1, infeasible: 0}
@@ -82,7 +83,7 @@ csrc/api/tensor_buffer.cc: {total: 3, infeasible: 3}
 csrc/common/aten_utils.cc: {total: 4, infeasible: 0}
 csrc/common/aten_utils.h: {total: 6, infeasible: 1}
 csrc/common/cache_key.cc: {total: 3, infeasible: 3}
-csrc/common/compilation.cc: {total: 3, infeasible: 1}
+csrc/common/compilation.cc: {total: 4, infeasible: 2}
 csrc/common/compilation_cache.cc: {total: 2, infeasible: 1}
 csrc/common/compilation_cache_test_utils.cc: {total: 1, infeasible: 1}
 csrc/common/compilation_cache_utils.cc: {total: 1, infeasible: 1}
@@ -91,50 +92,51 @@ csrc/common/discovery.cc: {total: 1, infeasible: 1}
 csrc/common/dtype.cc: {total: 6, infeasible: 4}
 csrc/common/dynamism_utils.cc: {total: 1, infeasible: 1}
 csrc/common/environment.cc: {total: 2, infeasible: 2}
-csrc/common/error_utils.cc: {total: 10, infeasible: 5}
+csrc/common/error_utils.cc: {total: 9, infeasible: 4}
 csrc/common/error_utils.h: {total: 2, infeasible: 2}
 csrc/common/excess_precision.cc: {total: 1, infeasible: 0}
-csrc/common/layout_utils.cc: {total: 2, infeasible: 1}
+csrc/common/layout_utils.cc: {total: 5, infeasible: 1}
 csrc/common/libtpu_version.cc: {total: 1, infeasible: 0}
 csrc/common/static_shape_check.cc: {total: 1, infeasible: 0}
 csrc/common/tier2_compilation_cache.cc: {total: 3, infeasible: 3}
 csrc/common/tpu_hardware.cc: {total: 1, infeasible: 1}
 csrc/common/unbounded_dynamic_kernel_registry.cc: {total: 3, infeasible: 3}
 csrc/common/version.cc: {total: 2, infeasible: 0}
-csrc/distributed/process_group_tpu.cc: {total: 104, infeasible: 46}
+csrc/distributed/process_group_tpu.cc: {total: 102, infeasible: 46}
 csrc/distributed/slicebuilder/discovery.cc: {total: 4, infeasible: 0}
 csrc/distributed/utils.cc: {total: 3, infeasible: 0}
 csrc/distributed/window_tpu.cc: {total: 13, infeasible: 1}
 csrc/eager/device_assignment_pipeline.cc: {total: 5, infeasible: 4}
 csrc/eager/device_buffer.cc: {total: 16, infeasible: 11}
 csrc/eager/device_buffer_utils.cc: {total: 12, infeasible: 10}
-csrc/eager/device_gen_impl.cc: {total: 19, infeasible: 10}
+csrc/eager/device_gen_impl.cc: {total: 32, infeasible: 11}
 csrc/eager/events_queue.cc: {total: 9, infeasible: 7}
 csrc/eager/execution_task.cc: {total: 8, infeasible: 8}
-csrc/eager/graph_capture_state.cc: {total: 1, infeasible: 0}
-csrc/eager/graph_capture_storage.cc: {total: 11, infeasible: 5}
+csrc/eager/graph_capture_state.cc: {total: 2, infeasible: 0}
+csrc/eager/graph_capture_storage.cc: {total: 10, infeasible: 5}
 csrc/eager/host_allocator.cc: {total: 1, infeasible: 0}
-csrc/eager/materialize.cc: {total: 7, infeasible: 3}
+csrc/eager/materialize.cc: {total: 6, infeasible: 3}
 csrc/eager/op_dispatcher.cc: {total: 1, infeasible: 1}
 csrc/eager/op_dispatcher.h: {total: 1, infeasible: 0}
 csrc/eager/tensor_to_buffer.cc: {total: 14, infeasible: 8}
 csrc/eager/tpu_aten_kernels.cc: {total: 3, infeasible: 0}
-csrc/eager/tpu_graph.cc: {total: 29, infeasible: 4}
+csrc/eager/tpu_graph.cc: {total: 28, infeasible: 3}
 csrc/eager/tpu_hooks.cc: {total: 10, infeasible: 3}
-csrc/eager/traversal.cc: {total: 13, infeasible: 11}
+csrc/eager/traversal.cc: {total: 14, infeasible: 12}
 csrc/experimental/batch_transfer/batch_transfer.cc: {total: 19, infeasible: 2}
 csrc/experimental/precompiled_kernels/kernel_utils.cc: {total: 2, infeasible: 2}
 csrc/experimental/precompiled_kernels/mosaic_custom_call.cc: {total: 1, infeasible: 1}
-csrc/internal/compile/compiled_mode.cc: {total: 16, infeasible: 1}
+csrc/internal/compile/compiled_mode.cc: {total: 17, infeasible: 1}
 csrc/internal/compile/dispatch_invoke_subgraph.cc: {total: 17, infeasible: 17}
 csrc/internal/compile/dispatch_scan.cc: {total: 19, infeasible: 19}
-csrc/internal/compile/tpu_torch_compile.cc: {total: 22, infeasible: 3}
+csrc/internal/compile/dispatch_while_loop.cc: {total: 30, infeasible: 28}
+csrc/internal/compile/tpu_torch_compile.cc: {total: 24, infeasible: 3}
 csrc/internal/device/device_rt.cc: {total: 8, infeasible: 6}
 csrc/internal/dynamism/dynamism.cc: {total: 2, infeasible: 0}
 csrc/internal/dynamism/dynamism_ops.cc: {total: 10, infeasible: 8}
 csrc/internal/dynamism/dynamism_py.cc: {total: 2, infeasible: 0}
 csrc/internal/mosaic/kiln/core/kernel.cc: {total: 7, infeasible: 7}
-csrc/internal/mosaic/kiln/mlir/stablehlo_splice.cc: {total: 11, infeasible: 10}
+csrc/internal/mosaic/kiln/mlir/stablehlo_splice.cc: {total: 10, infeasible: 10}
 csrc/internal/mosaic/kiln_utils.cc: {total: 1, infeasible: 1}
 csrc/internal/profiler/profiler_api.cc: {total: 5, infeasible: 5}
 csrc/internal/profiler/tpu_profiler_plugin.cc: {total: 6, infeasible: 0}
@@ -174,7 +176,7 @@ csrc/ops/convolution/convolution_aten_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/convolution/convolution_checks.cc: {total: 16, infeasible: 0}
 csrc/ops/copy_from/copy_common.cc: {total: 2, infeasible: 0}
 csrc/ops/copy_from/copy_from_aten_kernels.cc: {total: 11, infeasible: 2}
-csrc/ops/copy_from/cpu_to_tpu.cc: {total: 4, infeasible: 0}
+csrc/ops/copy_from/cpu_to_tpu.cc: {total: 1, infeasible: 0}
 csrc/ops/copy_from/tpu_to_cpu.cc: {total: 5, infeasible: 3}
 csrc/ops/copy_from/tpu_to_tpu.cc: {total: 2, infeasible: 1}
 csrc/ops/cross_entropy_loss/cross_entropy_loss_aten_kernels.cc: {total: 17, infeasible: 4}
@@ -196,7 +198,7 @@ csrc/ops/dynamic/pad_real_to_static/pad_real_to_static.cc: {total: 5, infeasible
 csrc/ops/dynamic/set_dimension_logical_size/set_dimension_logical_size.cc: {total: 2, infeasible: 0}
 csrc/ops/einsum/einsum_aten_kernels.cc: {total: 19, infeasible: 0}
 csrc/ops/elu/elu_aten_kernels.cc: {total: 5, infeasible: 0}
-csrc/ops/embedding/embedding_aten_kernels.cc: {total: 24, infeasible: 0}
+csrc/ops/embedding/embedding_aten_kernels.cc: {total: 37, infeasible: 0}
 csrc/ops/experimental/collectives/collectives_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/experimental/ragged_all_to_all/ragged_all_to_all_aten_kernels.cc: {total: 8, infeasible: 3}
 csrc/ops/experimental/ragged_dot/ragged_dot_aten_kernels.cc: {total: 9, infeasible: 0}
@@ -216,11 +218,11 @@ csrc/ops/fake_quantize/fake_quantize_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/fake_quantize/fused_moving_avg_obs_fq_helper_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/fft/fft_aten_kernels.cc: {total: 12, infeasible: 2}
 csrc/ops/fill/fill_aten_kernels.cc: {total: 1, infeasible: 0}
-csrc/ops/flex_attention/flex_attention_aten_kernels.cc: {total: 11, infeasible: 0}
+csrc/ops/flex_attention/flex_attention_aten_kernels.cc: {total: 12, infeasible: 0}
 csrc/ops/flip/flip_aten_kernels.cc: {total: 1, infeasible: 0}
 csrc/ops/fmax/fmax_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/fmin/fmin_aten_kernels.cc: {total: 2, infeasible: 0}
-csrc/ops/foreach_aten_kernels.cc: {total: 24, infeasible: 0}
+csrc/ops/foreach_aten_kernels.cc: {total: 25, infeasible: 0}
 csrc/ops/fused_adagrad/fused_adagrad_aten_kernels.cc: {total: 12, infeasible: 0}
 csrc/ops/fused_adam/fused_adam_aten_kernels.cc: {total: 15, infeasible: 0}
 csrc/ops/fused_adamw/fused_adamw_aten_kernels.cc: {total: 15, infeasible: 0}
@@ -254,6 +256,7 @@ csrc/ops/leaky_relu/leaky_relu_aten_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/lerp/lerp_aten_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/linalg/cholesky/linalg_cholesky_kernels.cc: {total: 4, infeasible: 1}
 csrc/ops/linalg/cross/linalg_cross_kernels.cc: {total: 5, infeasible: 0}
+csrc/ops/linalg/eigh/linalg_eigh_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/linalg/linalg_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/linalg/linalg_svd_kernels.cc: {total: 8, infeasible: 2}
 csrc/ops/linalg/lu/linalg_lu_kernels.cc: {total: 33, infeasible: 7}
@@ -261,6 +264,7 @@ csrc/ops/linalg/qr/linalg_qr_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/linalg/solve_triangular/linalg_solve_triangular_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/linalg/vector_norm/aten_vector_norm_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/linear/linear_aten_kernels.cc: {total: 9, infeasible: 0}
+csrc/ops/linear_cross_entropy/linear_cross_entropy_aten_kernels.cc: {total: 16, infeasible: 0}
 csrc/ops/linspace/linspace_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/logcumsumexp/logcumsumexp_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/logit/logit_aten_kernels.cc: {total: 4, infeasible: 0}
@@ -268,6 +272,7 @@ csrc/ops/lstm/lstm_aten_kernels.cc: {total: 26, infeasible: 3}
 csrc/ops/masked_fill/masked_fill_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/masked_scatter/masked_scatter_aten_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/masked_select/masked_select_aten_kernels.cc: {total: 3, infeasible: 0}
+csrc/ops/median/median_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/min_max/min_max_aten_kernels.cc: {total: 9, infeasible: 0}
 csrc/ops/mm/mm_aten_kernels.cc: {total: 10, infeasible: 4}
 csrc/ops/mse_loss/mse_loss_aten_kernels.cc: {total: 8, infeasible: 0}
@@ -282,17 +287,19 @@ csrc/ops/nonzero/nonzero_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/norm/norm_aten_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/normal/normal_aten_kernels.cc: {total: 4, infeasible: 0}
 csrc/ops/nullary_aten_kernels.cc: {total: 6, infeasible: 2}
-csrc/ops/op_builder_utils.cc: {total: 32, infeasible: 13}
-csrc/ops/op_builder_utils.h: {total: 2, infeasible: 1}
+csrc/ops/op_builder_utils.cc: {total: 33, infeasible: 15}
+csrc/ops/op_builder_utils.h: {total: 1, infeasible: 1}
 csrc/ops/polygamma/polygamma_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/pooling/adaptive_avg_pool_aten_kernels.cc: {total: 14, infeasible: 0}
 csrc/ops/pooling/adaptive_max_pool_aten_kernels.cc: {total: 9, infeasible: 0}
 csrc/ops/pooling/avg_pool_aten_kernels.cc: {total: 7, infeasible: 1}
 csrc/ops/pooling/max_pool_aten_kernels.cc: {total: 6, infeasible: 2}
-csrc/ops/pooling/pooling.cc: {total: 3, infeasible: 1}
+csrc/ops/pooling/max_unpool_aten_kernels.cc: {total: 10, infeasible: 0}
+csrc/ops/pooling/pooling.cc: {total: 6, infeasible: 1}
 csrc/ops/prelu/prelu_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/prod/prod_aten_kernels.cc: {total: 1, infeasible: 0}
 csrc/ops/put/put_aten_kernels.cc: {total: 4, infeasible: 0}
+csrc/ops/quantize/quantize_aten_kernels.cc: {total: 12, infeasible: 0}
 csrc/ops/random/random_aten_kernels.cc: {total: 10, infeasible: 5}
 csrc/ops/randperm/randperm_aten_kernels.cc: {total: 1, infeasible: 0}
 csrc/ops/reductions/reduction_utils.cc: {total: 5, infeasible: 0}
@@ -310,13 +317,13 @@ csrc/ops/round/round_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/scaled_dot_product_attention/flash_attention_kernel.cc: {total: 1, infeasible: 1}
 csrc/ops/scaled_dot_product_attention/flash_attention_kernel_builder.cc: {total: 3, infeasible: 0}
 csrc/ops/scaled_dot_product_attention/scaled_dot_product_attention_aten_kernels.cc: {total: 1, infeasible: 0}
-csrc/ops/scaled_dot_product_attention/scaled_dot_product_attention_shlo.cc: {total: 5, infeasible: 0}
+csrc/ops/scaled_dot_product_attention/scaled_dot_product_attention_shlo.cc: {total: 7, infeasible: 0}
 csrc/ops/scaled_dot_product_attention/util.cc: {total: 3, infeasible: 3}
-csrc/ops/scaled_mm/scaled_mm_aten_kernels.cc: {total: 21, infeasible: 0}
+csrc/ops/scaled_mm/scaled_mm_aten_kernels.cc: {total: 38, infeasible: 0}
 csrc/ops/scan_builder.cc: {total: 9, infeasible: 8}
 csrc/ops/scatter/scatter.cc: {total: 1, infeasible: 1}
 csrc/ops/scatter/scatter_aten_kernels.cc: {total: 8, infeasible: 0}
-csrc/ops/searchsorted_aten_kernels.cc: {total: 10, infeasible: 0}
+csrc/ops/searchsorted_aten_kernels.cc: {total: 11, infeasible: 0}
 csrc/ops/segment_reduce/segment_reduce_aten_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/select_scatter/select_scatter_aten_kernels.cc: {total: 7, infeasible: 0}
 csrc/ops/set/set_aten_kernels.cc: {total: 2, infeasible: 0}

@@ -58,7 +58,7 @@ def text_config(
   """
   config = muse_glimmer.model_registry(
       flavor, seq_len=seq_len, attn_backend="sdpa"
-  ).model
+  )
   if not isinstance(config, muse_glimmer.MuseGlimmerModel.Config):
     raise TypeError(f"Unexpected config type {type(config).__name__}")
 

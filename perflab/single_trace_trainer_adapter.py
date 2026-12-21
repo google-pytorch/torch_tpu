@@ -49,7 +49,9 @@ class SingleTraceTrainerAdapter(optimizers.SingleTraceTrainer):
     super().__init__(
         model=model, optimizer=optimizer, compute_loss_fn=compute_loss_fn
     )
-    self.backend_compiler = backend_compiler or compiler.StaticCompiler()
+    self.backend_compiler = backend_compiler or compiler.StaticCompiler(
+        write_back_mutated_inputs=False
+    )
 
   def make_compiled_train_step(
       self,

@@ -30,6 +30,7 @@
 #include "absl/types/span.h"
 #include "c10/core/Device.h"
 #include "c10/core/DeviceGuard.h"
+#include "c10/core/ScalarType.h"
 #include "c10/core/ScalarTypeToTypeMeta.h"
 #include "c10/core/TensorImpl.h"
 #include "c10/core/TensorOptions.h"
@@ -44,6 +45,7 @@
 #include "csrc/common/layout_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/utils.h"
+#include "csrc/common/warnings.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/eager_mode.h"
@@ -251,7 +253,6 @@ absl::StatusOr<DeviceBufferRef> ResolveConjAndNegCapturedHostInput(
 absl::Status CopyCpuToTpuWhileCapturingGraph(const at::Tensor& src,
                                              const at::Tensor& dest,
                                              const bool non_blocking) {
-  TT_RETURN_IF_ERROR(ValidateBroadcastableToDest(src, dest));
   const c10::DeviceGuard device_guard(dest.device());
   const at::Tensor broadcast_src = src.expand(dest.sizes());
   if (!IsPinnedCpuTensor(src)) {
@@ -317,7 +318,6 @@ absl::Status CopyCpuToTpuWhileCapturingGraph(const at::Tensor& src,
 absl::Status CopyTpuToCpuWhileCapturingGraphError(const at::Tensor& src,
                                                   const at::Tensor& dest,
                                                   const bool non_blocking) {
-  TT_RETURN_IF_ERROR(ValidateBroadcastableToDest(src, dest));
   if (!IsPinnedCpuTensor(dest) || !dest.is_contiguous() ||
       (!non_blocking && src.scalar_type() != dest.scalar_type())) {
     return TT_ERROR(error::kFailedPrecondition)
@@ -353,8 +353,10 @@ at::Tensor CopyTensor(const at::Tensor& src, const at::Tensor& self_dest,
 
   TT_THROW_IF_ERROR(
       ValidateShellDtypeCast(src.scalar_type(), self_dest.scalar_type()));
+  TT_THROW_IF_ERROR(ValidateNoOutOverlap(self_dest, {}));
 
   TT_ASSIGN_OR_THROW(CopyType to_copy_type, GetCopyType(src, self_dest));
+  TT_THROW_IF_ERROR(ValidateBroadcastableToDest(src, self_dest));
   bool capturing = false;
   if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
     if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
@@ -376,8 +378,7 @@ at::Tensor CopyTensor(const at::Tensor& src, const at::Tensor& self_dest,
       if (self_dest.numel() == 0 && (to_copy_type == CopyType::kCpuToTpu ||
                                      to_copy_type == CopyType::kTpuToCpu)) {
         // Like on CUDA, copying no elements does not access the device, even
-        // while capturing a graph, once broadcastability is validated.
-        TT_THROW_IF_ERROR(ValidateBroadcastableToDest(src, self_dest));
+        // while capturing a graph (broadcastability was validated above).
         if (to_copy_type == CopyType::kTpuToCpu && !self_dest.has_storage()) {
           at::Tensor empty_dest =
               at::empty(self_dest.sizes(), self_dest.options());
@@ -412,6 +413,12 @@ at::Tensor CopyTensor(const at::Tensor& src, const at::Tensor& self_dest,
         TT_THROW_IF_ERROR(CopyTpuToCpu(src, self_dest, transfer_sync_mode));
       }
       break;
+  }
+
+  if (self_dest.numel() > 0 && src.is_complex() && !self_dest.is_complex() &&
+      self_dest.scalar_type() != at::kBool) {
+    TT_WARN_ONCE(WarningCategory::kCorrectness,
+                 "casting complex values to real discards the imaginary part");
   }
 
   // Also copy the gradient if it exists on the src.

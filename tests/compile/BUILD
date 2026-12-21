@@ -12,15 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# nvgrw
-# lukeboyer
-# chizhang529
-# zhanyong-wan
-# cbasile-g
-# tudorpip
-# basioli-k
-
 load(
     "//build_files:build_defs.bzl",
     "if_oss",
@@ -145,6 +136,31 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "addmm_lowering_test",
+    srcs = ["addmm_lowering_test.py"],
+    # Run on single-chip TPU v7 for faster TorchDynamo/Inductor compilation
+    # and to utilize idle single-chip v7 runner capacity in OSS presubmit.
+    oss_presubmit_tpu_generation = tpu_gen(
+        "v7",
+        reason = "Faster TorchDynamo/Inductor compilation on single-chip TPU v7",
+    ),
+    tags = [
+        "requires-tpu-v5lite",
+    ],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile:debug",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/execution_mode",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
+torch_tpu_py_test(
     name = "small_graph_test",
     srcs = ["small_graph_test.py"],
     # Run on single-chip TPU v7 for faster TorchDynamo/Inductor compilation
@@ -193,9 +209,11 @@ torch_tpu_py_test(
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/compile:compiler",
+        "//src/torch_tpu/_internal/compile:debug",
         "//src/torch_tpu/_internal/compile:split_compiler",
         "//src/torch_tpu/_internal/compile:tpu_torch_compile",  # buildcleaner: keep
         "//src/torch_tpu/_internal/distributed:collective_ops",
+        "//src/torch_tpu/_internal/distributed:handshake",
         "//src/torch_tpu/_internal/distributed:spmd_util",
         "//src/torch_tpu/_internal/utils:test_utils",
         "//tests:seed_test_utils",
@@ -424,6 +442,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/compile/dynamic:dynamic_compiler",
         "//src/torch_tpu/_internal/device_utils:annotations",
         "//src/torch_tpu/_internal/execution_mode",
+        "//src/torch_tpu/_internal/export",
         "//src/torch_tpu/_internal/utils:test_utils",
         "//tests:seed_test_utils",
     ],
@@ -698,6 +717,9 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal:testing",
         "//src/torch_tpu/_internal/compile",
         "//src/torch_tpu/_internal/compile:compiler",
+        "//src/torch_tpu/_internal/compile:torch_tpu_compiled_executable",
+        "//src/torch_tpu/_internal/compile:tpu_backend",
+        "//src/torch_tpu/_internal/device:_device_module",
         "//src/torch_tpu/_internal/export:export_lib",
         "//src/torch_tpu/_internal/precision",
         "//src/torch_tpu/_internal/precision:precision_impl",  # buildcleaner: keep
@@ -878,6 +900,19 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/execution_mode",
         "//src/torch_tpu/_internal/utils:test_utils",
         "//tests:seed_test_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "meta_registration_overrides_test",
+    srcs = ["meta_registration_overrides_test.py"],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu:_loader",
+        "//src/torch_tpu/_internal/compile:meta_registration_overrides",
     ],
 )
 

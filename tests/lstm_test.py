@@ -887,6 +887,120 @@ class LstmOpTest(seed_test_utils.RepeatableTest):
       self.assertEqual(name_c, name_t)
       assert_close(p_tpu.grad.cpu(), p_cpu.grad, atol=5e-2, rtol=5e-2)
 
+  @parameterized.named_parameters(
+      ("single_layer_with_bias_train", 4, 1, False, True, True),
+      ("single_layer_no_bias_infer", 4, 1, False, False, False),
+      ("multi_layer_bidir_chunked_train", 10, 2, True, True, True),
+  )
+  def test_zero_projected_lstm_parity(
+      self,
+      seq_len: int,
+      num_layers: int,
+      bidirectional: bool,
+      has_biases: bool,
+      train: bool,
+  ):
+    """Verifies parity when h_0 has zero projection width."""
+    batch, input_size, hidden_size, out_h = 3, 16, 32, 0
+    num_dirs = 2 if bidirectional else 1
+    scale = hidden_size**-0.5
+    x_cpu = (torch.randn(seq_len, batch, input_size) * scale).requires_grad_(
+        train
+    )
+    h0_cpu = torch.zeros(
+        num_layers * num_dirs, batch, out_h, requires_grad=train
+    )
+    c0_cpu = (
+        torch.randn(num_layers * num_dirs, batch, hidden_size) * scale
+    ).requires_grad_(train)
+    params_cpu = []
+    for layer in range(num_layers):
+      layer_in = input_size if layer == 0 else out_h * num_dirs
+      for _ in range(num_dirs):
+        params_cpu.extend([
+            (torch.randn(4 * hidden_size, layer_in) * scale).requires_grad_(
+                train
+            ),
+            torch.empty(4 * hidden_size, out_h, requires_grad=train),
+        ])
+        if has_biases:
+          params_cpu.extend([
+              (torch.randn(4 * hidden_size) * scale).requires_grad_(train),
+              (torch.randn(4 * hidden_size) * scale).requires_grad_(train),
+          ])
+        params_cpu.append(torch.empty(out_h, hidden_size, requires_grad=train))
+
+    x_tpu = x_cpu.detach().clone().to("tpu").requires_grad_(train)
+    h0_tpu = h0_cpu.detach().clone().to("tpu").requires_grad_(train)
+    c0_tpu = c0_cpu.detach().clone().to("tpu").requires_grad_(train)
+    params_tpu = [
+        p.detach().clone().to("tpu").requires_grad_(train) for p in params_cpu
+    ]
+
+    if train:
+      out_cpu, hy_cpu, cy_cpu = torch.ops.aten.lstm.input(
+          x_cpu,
+          [h0_cpu, c0_cpu],
+          params_cpu,
+          has_biases,
+          num_layers,
+          0.0,
+          True,
+          bidirectional,
+          False,
+      )
+      out_tpu, hy_tpu, cy_tpu = torch.ops.aten.lstm.input(
+          x_tpu,
+          [h0_tpu, c0_tpu],
+          params_tpu,
+          has_biases,
+          num_layers,
+          0.0,
+          True,
+          bidirectional,
+          False,
+      )
+    else:
+      with torch.no_grad():
+        out_cpu, hy_cpu, cy_cpu = torch.ops.aten.lstm.input(
+            x_cpu,
+            [h0_cpu, c0_cpu],
+            params_cpu,
+            has_biases,
+            num_layers,
+            0.0,
+            False,
+            bidirectional,
+            False,
+        )
+        out_tpu, hy_tpu, cy_tpu = torch.ops.aten.lstm.input(
+            x_tpu,
+            [h0_tpu, c0_tpu],
+            params_tpu,
+            has_biases,
+            num_layers,
+            0.0,
+            False,
+            bidirectional,
+            False,
+        )
+
+    assert_close(out_tpu.cpu(), out_cpu, atol=5e-3, rtol=5e-3)
+    assert_close(hy_tpu.cpu(), hy_cpu, atol=5e-3, rtol=5e-3)
+    assert_close(cy_tpu.cpu(), cy_cpu, atol=5e-3, rtol=5e-3)
+
+    if train:
+      loss_cpu = out_cpu.sum() + hy_cpu.sum() + cy_cpu.sum()
+      loss_tpu = out_tpu.sum() + hy_tpu.sum() + cy_tpu.sum()
+      loss_cpu.backward()
+      loss_tpu.backward()
+
+      assert_close(x_tpu.grad.cpu(), x_cpu.grad, atol=5e-3, rtol=5e-3)
+      assert_close(h0_tpu.grad.cpu(), h0_cpu.grad, atol=5e-3, rtol=5e-3)
+      assert_close(c0_tpu.grad.cpu(), c0_cpu.grad, atol=5e-3, rtol=5e-3)
+      for p_cpu, p_tpu in zip(params_cpu, params_tpu, strict=True):
+        assert_close(p_tpu.grad.cpu(), p_cpu.grad, atol=5e-2, rtol=5e-2)
+
   def test_invalid_tensor_rank_raises(self):
     """Verifies that passing a 4D tensor input raises an exception."""
     tpu_lstm = torch.nn.LSTM(input_size=8, hidden_size=16, device="tpu")

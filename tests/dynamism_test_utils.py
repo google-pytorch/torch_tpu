@@ -619,8 +619,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "_native_multi_head_attention": {EAGER},
         # ViewPrimitiveShlo does not support slicing a dynamic dimension.
         "as_strided": ALL_MODES,
-        # Fails to inline MLIR functions on bounded inputs.
-        "bincount": {EAGER},
         # embedding_renorm_ validates static shapes via ValidateStaticShape and
         # raises RuntimeError on bounded dynamic inputs.
         "embedding_renorm_": {EAGER},
@@ -663,6 +661,16 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # var_mean reshape reassociation fails (eager) and local_scalar_dense
         # cannot materialize a placeholder tensor (compile / compile_grad).
         "nn.functional.group_norm": ALL_MODES,
+        # Unchunked Path A delegates to aten::linear ->
+        # aten::cross_entropy_loss, which inherits cross_entropy's lack of
+        # bounded dynamism support. Trailing "." denies only the unnamed base
+        # variant so chunked / chunked_none variants execute under bounded
+        # dynamism.
+        **if_torch_ge(
+            (2, 13),
+            {"nn.functional.linear_cross_entropy.": ALL_MODES},
+            require_attr="nn.functional.linear_cross_entropy",
+        ),
         # Queries static dim size (dimension size -9223372036854775808). Eager
         # aborts the test process, and compile fails to inline MLIR functions.
         "nn.functional.max_pool1d": ALL_MODES,
@@ -691,7 +699,14 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # Lowers via sort with %iota, which lacks XLA dynamic_padder support.
         "topk": ALL_MODES,
         # Calls getNumElements() and static scale checks on bounded operands.
-        # torch._scaled_mm_v2 aborts the test process.
+        # torch._scaled_mm_v2 aborts the test process; torch._scaled_addmm
+        # SWIZZLE_32_4_4 samples require static swizzled scale shapes (dynamic
+        # M/N/K coverage lives in tests/dynamism/compile_test.py).
+        **if_torch_ge(
+            (2, 16),
+            {"torch._scaled_addmm": {EAGER, COMPILE}},
+            require_attr="_scaled_addmm",
+        ),
         "torch._scaled_mm.rowwise": {EAGER, COMPILE},
         "torch._scaled_mm_v2": {EAGER, COMPILE},
         # View decomposition reshape reassociation fails on bounded dimensions.
@@ -799,6 +814,8 @@ DYNAMISM_DENY_LISTS: DenyList = {
     # compute in float32 opmath.
     "compiled backward differs from eager GPU grad goldens in low precision": {
         "atanh": {COMPILE_GRAD},
+        # bfloat16 compiled backward tolerance
+        "nn.functional.scaled_dot_product_attention": {COMPILE_GRAD},
     },
     "untriaged: numerical mismatch": {
         "_foreach_acos": {COMPILE_GRAD},  # float16 compiled backward tolerance
@@ -842,6 +859,7 @@ DYNAMISM_DENY_LISTS: DenyList = {
     # These abort the test process.
     "untriaged: crash": {
         "_transformer_encoder_layer_fwd": {EAGER, COMPILE},
+        "exponential": {COMPILE},  # CHECK in device_buffer.cc (b/449736443)
         "fft.irfft": {COMPILE_GRAD},  # buffer != nullptr CHECK in shape.h
         "index_reduce.amax": {COMPILE_GRAD},
         "index_reduce.amin": {COMPILE_GRAD},
@@ -849,8 +867,10 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "nn.functional.embedding": {COMPILE_GRAD},
         "nn.functional.embedding_bag": {COMPILE, COMPILE_GRAD},
         "nn.functional.grid_sample": ALL_MODES,
+        "normal.in_place": {COMPILE},  # CHECK in device_buffer.cc (b/449736443)
         "searchsorted": ALL_MODES,  # buffer != nullptr CHECK in shape.h
         "slice_scatter": {COMPILE},  # buffer != nullptr CHECK in shape.h
+        "uniform": {COMPILE},  # CHECK in device_buffer.cc (b/449736443)
         "unique": {EAGER, COMPILE},
         "unique_consecutive": {EAGER},
         "view_as_complex": {COMPILE, COMPILE_GRAD},

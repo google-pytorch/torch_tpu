@@ -186,6 +186,22 @@ class EnvironmentTest(seed_test_utils.RepeatableTest):
       self.assertEqual(os.environ.get("MASTER_ADDR"), "host1")
       self.assertEqual(os.environ.get("MASTER_PORT"), "29500")
 
+  def test_multihost_ipv6_worker_hostnames_brackets_slicebuilder_addresses(
+      self,
+  ):
+    with _mock_env({
+        "TPU_WORKER_HOSTNAMES": "[2001:db8::1],2001:db8::2",
+        "JOB_COMPLETION_INDEX": "0",
+    }):
+      distributed.set_tpu_launch_env(nproc_per_node=2)
+
+      self.assertEqual(
+          os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES"),
+          "[2001:db8::1]:8070,[2001:db8::1]:8071,"
+          "[2001:db8::2]:8070,[2001:db8::2]:8071",
+      )
+      self.assertEqual(os.environ.get("MASTER_ADDR"), "2001:db8::1")
+
   def test_multihost_keeps_pinned_env_without_worker_hostnames(self):
     pinned_env = {
         "TORCH_TPU_SLICEBUILDER_ADDRESSES": "host0:8070,host1:8070",

@@ -12,13 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# gjh8
-# lukeboyer
-# cbasile-g
-
 load(
     "//build_files:build_defs.bzl",
+    "if_cuda_dep",
     "if_oss",
     "torch_tpu_package_end",
     "torch_tpu_py_library",
@@ -872,7 +868,11 @@ py_binary(
     srcs = ["distributed_runner.py"],
     data = _DISTRIBUTED_RUNNER_DATA,
     type_checking = True,
-    deps = _DISTRIBUTED_RUNNER_MODEL_DEPS + [
+    # `inductor_cpu` bundles a hermetic clang++ toolchain in runfiles for
+    # Inductor CPU codegen on CUDA hosts without a system g++.
+    deps = _DISTRIBUTED_RUNNER_MODEL_DEPS + if_cuda_dep(
+        "//shims/torch:inductor_cpu",  # buildcleaner: keep
+    ) + [
         ":distributed_runner_lib",
     ],
 )

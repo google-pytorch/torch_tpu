@@ -12,10 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# haifeng-jin
-# thcmbs
-
 load("//build_files:build_defs.bzl", "torch_tpu_cc_library", "torch_tpu_package_end")
 
 package(
@@ -58,11 +54,9 @@ torch_tpu_cc_library(
     deps = [
         "//csrc/common:dimension_types",
         "//csrc/common:error_utils",
-        "//csrc/common:utils",
         "//csrc/ops:op_builder_utils",
         "//csrc/ops/reductions",
         "//csrc/ops/sort",
-        "//csrc/ops/stride:stride_helper",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status:statusor",

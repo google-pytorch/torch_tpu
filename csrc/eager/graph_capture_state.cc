@@ -16,10 +16,12 @@
 
 #include "csrc/eager/graph_capture_state.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "absl/base/attributes.h"
 #include "absl/base/no_destructor.h"
@@ -62,23 +64,30 @@ class ActiveGraphCapture {
   void ClearWithLock(const absl::FunctionRef<void()> clear_streams)
       ABSL_LOCKS_EXCLUDED(mu_) {
     std::optional<uint64_t> cleared_id;
-    void (*on_clear_hook)(std::optional<uint64_t>) = nullptr;
+    std::vector<void (*)(std::optional<uint64_t>)> on_clear_hooks;
     {
       absl::MutexLock lock(mu_);
       cleared_id = capture_id_;
-      on_clear_hook = on_clear_hook_;
+      on_clear_hooks = on_clear_hooks_;
       clear_streams();
       ClearLocked();
     }
-    if (on_clear_hook != nullptr) {
+    for (void (*const on_clear_hook)(std::optional<uint64_t>) :
+         on_clear_hooks) {
       on_clear_hook(cleared_id);
     }
   }
 
   void RegisterClearHook(void (*const hook)(std::optional<uint64_t>))
       ABSL_LOCKS_EXCLUDED(mu_) {
+    if (hook == nullptr) {
+      return;
+    }
     absl::MutexLock lock(mu_);
-    on_clear_hook_ = hook;
+    if (std::find(on_clear_hooks_.begin(), on_clear_hooks_.end(), hook) ==
+        on_clear_hooks_.end()) {
+      on_clear_hooks_.push_back(hook);
+    }
   }
 
   void End() ABSL_LOCKS_EXCLUDED(mu_) {
@@ -137,8 +146,8 @@ class ActiveGraphCapture {
   std::optional<uint64_t> capture_id_ ABSL_GUARDED_BY(mu_);
   uint64_t next_capture_id_ ABSL_GUARDED_BY(mu_) = 0;
   absl::Status capture_error_ ABSL_GUARDED_BY(mu_);
-  void (*on_clear_hook_)(std::optional<uint64_t>)
-      ABSL_GUARDED_BY(mu_) = nullptr;
+  std::vector<void (*)(std::optional<uint64_t>)> on_clear_hooks_
+      ABSL_GUARDED_BY(mu_);
 };
 
 ActiveGraphCapture& GetActiveGraphCapture() {
@@ -217,6 +226,15 @@ absl::Status ValidateGraphCaptureStream(const DeviceStreamId capture_stream,
          << capture_stream.stream_id << "), but an operation ran on device "
          << static_cast<int>(stream.device_index) << ", stream "
          << stream.stream_id;
+}
+
+absl::Status TensorAccessedByGraphCaptureError() {
+  // Clear the creation-time root op name so callers that later await the
+  // placeholder do not see an unrelated op prefix from when it was installed.
+  return internal::SetRootOpNamePayload(
+      TT_ERROR(error::kFailedPrecondition)
+          << "cannot use a tensor accessed by a graph capture in progress",
+      "");
 }
 
 }  // namespace torch_tpu

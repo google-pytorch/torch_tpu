@@ -35,6 +35,8 @@
 #include "absl/algorithm/container.h"
 #include "absl/base/call_once.h"
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/log/check.h"
@@ -56,7 +58,9 @@
 #include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/materialize.h"
+#include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/eager/traversal.h"
@@ -65,6 +69,7 @@
 #include "csrc/ops/python_context.h"
 #include "csrc/ops/view_decomposition/decomposition.h"
 #include "csrc/ops/view_decomposition/strided_layout.h"
+#include "csrc/pjrt/pjrt_execute.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
@@ -92,12 +97,16 @@ inline const at::Tensor& DerefTensor(const at::Tensor* t) { return *t; }
 //
 // In steady-state compiled execution (and when inputs come from previous
 // compiled steps or materialized parameters), `node->is_deferred()` is false.
-// Tracking `has_deferred_or_placeholder` during argument preparation allows us
-// to bypass `Materialize(argument_buffer_refs)` completely when all inputs are
-// already materialized/pending on the device stream.
+// Tracking `needs_materialize` during argument preparation allows us to bypass
+// `Materialize(argument_buffer_refs)` completely when all inputs are already
+// materialized/pending on the device stream. While a graph is being captured,
+// deferred arguments stay deferred so that the graph captures the executable
+// after the ops that produce them, whereas compile-mode placeholders still fail
+// in `Materialize`.
 bool NeedsMaterialize(const DeviceBufferRef& buffer_ref) {
   const auto& node = buffer_ref.device_buffer_list();
-  return node != nullptr && (node->is_deferred() || node->is_placeholder());
+  return node != nullptr && (node->is_placeholder() ||
+                             (node->is_deferred() && !IsGraphCaptureActive()));
 }
 
 // To call a compiled PjRtExecutable, we need to get materialized base buffers
@@ -109,7 +118,7 @@ absl::StatusOr<std::vector<DeviceBufferRef>> PrepareCompiledModeArgumentsImpl(
   // Get each argument buffer ref's expected contiguous base shape.
   std::vector<DeviceBufferRef> argument_buffer_refs;
   argument_buffer_refs.reserve(argument_tensors.size());
-  bool has_deferred_or_placeholder = false;
+  bool needs_materialize = false;
   for (const auto& item : argument_tensors) {
     const at::Tensor& argument_tensor = DerefTensor(item);
     // If argument_tensor is contiguous with offset 0, then we know that
@@ -122,7 +131,7 @@ absl::StatusOr<std::vector<DeviceBufferRef>> PrepareCompiledModeArgumentsImpl(
           _.SetPrepend() << "failed to get buffer from argument tensor ("
                          << ToString(argument_tensor) << "): ");
       if (NeedsMaterialize(buffer_ref)) {
-        has_deferred_or_placeholder = true;
+        needs_materialize = true;
       }
       argument_buffer_refs.push_back(std::move(buffer_ref));
       continue;
@@ -147,13 +156,13 @@ absl::StatusOr<std::vector<DeviceBufferRef>> PrepareCompiledModeArgumentsImpl(
                             << "failed to get buffer from argument tensor ("
                             << ToString(argument_tensor) << "): ");
     if (NeedsMaterialize(buffer_ref)) {
-      has_deferred_or_placeholder = true;
+      needs_materialize = true;
     }
     argument_buffer_refs.push_back(std::move(buffer_ref));
   }
 
-  // Materialize the argument buffers if any are still deferred.
-  if (has_deferred_or_placeholder) {
+  // Materialize the argument buffers if any need it (see NeedsMaterialize()).
+  if (needs_materialize) {
     TT_RETURN_IF_ERROR(Materialize(
         argument_buffer_refs, MaterializationReason::kCompileModeExecution));
   }
@@ -183,7 +192,7 @@ template <typename TensorSpan>
 absl::StatusOr<std::vector<DeviceBufferRef>>
 PrepareCompiledModeArgumentsNonSequentialFallback(
     TensorSpan argument_tensors, const Indices& argument_indices,
-    bool* has_deferred_or_placeholder) {
+    bool* needs_materialize) {
   int64_t num_base =
       *std::max_element(argument_indices.begin(), argument_indices.end()) + 1;
   std::vector<std::optional<DeviceBufferRef>> base_buffer_refs(num_base);
@@ -204,7 +213,7 @@ PrepareCompiledModeArgumentsNonSequentialFallback(
     ABSL_CHECK(base_buffer_refs[j].has_value())  // CRASH_OK
         << "base argument " << j << " was not populated";
     if (NeedsMaterialize(*base_buffer_refs[j])) {
-      *has_deferred_or_placeholder = true;
+      *needs_materialize = true;
     }
     argument_buffer_refs.push_back(std::move(*base_buffer_refs[j]));
   }
@@ -226,7 +235,7 @@ absl::StatusOr<std::vector<DeviceBufferRef>> PrepareCompiledModeArgumentsImpl(
 
   std::vector<DeviceBufferRef> argument_buffer_refs;
   argument_buffer_refs.reserve(argument_tensors.size());
-  bool has_deferred_or_placeholder = false;
+  bool needs_materialize = false;
   for (size_t i = 0; i < argument_tensors.size(); ++i) {
     const int64_t base_idx = argument_indices[i];
     if (base_idx == static_cast<int64_t>(argument_buffer_refs.size())) {
@@ -236,26 +245,37 @@ absl::StatusOr<std::vector<DeviceBufferRef>> PrepareCompiledModeArgumentsImpl(
                               << "failed to get buffer from argument tensor ("
                               << ToString(tensor) << "): ");
       if (NeedsMaterialize(buffer_ref)) {
-        has_deferred_or_placeholder = true;
+        needs_materialize = true;
       }
       argument_buffer_refs.push_back(std::move(buffer_ref));
     } else if (base_idx > static_cast<int64_t>(argument_buffer_refs.size())) {
       // Fallback if argument_indices are not sequentially assigned on first
       // appearance.
-      TT_ASSIGN_OR_RETURN(argument_buffer_refs,
-                          PrepareCompiledModeArgumentsNonSequentialFallback(
-                              argument_tensors, argument_indices,
-                              &has_deferred_or_placeholder));
+      TT_ASSIGN_OR_RETURN(
+          argument_buffer_refs,
+          PrepareCompiledModeArgumentsNonSequentialFallback(
+              argument_tensors, argument_indices, &needs_materialize));
       break;
     }
   }
 
-  // Materialize the argument buffers if any are still deferred.
-  if (has_deferred_or_placeholder) {
+  // Materialize the argument buffers if any need it (see NeedsMaterialize()).
+  if (needs_materialize) {
     TT_RETURN_IF_ERROR(Materialize(
         argument_buffer_refs, MaterializationReason::kCompileModeExecution));
   }
   return argument_buffer_refs;
+}
+
+absl::StatusOr<ContextedModule> MakeContextedModuleWithDeviceAssignment(
+    const Traversal& traversal, const MlirComputationBuilder& build_mlir) {
+  TT_ASSIGN_OR_RETURN(ContextedModule module,
+                      ContextedModule::Make(build_mlir));
+  // BuildMlirModule() already resolved (and cached) the device assignment.
+  TT_ASSIGN_OR_RETURN(DeviceAssignment device_assignment,
+                      traversal.ResolveDeviceAssignment());
+  module.set_device_assignment(std::move(device_assignment));
+  return module;
 }
 
 }  // namespace
@@ -297,8 +317,8 @@ absl::StatusOr<at::Tensor> MakePlaceholder(Shape shape, bool requires_grad,
   return new_tensor;
 }
 
-absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> ExtractMlirFromGraph(
-    mlir::MLIRContext& mlir_context, const std::vector<at::Tensor>& arg_tensors,
+absl::StatusOr<ContextedModule> ExtractMlirFromGraph(
+    const std::vector<at::Tensor>& arg_tensors,
     const std::vector<at::Tensor>& result_tensors, bool use_stablehlo_bounds) {
   // Use artificial python context for compiled mode to that modules have better
   // names when dumped. Currently this will always point to `_export_to_fx`, and
@@ -348,11 +368,13 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> ExtractMlirFromGraph(
       traversal->ValidateAndReorderArguments(std::move(argument_refs)))
           .SetPrepend()
       << "failed to validate and reorder inputs: ";
-  TT_ASSIGN_OR_RETURN(
-      mlir::OwningOpRef<mlir::ModuleOp> mlir_module,
-      traversal->BuildMlirModule(mlir_context, use_stablehlo_bounds));
-
-  return mlir_module;
+  return MakeContextedModuleWithDeviceAssignment(
+      *traversal,
+      [&]  // REF_CAPTURE_OK=called synchronously
+      (mlir::MLIRContext& mlir_context)
+          -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
+        return traversal->BuildMlirModule(mlir_context, use_stablehlo_bounds);
+      });
 }
 
 absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
@@ -485,7 +507,8 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
 
     TT_ASSIGN_OR_RETURN(
         auto contexted_module,
-        ContextedModule::Make(
+        MakeContextedModuleWithDeviceAssignment(
+            *traversal,
             [&]  // REF_CAPTURE_OK=called synchronously
             (mlir::MLIRContext& mlir_context)
                 -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
@@ -495,10 +518,6 @@ absl::StatusOr<AsyncCompileResult> TraverseAndCompile(
                   base_argument_layouts);
             }),
         _.SetPrepend() << "failed to build MLIR module: ");
-    // BuildMlirModule() already resolved (and cached) the device assignment.
-    TT_ASSIGN_OR_RETURN(DeviceAssignment device_assignment,
-                        traversal->ResolveDeviceAssignment());
-    contexted_module.set_device_assignment(std::move(device_assignment));
     module = std::make_shared<ContextedModule>(std::move(contexted_module));
   }
 
@@ -580,6 +599,21 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> CompileMlirExecutable(
                  std::move(compile_options));
 }
 
+absl::StatusOr<SharedLoadedExecutableWithMetadata> CompileMlirExecutable(
+    const ContextedModule& module, UniqueCompileOptions compile_options) {
+  TT_ASSIGN_OR_RETURN(xla::PjRtClient* const client,
+                      PjrtBackend::GetInstance().GetClient());
+
+  LoadedExecutableBuilder executable_builder =
+      [&module](  // REF_CAPTURE_OK=Compile() invokes builder synchronously.
+          xla::PjRtClient& client, UniqueCompileOptions compile_options) {
+        return CompileAndLoadMlirModule(client, module,
+                                        std::move(*compile_options));
+      };
+  return Compile(*client, std::move(executable_builder),
+                 std::move(compile_options));
+}
+
 namespace {
 
 // Returns the output shapes for executing the given executable.
@@ -646,6 +680,110 @@ absl::StatusOr<std::vector<Shape>> GetOutputShapes(
   return result_shapes;
 }
 
+struct BufferKey {
+  const DeviceBufferList* list;
+  int64_t index;
+
+  bool operator==(const BufferKey&) const = default;
+  template <typename H>
+  friend H AbslHashValue(H h, const BufferKey& key) {
+    return H::combine(std::move(h), key.list, key.index);
+  }
+};
+
+void CollectSharedBufferParameters(
+    const absl::Span<const DeviceBufferRef> argument_buffer_refs,
+    absl::flat_hash_set<int>& non_donatable) {
+  absl::flat_hash_map<BufferKey, int> first_param;
+  first_param.reserve(argument_buffer_refs.size());
+  for (int param = 0; param < argument_buffer_refs.size(); ++param) {
+    const DeviceBufferRef& ref = argument_buffer_refs[param];
+    if (const auto [it, inserted] = first_param.try_emplace(
+            BufferKey{ref.device_buffer_list().get(), ref.index()}, param);
+        !inserted) {
+      non_donatable.insert({it->second, param});
+    } else if (ref.live_data_ptrs() > 1) {
+      non_donatable.insert(param);
+    }
+  }
+}
+
+void MarkIfLive(const absl::Span<const DeviceBufferRef> argument_buffer_refs,
+                const int param, absl::flat_hash_set<int>& non_donatable) {
+  if (argument_buffer_refs[param].live_data_ptrs() > 0) {
+    non_donatable.insert(param);
+  }
+}
+
+void RecordAliasedStorageParameter(
+    const at::Tensor& tensor, const int param,
+    const absl::Span<const DeviceBufferRef> argument_buffer_refs,
+    absl::flat_hash_map<const void*, int>& first_storage_param,
+    absl::flat_hash_set<int>& non_donatable) {
+  if (internal::HasCowOrBorrowedStorage(tensor)) {
+    non_donatable.insert(param);
+  }
+  if (!tensor.defined() || !tensor.has_storage()) {
+    return;
+  }
+  const void* const data_ptr = tensor.storage().data_ptr().get();
+  if (data_ptr == nullptr) {
+    return;
+  }
+  const auto [it, inserted] = first_storage_param.try_emplace(data_ptr, param);
+  if (!inserted) {
+    MarkIfLive(argument_buffer_refs, it->second, non_donatable);
+    MarkIfLive(argument_buffer_refs, param, non_donatable);
+  }
+}
+
+template <typename TensorSpan>
+void CollectAliasedOrCowStorageParameters(
+    TensorSpan argument_tensors, const Indices& argument_indices,
+    const absl::Span<const DeviceBufferRef> argument_buffer_refs,
+    absl::flat_hash_set<int>& non_donatable) {
+  absl::flat_hash_map<const void*, int> first_storage_param;
+  first_storage_param.reserve(argument_tensors.size());
+  for (int i = 0; i < argument_tensors.size(); ++i) {
+    const int param =
+        argument_indices.empty() ? i : static_cast<int>(argument_indices[i]);
+    RecordAliasedStorageParameter(DerefTensor(argument_tensors[i]), param,
+                                  argument_buffer_refs, first_storage_param,
+                                  non_donatable);
+  }
+}
+
+// Returns the donated parameters of `executable` whose buffers another tensor
+// may still read, so a call must not donate them (as in eager mode): buffers
+// that another storage (e.g. a shallow `clone()`) or another parameter shares,
+// shared storages across aliased views or deduplicated runtime arguments, and
+// buffers of copy-on-write or borrowing storages (e.g. `torch._lazy_clone`).
+// Never returns pinned host parameters: PJRT can't deny their donation at
+// runtime.
+//
+// `argument_buffer_refs` holds the buffer of each parameter, read from
+// `argument_tensors` through `executable.argument_indices()`.
+template <typename TensorSpan>
+absl::flat_hash_set<int> GetNonDonatableParameters(
+    const LoadedExecutableWithMetadata& executable, TensorSpan argument_tensors,
+    absl::Span<const DeviceBufferRef> argument_buffer_refs) {
+  absl::flat_hash_set<int> non_donatable;
+  const absl::Span<const int> donated = executable.donated_parameters();
+  if (donated.empty()) {
+    return non_donatable;
+  }
+  CollectSharedBufferParameters(argument_buffer_refs, non_donatable);
+  CollectAliasedOrCowStorageParameters(argument_tensors,
+                                       executable.argument_indices(),
+                                       argument_buffer_refs, non_donatable);
+  absl::erase_if(non_donatable,
+                 [donated, argument_buffer_refs](const int param) {
+                   return !absl::c_binary_search(donated, param) ||
+                          argument_buffer_refs[param].is_pinned_host();
+                 });
+  return non_donatable;
+}
+
 template <typename TensorSpan>
 std::vector<at::Tensor> ExecuteCompiledModelImpl(
     const SharedLoadedExecutableWithMetadata& executable,
@@ -661,17 +799,23 @@ std::vector<at::Tensor> ExecuteCompiledModelImpl(
                          argument_tensors, executable->argument_indices()),
                      _.SetPrepend()
                          << "failed to prepare compiled mode arguments: ");
+  absl::flat_hash_set<int> non_donatable_parameters = GetNonDonatableParameters(
+      *executable, argument_tensors, argument_buffer_refs);
 
   std::vector<DeviceBufferRef> result_buffer_refs;
   if (output_shapes.empty()) {
     TT_ASSIGN_OR_THROW(
         result_buffer_refs,
-        EnqueueExecutable(executable, std::move(argument_buffer_refs)));
+        EnqueueExecutable(executable, std::move(argument_buffer_refs),
+                          /*task_name=*/"", BufferDonationPolicy::kAllow,
+                          std::move(non_donatable_parameters)));
   } else {
     TT_ASSIGN_OR_THROW(
         result_buffer_refs,
         EnqueueExecutable(executable, std::move(argument_buffer_refs),
-                          dynamic_result_shapes));
+                          dynamic_result_shapes, /*task_name=*/"",
+                          BufferDonationPolicy::kAllow,
+                          std::move(non_donatable_parameters)));
   }
 
   auto num_outputs = result_buffer_refs.size();
@@ -739,6 +883,20 @@ absl::StatusOr<at::Tensor> MakeConstantTensor(const at::Tensor& cpu_tensor) {
   Dimensions dimensions = CopyIntVector(cpu_tensor.sizes());
   TT_ASSIGN_OR_RETURN(mlir::ElementType element_type,
                       ConvertTo<mlir::ElementType>(cpu_tensor.scalar_type()));
+  if (cpu_tensor.scalar_type() == at::kFloat4_e2m1fn_x2) {
+    TT_RET_CHECK(!dimensions.empty(), error::kInvalidArgument)
+        << "expected tensors of float4_e2m1fn_x2 dtype to have at least 1 "
+           "dimension, got 0";
+    dimensions.back() *= 2;
+    std::vector<char> unpacked(num_bytes * 2);
+    const auto* const packed =
+        reinterpret_cast<const uint8_t*>(cpu_bytes_copy.data());
+    for (size_t i = 0; i < num_bytes; ++i) {
+      unpacked[2 * i] = static_cast<char>(packed[i] & 0x0F);
+      unpacked[2 * i + 1] = static_cast<char>((packed[i] >> 4) & 0x0F);
+    }
+    cpu_bytes_copy = std::move(unpacked);
+  }
   TT_ASSIGN_OR_RETURN(
       DeviceBufferRef buffer_ref,
       CreateConstantDeviceBufferRef(std::move(cpu_bytes_copy),

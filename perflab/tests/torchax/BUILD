@@ -12,11 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# cbasile-g
-# zhanyong-wan
-# ghpvnist
-
 load(
     "//build_files:build_defs.bzl",
     "torch_tpu_package_end",
@@ -55,10 +50,10 @@ torch_tpu_py_test(
         "//perflab/torchax:torchax_step",
         "//shims/absl_py/testing:absltest",
         "//shims/absl_py/testing:parameterized",
-        "//shims/flax",  # buildcleaner: keep
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//tests:seed_test_utils",
+        "@pypi//flax",  # buildcleaner: keep
         "@pypi//numpy",
         "@pypi//torchax",
     ],

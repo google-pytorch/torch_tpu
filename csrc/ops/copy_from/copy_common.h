@@ -25,7 +25,7 @@
 namespace torch_tpu {
 
 // Validates that a copy or cast between src and dst does not involve uncastable
-// shell dtypes (Bits*, sub-byte ints, and Float8_e5m3fnu).
+// shell dtypes (Bits*, sub-byte ints, Float8_e5m3fnu, and Float6_e2m3fn_x4).
 // Float4_e2m1fn_x2 is excluded because TorchTPU explicitly supports FP4
 // casting.
 absl::Status ValidateShellDtypeCast(at::ScalarType src, at::ScalarType dst);

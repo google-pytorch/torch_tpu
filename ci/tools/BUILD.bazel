@@ -12,12 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# zhanyong-wan
-# chizhang529
-# pganssle-google
-# jialei-chen
-
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//build_files:build_defs.bzl", "torch_tpu_py_library")
@@ -69,6 +63,16 @@ py_test(
 py_binary(
     name = "check_dependency_caveats",
     srcs = ["check_dependency_caveats.py"],
+)
+
+py_test(
+    name = "check_dependency_caveats_test",
+    size = "small",
+    srcs = ["check_dependency_caveats_test.py"],
+    deps = [
+        ":check_dependency_caveats",
+        "//ci/tools/testing:fakes",
+    ],
 )
 
 py_binary(

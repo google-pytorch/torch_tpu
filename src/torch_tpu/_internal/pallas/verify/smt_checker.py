@@ -45,8 +45,7 @@ from torch_tpu._internal.pallas.verify import jaxpr_model
 def _load_optional_module(module_name: str) -> types.ModuleType | None:
   """Imports `module_name` if installed, returning None when unavailable.
 
-  In OSS builds, `ortools` belongs to the optional `torch_tpu[verify]` extra and
-  lacks prebuilt wheels on Python >=3.15.
+  In OSS builds, `ortools` belongs to the optional `torch_tpu[verify]` extra.
   """
   parts = module_name.split(".")
   for idx in range(1, len(parts) + 1):
@@ -1506,9 +1505,8 @@ def _verify_model(
         _finding(
             _Category.VERIFICATION_INCOMPLETE,
             "OR-Tools CP-SAT solver is not installed (install with `pip install"
-            ' "torch_tpu[verify]"` on Python <3.15, where `ortools` wheels are'
-            " available), so schedule-feasibility and data-race checks were"
-            " skipped",
+            ' "torch_tpu[verify]"`), so schedule-feasibility and data-race'
+            " checks were skipped",
             op_name,
             severity=findings.Severity.WARNING,
         )

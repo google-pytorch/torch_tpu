@@ -12,15 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# adivinpatel04
-# ghpvnist
-# cbasile-g
-# lizlian
-# benawilson
-# shilpakesavan
-# jparkerh
-
 load(
     "//build_files:build_defs.bzl",
     "torch_tpu_cc_library",
@@ -61,6 +52,7 @@ torch_tpu_cc_library(
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
+        "//csrc/common:fingerprint_utils",
         "//csrc/common:fixed_size_span",
         "//csrc/common:mlir_error_utils",
         "//csrc/common:to_string",
@@ -94,6 +86,7 @@ torch_tpu_cc_library(
         "@stablehlo//stablehlo/integrations/cpp/builder:chlo_builder",
         "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
         "@stablehlo//stablehlo/integrations/cpp/builder:stablehlo_builder",
+        "@tsl//tsl/platform:fingerprint",
         "@tsl//tsl/platform:path",
         "@xla//xla:xla_data_proto_cc",
         "@xla//xla/mlir/utils:error_util",
@@ -163,6 +156,7 @@ torch_tpu_cc_test(
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
+        "//csrc/common:fingerprint_utils",
         "//csrc/common:oss_test_main",
         "//csrc/common:status_test_utils",
         "//csrc/eager:eager_mode",
@@ -170,6 +164,7 @@ torch_tpu_cc_test(
         "//shims/torch/c10/core:base_headers",
         "//shims/torch/c10/util:base_headers",
         "//shims/torch/torch/headeronly:torch_headeronly",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
@@ -177,8 +172,10 @@ torch_tpu_cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:DLTIDialect",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Parser",
         "@llvm-project//mlir:Support",
         "@stablehlo//:register",
         "@stablehlo//:stablehlo_broadcast_lowering",
@@ -199,6 +196,7 @@ torch_tpu_cc_library(
         "//csrc/common:error_utils",
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_gen_impl",
+        "//csrc/eager:eager_mode",
         "//csrc/eager:tensor_to_buffer",
         "//shims/torch:aten_headers",
         "//shims/torch/c10/util:base_headers",
@@ -640,6 +638,7 @@ torch_tpu_cc_library(
         "@xla//xla/hlo/analysis:alias_info",
         "@xla//xla/hlo/ir:hlo",
         "@xla//xla/hlo/pass:hlo_pass_pipeline",
+        "@xla//xla/hlo/transforms:call_inliner",
         "@xla//xla/hlo/transforms/simplifiers:flatten_call_graph",
         "@xla//xla/hlo/transforms/simplifiers:hlo_dce",
         "@xla//xla/hlo/translate:stablehlo",
@@ -647,7 +646,6 @@ torch_tpu_cc_library(
         "@xla//xla/pjrt:mlir_to_hlo",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_compiler",
-        "@xla//xla/service:call_inliner",
         "@xla//xla/service/spmd:spmd_partitioner",
         "@xla//xla/service/spmd/shardy:shardy_xla_pass",
         "@xla//xla/service/spmd/shardy/sdy_round_trip:pipelines",

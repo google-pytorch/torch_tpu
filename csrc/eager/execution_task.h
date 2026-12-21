@@ -17,13 +17,16 @@
 #ifndef TORCH_TPU_CSRC_EAGER_EXECUTION_TASK_H_
 #define TORCH_TPU_CSRC_EAGER_EXECUTION_TASK_H_
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -108,10 +111,16 @@ class ExecutionTask {
 
   // Creates an execution task from a pre-compiled executable.
   // This will set all outputs to the "pending materialization" state.
+  // `donation_policy` controls whether PJRT may donate logical arguments marked
+  // `jax.buffer_donor` when executing this task. When `donation_policy` is
+  // `kAllow`, the executable still doesn't donate parameters at
+  // `non_donatable_parameters`.
   static absl::StatusOr<ExecutionTask> FromExecutable(
       SharedLoadedExecutableWithMetadata executable,
       std::vector<DeviceBufferRef> arguments,
-      std::vector<DeviceBufferRef> outputs, std::string_view task_name = "");
+      std::vector<DeviceBufferRef> outputs, std::string_view task_name = "",
+      BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow,
+      absl::flat_hash_set<int> non_donatable_parameters = {});
 
   // Runs the execution task. This will:
   //   * Wait for all arguments to be materialized
@@ -126,9 +135,17 @@ class ExecutionTask {
 
   absl::Span<const DeviceBufferRef> arguments() const { return arguments_; }
   absl::Span<const DeviceBufferRef> outputs() const { return outputs_; }
+  [[nodiscard]] const std::string& name() const { return name_; }
+  [[nodiscard]] const CompiledKernel& compiled_kernel() const {
+    return compiled_kernel_;
+  }
 
   [[nodiscard]] CorePinningMode core_pinning_mode() const {
     return core_pinning_mode_;
+  }
+
+  void set_trace_context_id(const uint64_t trace_context_id) {
+    trace_context_id_ = trace_context_id;
   }
 
  private:
@@ -137,13 +154,17 @@ class ExecutionTask {
       std::vector<DeviceBufferRef> outputs, CompiledKernel compiled_kernel,
       ArgumentLayoutValidation layout_validation =
           ArgumentLayoutValidation::kValidate,
-      CorePinningMode core_pinning_mode = CorePinningMode::kUnpinned)
+      CorePinningMode core_pinning_mode = CorePinningMode::kUnpinned,
+      BufferDonationPolicy donation_policy = BufferDonationPolicy::kAllow,
+      absl::flat_hash_set<int> non_donatable_parameters = {})
       : name_(std::move(name)),
         arguments_(std::move(arguments)),
         outputs_(std::move(outputs)),
         compiled_kernel_(std::move(compiled_kernel)),
         layout_validation_(layout_validation),
-        core_pinning_mode_(core_pinning_mode) {}
+        core_pinning_mode_(core_pinning_mode),
+        donation_policy_(donation_policy),
+        non_donatable_parameters_(std::move(non_donatable_parameters)) {}
 
   // Runs the execution task and early-returns if there is any failure.
   absl::Status RunInternal();
@@ -182,6 +203,13 @@ class ExecutionTask {
   // The core pinning mode of the originating Traversal, or kUnpinned for
   // pre-compiled executables.
   CorePinningMode core_pinning_mode_;
+  // Optional XProf TraceMe context ID linking execution back to the enqueueing
+  // thread so step grouping propagates across MaterializationWorker threads.
+  std::optional<uint64_t> trace_context_id_;
+  // Controls whether PJRT may donate logical inputs marked `jax.buffer_donor`.
+  BufferDonationPolicy donation_policy_;
+  // The parameters that the compiled kernel must not donate.
+  absl::flat_hash_set<int> non_donatable_parameters_;
 };
 
 // The result of attempting to make a batch of ExecutionTasks from a list of

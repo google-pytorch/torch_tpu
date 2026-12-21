@@ -111,32 +111,7 @@ absl::Status ValidateLayoutContext(const xla::Layout& layout,
       << "expected minor_to_major of the TpuLayout to be a permutation of "
          "the dimensions of the "
       << rank << "D tensor, got " << ToString(minor_to_major);
-  // Each tile level splits its tiled dimensions into (outer, inner), expanding
-  // the tiled rank; 0D scalars are left-padded to rank 1 for tiling in XLA.
-  int64_t tiled_rank = std::max<int64_t>(rank, 1);
-  for (const xla::Tile& tile : layout.tiles()) {
-    const absl::Span<const int64_t> tile_dims = tile.dimensions();
-    const int64_t tile_rank = static_cast<int64_t>(tile_dims.size());
-    TT_RET_CHECK(tile_rank >= 1 && tile_rank <= tiled_rank,
-                 error::kInvalidArgument)
-        << "expected tile of the TpuLayout to have "
-        << (tiled_rank == 1
-                ? "1 dimension"
-                : absl::StrCat("between 1 and ", tiled_rank, " dimensions"))
-        << ", got tile " << ToString(tile_dims);
-    for (const int64_t tile_dim : tile_dims) {
-      TT_RET_CHECK(tile_dim > 0 || tile_dim == xla::Tile::kCombineDimension ||
-                       tile_dim == xla::Tile::kMatchDimension,
-                   error::kInvalidArgument)
-          << "expected tile dimensions of the TpuLayout to be > 0, got tile "
-          << ToString(tile_dims);
-    }
-    tiled_rank += tile_rank;
-  }
-  TT_RET_CHECK(layout.element_size_in_bits() >= 0, error::kInvalidArgument)
-      << "expected element_size_in_bits of the TpuLayout to be >= 0, got "
-      << layout.element_size_in_bits();
-  return absl::OkStatus();
+  return ValidateLayoutTilingAndElementSize(layout, rank);
 }
 
 // Pushes `dest`'s non-default layout into `LayoutContextState` when no

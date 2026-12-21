@@ -164,7 +164,9 @@
 #include "csrc/ops/linalg/solve_triangular/linalg_solve_triangular_kernels.h"
 #include "csrc/ops/linalg/vector_norm/aten_vector_norm_kernels.h"
 #include "csrc/ops/linear/linear_aten_kernels.h"
+#include "csrc/ops/linear_cross_entropy/linear_cross_entropy_aten_kernels.h"
 #include "csrc/ops/linspace/linspace_aten_kernels.h"
+#include "csrc/ops/logaddexp/logaddexp_aten_kernels.h"
 #include "csrc/ops/logcumsumexp/logcumsumexp_aten_kernels.h"
 #include "csrc/ops/logical/logical_aten_kernels.h"
 #include "csrc/ops/logit/logit_aten_kernels.h"
@@ -172,6 +174,7 @@
 #include "csrc/ops/masked_fill/masked_fill_aten_kernels.h"  // IWYU pragma: keep for AtenMaskedFill
 #include "csrc/ops/masked_scatter/masked_scatter_aten_kernels.h"
 #include "csrc/ops/masked_select/masked_select_aten_kernels.h"
+#include "csrc/ops/median/median_aten_kernels.h"
 #include "csrc/ops/min_max/min_max_aten_kernels.h"
 #include "csrc/ops/mm/mm_aten_kernels.h"
 #include "csrc/ops/mse_loss/mse_loss_aten_kernels.h"
@@ -197,6 +200,7 @@
 #include "csrc/ops/prelu/prelu_aten_kernels.h"
 #include "csrc/ops/prod/prod_aten_kernels.h"
 #include "csrc/ops/put/put_aten_kernels.h"
+#include "csrc/ops/quantize/quantize_aten_kernels.h"
 #include "csrc/ops/random/random_aten_kernels.h"
 #include "csrc/ops/randperm/randperm_aten_kernels.h"
 #include "csrc/ops/record_stream/record_stream_aten_kernels.h"
@@ -870,6 +874,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kLogSoftmaxBackwardDataOut>(m,
                                                  AtenLogSoftmaxBackwardDataOut);
   ImplStable<OpName::kLogSoftmaxOut>(m, AtenLogSoftmaxOut);
+  ImplStable<OpName::kLogaddexpOut>(m, AtenLogaddexpOut);
   ImplStable<OpName::kLogcumsumexp>(m, AtenLogcumsumexp);
   ImplStable<OpName::kLogcumsumexpOut>(m, AtenLogcumsumexpOut);
   ImplStable<OpName::kLogicalAndOut>(m, AtenLogicalAndOut);
@@ -918,6 +923,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kMaxUnpool3dOut>(m, AtenMaxUnpool3dOut);
   ImplStable<OpName::kMaximumOut>(m, AtenMaximumOut);
   ImplStable<OpName::kMeanOut>(m, AtenMeanOut);
+  ImplStable<OpName::kMedian>(m, AtenMedian);
+  ImplStable<OpName::kMedianDimValues>(m, AtenMedianDimValues);
   ImplStable<OpName::kMin>(m, AtenMin);
   ImplStable<OpName::kMinDimMin>(m, AtenMinDimMin);
   ImplStable<OpName::kMinUnaryOut>(m, AtenMinUnaryOut);
@@ -1203,6 +1210,15 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #if TT_TORCH_VERSION_GE(2, 14)
   ImplStable<OpName::kScaledGroupedMmV2Out>(m, AtenScaledGroupedMmV2Out);
 #endif  // TT_TORCH_VERSION_GE(2, 14)
+#if TT_TORCH_VERSION_GE(2, 16)
+  // go/keep-sorted start
+  ImplStable<OpName::kQuantizeTensor>(m, AtenQuantizeTensor);
+  ImplStable<OpName::kQuantizeTensorDual>(m, AtenQuantizeTensorDual);
+  ImplStable<OpName::kScaledAddmm>(m, AtenScaledAddmm);
+  ImplStable<OpName::kScaledAddmmOut>(m, AtenScaledAddmmOut);
+  ImplStable<OpName::kScaledAddmm_>(m, AtenScaledAddmm_);
+  // go/keep-sorted end
+#endif  // TT_TORCH_VERSION_GE(2, 16)
 }
 
 // Register the cpu_fallback for missing operators. This is mostly for testing
@@ -1370,6 +1386,15 @@ TORCH_LIBRARY(tpu, m) {
       "Tensor hx, Tensor[] params, bool has_biases, int num_layers, "
       "float dropout, bool train, bool bidirectional, bool batch_first, "
       "Tensor[] cached_activations) -> Tensor[]");
+#if TT_TORCH_VERSION_GE(2, 14)
+  m.def(
+      "_linear_cross_entropy_batch_chunked_no_reduction_backward("
+      "Tensor grad_output, Tensor input, Tensor linear_weight, Tensor target, "
+      "Tensor? linear_bias, Tensor? weight, SymInt ignore_index, "
+      "SymInt batch_chunk_size, str acc_policy, ScalarType acc_dtype, "
+      "bool compute_input_grad, bool compute_linear_weight_grad, "
+      "bool compute_linear_bias_grad) -> (Tensor, Tensor, Tensor)");
+#endif  // TT_TORCH_VERSION_GE(2, 14)
   m.def(
       "_lstm_input(Tensor input, Tensor[] hx, Tensor[] params, "
       "bool has_biases, int num_layers, float dropout, bool train, "
@@ -1412,12 +1437,14 @@ TORCH_LIBRARY(tpu, m) {
       "_flex_attention_bwd_dkv(Tensor q, Tensor k, Tensor v, Tensor grad_out, "
       "Tensor lse, Tensor di, Tensor q_num_blocks, Tensor q_indices, "
       "int mask_batch, int mask_heads, int q_block, int kv_block, "
-      "float scale, str mask_mod_mlir) -> (Tensor, Tensor)");
+      "float scale, str score_mod_mlir, str mask_mod_mlir, "
+      "str score_mod_vjp_mlir) -> (Tensor, Tensor)");
   m.def(
       "_flex_attention_bwd_dq(Tensor q, Tensor k, Tensor v, Tensor grad_out, "
       "Tensor lse, Tensor di, Tensor kv_num_blocks, Tensor kv_indices, "
       "int mask_batch, int mask_heads, int q_block, int kv_block, "
-      "float scale, str mask_mod_mlir) -> Tensor");
+      "float scale, str score_mod_mlir, str mask_mod_mlir, "
+      "str score_mod_vjp_mlir) -> Tensor");
   m.def(
       "_flex_attention_fwd(Tensor q, Tensor k, Tensor v, "
       "Tensor kv_num_blocks, Tensor kv_indices, int mask_batch, "
@@ -1871,6 +1898,10 @@ TORCH_LIBRARY_IMPL(tpu, Meta, m) {
   ImplInternal<OpName::kTpuGruInputForwardCached>(m,
                                                   MetaTpuGruInputForwardCached);
   ImplInternal<OpName::kTpuGruInputBackward>(m, MetaTpuGruInputBackward);
+#if TT_TORCH_VERSION_GE(2, 14)
+  ImplInternal<OpName::kTpuLinearCrossEntropyBatchChunkedNoReductionBackward>(
+      m, MetaTpuLinearCrossEntropyBatchChunkedNoReductionBackward);
+#endif  // TT_TORCH_VERSION_GE(2, 14)
   ImplInternal<OpName::kTpuLstmInput>(m, MetaTpuLstmInput);
   ImplInternal<OpName::kTpuLstmInputForwardCached>(
       m, MetaTpuLstmInputForwardCached);
@@ -1903,7 +1934,7 @@ TORCH_LIBRARY_IMPL(tpu, PrivateUse1, m) {
   ImplInternal<OpName::kDynamicArange>(m, DynamicArange);
   ImplInternal<OpName::kDynamicBroadcast>(m, DynamicBroadcast);
   ImplInternal<OpName::kDynamicReshape>(m, DynamicReshape);
-  ImplInternal<OpName::kDynamicSlice>(m, DynamicSlice);
+  ImplInternal<OpName::kDynamicSlice>(m, DynamicSliceKernel);
   ImplInternal<OpName::kPadRealToStatic>(m, PadRealToStatic);
   ImplInternal<OpName::kSparseDenseMatmul>(m, AtenSparseDenseMatmul);
   ImplInternal<OpName::kSparseDenseMatmulGradWithSgd>(
@@ -1925,6 +1956,10 @@ TORCH_LIBRARY_IMPL(tpu, PrivateUse1, m) {
   ImplInternal<OpName::kTpuGruInput>(m, TpuGruInput);
   ImplInternal<OpName::kTpuGruInputForwardCached>(m, TpuGruInputForwardCached);
   ImplInternal<OpName::kTpuGruInputBackward>(m, TpuGruInputBackward);
+#if TT_TORCH_VERSION_GE(2, 14)
+  ImplInternal<OpName::kTpuLinearCrossEntropyBatchChunkedNoReductionBackward>(
+      m, TpuLinearCrossEntropyBatchChunkedNoReductionBackward);
+#endif  // TT_TORCH_VERSION_GE(2, 14)
   ImplInternal<OpName::kTpuLstmInput>(m, TpuLstmInput);
   ImplInternal<OpName::kTpuLstmInputForwardCached>(m,
                                                    TpuLstmInputForwardCached);
@@ -1974,6 +2009,20 @@ TORCH_LIBRARY_IMPL(ao, PrivateUse1, m) {
   ImplStable<OpName::kAoReload>(m, AtenAoReload);
   ImplStable<OpName::kAoWaitTensor>(m, AtenAoWaitTensor);
 }
+
+#if TT_TORCH_VERSION_GE(2, 14)
+TORCH_LIBRARY_IMPL(torch_nn, PrivateUse1, m) {
+  ImplStable<OpName::kLinearCrossEntropyBatchChunked>(
+      m, TorchNnLinearCrossEntropyBatchChunked);
+  ImplStable<OpName::kLinearCrossEntropyBatchChunkedNoReduction>(
+      m, TorchNnLinearCrossEntropyBatchChunkedNoReduction);
+}
+
+TORCH_LIBRARY_IMPL(torch_nn, AutogradPrivateUse1, m) {
+  ImplStable<OpName::kLinearCrossEntropyBatchChunkedNoReduction>(
+      m, TorchNnLinearCrossEntropyBatchChunkedNoReductionAutograd);
+}
+#endif  // TT_TORCH_VERSION_GE(2, 14)
 
 // Returns a mutable reference to the global CPU fallback mode (defaulted to
 // false).

@@ -16,12 +16,17 @@
 
 #include "csrc/internal/profiler/xprof_callback_handler.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "ATen/record_function.h"
@@ -63,6 +68,39 @@ int CountHostCpuEvents(const tensorflow::profiler::XSpace& xspace,
     }
   }
   return count;
+}
+
+[[nodiscard]] std::vector<std::map<std::string, tensorflow::profiler::XStat>>
+FindHostCpuEventStats(const tensorflow::profiler::XSpace& xspace,
+                      const std::string_view event_name) {
+  std::vector<std::map<std::string, tensorflow::profiler::XStat>> result;
+  for (const tensorflow::profiler::XPlane& plane : xspace.planes()) {
+    if (plane.name() != "/host:CPU") {
+      continue;
+    }
+    absl::flat_hash_set<int64_t> matching_ids;
+    for (const auto& [meta_id, metadata] : plane.event_metadata()) {
+      if (metadata.name() == event_name) {
+        matching_ids.insert(meta_id);
+      }
+    }
+    for (const tensorflow::profiler::XLine& line : plane.lines()) {
+      for (const tensorflow::profiler::XEvent& event : line.events()) {
+        if (!matching_ids.contains(event.metadata_id())) {
+          continue;
+        }
+        std::map<std::string, tensorflow::profiler::XStat> stats;
+        for (const tensorflow::profiler::XStat& stat : event.stats()) {
+          const auto it = plane.stat_metadata().find(stat.metadata_id());
+          if (it != plane.stat_metadata().end()) {
+            stats.emplace(it->second.name(), stat);
+          }
+        }
+        result.push_back(std::move(stats));
+      }
+    }
+  }
+  return result;
 }
 
 TEST(XProfCallbackHandlerTest, StressTestThreadSafety) {
@@ -176,6 +214,83 @@ TEST(XProfCallbackHandlerTest, UncollectedSessionDestructionRemovesCallback) {
     RECORD_USER_SCOPE("uncollected_session_marker");
   }
   EXPECT_FALSE(at::hasGlobalCallbacks());
+}
+
+TEST(XProfCallbackHandlerTest, ProfilerStepEmitsRootAndStepNumMetadata) {
+  ASSERT_FALSE(at::hasGlobalCallbacks());
+  tensorflow::profiler::XSpace xspace;
+  {
+    const std::unique_ptr<tsl::ProfilerSession> session =
+        tsl::ProfilerSession::Create(MakeProfileOptions(2));
+    ASSERT_NE(session, nullptr);
+    ASSERT_TRUE(session->Status().ok());
+    {
+      RECORD_USER_SCOPE("ProfilerStep#0");
+    }
+    {
+      RECORD_USER_SCOPE("ProfilerStep#15");
+    }
+    ASSERT_TRUE(session->CollectData(&xspace).ok());
+  }
+
+  const std::vector<std::map<std::string, tensorflow::profiler::XStat>>
+      step_events = FindHostCpuEventStats(xspace, "ProfilerStep");
+  ASSERT_EQ(step_events.size(), 2);
+
+  const std::array<int64_t, 2> expected_steps = {0, 15};
+  for (size_t i = 0; i < expected_steps.size(); ++i) {
+    const std::map<std::string, tensorflow::profiler::XStat>& stats =
+        step_events[i];
+    ASSERT_TRUE(stats.contains("_r"));
+    EXPECT_EQ(stats.at("_r").int64_value(), 1);
+    ASSERT_TRUE(stats.contains("step_num"));
+    EXPECT_EQ(stats.at("step_num").int64_value(), expected_steps[i]);
+    EXPECT_TRUE(stats.contains("pt_correlation_id"));
+  }
+}
+
+TEST(XProfCallbackHandlerTest,
+     NonStepAndInvalidProfilerStepDoNotEmitRootMetadata) {
+  ASSERT_FALSE(at::hasGlobalCallbacks());
+  tensorflow::profiler::XSpace xspace;
+  {
+    const std::unique_ptr<tsl::ProfilerSession> session =
+        tsl::ProfilerSession::Create(MakeProfileOptions(2));
+    ASSERT_NE(session, nullptr);
+    ASSERT_TRUE(session->Status().ok());
+    {
+      RECORD_USER_SCOPE("regular_op");
+    }
+    {
+      RECORD_USER_SCOPE("ProfilerStep#not_a_number");
+    }
+    {
+      RECORD_USER_SCOPE("ProfilerStep#-1");
+    }
+    {
+      RECORD_USER_SCOPE("phase#1");
+    }
+    ASSERT_TRUE(session->CollectData(&xspace).ok());
+  }
+
+  const std::vector<std::map<std::string, tensorflow::profiler::XStat>>
+      regular_events = FindHostCpuEventStats(xspace, "regular_op");
+  ASSERT_EQ(regular_events.size(), 1);
+  EXPECT_TRUE(regular_events[0].contains("pt_correlation_id"));
+  EXPECT_FALSE(regular_events[0].contains("_r"));
+  EXPECT_FALSE(regular_events[0].contains("step_num"));
+
+  // Other names have `#` replaced, so TraceMe keeps the full name and stats.
+  EXPECT_TRUE(FindHostCpuEventStats(xspace, "ProfilerStep").empty());
+  for (const std::string_view name :
+       {"ProfilerStep_not_a_number", "ProfilerStep_-1", "phase_1"}) {
+    const std::vector<std::map<std::string, tensorflow::profiler::XStat>>
+        events = FindHostCpuEventStats(xspace, name);
+    ASSERT_EQ(events.size(), 1) << name;
+    EXPECT_TRUE(events[0].contains("pt_correlation_id")) << name;
+    EXPECT_FALSE(events[0].contains("_r")) << name;
+    EXPECT_FALSE(events[0].contains("step_num")) << name;
+  }
 }
 
 }  // namespace

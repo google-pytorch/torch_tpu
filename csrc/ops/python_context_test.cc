@@ -39,29 +39,40 @@ using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
 
+PythonContext CaptureOpContext(const OpName op) {
+  const ScopedPythonContextCapturer capturer(op);
+  return ScopedPythonContextCapturer::GetContext();
+}
+
+PythonContext CaptureNestedOpContext(const PythonApiName outer_api,
+                                     const OpName inner_op) {
+  const ScopedPythonContextCapturer outer(outer_api);
+  const ScopedPythonContextCapturer inner(inner_op);
+  return ScopedPythonContextCapturer::GetContext();
+}
+
 TEST(CaptureCurrentPythonTrackback, CapturesPythonStack) {
   mlir::MLIRContext ctx;
-  PythonContext python_context(
-      {},
+  const ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const ScopedTracebackForTesting traceback(
       CaptureCurrentPythonTrackback(PythonStackLocationOptions::kPythonOnly));
-  auto loc = MakeMlirLocation(ctx, python_context);
+  auto loc = MakeMlirLocation(ctx, ScopedPythonContextCapturer::GetContext());
   EXPECT_THAT(mlir::debugString(loc),
               Not(HasSubstr("CaptureCurrentPythonTrackback")));
 }
 
 TEST(CaptureCurrentPythonTrackback, CapturesCppStackWhenRequested) {
   mlir::MLIRContext ctx;
-  PythonContext python_context(
-      {},
+  const ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const ScopedTracebackForTesting traceback(
       CaptureCurrentPythonTrackback(PythonStackLocationOptions::kPythonAndCpp));
-  auto loc = MakeMlirLocation(ctx, python_context);
+  auto loc = MakeMlirLocation(ctx, ScopedPythonContextCapturer::GetContext());
   EXPECT_THAT(mlir::debugString(loc),
               HasSubstr("CapturesCppStackWhenRequested"));
 }
 
 TEST(ScopedPythonContextCapturer, NoObjectIsAlive) {
-  const auto& context = ScopedPythonContextCapturer::MaybeGetContext();
-  EXPECT_FALSE(context.has_value());
+  EXPECT_FALSE(ScopedPythonContextCapturer::MaybeGetContext().has_value());
 }
 
 TEST(ScopedPythonContextCapturer, OneObjectIsAlive) {
@@ -141,6 +152,96 @@ TEST_F(ScopedPythonContextCapturerTrackebackTest,
   EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
 }
 
+class ScopedTracebackMode {
+ public:
+  explicit ScopedTracebackMode(const TracebackMode mode) {
+    PushContextState<EnableTracebacksContextState>(mode);
+  }
+  ScopedTracebackMode(const ScopedTracebackMode&) = delete;
+  ScopedTracebackMode& operator=(const ScopedTracebackMode&) = delete;
+  ScopedTracebackMode(ScopedTracebackMode&&) = delete;
+  ScopedTracebackMode& operator=(ScopedTracebackMode&&) = delete;
+  ~ScopedTracebackMode() { PopContextState<EnableTracebacksContextState>(); }
+};
+
+TEST(ScopedPythonContextCapturerLazyTracebackTest,
+     DefersCaptureUntilGetContextAndGetRootOpNameDoesNotCapture) {
+  const ScopedTracebackMode enabled(TracebackMode::kEnabled);
+  const ScopedPythonContextCapturer capturer(OpName::kAdd);
+  EXPECT_EQ(GetRootOpName(OpName::kSub), "add");
+  const ScopedTracebackMode disabled(TracebackMode::kDisabled);
+  EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+}
+
+TEST(ScopedPythonContextCapturerLazyTracebackTest,
+     CachesTracebackAcrossNestedAndRepeatedGetContextAndResetsOnDestroy) {
+  const ScopedTracebackMode enabled(TracebackMode::kEnabled);
+  {
+    const ScopedPythonContextCapturer root(OpName::kAdd);
+    const MaybeSharedTraceback first_tb =
+        ScopedPythonContextCapturer::GetContext().traceback();
+    ASSERT_NE(first_tb, nullptr);
+
+    const ScopedTracebackMode disabled(TracebackMode::kDisabled);
+    {
+      const ScopedPythonContextCapturer nested(OpName::kBmm);
+      EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(),
+                first_tb);
+    }
+    EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), first_tb);
+  }
+  const ScopedTracebackMode disabled(TracebackMode::kDisabled);
+  const ScopedPythonContextCapturer next_root(OpName::kAdd);
+  EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+}
+
+TEST(ScopedPythonContextCapturerLazyTracebackTest,
+     CachesDisabledStateAcrossSubsequentGetContext) {
+  const ScopedTracebackMode disabled(TracebackMode::kDisabled);
+  const ScopedPythonContextCapturer root(OpName::kAdd);
+  EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+  const ScopedTracebackMode enabled(TracebackMode::kEnabled);
+  EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+}
+
+TEST(ScopedPythonContextCapturerLazyTracebackTest,
+     ScopedTracebackForTestingNullptrSuppressesCaptureAndRestoresUncaptured) {
+  const ScopedTracebackMode enabled(TracebackMode::kEnabled);
+  {
+    const ScopedPythonContextCapturer capturer(OpName::kAdd);
+    {
+      const ScopedTracebackForTesting override_null(nullptr);
+      EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+    }
+    // Restored to uncaptured state, so lazy capture runs on next GetContext().
+    EXPECT_NE(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+  }
+  {
+    const ScopedPythonContextCapturer capturer(OpName::kAdd);
+    {
+      const ScopedTracebackForTesting override_null(nullptr);
+      EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+    }
+    // Restored to uncaptured state, so disabling before GetContext() avoids
+    // capture.
+    const ScopedTracebackMode disabled(TracebackMode::kDisabled);
+    EXPECT_EQ(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+  }
+}
+
+TEST(ScopedPythonContextCapturerLazyTracebackTest,
+     CapturePythonTracebackIfNeededNoOpsWithoutCapturerAndPreCaptures) {
+  const ScopedTracebackMode enabled(TracebackMode::kEnabled);
+  // Safe no-op when no capturer is alive; must not leave stale traceback state
+  // for the next root capturer.
+  CapturePythonTracebackIfNeeded();
+
+  const ScopedPythonContextCapturer capturer(OpName::kAdd);
+  CapturePythonTracebackIfNeeded();
+  const ScopedTracebackMode disabled(TracebackMode::kDisabled);
+  EXPECT_NE(ScopedPythonContextCapturer::GetContext().traceback(), nullptr);
+}
+
 TEST(ScopedPythonContextProvider, NoObjectIsAlive) {
   const auto& context = ScopedPythonContextProvider::MaybeGetContext();
   EXPECT_FALSE(context.has_value());
@@ -151,8 +252,8 @@ TEST(ScopedPythonContextProvider, OneObjectIsAlive) {
   mlir::Location loc = mlir::FileLineColLoc::get(&ctx, "add", 1, 2);
   mlir::MlirBuilder builder(ctx, loc);
   {
-    ScopedPythonContextProvider provider(
-        PythonContext({"add"}, CaptureCurrentPythonTrackback()), &builder);
+    ScopedPythonContextProvider provider(CaptureOpContext(OpName::kAdd),
+                                         &builder);
     EXPECT_NE(builder.getLoc(), loc);
     const auto& context = ScopedPythonContextProvider::MaybeGetContext();
     ASSERT_TRUE(context.has_value());
@@ -168,11 +269,11 @@ TEST(ScopedPythonContextProvider, TwoObjectsAreAlive) {
   mlir::Location loc = mlir::FileLineColLoc::get(&ctx, "add", 1, 2);
   mlir::MlirBuilder builder(ctx, loc);
   {
-    ScopedPythonContextProvider provider(
-        PythonContext({"add"}, CaptureCurrentPythonTrackback()), &builder);
+    ScopedPythonContextProvider provider(CaptureOpContext(OpName::kAdd),
+                                         &builder);
     {
-      ScopedPythonContextProvider provider(
-          PythonContext({"sub"}, CaptureCurrentPythonTrackback()), &builder);
+      ScopedPythonContextProvider provider(CaptureOpContext(OpName::kSub),
+                                           &builder);
       EXPECT_NE(builder.getLoc(), loc);
       const auto& context = ScopedPythonContextProvider::MaybeGetContext();
       ASSERT_TRUE(context.has_value());
@@ -210,13 +311,12 @@ TEST(GetOriginalOpName, ReturnsFirstOpNameWhenProviderIsAlive) {
   mlir::Location loc = mlir::FileLineColLoc::get(&ctx, "add", 1, 2);
   mlir::MlirBuilder builder(ctx, loc);
   {
-    ScopedPythonContextProvider provider(
-        PythonContext({"add"}, CaptureCurrentPythonTrackback()), &builder);
+    ScopedPythonContextProvider provider(CaptureOpContext(OpName::kAdd),
+                                         &builder);
     EXPECT_EQ(GetRootOpName(OpName::kSub), "add");
     {
       ScopedPythonContextProvider provider(
-          PythonContext({"baz", "add"}, CaptureCurrentPythonTrackback()),
-          &builder);
+          CaptureNestedOpContext(PythonApiName("baz"), OpName::kAdd), &builder);
       EXPECT_EQ(GetRootOpName(OpName::kSub), "baz");
     }
     EXPECT_EQ(GetRootOpName(OpName::kSub), "add");
@@ -278,23 +378,19 @@ TEST(ScopedPythonContextCapturer, NameScopesRestoreViaDebugInfoGuard) {
     saved_debug_info = c10::ThreadLocalDebugInfo::current();
   }
   // Scope has been popped.
-  PythonContext unguarded_context;
-  {
-    ScopedPythonContextCapturer capturer(OpName::kAdd);
-    unguarded_context = ScopedPythonContextCapturer::GetContext();
-  }
+  const PythonContext unguarded_context = CaptureOpContext(OpName::kAdd);
   // Restoring saved_debug_info via DebugInfoGuard (as PyTorch's C++ autograd
   // engine does when dispatching backward tasks) restores the backward
   // caller's name scopes.
-  PythonContext guarded_context;
+  std::optional<PythonContext> guarded_context;
   {
     c10::DebugInfoGuard guard(saved_debug_info);
-    ScopedPythonContextCapturer capturer(OpName::kMul);
-    guarded_context = ScopedPythonContextCapturer::GetContext();
+    guarded_context = CaptureOpContext(OpName::kMul);
   }
 
+  ASSERT_TRUE(guarded_context.has_value());
   EXPECT_THAT(unguarded_context.name_scopes(), IsEmpty());
-  EXPECT_THAT(guarded_context.name_scopes(), ElementsAre("backward_phase"));
+  EXPECT_THAT(guarded_context->name_scopes(), ElementsAre("backward_phase"));
 }
 
 TEST(ScopedPythonContextCapturer,

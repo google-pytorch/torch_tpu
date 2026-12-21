@@ -17,6 +17,8 @@
 from absl.testing import absltest
 import torch
 from torch import fx
+from torch.export.unflatten import _assign_attr
+from torch.export.unflatten import _AttrKind
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.fx_passes import mark_embedded_constants
 from tests import seed_test_utils
@@ -120,6 +122,34 @@ class MarkEmbeddedConstantsTest(seed_test_utils.RepeatableTest):
 
     self.assertIs(sub_gm.c_attr, first_tensor)
     self.assertIn("c_attr", sub_gm._processed_constant_attrs)
+
+  def test_mark_embedded_constants_remarks_materialized_constant(self):
+    g = Graph()
+    x = g.placeholder("x")
+    c = g.get_attr("c_attr")
+    g.output(g.call_function(torch.ops.aten.add.Tensor, (x, c)))
+
+    root = torch.nn.Module()
+    root.c_attr = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+    gm = GraphModule(root, g)
+
+    mark_embedded_constants.apply(gm)
+    self.assertTrue(tpu_torch_compile.is_constant_tensor(gm.c_attr))
+    self.assertIn("c_attr", gm._processed_constant_attrs)
+
+    # Simulate the constant tensor having been materialized/replaced in place
+    # while "c_attr" remains in `gm._processed_constant_attrs`.
+    # pylint: disable-next=protected-access
+    _assign_attr(
+        torch.tensor([[5.0, 6.0], [7.0, 8.0]], dtype=torch.float32),
+        gm,
+        "c_attr",
+        _AttrKind.CONSTANT,
+    )
+    self.assertFalse(tpu_torch_compile.is_constant_tensor(gm.c_attr))
+
+    mark_embedded_constants.apply(gm)
+    self.assertTrue(tpu_torch_compile.is_constant_tensor(gm.c_attr))
 
 
 if __name__ == "__main__":

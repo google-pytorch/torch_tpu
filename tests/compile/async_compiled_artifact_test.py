@@ -261,5 +261,92 @@ class AsyncCompiledArtifactTest(seed_test_utils.RepeatableTest):
     self.assertTrue(concrete.is_resolved)
 
 
+class CompiledExecutableRegistryTest(seed_test_utils.RepeatableTest):
+
+  def tearDown(self):
+    torch_tpu_compiled_executable.clear_compiled_executables()
+    super().tearDown()
+
+  def test_clear_preserves_executables_registered_during_release(self):
+    torch_tpu_compiled_executable.clear_compiled_executables()
+    created_during_release: list[
+        torch_tpu_compiled_executable.TorchTpuCompiledExecutable
+    ] = []
+
+    class _SpawningExecutable(
+        torch_tpu_compiled_executable.TorchTpuCompiledExecutable
+    ):
+
+      def release(self) -> None:
+        super().release()
+        created_during_release.append(
+            torch_tpu_compiled_executable.TorchTpuCompiledExecutable(
+                executable=object(),  # pytype: disable=wrong-arg-types
+                reconstruct_fx_outputs_fn=None,
+                updates_default_generator_state=False,
+            )
+        )
+
+    first = _SpawningExecutable(
+        executable=object(),  # pytype: disable=wrong-arg-types
+        reconstruct_fx_outputs_fn=None,
+        updates_default_generator_state=False,
+    )
+
+    torch_tpu_compiled_executable.clear_compiled_executables()
+    self.assertIsNone(first._executable)
+    self.assertLen(created_during_release, 1)
+    self.assertIsNotNone(created_during_release[0]._executable)
+
+    torch_tpu_compiled_executable.clear_compiled_executables()
+    self.assertIsNone(created_during_release[0]._executable)
+
+  def test_concurrent_registration_and_clear(self):
+    torch_tpu_compiled_executable.clear_compiled_executables()
+    num_workers = 4
+    per_worker = 50
+    barrier = threading.Barrier(num_workers + 1)
+    stop_clearing = threading.Event()
+    created: list[torch_tpu_compiled_executable.TorchTpuCompiledExecutable] = []
+    created_lock = threading.Lock()
+
+    def register_worker():
+      barrier.wait()
+      local = [
+          torch_tpu_compiled_executable.TorchTpuCompiledExecutable(
+              executable=object(),  # pytype: disable=wrong-arg-types
+              reconstruct_fx_outputs_fn=None,
+              updates_default_generator_state=False,
+          )
+          for _ in range(per_worker)
+      ]
+      with created_lock:
+        created.extend(local)
+
+    def clear_worker():
+      barrier.wait()
+      while not stop_clearing.is_set():
+        torch_tpu_compiled_executable.clear_compiled_executables()
+
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=num_workers + 1
+    ) as executor:
+      clear_future = executor.submit(clear_worker)
+      reg_futures = [
+          executor.submit(register_worker) for _ in range(num_workers)
+      ]
+      try:
+        for future in reg_futures:
+          future.result(timeout=10.0)
+      finally:
+        stop_clearing.set()
+      clear_future.result(timeout=10.0)
+
+    torch_tpu_compiled_executable.clear_compiled_executables()
+    self.assertLen(created, num_workers * per_worker)
+    for exe in created:
+      self.assertIsNone(exe._executable)
+
+
 if __name__ == "__main__":
   absltest.main()

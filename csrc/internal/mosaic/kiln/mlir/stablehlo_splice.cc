@@ -261,9 +261,6 @@ absl::StatusOr<Tile> SpliceStablehlo(std::string_view mlir_text,
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=mod_to_mlir always ends in func.return.
       ret, error::kInvalidArgument)
       << "@main must end in func.return";
-  TT_RET_CHECK(!main.front().without_terminator().empty(),
-               error::kInvalidArgument)
-      << "@main computes nothing; skip the splice instead";
 
   // Validate against the signature before emitting anything, so a failed
   // splice leaves the kernel untouched.
@@ -285,6 +282,11 @@ absl::StatusOr<Tile> SpliceStablehlo(std::string_view mlir_text,
       result_type, error::kInvalidArgument)
       << "@main must return a ranked tensor";
   TT_ASSIGN_OR_RETURN(const DType dtype, DTypeOf(result_type.getElementType()));
+  // If @main returns one of its arguments (an identity mod), emit nothing and
+  // return that argument.
+  if (auto arg = mlir::dyn_cast<mlir::BlockArgument>(ret.getOperand(0))) {
+    return args[arg.getArgNumber()];
+  }
 
   mlir::IRMapping mapping;
   for (int64_t i = 0; i < args.size(); ++i) {

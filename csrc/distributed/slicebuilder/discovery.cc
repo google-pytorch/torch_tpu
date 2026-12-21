@@ -16,12 +16,16 @@
 
 #include "csrc/distributed/slicebuilder/discovery.h"
 
+#include <cstddef>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 #include "absl/types/span.h"
@@ -29,6 +33,29 @@
 #include "csrc/common/error_utils.h"
 
 namespace torch_tpu {
+
+std::optional<std::string_view> ParseAddressPort(std::string_view addr) {
+  if (absl::StartsWith(addr, "[")) {
+    const size_t close_bracket = addr.find(']');
+    if (close_bracket == std::string_view::npos || close_bracket <= 1 ||
+        absl::StrContains(addr.substr(1, close_bracket - 1), '[') ||
+        close_bracket + 1 >= addr.size() || addr[close_bracket + 1] != ':') {
+      return std::nullopt;
+    }
+    const std::string_view port = addr.substr(close_bracket + 2);
+    if (port.empty() || absl::StrContains(port, ':')) {
+      return std::nullopt;
+    }
+    return port;
+  }
+  const size_t colon = addr.find(':');
+  if (colon == std::string_view::npos || colon == 0 ||
+      colon + 1 >= addr.size() ||
+      addr.find(':', colon + 1) != std::string_view::npos) {
+    return std::nullopt;
+  }
+  return addr.substr(colon + 1);
+}
 
 static absl::Status ValidateRequiredDistributedEnvVars() {
   std::vector<std::string> missing_torchrun_vars;
@@ -119,16 +146,16 @@ GetDistributedWorkerConfiguration() {
   int slice_rank = rank % static_cast<int>(addresses.size());
 
   // Get the local port.
-  std::string my_addr = addresses[slice_rank];
-  std::vector<std::string> my_parts = absl::StrSplit(my_addr, ':');
-  if (my_parts.size() != 2) {
+  const std::string& my_addr = addresses[slice_rank];
+  const std::optional<std::string_view> parsed_port = ParseAddressPort(my_addr);
+  if (!parsed_port.has_value()) {
     return TT_ERROR(error::kFailedPrecondition)
            << "expected the " << kTorchTpuSlicebuilderAddressesEnvVar
-           << " environment variable to be in the '<host>:<port>' format for "
-              "rank "
+           << " environment variable to be in the '<host>:<port>' or "
+              "'[<ipv6>]:<port>' format for rank "
            << rank << ", got '" << my_addr << "'";
   }
-  std::string sb_port = my_parts[1];
+  std::string sb_port(*parsed_port);
 
   // Get the topology from the environment variables.
   TT_ASSIGN_OR_RETURN(std::string topology,

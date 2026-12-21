@@ -157,12 +157,20 @@ HostToDeviceTransfer HostToDeviceTransfer::FromTensor(
                               GetContextState<LayoutContextState>());
 }
 
+HostToDeviceTransfer HostToDeviceTransfer::FromBytesVectorWithLayout(
+    std::vector<uint8_t> backing_data, const mlir::ElementType element_type,
+    const absl::Span<const int64_t> dimensions,
+    std::optional<std::shared_ptr<const xla::Layout>> layout) {
+  return HostToDeviceTransfer(nullptr, nullptr, element_type, dimensions,
+                              std::move(backing_data), std::move(layout));
+}
+
 HostToDeviceTransfer HostToDeviceTransfer::FromBytesVector(
     std::vector<uint8_t> backing_data, mlir::ElementType element_type,
     absl::Span<const int64_t> dimensions) {
-  return HostToDeviceTransfer(nullptr, nullptr, element_type, dimensions,
-                              std::move(backing_data),
-                              GetContextState<LayoutContextState>());
+  return FromBytesVectorWithLayout(std::move(backing_data), element_type,
+                                   dimensions,
+                                   GetContextState<LayoutContextState>());
 }
 
 absl::StatusOr<DeviceBufferRef> HostToDeviceTransfer::Run() {

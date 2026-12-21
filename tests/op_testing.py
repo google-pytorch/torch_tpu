@@ -1024,39 +1024,8 @@ def _ref_thnn_fused_gru_cell(
 
 
 def _swizzle_lhs_scale(logical_scale):
-  """Converts an (M, K // 32) LHS scale tensor to the SWIZZLE_32_4_4 layout.
-
-  SWIZZLE_32_4_4 is NVIDIA's blocked scale-factor layout. Divides the matrix
-  into 128x4 tiles and rearranges internal 32-row chunks:
-    1. Pad to ceil_div multiples of (128, 4) if needed.
-    2. .view(M_blocks, 128, K_blocks, 4) # (M_tiles, 128, K_tiles, 4)
-    3. .transpose(1, 2) # (M_tiles, K_tiles, 128, 4)
-    4. .reshape(-1, 4, 32, 4) # (num_tiles, 4_chunks, 32_rows, 4_cols)
-    5. .transpose(1, 2) # (num_tiles, 32_rows, 4_chunks, 4_cols)
-    6. .reshape(-1) # Flat (padded_m * padded_k,)
-
-  Args:
-    logical_scale: Scale tensor of shape (M, K // 32).
-
-  Returns:
-    A flat tensor of padded elements.
-  """
-  m, k_logical = logical_scale.shape
-  m_blocks = common_quantized.ceil_div(m, 128)
-  k_blocks = common_quantized.ceil_div(k_logical, 4)
-  padded_m = m_blocks * 128
-  padded_k = k_blocks * 4
-  if (m, k_logical) != (padded_m, padded_k):
-    padded = torch.zeros(
-        (padded_m, padded_k),
-        dtype=logical_scale.dtype,
-        device=logical_scale.device,
-    )
-    padded[:m, :k_logical] = logical_scale
-  else:
-    padded = logical_scale
-  tiles = padded.view(m_blocks, 128, k_blocks, 4).transpose(1, 2)
-  return tiles.reshape(-1, 4, 32, 4).transpose(1, 2).reshape(-1)
+  """Converts an (M, K // 32) LHS scale tensor to the SWIZZLE_32_4_4 layout."""
+  return quantize_utils.swizzle_block_scale(logical_scale)
 
 
 def _unswizzle_lhs_scale(swizzled_scale, m, k_logical):
@@ -1086,13 +1055,8 @@ def _unswizzle_lhs_scale(swizzled_scale, m, k_logical):
 
 
 def _swizzle_rhs_scale(logical_scale):
-  """Converts a (K // 32, N) RHS scale tensor to the SWIZZLE_32_4_4 layout.
-
-  SWIZZLE_32_4_4 always tiles the non-contraction dimension by 128, which is N
-  for the RHS, so the *logical* matrix is transposed before being blocked. The
-  blocked buffer itself is then laid out exactly as it is for the LHS.
-  """
-  return _swizzle_lhs_scale(logical_scale.t().contiguous())
+  """Converts a (K // 32, N) RHS scale tensor to the SWIZZLE_32_4_4 layout."""
+  return quantize_utils.swizzle_block_scale(logical_scale, transpose_rhs=True)
 
 
 def _unswizzle_rhs_scale(swizzled_scale, k_logical, n):
@@ -1340,6 +1304,328 @@ def _sample_inputs_scaled_mm_v2(
       [1],
       None,
       torch.bfloat16,
+  )
+
+
+def _ref_scaled_addmm(
+    self_mat,
+    mat1,
+    mat2,
+    scale_a,
+    recipe_a,
+    swizzle_a,
+    scale_b,
+    recipe_b,
+    swizzle_b,
+    contraction_dim=(),
+    *,
+    beta=1.0,
+    alpha=1.0,
+    use_fast_accum=False,
+):
+  """CPU reference implementation for torch._scaled_addmm."""
+  del contraction_dim, use_fast_accum
+  beta_f = float(beta)
+  alpha_f = float(alpha)
+  is_empty_gemm = mat1.shape[0] == 0 or mat1.shape[1] == 0 or mat2.shape[1] == 0
+  if beta_f == 0.0 and (alpha_f == 0.0 or is_empty_gemm):
+    return torch.zeros_like(self_mat)
+  if alpha_f == 0.0 or is_empty_gemm:
+    return (beta_f * self_mat.float()).to(self_mat.dtype)
+
+  gemm_f32 = _ref_scaled_mm_v2(
+      mat1,
+      mat2,
+      scale_a,
+      recipe_a,
+      swizzle_a,
+      scale_b,
+      recipe_b,
+      swizzle_b,
+      bias=None,
+      out_dtype=torch.float32,
+  )
+  if beta_f == 0.0:
+    return (alpha_f * gemm_f32).to(self_mat.dtype)
+  return (beta_f * self_mat.float() + alpha_f * gemm_f32).to(self_mat.dtype)
+
+
+def _sample_inputs_scaled_addmm(
+    op_info, device, dtype, requires_grad=False, **kwargs
+):
+  """Generates Blackwell/TPU-compatible sample inputs for torch._scaled_addmm."""
+  del op_info, requires_grad, kwargs
+
+  def make_self(shape):
+    return torch.randn(*shape, dtype=torch.float32).to(dtype).to(device)
+
+  def make_fp8(shape, fp8_dtype=torch.float8_e4m3fn):
+    return torch.randn(*shape, dtype=torch.float32).to(fp8_dtype).to(device)
+
+  def make_scale(shape):
+    return (torch.randn(*shape, dtype=torch.float32).abs() + 0.1).to(device)
+
+  # 1. TensorWise default (beta=1.0, alpha=1.0).
+  m, n, k = 16, 16, 16
+  self_mat = make_self((m, n))
+  mat1 = make_fp8((m, k))
+  mat2 = make_fp8((k, n)).t().contiguous().t()
+  scale1 = [make_scale((1,))]
+  scale2 = [make_scale((1,))]
+  yield core.SampleInput(
+      self_mat,
+      args=(mat1, mat2, scale1, [0], [0], scale2, [0], [0], ()),
+      kwargs={"beta": 1.0, "alpha": 1.0, "use_fast_accum": False},
+  )
+
+  # 2. TensorWise arbitrary beta/alpha with m=1 (non-multiple-of-16 M).
+  m1, n1, k1 = 1, 48, 32
+  yield core.SampleInput(
+      make_self((m1, n1)),
+      args=(
+          make_fp8((m1, k1)),
+          make_fp8((k1, n1)).t().contiguous().t(),
+          [make_scale((1,))],
+          [0],
+          [0],
+          [make_scale((1,))],
+          [0],
+          [0],
+          (),
+      ),
+      kwargs={"beta": -0.5, "alpha": 1.25, "use_fast_accum": False},
+  )
+
+  # 3. TensorWise with use_fast_accum=True.
+  m2, n2, k2 = 32, 32, 32
+  yield core.SampleInput(
+      make_self((m2, n2)),
+      args=(
+          make_fp8((m2, k2)),
+          make_fp8((k2, n2)).t().contiguous().t(),
+          [make_scale((1,))],
+          [0],
+          [0],
+          [make_scale((1,))],
+          [0],
+          [0],
+          (),
+      ),
+      kwargs={"beta": 0.5, "alpha": 2.0, "use_fast_accum": True},
+  )
+
+  # 4. TensorWise alpha=0, beta=0.5 NaN-isolation (mat1/mat2/scales NaN).
+  nan_mat1 = torch.full(
+      (m, k), float("nan"), dtype=torch.float8_e4m3fn, device=device
+  )
+  nan_mat2 = torch.full(
+      (n, k), float("nan"), dtype=torch.float8_e4m3fn, device=device
+  ).t()
+  nan_scale = [
+      torch.full((1,), float("nan"), dtype=torch.float32, device=device)
+  ]
+  yield core.SampleInput(
+      self_mat,
+      args=(nan_mat1, nan_mat2, nan_scale, [0], [0], nan_scale, [0], [0], ()),
+      kwargs={"beta": 0.5, "alpha": 0.0, "use_fast_accum": False},
+  )
+
+  # 5. TensorWise beta=0 NaN-isolation (self filled with NaN for float dtypes).
+  nan_self = (
+      torch.full((m, n), float("nan"), dtype=dtype, device=device)
+      if dtype.is_floating_point
+      else make_self((m, n))
+  )
+  yield core.SampleInput(
+      nan_self,
+      args=(mat1, mat2, scale1, [0], [0], scale2, [0], [0], ()),
+      kwargs={"beta": 0.0, "alpha": 1.0, "use_fast_accum": False},
+  )
+
+  # 6-8. BlockWise1x32 MXFP8 with SWIZZLE_32_4_4 (aligned, M-padded, M+K-padded).
+  for m_b, n_b, k_b, beta_b, alpha_b in (
+      (128, 128, 128, 0.5, 1.5),
+      (32, 128, 128, 1.0, 1.0),
+      (32, 64, 64, -0.25, 0.75),
+  ):
+    scale1_bw = make_scale((m_b, k_b // 32)).to(torch.float8_e8m0fnu)
+    scale2_bw = make_scale((k_b // 32, n_b)).to(torch.float8_e8m0fnu)
+    yield core.SampleInput(
+        make_self((m_b, n_b)),
+        args=(
+            make_fp8((m_b, k_b)),
+            make_fp8((k_b, n_b)).t().contiguous().t(),
+            [_swizzle_lhs_scale(scale1_bw)],
+            [3],
+            [1],
+            [_swizzle_rhs_scale(scale2_bw)],
+            [3],
+            [1],
+            (),
+        ),
+        kwargs={"beta": beta_b, "alpha": alpha_b, "use_fast_accum": False},
+    )
+
+  # 9. TensorWise mixed FP8 (e4m3 x e5m2).
+  m_mix, n_mix, k_mix = 16, 32, 48
+  yield core.SampleInput(
+      make_self((m_mix, n_mix)),
+      args=(
+          make_fp8((m_mix, k_mix), torch.float8_e4m3fn),
+          make_fp8((n_mix, k_mix), torch.float8_e5m2).t(),
+          [make_scale((1,))],
+          [0],
+          [0],
+          [make_scale((1,))],
+          [0],
+          [0],
+          (),
+      ),
+      kwargs={"beta": -0.5, "alpha": 1.25, "use_fast_accum": False},
+  )
+
+  # 10. TensorWise (alpha=0, beta=0) full NaN-isolation.
+  yield core.SampleInput(
+      nan_self,
+      args=(nan_mat1, nan_mat2, nan_scale, [0], [0], nan_scale, [0], [0], ()),
+      kwargs={"beta": 0.0, "alpha": 0.0, "use_fast_accum": False},
+  )
+
+  # 11. TensorWise (alpha=0, beta=1) NaN-isolation (returns self directly).
+  yield core.SampleInput(
+      self_mat,
+      args=(nan_mat1, nan_mat2, nan_scale, [0], [0], nan_scale, [0], [0], ()),
+      kwargs={"beta": 1.0, "alpha": 0.0, "use_fast_accum": False},
+  )
+
+  # 12. TensorWise K=0 with non-unit promoted alpha=2.5 and NaN scales.
+  empty_mat1 = torch.empty((m, 0), dtype=torch.float8_e4m3fn, device=device)
+  empty_mat2 = torch.empty((n, 0), dtype=torch.float8_e4m3fn, device=device).t()
+  yield core.SampleInput(
+      self_mat,
+      args=(
+          empty_mat1,
+          empty_mat2,
+          nan_scale,
+          [0],
+          [0],
+          nan_scale,
+          [0],
+          [0],
+          (),
+      ),
+      kwargs={"beta": 2.0, "alpha": 2.5, "use_fast_accum": False},
+  )
+
+
+def _sample_inputs_scaled_addmm_rowwise(
+    op_info, device, dtype, requires_grad=False, **kwargs
+):
+  """Generates Hopper/TPU-compatible RowWise sample inputs for _scaled_addmm."""
+  del op_info, requires_grad, kwargs
+
+  def make_self(shape):
+    return torch.randn(*shape, dtype=torch.float32).to(dtype).to(device)
+
+  def make_fp8(shape, fp8_dtype=torch.float8_e4m3fn):
+    return torch.randn(*shape, dtype=torch.float32).to(fp8_dtype).to(device)
+
+  def make_scale(shape):
+    return (torch.randn(*shape, dtype=torch.float32).abs() + 0.1).to(device)
+
+  # 1. RowWise default (beta=1.0, alpha=1.0).
+  m, n, k = 16, 16, 32
+  yield core.SampleInput(
+      make_self((m, n)),
+      args=(
+          make_fp8((m, k)),
+          make_fp8((n, k)).t(),
+          [make_scale((m, 1))],
+          [1],
+          [0],
+          [make_scale((1, n))],
+          [1],
+          [0],
+          (),
+      ),
+      kwargs={"beta": 1.0, "alpha": 1.0, "use_fast_accum": False},
+  )
+
+  # 2. RowWise arbitrary beta/alpha with unaligned M.
+  m1, n1, k1 = 17, 32, 48
+  yield core.SampleInput(
+      make_self((m1, n1)),
+      args=(
+          make_fp8((m1, k1)),
+          make_fp8((n1, k1)).t(),
+          [make_scale((m1, 1))],
+          [1],
+          [0],
+          [make_scale((1, n1))],
+          [1],
+          [0],
+          (),
+      ),
+      kwargs={"beta": -0.5, "alpha": 1.25, "use_fast_accum": False},
+  )
+
+  # 3. RowWise mixed FP8 (e5m2 x e4m3).
+  m2, n2, k2 = 16, 32, 48
+  yield core.SampleInput(
+      make_self((m2, n2)),
+      args=(
+          make_fp8((m2, k2), torch.float8_e5m2),
+          make_fp8((n2, k2), torch.float8_e4m3fn).t(),
+          [make_scale((m2, 1))],
+          [1],
+          [0],
+          [make_scale((1, n2))],
+          [1],
+          [0],
+          (),
+      ),
+      kwargs={"beta": -0.5, "alpha": 1.25, "use_fast_accum": False},
+  )
+
+  # 4. RowWise with use_fast_accum=True.
+  m3, n3, k3 = 32, 32, 64
+  yield core.SampleInput(
+      make_self((m3, n3)),
+      args=(
+          make_fp8((m3, k3)),
+          make_fp8((n3, k3)).t(),
+          [make_scale((m3, 1))],
+          [1],
+          [0],
+          [make_scale((1, n3))],
+          [1],
+          [0],
+          (),
+      ),
+      kwargs={"beta": 0.5, "alpha": 2.0, "use_fast_accum": True},
+  )
+
+  # 5. RowWise beta=0 NaN-isolation (self filled with NaN for float dtypes).
+  m4, n4, k4 = 16, 32, 32
+  nan_self = (
+      torch.full((m4, n4), float("nan"), dtype=dtype, device=device)
+      if dtype.is_floating_point
+      else make_self((m4, n4))
+  )
+  yield core.SampleInput(
+      nan_self,
+      args=(
+          make_fp8((m4, k4)),
+          make_fp8((n4, k4)).t(),
+          [make_scale((m4, 1))],
+          [1],
+          [0],
+          [make_scale((1, n4))],
+          [1],
+          [0],
+          (),
+      ),
+      kwargs={"beta": 0.0, "alpha": 1.5, "use_fast_accum": False},
   )
 
 
@@ -4123,6 +4409,41 @@ _ADDITIONAL_TORCH_TPU_OPS: Final[Sequence[OpInfo]] = [
         # Quantized primitive without autograd formula.
         supports_autograd=False,
     ),
+    *(
+        (
+            OpInfo(
+                "torch._scaled_addmm",
+                op=torch._scaled_addmm,  # pylint: disable=protected-access
+                inplace_variant=torch._scaled_addmm_,  # pylint: disable=protected-access
+                ref=_ref_scaled_addmm,
+                # Accumulator (`self`) dtypes accepted by _scaled_addmm.
+                dtypes=common_dtype._dispatch_dtypes(  # pylint: disable=protected-access
+                    (torch.bfloat16, torch.float16, torch.float32)
+                ),
+                sample_inputs_func=_sample_inputs_scaled_addmm,
+                supports_out=True,
+                # Quantized primitive without autograd formula.
+                supports_autograd=False,
+            ),
+            OpInfo(
+                "torch._scaled_addmm",
+                variant_test_name="rowwise",
+                op=torch._scaled_addmm,  # pylint: disable=protected-access
+                inplace_variant=torch._scaled_addmm_,  # pylint: disable=protected-access
+                ref=_ref_scaled_addmm,
+                # Accumulator (`self`) dtypes accepted by _scaled_addmm.
+                dtypes=common_dtype._dispatch_dtypes(  # pylint: disable=protected-access
+                    (torch.bfloat16, torch.float16, torch.float32)
+                ),
+                sample_inputs_func=_sample_inputs_scaled_addmm_rowwise,
+                supports_out=True,
+                # Quantized primitive without autograd formula.
+                supports_autograd=False,
+            ),
+        )
+        if test_utils.has_torch_attr("_scaled_addmm")
+        else ()
+    ),
     OpInfo(
         "torch._scaled_mm_v2",
         op=torch._scaled_mm_v2,  # pylint: disable=protected-access
@@ -4753,6 +5074,7 @@ for _op_info in _ADDITIONAL_TORCH_TPU_OPS:
   if _op_info.name in (
       "_thnn_fused_lstm_cell",
       "_thnn_fused_gru_cell",
+      "torch._scaled_addmm",
       "torch._scaled_grouped_mm_v2",
       "torch._scaled_mm_v2",
   ):
@@ -5059,7 +5381,6 @@ TIER_OF_DTYPE: Final[Mapping[torch.dtype, int]] = {
 }
 
 
-@functools.lru_cache(maxsize=None)
 def _dtypes_to_test() -> Sequence[torch.dtype]:
   """Returns the dtypes to test."""
 
@@ -6859,39 +7180,7 @@ def _dummy_grad(device: torch.device) -> torch.Tensor:
 
 
 _COMPILED_DENY_LIST: frozenset[str] = frozenset(
-    [
-        ####
-        # TODO: failed to validate and reorder inputs.
-        # This is mostly the same as the numel == 0 case, but for embedded
-        # constants in the graph.
-        "arange",
-        ####
-        # TODO: Precision mismatch, need to update tolerance.
-        "nn.functional.gelu",
-        ####
-        # TODO: Unsupported CVT X64 expansion from c64[] to c128[]
-        #  Likely only shows in compiled mode due to optimization level
-        #  difference
-        "addcdiv",
-        ####
-        # TODO: dynamo assert _PyEval_EvalFrameDefault is EMPTY
-        #  Unclear if these are dynamo bugs or due to the special dynamo flags
-        #  we set in our backend.
-        "bernoulli",
-        "bernoulli.out",
-        "exponential",  # exponential_complex64_sample0
-        "empty_strided",
-        "empty_strided.out",
-        "multinomial",
-        "nn.functional.scaled_dot_product_attention",
-        "normal",
-        "normal.out",
-        "randint",
-        "randint.out",
-        "randn",
-        "uniform",
-    ]
-    + (
+    (
         # Before PyTorch 2.15, Dynamo does not treat a torch.return_types
         # `out=` (e.g. cummax/max/min/topk's (values, indices)) as a tuple, so
         # it misses the graph break for resizing the zero-element out tensors.
@@ -7512,6 +7801,10 @@ class TorchTpuTestBase(seed_test_utils.RepeatableTest, common_utils.TestCase):
     self.symbolic_shapes_known_failures: Mapping[str, str] = {}
     # Whether a known --check_symbolic_shapes failure was observed.
     self._known_symbolic_shapes_failure_seen = False
+    # Per-deny-list-key tracking for `_COMPILED_DENY_LIST` expected failures in
+    # static compiled TPU-vs-GPU mode.
+    self._compiled_deny_list_keys_run: set[str] = set()
+    self._compiled_deny_list_failure_seen: set[str] = set()
 
   def set_accuracy_overrides(
       self,
@@ -8432,7 +8725,14 @@ class OpInfoTestBase(TorchTpuTestBase):
         if self._op_coverage is not None:
           self._op_coverage.skip_categories["empty_or_sparse"] += 1
         self.skipTest(f"TpuBackend does not support {op_name} currently.")
-      if _is_compiled_deny_listed(op, variant):
+      # In static compiled forward TPU-vs-GPU mode, deny-listed entries still
+      # execute and are checked as expected failures by `do_test_op()` (which
+      # fails if they unexpectedly pass). Dynamic, gradient, and perf modes
+      # still skip them early.
+      if _is_compiled_deny_listed(op, variant) and (
+          is_dynamic_test
+          or not self._check_compiled_deny_list_enabled(use_compiled=True)
+      ):
         if self._op_coverage is not None:
           category = (
               "compiled_deny_listed_out"
@@ -8894,6 +9194,17 @@ class OpInfoTestBase(TorchTpuTestBase):
       )
       return
 
+    deny_list_key = (
+        _compiled_deny_list_key(op, variant)
+        if self._check_compiled_deny_list_enabled(use_compiled)
+        else None
+    )
+    if (
+        deny_list_key is not None
+        and deny_list_key in self._compiled_deny_list_failure_seen
+    ):
+      return
+
     op_name = _op_name_for_logging(op, variant)
 
     print(
@@ -9063,35 +9374,61 @@ class OpInfoTestBase(TorchTpuTestBase):
           with self.subTest(
               subtest_name=plan_subtest_name, run_index=perf_run_idx
           ):
+            run_subtest = functools.partial(
+                test,
+                plan_subtest_name,
+                op,
+                variant,
+                dtype,
+                golden_input=golden_input,
+                check_device=check_device,
+                compute_grad=compute_grad,
+                use_compiled=use_compiled,
+                out_dtype_override=out_dtype_override,
+                marking_plan=marking_plan,
+            )
             try:
-              _run_and_print_exception(
-                  functools.partial(
-                      test,
-                      plan_subtest_name,
-                      op,
-                      variant,
-                      dtype,
-                      golden_input=golden_input,
-                      check_device=check_device,
-                      compute_grad=compute_grad,
-                      use_compiled=use_compiled,
-                      out_dtype_override=out_dtype_override,
-                      marking_plan=marking_plan,
-                  )
-              )
+              if deny_list_key is not None:
+                run_subtest()
+              else:
+                _run_and_print_exception(run_subtest)
             except unittest.case.SkipTest:
               if self._op_coverage is not None:
                 self._op_coverage.subtests_skipped += 1
               if track_dtype is not None:
                 track_dtype.skipped += 1
               raise
-            except Exception:
+            except Exception as e:
+              if deny_list_key is not None:
+                self._compiled_deny_list_keys_run.add(deny_list_key)
+                self._compiled_deny_list_failure_seen.add(deny_list_key)
+                print(
+                    f"Expected compiled deny-list failure for {deny_list_key!r}"
+                    f" on {plan_subtest_name}: {type(e).__name__}: {e}",
+                    flush=True,
+                )
+                if self._op_coverage is not None:
+                  category = (
+                      "compiled_deny_listed_out"
+                      if variant == OpVariant.OUT
+                      else "compiled_deny_listed"
+                  )
+                  self._op_coverage.skip_categories[category] += 1
+                  self._op_coverage.subtests_skipped += 1
+                if track_dtype is not None:
+                  track_dtype.skipped += 1
+                self.skipTest(
+                    f"{op_name} is in _COMPILED_DENY_LIST (expected failure"
+                    " observed)."
+                )
               if self._op_coverage is not None:
                 self._op_coverage.subtests_failed += 1
               if track_dtype is not None:
                 track_dtype.failed += 1
               raise
             else:
+              if deny_list_key is not None:
+                self._compiled_deny_list_keys_run.add(deny_list_key)
               if self._op_coverage is not None:
                 if golden_thrown:
                   self._op_coverage.subtests_failure_parity += 1
@@ -9101,6 +9438,11 @@ class OpInfoTestBase(TorchTpuTestBase):
                   self._op_coverage.subtests_passed += 1
                   if track_dtype is not None:
                     track_dtype.passed += 1
+          if (
+              deny_list_key is not None
+              and deny_list_key in self._compiled_deny_list_failure_seen
+          ):
+            return
 
   def _check_dynamism_sample_supported(
       self,
@@ -9267,6 +9609,34 @@ class OpInfoTestBase(TorchTpuTestBase):
 
     return None, tuple(plans)
 
+  def _check_compiled_deny_list_enabled(self, use_compiled: bool) -> bool:
+    """Returns True when `_COMPILED_DENY_LIST` runs as expected failures."""
+    return (
+        _torch_tpu_vs_gpu_mode()
+        and use_compiled
+        and not _COMPUTE_GRAD.value
+        and not _CHECK_DYNAMISM.value
+        and not _CHECK_SYMBOLIC_SHAPES.value
+    )
+
+  def _assert_compiled_deny_list_failures_seen(self) -> None:
+    """Fails if a `_COMPILED_DENY_LIST` entry passed all tested subtests."""
+    # Runs restricted to a subset of dtypes may miss the failing samples.
+    if _DTYPES.value != ["all"]:
+      return
+    unexpectedly_passing = sorted(
+        self._compiled_deny_list_keys_run
+        - self._compiled_deny_list_failure_seen
+    )
+    if not unexpectedly_passing:
+      return
+    keys_str = ", ".join(repr(k) for k in unexpectedly_passing)
+    self.fail(
+        f"{keys_str} in _COMPILED_DENY_LIST passed all tested compiled"
+        " subtests without failing. Remove the entry from _COMPILED_DENY_LIST"
+        " in op_testing.py."
+    )
+
   def _assert_known_symbolic_shapes_failure_seen(
       self, op_name: str, variant_test_name: str | None
   ) -> None:
@@ -9402,6 +9772,8 @@ class OpInfoTestBase(TorchTpuTestBase):
     self._do_test_op_called = True
     self._subtests_run = 0
     self._dynamism_subtests_run = 0
+    self._compiled_deny_list_keys_run = set()
+    self._compiled_deny_list_failure_seen = set()
 
     if _dump_dtype_exclusions_mode():
       _record_gpu_dtype_exclusions(
@@ -9514,16 +9886,34 @@ class OpInfoTestBase(TorchTpuTestBase):
           recording=recording,
       )
 
+      check_compiled_deny_list = self._check_compiled_deny_list_enabled(
+          use_compiled
+      )
       for (
           variant,
           variant_exclude_dtypes,
           variant_check_op_failures,
       ) in variants:
+        deny_list_key = (
+            _compiled_deny_list_key(op, variant)
+            if check_compiled_deny_list
+            else None
+        )
+        if (
+            deny_list_key is not None
+            and deny_list_key in self._compiled_deny_list_failure_seen
+        ):
+          continue
         print(
             f"Testing {_VARIANT_CALL_FORMAT[variant].format(op_name)}.",
             flush=True,
         )
         for dtype in dtypes_to_test:
+          if (
+              deny_list_key is not None
+              and deny_list_key in self._compiled_deny_list_failure_seen
+          ):
+            break
           if _should_skip_dtype(dtype, exclude_dtypes=variant_exclude_dtypes):
             if self._op_coverage is not None:
               dtype_cov = self._op_coverage.dtypes.setdefault(
@@ -9551,11 +9941,21 @@ class OpInfoTestBase(TorchTpuTestBase):
               check_op_failures=variant_check_op_failures,
               max_samples_per_op_dtype=max_samples_per_op_dtype,
           )
+          if (
+              deny_list_key is not None
+              and deny_list_key in self._compiled_deny_list_failure_seen
+          ):
+            break
           if variant != OpVariant.OUT:
             continue
           for out_dtype, cast_check_op_failures in out_casting_tests.get(
               dtype, ()
           ):
+            if (
+                deny_list_key is not None
+                and deny_list_key in self._compiled_deny_list_failure_seen
+            ):
+              break
             test(
                 check_op_failures=cast_check_op_failures,
                 max_samples_per_op_dtype=1,
@@ -9612,6 +10012,9 @@ class OpInfoTestBase(TorchTpuTestBase):
         self._assert_known_symbolic_shapes_failure_seen(
             op_name, variant_test_name
         )
+
+      if self._check_compiled_deny_list_enabled(use_compiled):
+        self._assert_compiled_deny_list_failures_seen()
 
       # We have available dtypes to check and not intentionally excluded, but every sample disappeared, which is not expected.
       if _torch_tpu_vs_gpu_mode():

@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "ATen/core/TensorBody.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/dimension_types.h"
@@ -69,6 +70,11 @@ absl::StatusOr<std::vector<xla::Layout>> ResolveXlaLayouts(
 // omitted from the returned `CustomLayout`.
 absl::StatusOr<std::optional<CustomLayout>>
 ExtractCustomLayoutIfDifferentFromDefault(const Shape& shape);
+
+// Validates `tiles` and `element_size_in_bits` of `layout` against a tensor of
+// `rank` dimensions, reporting invalid configurations in PyTorch terms.
+absl::Status ValidateLayoutTilingAndElementSize(const xla::Layout& layout,
+                                                int64_t rank);
 
 }  // namespace torch_tpu
 

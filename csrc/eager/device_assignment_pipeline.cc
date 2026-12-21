@@ -141,7 +141,8 @@ mlir::DenseIntElementsAttr RewriteSourceTargetPairsAttr(
   return mlir::DenseIntElementsAttr::get(shaped_type, rewritten_vals);
 }
 
-std::vector<int64_t> ResolvePallasDeviceAssignment(  // INT_VEC_OK
+absl::StatusOr<std::vector<int64_t>>  // INT_VEC_OK
+ResolvePallasDeviceAssignment(
     absl::Span<const PallasDeviceAssignment> pallas_ops) {
   std::vector<int64_t> authoritative_pallas_da;  // INT_VEC_OK
   for (const PallasDeviceAssignment& pallas_op : pallas_ops) {
@@ -153,8 +154,8 @@ std::vector<int64_t> ResolvePallasDeviceAssignment(  // INT_VEC_OK
                                      pallas_op.device_assignment.end());
       continue;
     }
-    TT_CHECK_THROW(authoritative_pallas_da == pallas_op.device_assignment,
-                   error::kInvalidArgument)
+    TT_RET_CHECK(authoritative_pallas_da == pallas_op.device_assignment,
+                 error::kInvalidArgument)
         << "expected Pallas kernels and scans in the same program to have the "
            "same device assignment, got "
         << VectorToString(authoritative_pallas_da) << " and "
@@ -626,8 +627,8 @@ absl::Status TileOperationOverGroups(mlir::Operation* absl_nonnull root_op,
 absl::StatusOr<std::vector<int64_t>>  // INT_VEC_OK
 ResolveDeviceAssignment(absl::Span<const OpDeviceAssignment> ops,
                         absl::Span<const PallasDeviceAssignment> pallas_ops) {
-  const std::vector<int64_t> pallas_da =  // INT_VEC_OK
-      ResolvePallasDeviceAssignment(pallas_ops);
+  TT_ASSIGN_OR_RETURN(const std::vector<int64_t> pallas_da,  // INT_VEC_OK
+                      ResolvePallasDeviceAssignment(pallas_ops));
   std::vector<int64_t> resolved_da = pallas_da;  // INT_VEC_OK
 
   for (size_t i = 0; i < ops.size(); ++i) {
@@ -648,6 +649,23 @@ ResolveDeviceAssignment(absl::Span<const OpDeviceAssignment> ops,
   }
 
   return resolved_da;
+}
+
+absl::StatusOr<DeviceAssignment> ResolveCombinedDeviceAssignment(
+    absl::Span<const OpDeviceAssignment> ops,
+    absl::Span<const PallasDeviceAssignment> pallas_ops) {
+  TT_ASSIGN_OR_RETURN(std::vector<int64_t> local_da,  // INT_VEC_OK
+                      ResolveDeviceAssignment(ops, pallas_ops));
+  const bool contains_pallas_kernel =
+      absl::c_any_of(pallas_ops, [](const PallasDeviceAssignment& pallas_op) {
+        return !pallas_op.device_assignment.empty();
+      });
+  std::vector<int64_t> global_da =  // INT_VEC_OK
+      !contains_pallas_kernel
+          ? ResolveGlobalDeviceAssignmentForTraversal(ops, local_da)
+          : std::vector<int64_t>{};  // INT_VEC_OK
+  return DeviceAssignment(std::move(local_da), std::move(global_da),
+                          contains_pallas_kernel);
 }
 
 absl::StatusOr<DeviceAssignment> ResolveDeviceAssignmentForTraversal(
@@ -673,15 +691,7 @@ absl::StatusOr<DeviceAssignment> ResolveDeviceAssignmentForTraversal(
       });
     }
   }
-  TT_ASSIGN_OR_RETURN(std::vector<int64_t> local_da,  // INT_VEC_OK
-                      ResolveDeviceAssignment(ops, pallas_ops));
-  const bool contains_pallas_kernel = !pallas_ops.empty();
-  std::vector<int64_t> global_da =  // INT_VEC_OK
-      (!local_da.empty() && !contains_pallas_kernel)
-          ? ResolveGlobalDeviceAssignmentForTraversal(ops, local_da)
-          : std::vector<int64_t>{};  // INT_VEC_OK
-  return DeviceAssignment(std::move(local_da), std::move(global_da),
-                          contains_pallas_kernel);
+  return ResolveCombinedDeviceAssignment(ops, pallas_ops);
 }
 
 absl::Status RewriteAndTileOperationForSubgroup(

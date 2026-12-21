@@ -16,7 +16,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <mutex>
 #include <utility>
 
 #include "ATen/core/ATen_fwd.h"
@@ -205,8 +204,7 @@ at::Tensor AtenMultinomial(const at::Tensor& self, int64_t num_samples,
                                  GetRngUsage(self, num_samples, replacement));
 
               TT_ASSIGN_OR_THROW(auto* gen, GetDeviceGeneratorImpl(generator));
-              // NOLINTNEXTLINE(build/c++11) - std::mutex required by PyTorch
-              std::scoped_lock<std::mutex> lock(gen->mutex_);
+              ScopedGeneratorLock lock(*gen);
               const at::Tensor rng_input_state = gen->DeviceStateTensor();
 
               TT_ASSIGN_OR_THROW(
@@ -238,8 +236,7 @@ at::Tensor& AtenMultinomialOut(const at::Tensor& self, int64_t num_samples,
                            GetRngUsage(self, num_samples, replacement));
 
         TT_ASSIGN_OR_THROW(auto* gen, GetDeviceGeneratorImpl(generator));
-        // NOLINTNEXTLINE(build/c++11) - std::mutex required by PyTorch
-        std::scoped_lock<std::mutex> lock(gen->mutex_);
+        ScopedGeneratorLock lock(*gen);
         const at::Tensor rng_input_state = gen->DeviceStateTensor();
 
         TT_THROW_IF_ERROR((DispatchOpOut<2, 1>(

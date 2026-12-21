@@ -89,7 +89,7 @@ on:
           value drives both, which is what keeps them consistent.
         required: false
         type: choice
-        default: "3.12"
+        default: "3.14"
         # Keep in sync with SUPPORTED_PYTHON_VERSIONS in
         # bazel/supported_python_versions.bzl.
         options:
@@ -146,7 +146,7 @@ on:
         description: "Python version for wheel build and benchmarks."
         required: false
         type: string
-        default: "3.12"
+        default: "3.14"
 
 permissions:
   contents: read

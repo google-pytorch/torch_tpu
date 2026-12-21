@@ -458,20 +458,21 @@ std::string EncodeParamCacheKey(const std::optional<PromotedScalar>& value) {
   return value.has_value() ? "s" : "";
 }
 
+bool HasCowOrBorrowedStorage(const at::Tensor& tensor) {
+  if (!tensor.defined() || !tensor.has_storage()) {
+    return false;
+  }
+  if (tensor.device().type() == GetPrivateUse1DeviceType()) {
+    return !internal::IsOwningTpuDataPtr(tensor.storage().data_ptr());
+  }
+  return c10::impl::cow::is_cow_data_ptr(tensor.storage().data_ptr());
+}
+
 void FilterCowDonatedIndices(const absl::Span<const at::Tensor> inputs,
                              Indices& donated_indices) {
   absl::erase_if(donated_indices, [inputs](const int64_t idx) {
-    if (idx < 0 || static_cast<size_t>(idx) >= inputs.size()) {
-      return false;
-    }
-    const at::Tensor& input = inputs[idx];
-    if (!input.defined() || !input.has_storage()) {
-      return false;
-    }
-    if (input.device().type() == GetPrivateUse1DeviceType()) {
-      return !internal::IsOwningTpuDataPtr(input.storage().data_ptr());
-    }
-    return c10::impl::cow::is_cow_data_ptr(input.storage().data_ptr());
+    return idx >= 0 && static_cast<size_t>(idx) < inputs.size() &&
+           HasCowOrBorrowedStorage(inputs[idx]);
   });
 }
 
@@ -581,7 +582,8 @@ bool CanDonateBaseToWriteBack(const at::Tensor& out,
 
 absl::Status AssignBufferToOutput(const at::Tensor& output,
                                   DeviceBufferRef result_buffer,
-                                  bool enable_autodonation) {
+                                  const bool enable_autodonation,
+                                  const VersionBump version_bump) {
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Output tensors are always defined.
       output.defined(), error::kInvalidArgument)
       << "expected defined output tensor";
@@ -603,8 +605,9 @@ absl::Status AssignBufferToOutput(const at::Tensor& output,
     logical_dims.back() /= packing_factor;
   }
   TT_RETURN_IF_ERROR(ResizeTensorIfShapeDiffers(output, logical_dims));
-  return AssignBufferToAtTensor(std::move(result_buffer), output,
-                                enable_autodonation);
+  return AssignBufferToAtTensor(
+      std::move(result_buffer), output, enable_autodonation,
+      /*bump_version=*/version_bump == VersionBump::kBump);
 }
 
 absl::Status AssignBuffersToOutputs(

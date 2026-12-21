@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
@@ -288,6 +289,29 @@ ExecuteOnLocalDevices(
   return results;
 }
 
+// `AnnotateBufferDonations` emits `jax.buffer_donor` (`kMayAlias`), so marking
+// logical inputs non-donatable cleanly suppresses donation at runtime without
+// affecting internal adapter buffers.
+void SuppressDonation(const std::optional<UnboundedDynamicExecutionMetadata>&
+                          unbounded_dynamic_meta,
+                      const size_t num_logical_args,
+                      xla::ExecuteOptions& execute_options) {
+  if (unbounded_dynamic_meta.has_value()) {
+    execute_options.non_donatable_input_indices.reserve(
+        unbounded_dynamic_meta->logical_input_to_pjrt_param.size());
+    for (const int64_t pjrt_idx :
+         unbounded_dynamic_meta->logical_input_to_pjrt_param) {
+      execute_options.non_donatable_input_indices.insert(
+          static_cast<int>(pjrt_idx));
+    }
+    return;
+  }
+  execute_options.non_donatable_input_indices.reserve(num_logical_args);
+  for (size_t i = 0; i < num_logical_args; ++i) {
+    execute_options.non_donatable_input_indices.insert(static_cast<int>(i));
+  }
+}
+
 }  // namespace
 
 absl::StatusOr<PjRtBufferPointers> Execute(
@@ -295,7 +319,9 @@ absl::StatusOr<PjRtBufferPointers> Execute(
     std::vector<xla::PjRtBuffer* absl_nullable> argument_buffers,
     absl::Span<const Shape> logical_output_shapes,
     const ArgumentLayoutValidation layout_validation,
-    absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes) {
+    absl::Span<const xla::Shape* absl_nullable const> known_argument_shapes,
+    const BufferDonationPolicy donation_policy,
+    absl::flat_hash_set<int> non_donatable_parameters) {
   tsl::profiler::TraceMe trace("Execute");
   xla::ExecuteOptions execute_options{.strict_shape_checking = true};
 
@@ -307,6 +333,27 @@ absl::StatusOr<PjRtBufferPointers> Execute(
   const std::optional<UnboundedDynamicExecutionMetadata>&
       unbounded_dynamic_meta =
           executable->unbounded_dynamic_execution_metadata();
+  if (donation_policy == BufferDonationPolicy::kSuppress) {
+    SuppressDonation(unbounded_dynamic_meta, argument_buffers.size(),
+                     execute_options);
+  } else if (!non_donatable_parameters.empty()) {
+    if (unbounded_dynamic_meta.has_value()) {
+      execute_options.non_donatable_input_indices.reserve(
+          non_donatable_parameters.size());
+      for (const int logical_idx : non_donatable_parameters) {
+        if (logical_idx >= 0 &&
+            static_cast<size_t>(logical_idx) <
+                unbounded_dynamic_meta->logical_input_to_pjrt_param.size()) {
+          execute_options.non_donatable_input_indices.insert(
+              static_cast<int>(unbounded_dynamic_meta
+                                   ->logical_input_to_pjrt_param[logical_idx]));
+        }
+      }
+    } else {
+      execute_options.non_donatable_input_indices =
+          std::move(non_donatable_parameters);
+    }
+  }
   if (unbounded_dynamic_meta) {
     TT_ASSIGN_OR_RETURN(
         DynamicExecutionArguments dynamic_args,

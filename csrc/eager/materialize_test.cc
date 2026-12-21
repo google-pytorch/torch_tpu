@@ -16,11 +16,14 @@
 
 #include "csrc/eager/materialize.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -66,6 +69,10 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
+#include "tsl/profiler/lib/context_types.h"
+#include "tsl/profiler/lib/profiler_session.h"
+#include "tsl/profiler/protobuf/profiler_options.pb.h"
+#include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xla/future.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
@@ -1146,6 +1153,266 @@ TEST_F(PinnedHostPropagationTest, ComputeOpIsolation) {
   TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef new_multi_input_compute_op,
                           CreateComputeOp({root, view2}));
   EXPECT_FALSE(new_multi_input_compute_op.is_pinned_host());
+}
+
+TEST_F(MaterializeTest, EnqueueExecutableLatchesBoundedDynamicProducerFlag) {
+  const auto on_device_shape_calls = std::make_shared<std::atomic<int>>(0);
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+
+  // Materialize a scalar size buffer for SetDimensionSize.
+  const ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> size_ops,
+      DeviceBufferList::CreateDeferred(
+          OpName::kAdd,
+          [](mlir::MlirBuilder& builder,
+             absl::Span<mlir::MlirOp>) -> absl::StatusOr<DynamicMlirOpResults> {
+            const auto scalar_i32 = mlir::makeTensorType(
+                builder.getContext(), {}, mlir::ElementType::I32);
+            return DynamicMlirOpResults{mlir::stablehlo::Constant(
+                builder, mlir::DenseElementsAttr::get(scalar_i32, int32_t{4}))};
+          },
+          /*inputs=*/{}, OpParamCacheKeys::Empty(),
+          {Shape(Dimensions{}, mlir::ElementType::I32)}));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::unique_ptr<Traversal> size_traversal,
+      Traversal::Create(std::vector<DeviceBufferRef>{size_ops[0]}));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata size_executable,
+      CompileCounting(*size_traversal, on_device_shape_calls));
+  TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef size_buf,
+                          DeviceBufferList::CreatePendingExecution(
+                              Shape(Dimensions{}, mlir::ElementType::I32),
+                              device_index, stream_id));
+  TT_ASSERT_OK_AND_ASSIGN(
+      ExecutionTask size_task,
+      ExecutionTask::FromExecutable(size_executable, /*arguments=*/{},
+                                    {size_buf}, "test_size"));
+  ASSERT_EQ(size_task.Run(), absl::OkStatus());
+
+  // Build a 2-output executable: static output 0, bounded-dynamic output 1.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DeviceBufferRef size_placeholder,
+      DeviceBufferList::CreatePlaceholder({}, mlir::ElementType::I32));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> static_ops,
+      DeviceBufferList::CreateDeferred(
+          OpName::kAdd,
+          [](mlir::MlirBuilder& builder,
+             absl::Span<mlir::MlirOp>) -> absl::StatusOr<DynamicMlirOpResults> {
+            const auto iota_type = mlir::makeTensorType(
+                builder.getContext(), {8, 8}, mlir::ElementType::F32);
+            return DynamicMlirOpResults{mlir::stablehlo::Iota(
+                builder, iota_type, /*iota_dimension=*/0)};
+          },
+          /*inputs=*/{}, OpParamCacheKeys::Empty(), {out_shape0_}));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> bounded_dyn_ops,
+      DeviceBufferList::CreateDeferred(
+          OpName::kSetDimensionLogicalSize,
+          [](mlir::MlirBuilder& builder, absl::Span<mlir::MlirOp> operands)
+              -> absl::StatusOr<DynamicMlirOpResults> {
+            const auto iota_type = mlir::makeTensorType(
+                builder.getContext(), {8, 8}, mlir::ElementType::F32);
+            mlir::MlirOp iota = mlir::stablehlo::Iota(builder, iota_type,
+                                                      /*iota_dimension=*/0);
+            return DynamicMlirOpResults{mlir::stablehlo::SetDimensionSize(
+                iota, operands[0], /*dimension=*/0)};
+          },
+          {size_placeholder}, OpParamCacheKeys::Empty(), {out_shape0_}));
+  TT_ASSERT_OK_AND_ASSIGN(const std::unique_ptr<Traversal> mixed_traversal,
+                          Traversal::Create(std::vector<DeviceBufferRef>{
+                              static_ops[0], bounded_dyn_ops[0]}));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata mixed_executable,
+      CompileCounting(*mixed_traversal, on_device_shape_calls));
+  ASSERT_EQ(mixed_executable->output_shapes().size(), 2);
+  EXPECT_FALSE(mixed_executable->output_shapes()[0].is_dynamic());
+  EXPECT_TRUE(mixed_executable->output_shapes()[1].is_dynamic());
+
+  // Overload 1 (inferred output shapes).
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> inferred_outputs,
+                          EnqueueExecutable(mixed_executable, {size_buf},
+                                            "test_enqueue_dyn_inferred"));
+  ASSERT_EQ(inferred_outputs.size(), 2);
+  EXPECT_FALSE(
+      inferred_outputs[0].device_buffer_list()->has_bounded_dynamic_producer());
+  EXPECT_FALSE(inferred_outputs[0].on_device_shape_is_dynamic());
+  EXPECT_FALSE(MayHaveDynamicShapeInDeferredGraph(inferred_outputs[0]));
+  EXPECT_TRUE(
+      inferred_outputs[1].device_buffer_list()->has_bounded_dynamic_producer());
+  EXPECT_TRUE(inferred_outputs[1].may_have_dynamic_on_device_shape());
+  EXPECT_FALSE(inferred_outputs[1].on_device_shape_is_dynamic());
+  EXPECT_TRUE(MayHaveDynamicShapeInDeferredGraph(inferred_outputs[1]));
+
+  // Overload 2 (explicit static output shapes, matching compiled Export path).
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> explicit_outputs,
+                          EnqueueExecutable(mixed_executable, {size_buf},
+                                            {out_shape0_, out_shape0_},
+                                            "test_enqueue_dyn_explicit"));
+  ASSERT_EQ(explicit_outputs.size(), 2);
+  EXPECT_FALSE(
+      explicit_outputs[0].device_buffer_list()->has_bounded_dynamic_producer());
+  EXPECT_FALSE(explicit_outputs[0].on_device_shape_is_dynamic());
+  EXPECT_FALSE(MayHaveDynamicShapeInDeferredGraph(explicit_outputs[0]));
+  EXPECT_TRUE(
+      explicit_outputs[1].device_buffer_list()->has_bounded_dynamic_producer());
+  EXPECT_TRUE(explicit_outputs[1].may_have_dynamic_on_device_shape());
+  EXPECT_FALSE(explicit_outputs[1].on_device_shape_is_dynamic());
+  EXPECT_TRUE(MayHaveDynamicShapeInDeferredGraph(explicit_outputs[1]));
+
+  ASSERT_EQ(inferred_outputs[0].Synchronize(), absl::OkStatus());
+  ASSERT_EQ(inferred_outputs[1].Synchronize(), absl::OkStatus());
+  ASSERT_EQ(explicit_outputs[0].Synchronize(), absl::OkStatus());
+  ASSERT_EQ(explicit_outputs[1].Synchronize(), absl::OkStatus());
+}
+
+struct HostCpuEvent {
+  int64_t line_id = 0;
+  int64_t offset_ps = 0;
+  int64_t duration_ps = 0;
+  std::map<std::string, int64_t> stats;
+};
+
+[[nodiscard]] std::vector<HostCpuEvent> FindHostCpuEvents(
+    const tensorflow::profiler::XSpace& xspace,
+    const std::string_view event_name) {
+  std::vector<HostCpuEvent> result;
+  for (const tensorflow::profiler::XPlane& plane : xspace.planes()) {
+    if (plane.name() != "/host:CPU") {
+      continue;
+    }
+    std::map<int64_t, std::string> stat_names;
+    for (const auto& [stat_id, stat_meta] : plane.stat_metadata()) {
+      stat_names.emplace(stat_id, stat_meta.name());
+    }
+    for (const tensorflow::profiler::XLine& line : plane.lines()) {
+      for (const tensorflow::profiler::XEvent& event : line.events()) {
+        const auto meta_it = plane.event_metadata().find(event.metadata_id());
+        if (meta_it == plane.event_metadata().end() ||
+            meta_it->second.name() != event_name) {
+          continue;
+        }
+        HostCpuEvent info{
+            .line_id = line.id(),
+            .offset_ps = event.offset_ps(),
+            .duration_ps = event.duration_ps(),
+        };
+        for (const tensorflow::profiler::XStat& stat : event.stats()) {
+          const auto name_it = stat_names.find(stat.metadata_id());
+          if (name_it == stat_names.end()) {
+            continue;
+          }
+          if (stat.has_int64_value()) {
+            info.stats.emplace(name_it->second, stat.int64_value());
+          } else if (stat.has_uint64_value()) {
+            info.stats.emplace(name_it->second,
+                               static_cast<int64_t>(stat.uint64_value()));
+          }
+        }
+        result.push_back(std::move(info));
+      }
+    }
+  }
+  return result;
+}
+
+TEST_F(MaterializeTest, PropagatesTraceMeProducerConsumerAcrossWorkerThreads) {
+  const auto on_device_shape_calls = std::make_shared<std::atomic<int>>(0);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const SharedLoadedExecutableWithMetadata compiled_executable,
+      CompileTwoOutputProducer(on_device_shape_calls));
+
+  tensorflow::ProfileOptions opts = tsl::ProfilerSession::DefaultOptions();
+  opts.set_host_tracer_level(1);
+  opts.set_device_tracer_level(0);
+  const std::unique_ptr<tsl::ProfilerSession> session =
+      tsl::ProfilerSession::Create(opts);
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->Status().ok());
+
+  // 1. Eager path: calling thread -> materialize_thread_ -> execute_thread_.
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef eager_op,
+                          CreateIotaOp(/*record_on_stream=*/true));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const EventSnapshot snapshot,
+      MaterializeCurrentStream(MaterializationReason::kExplicitSync,
+                               GraphSplitMode::kSplitGraph,
+                               {eager_op.device_buffer_list()}));
+  ASSERT_EQ(snapshot.Synchronize(), absl::OkStatus());
+
+  // 2. Compiled path: calling thread -> execute_thread_.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> compiled_outputs,
+      EnqueueExecutable(compiled_executable, /*arguments=*/{},
+                        "compiled_trace_test"));
+  ASSERT_EQ(compiled_outputs[0].Synchronize(), absl::OkStatus());
+
+  tensorflow::profiler::XSpace xspace;
+  ASSERT_TRUE(session->CollectData(&xspace).ok());
+
+  const int64_t kGenericType =
+      static_cast<int64_t>(tsl::profiler::ContextType::kGeneric);
+
+  // Verify eager 2-hop chain: EnqueueEagerExecution -> ProcessEagerExecution
+  // and EnqueueExecutionTask (nested inside ProcessEagerExecution) ->
+  // ExecutionTask::Run.
+  const auto enqueue_eager = FindHostCpuEvents(xspace, "EnqueueEagerExecution");
+  const auto process_eager = FindHostCpuEvents(xspace, "ProcessEagerExecution");
+  const auto enqueue_task = FindHostCpuEvents(xspace, "EnqueueExecutionTask");
+  const auto enqueue_compiled =
+      FindHostCpuEvents(xspace, "EnqueueCompiledExecution");
+  const auto run_tasks = FindHostCpuEvents(xspace, "ExecutionTask::Run");
+
+  ASSERT_FALSE(enqueue_eager.empty());
+  ASSERT_FALSE(process_eager.empty());
+  ASSERT_FALSE(enqueue_task.empty());
+  ASSERT_FALSE(enqueue_compiled.empty());
+  ASSERT_GE(run_tasks.size(), 2);
+
+  ASSERT_TRUE(enqueue_eager[0].stats.contains("_pt"));
+  ASSERT_TRUE(enqueue_eager[0].stats.contains("_p"));
+  EXPECT_EQ(enqueue_eager[0].stats.at("_pt"), kGenericType);
+  const int64_t eager_ctx_id = enqueue_eager[0].stats.at("_p");
+  const auto matched_process_it = std::find_if(
+      process_eager.begin(), process_eager.end(),
+      [&](const HostCpuEvent& event) {
+        return event.stats.contains("_ct") && event.stats.contains("_c") &&
+               event.stats.at("_ct") == kGenericType &&
+               event.stats.at("_c") == eager_ctx_id;
+      });
+  ASSERT_NE(matched_process_it, process_eager.end());
+
+  // Verify EnqueueExecutionTask is nested inside ProcessEagerExecution on the
+  // same materialize_thread_ line so EventForest connects the 2-hop chain.
+  const HostCpuEvent& process_event = *matched_process_it;
+  const HostCpuEvent& enqueue_task_event = enqueue_task[0];
+  EXPECT_EQ(enqueue_task_event.line_id, process_event.line_id);
+  EXPECT_GE(enqueue_task_event.offset_ps, process_event.offset_ps);
+  EXPECT_LE(enqueue_task_event.offset_ps + enqueue_task_event.duration_ps,
+            process_event.offset_ps + process_event.duration_ps);
+
+  ASSERT_TRUE(enqueue_task_event.stats.contains("_pt"));
+  ASSERT_TRUE(enqueue_task_event.stats.contains("_p"));
+  EXPECT_EQ(enqueue_task_event.stats.at("_pt"), kGenericType);
+  const int64_t eager_exec_ctx_id = enqueue_task_event.stats.at("_p");
+  EXPECT_TRUE(std::any_of(
+      run_tasks.begin(), run_tasks.end(), [&](const HostCpuEvent& event) {
+        return event.stats.contains("_ct") && event.stats.contains("_c") &&
+               event.stats.at("_ct") == kGenericType &&
+               event.stats.at("_c") == eager_exec_ctx_id;
+      }));
+
+  ASSERT_TRUE(enqueue_compiled[0].stats.contains("_pt"));
+  ASSERT_TRUE(enqueue_compiled[0].stats.contains("_p"));
+  EXPECT_EQ(enqueue_compiled[0].stats.at("_pt"), kGenericType);
+  const int64_t compiled_ctx_id = enqueue_compiled[0].stats.at("_p");
+  EXPECT_TRUE(std::any_of(
+      run_tasks.begin(), run_tasks.end(), [&](const HostCpuEvent& event) {
+        return event.stats.contains("_ct") && event.stats.contains("_c") &&
+               event.stats.at("_ct") == kGenericType &&
+               event.stats.at("_c") == compiled_ctx_id;
+      }));
 }
 
 }  // namespace

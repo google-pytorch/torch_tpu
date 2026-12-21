@@ -166,6 +166,165 @@ class FxUtilsTest(seed_test_utils.RepeatableTest):
     self.assertEqual(results[1][1], "child_tensor")
     self.assertIs(results[1][2], child_tensor)
 
+  def test_get_subgraph_modules(self):
+    def _make_identity_gm() -> torch.fx.GraphModule:
+      g = torch.fx.Graph()
+      x = g.placeholder("x")
+      g.output(x)
+      return torch.fx.GraphModule(torch.nn.Module(), g)
+
+    true_gm = _make_identity_gm()
+    false_gm = _make_identity_gm()
+
+    root = torch.nn.Module()
+    root.add_module("true_fn", true_gm)
+    root.add_module("false_fn", false_gm)
+    root.register_buffer("non_gm", torch.tensor(1.0))
+    root.register_buffer("missing_submod", torch.tensor(0.0))
+
+    graph = torch.fx.Graph()
+    pred = graph.placeholder("pred")
+    x = graph.placeholder("x")
+    true_attr = graph.get_attr("true_fn")
+    false_attr = graph.get_attr("false_fn")
+    non_gm_attr = graph.get_attr("non_gm")
+    missing_attr = graph.get_attr("missing_submod")
+    add_node = graph.call_function(torch.ops.aten.add.Tensor, (x, non_gm_attr))
+    cond_node = graph.call_function(
+        torch.ops.higher_order.cond,
+        (pred, true_attr, false_attr, (x, non_gm_attr, missing_attr)),
+    )
+    graph.output(cond_node)
+    gm = torch.fx.GraphModule(root, graph)
+    del gm.missing_submod
+
+    self.assertEmpty(list(fx_utils.get_subgraph_modules(None, cond_node)))
+    self.assertEmpty(list(fx_utils.get_subgraph_modules(gm, add_node)))
+    self.assertEqual(
+        list(fx_utils.get_subgraph_modules(gm, cond_node)),
+        [true_gm, false_gm],
+    )
+
+  def test_iter_tensor_get_attrs_qualified_skip_targets(self):
+    child_graph = torch.fx.Graph()
+    child_x = child_graph.placeholder("x")
+    child_const = child_graph.get_attr("_tensor_constant0")
+    child_graph.output(
+        child_graph.call_function(
+            torch.ops.aten.add.Tensor, (child_x, child_const)
+        )
+    )
+    child_tensor = torch.tensor([1.0, 2.0])
+    child_root = torch.nn.Module()
+    child_root.register_buffer("_tensor_constant0", child_tensor)
+    child_gm = torch.fx.GraphModule(child_root, child_graph)
+
+    parent_graph = torch.fx.Graph()
+    parent_x = parent_graph.placeholder("x")
+    parent_const = parent_graph.get_attr("_tensor_constant0")
+    child_out = parent_graph.call_module("child", (parent_x,))
+    parent_graph.output(
+        parent_graph.call_function(
+            torch.ops.aten.add.Tensor, (child_out, parent_const)
+        )
+    )
+    parent_tensor = torch.tensor([3.0, 4.0])
+    parent_root = torch.nn.Module()
+    parent_root.register_buffer("_tensor_constant0", parent_tensor)
+    parent_root.add_module("child", child_gm)
+    parent_gm = torch.fx.GraphModule(parent_root, parent_graph)
+
+    skip_root = list(
+        fx_utils.iter_tensor_get_attrs(
+            parent_gm, skip_targets={"_tensor_constant0"}
+        )
+    )
+    self.assertLen(skip_root, 1)
+    self.assertIs(skip_root[0][0], child_gm)
+    self.assertEqual(skip_root[0][1], "_tensor_constant0")
+    self.assertIs(skip_root[0][2], child_tensor)
+
+    skip_child = list(
+        fx_utils.iter_tensor_get_attrs(
+            parent_gm, skip_targets={"child._tensor_constant0"}
+        )
+    )
+    self.assertLen(skip_child, 1)
+    self.assertIs(skip_child[0][0], parent_gm)
+    self.assertEqual(skip_child[0][1], "_tensor_constant0")
+    self.assertIs(skip_child[0][2], parent_tensor)
+
+  def test_iter_tensor_get_attrs_skip_nested_module_prefix(self):
+    def _make_const_submod(tensor: torch.Tensor) -> torch.fx.GraphModule:
+      g = torch.fx.Graph()
+      px = g.placeholder("x")
+      c = g.get_attr("_tensor_constant0")
+      g.output(g.call_function(torch.ops.aten.add.Tensor, (px, c)))
+      mod = torch.nn.Module()
+      mod.register_buffer("_tensor_constant0", tensor)
+      return torch.fx.GraphModule(mod, g)
+
+    grandchild_tensor = torch.tensor([1.0, 2.0])
+    grandchild_gm = _make_const_submod(grandchild_tensor)
+
+    child_graph = torch.fx.Graph()
+    cx = child_graph.placeholder("x")
+    cc = child_graph.get_attr("_tensor_constant0")
+    gc_out = child_graph.call_module("grandchild", (cx,))
+    child_graph.output(
+        child_graph.call_function(torch.ops.aten.add.Tensor, (gc_out, cc))
+    )
+    child_tensor = torch.tensor([3.0, 4.0])
+    child_root = torch.nn.Module()
+    child_root.register_buffer("_tensor_constant0", child_tensor)
+    child_root.add_module("grandchild", grandchild_gm)
+    child_gm = torch.fx.GraphModule(child_root, child_graph)
+
+    sibling_tensor = torch.tensor([5.0, 6.0])
+    sibling_gm = _make_const_submod(sibling_tensor)
+
+    parent_graph = torch.fx.Graph()
+    px = parent_graph.placeholder("x")
+    pc = parent_graph.get_attr("_tensor_constant0")
+    c_out = parent_graph.call_module("child", (px,))
+    s_out = parent_graph.call_module("child_other", (c_out,))
+    parent_graph.output(
+        parent_graph.call_function(torch.ops.aten.add.Tensor, (s_out, pc))
+    )
+    parent_tensor = torch.tensor([7.0, 8.0])
+    parent_root = torch.nn.Module()
+    parent_root.register_buffer("_tensor_constant0", parent_tensor)
+    parent_root.add_module("child", child_gm)
+    parent_root.add_module("child_other", sibling_gm)
+    parent_gm = torch.fx.GraphModule(parent_root, parent_graph)
+
+    kept = list(
+        fx_utils.iter_tensor_get_attrs(parent_gm, skip_targets={"child"})
+    )
+    self.assertEqual(
+        [(gm, attr) for gm, attr, _ in kept],
+        [(parent_gm, "_tensor_constant0"), (sibling_gm, "_tensor_constant0")],
+    )
+    self.assertIs(kept[0][2], parent_tensor)
+    self.assertIs(kept[1][2], sibling_tensor)
+
+  def test_is_integer_dtype(self):
+    for dtype in (
+        torch.uint8,
+        torch.uint16,
+        torch.uint32,
+        torch.uint64,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+    ):
+      with self.subTest(dtype=dtype):
+        self.assertTrue(fx_utils.is_integer_dtype(dtype))
+    for dtype in (torch.bool, torch.float32, torch.bfloat16, torch.complex64):
+      with self.subTest(dtype=dtype):
+        self.assertFalse(fx_utils.is_integer_dtype(dtype))
+
 
 if __name__ == "__main__":
   absltest.main()

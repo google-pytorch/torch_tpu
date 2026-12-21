@@ -169,6 +169,9 @@ bool IsScalarEqualTo(const at::Scalar& scalar, const int value) {
   if (scalar.isFloatingPoint()) {
     return scalar.toDouble() == value;
   }
+  if (scalar.type() == at::ScalarType::UInt64) {
+    return value >= 0 && scalar.toUInt64() == static_cast<uint64_t>(value);
+  }
   if (scalar.isIntegral(/*include_bool=*/true)) {
     return scalar.toLong() == value;
   }

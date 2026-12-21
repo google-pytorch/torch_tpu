@@ -97,9 +97,8 @@ absl::StatusOr<FloatBounds> GetFloatBounds(const at::ScalarType dtype) {
 
 absl::Status ValidateUniformPreconditions(const at::Tensor& self) {
   TT_RET_CHECK(IsFloatingPoint(self) || IsComplex(self),
-               error::kInvalidArgument)
-      << "expected the input dtype to be floating point or complex, got "
-      << ToString(self.scalar_type());
+               error::kPythonNotImplementedError)
+      << "not implemented for " << ToString(self.scalar_type());
   TT_RETURN_IF_ERROR(ValidateNotLowPrecisionFloat(self));
 
   return absl::OkStatus();

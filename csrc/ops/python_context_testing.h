@@ -19,6 +19,7 @@
 #ifndef TORCH_TPU_CSRC_OPS_PYTHON_CONTEXT_TESTING_H_
 #define TORCH_TPU_CSRC_OPS_PYTHON_CONTEXT_TESTING_H_
 
+#include <optional>
 #include <utility>
 
 #include "csrc/ops/python_context.h"
@@ -30,12 +31,14 @@ namespace torch_tpu {
 // restores the previous traceback when it is destroyed.
 //
 // REQUIRES: A ScopedPythonContextCapturer is alive for the current thread and
-// outlives this object.
+// outlives this object (constructing a new root capturer while this guard is
+// alive with no outer capturer trips the root capturer's check).
 class ScopedTracebackForTesting {
  public:
   explicit ScopedTracebackForTesting(MaybeSharedTraceback traceback)
       : previous_traceback_(std::exchange(
-            ScopedPythonContextCapturer::traceback_, std::move(traceback))) {}
+            ScopedPythonContextCapturer::traceback_,
+            std::optional<MaybeSharedTraceback>(std::move(traceback)))) {}
 
   // This class is neither copyable nor movable.
   ScopedTracebackForTesting(const ScopedTracebackForTesting&) = delete;
@@ -45,11 +48,15 @@ class ScopedTracebackForTesting {
   ScopedTracebackForTesting& operator=(ScopedTracebackForTesting&&) = delete;
 
   ~ScopedTracebackForTesting() {
-    ScopedPythonContextCapturer::traceback_ = std::move(previous_traceback_);
+    if (ScopedPythonContextCapturer::op_names_.empty()) {
+      ScopedPythonContextCapturer::traceback_.reset();
+    } else {
+      ScopedPythonContextCapturer::traceback_ = std::move(previous_traceback_);
+    }
   }
 
  private:
-  MaybeSharedTraceback previous_traceback_;
+  std::optional<MaybeSharedTraceback> previous_traceback_;
 };
 
 }  // namespace torch_tpu

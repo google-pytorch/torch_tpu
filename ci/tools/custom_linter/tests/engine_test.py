@@ -997,11 +997,103 @@ _RULE_EXAMPLES: Final[Mapping[str, _RuleExample]] = {
         bad="// Copyright " + "2026 Google LLC\n",
         op=custom_lint_metadata.FileOperation.EDIT,
     ),
+    "CheckDirectGeneratorMutexLock": _RuleExample(
+        path="csrc/ops/foo.cc",
+        bad="std::scoped_lock<std::mutex> lock(gen->mutex_);\n",
+        good=(
+            "std::scoped_lock<std::mutex> lock(gen->mutex_);"
+            "  // GENERATOR_MUTEX_OK=r\n"
+        ),
+    ),
 }
 
 
 def test_all_project_rules_have_examples() -> None:
   assert set(_RULE_EXAMPLES) == set(_project_rules())
+
+
+@pytest.mark.parametrize(
+    ("path", "code", "flagged"),
+    [
+        (
+            "csrc/ops/foo.cc",
+            "std::scoped_lock<std::mutex> l(gen->mutex_);",
+            True,
+        ),
+        (
+            "csrc/ops/foo.cc",
+            "std::scoped_lock<std::mutex> l(gen.mutex_);",
+            True,
+        ),
+        (
+            "csrc/ops/foo.cc",
+            "std::scoped_lock<std::mutex> l(gen.mutex());",
+            True,
+        ),
+        (
+            "csrc/ops/foo.cc",
+            "std::scoped_lock<std::mutex> l(gen->mutex());",
+            True,
+        ),
+        ("csrc/ops/foo.cc", "absl::MutexLock lock(mutex_);", False),
+        ("csrc/ops/foo.cc", "  // Do not lock gen->mutex_ directly.", False),
+        ("csrc/ops/foo.cc", "  // Do not lock gen.mutex() directly.", False),
+        (
+            "csrc/ops/foo.cc",
+            (
+                "std::scoped_lock<std::mutex> l(gen->mutex_);"
+                "  // locks gen->mutex_"
+            ),
+            True,
+        ),
+        (
+            "csrc/ops/foo.cc",
+            (
+                "std::scoped_lock<std::mutex> l(gen.mutex());"
+                "  // locks gen.mutex()"
+            ),
+            True,
+        ),
+        (
+            "csrc/ops/foo.cc",
+            (
+                "std::scoped_lock<std::mutex> l(gen->mutex_);"
+                "  // GENERATOR_MUTEX_OK=test"
+            ),
+            False,
+        ),
+        (
+            "csrc/ops/foo.cc",
+            (
+                "std::scoped_lock<std::mutex> l(gen.mutex());"
+                "  // GENERATOR_MUTEX_OK=test"
+            ),
+            False,
+        ),
+        (
+            "csrc/eager/device_gen_impl.h",
+            "std::unique_lock<std::mutex> l(gen.mutex_, std::defer_lock);",
+            False,
+        ),
+        (
+            "csrc/ops/rng_utils.h",
+            "std::scoped_lock<std::mutex> l(gen->mutex_);",
+            True,
+        ),
+        (
+            "csrc/eager/device_gen_impl.cc",
+            "std::scoped_lock<std::mutex> l(gen->mutex_);",
+            True,
+        ),
+    ],
+)
+def test_direct_generator_mutex_lock(
+    path: str, code: str, flagged: bool
+) -> None:
+  content = code + "\n"
+  modified = {path: {1}}
+  violations = _check("CheckDirectGeneratorMutexLock", content, path, modified)
+  assert bool(violations) == flagged
 
 
 @pytest.mark.parametrize(

@@ -63,7 +63,11 @@
 #include "csrc/eager/split_traversal.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/eager/traversal_utils.h"
+#include "csrc/pjrt/pjrt_execute.h"
 #include "mlir/IR/MLIRContext.h"
+#include "tsl/profiler/lib/connected_traceme.h"
+#include "tsl/profiler/lib/context_types.h"
+#include "tsl/profiler/lib/traceme.h"
 #include "xla/future.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/shape.h"
@@ -305,6 +309,12 @@ void ProcessEagerExecution(
     std::vector<xla::Future<void>>& materialization_futures,
     std::optional<DeviceBufferRef>& last_device_output,
     absl::Status& materialization_error) {
+  std::optional<tsl::profiler::TraceMeConsumer> trace_consumer;
+  if (eager_execution.trace_context_id.has_value()) {
+    trace_consumer.emplace("ProcessEagerExecution",
+                           tsl::profiler::ContextType::kGeneric,
+                           *eager_execution.trace_context_id);
+  }
   PrepareTraversalsOptions options{
       .graph_split_mode = eager_execution.settings.graph_split_mode,
       .core_pinning_mode = eager_execution.core_pinning_mode,
@@ -328,6 +338,12 @@ void ProcessEagerExecution(
     materialization_error = tasks_result.first_error;
   }
   for (auto& execution_task : tasks_result.execution_tasks) {
+    std::optional<tsl::profiler::TraceMeProducer> trace_producer;
+    if (ABSL_PREDICT_FALSE(tsl::profiler::TraceMe::Active())) {
+      trace_producer.emplace("EnqueueExecutionTask",
+                             tsl::profiler::ContextType::kGeneric);
+      execution_task.set_trace_context_id(trace_producer->GetContextId());
+    }
     const DeviceOutputTracking output_tracking =
         execution_task.core_pinning_mode() == CorePinningMode::kSparseCore
             ? DeviceOutputTracking::kRecordReadyFuture
@@ -811,28 +827,44 @@ absl::Status Materialize(absl::Span<const DeviceBufferRef> buffer_refs,
 
 namespace {
 
+PendingExecutionShapeKind GetPendingExecutionShapeKind(
+    const xla::Shape& xla_shape) {
+  return xla_shape.is_dynamic() ? PendingExecutionShapeKind::kBoundedDynamic
+                                : PendingExecutionShapeKind::kStatic;
+}
+
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
     SharedLoadedExecutableWithMetadata executable,
     std::vector<DeviceBufferRef> arguments,
     std::vector<DeviceBufferRef> outputs, const c10::DeviceIndex device_index,
     const c10::StreamId stream_id, const EagerMode eager_mode,
-    const std::string_view task_name) {
-  // A compiled executable would run during capture instead of being captured.
-  if (ABSL_PREDICT_FALSE(IsGraphCaptureActive())) {
-    return InvalidateActiveGraphCapture(
-        TT_ERROR(error::kFailedPrecondition)
-        << "cannot run compiled executables while capturing a graph");
-  }
+    const std::string_view task_name,
+    const BufferDonationPolicy donation_policy,
+    absl::flat_hash_set<int> non_donatable_parameters) {
   TT_RETURN_IF_ERROR(MarkPinnedHostOutputs(outputs, executable));
 
-  // FromExecutable will check to make sure all arguments are materializing
-  // and error if they are not.
+  const std::optional<DeviceStreamId> capture_stream =
+      GetActiveGraphCaptureStream();
+  if (ABSL_PREDICT_FALSE(capture_stream.has_value())) {
+    TT_RETURN_IF_ERROR(ValidateGraphCaptureStream(
+        *capture_stream,
+        DeviceStreamId{.device_index = device_index, .stream_id = stream_id}));
+    for (const DeviceBufferRef& output : outputs) {
+      output.device_buffer_list()->SetAsError(
+          TensorAccessedByGraphCaptureError());
+    }
+  }
+
+  // Outside graph capture, arguments are already materializing; during
+  // capture, deferred arguments remain unmaterialized for `TpuGraphImpl` stage
+  // resolution.
   // Intentional copy on outputs; we need to both include them in the task
   // and return them to the caller.
   TT_ASSIGN_OR_RETURN(
       ExecutionTask task,
       ExecutionTask::FromExecutable(std::move(executable), std::move(arguments),
-                                    outputs, task_name));
+                                    outputs, task_name, donation_policy,
+                                    std::move(non_donatable_parameters)));
 
   // Insert the task into the stream's event queue with a snapshot. This ensures
   // that anything which refers to the output of this task will be enqueued
@@ -840,8 +872,13 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
   RecordCompiledExecutionTask(std::move(task), device_index, stream_id,
                               eager_mode);
 
-  // Notify the materialization worker that there is work to do on this stream.
-  GetMaterializationWorker().EnqueueStream(device_index, stream_id);
+  // While capturing a graph, `events_queue` retains the work for
+  // `DrainCapturedDeviceWork()` instead of waking the materialization worker.
+  if (ABSL_PREDICT_TRUE(!capture_stream.has_value())) {
+    // Notify the materialization worker that there is work to do on this
+    // stream.
+    GetMaterializationWorker().EnqueueStream(device_index, stream_id);
+  }
 
   return outputs;
 }
@@ -850,7 +887,9 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutableWithOutputs(
 
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     SharedLoadedExecutableWithMetadata executable,
-    std::vector<DeviceBufferRef> arguments, const std::string_view task_name) {
+    std::vector<DeviceBufferRef> arguments, const std::string_view task_name,
+    const BufferDonationPolicy donation_policy,
+    absl::flat_hash_set<int> non_donatable_parameters) {
   // Get the stream from the calling thread, not from the execution worker
   // thread.
   const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
@@ -863,35 +902,48 @@ absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     TT_ASSIGN_OR_RETURN(const Shape shape, MakeShape(xla_shape));
     TT_ASSIGN_OR_RETURN(DeviceBufferRef output_ref,
                         DeviceBufferList::CreatePendingExecution(
-                            shape, device_index, stream_id));
+                            shape, device_index, stream_id,
+                            GetPendingExecutionShapeKind(xla_shape)));
     outputs.push_back(std::move(output_ref));
   }
   return EnqueueExecutableWithOutputs(
       std::move(executable), std::move(arguments), std::move(outputs),
-      device_index, stream_id, eager_mode, task_name);
+      device_index, stream_id, eager_mode, task_name, donation_policy,
+      std::move(non_donatable_parameters));
 }
 
 absl::StatusOr<std::vector<DeviceBufferRef>> EnqueueExecutable(
     SharedLoadedExecutableWithMetadata executable,
     std::vector<DeviceBufferRef> arguments,
-    absl::Span<const Shape> output_shapes, std::string_view task_name) {
+    absl::Span<const Shape> output_shapes, std::string_view task_name,
+    const BufferDonationPolicy donation_policy,
+    absl::flat_hash_set<int> non_donatable_parameters) {
   // Get the stream from the calling thread, not from the execution worker
   // thread.
   const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
   const auto eager_mode = GetEagerMode();
+  const absl::Span<const xla::Shape> executable_output_shapes =
+      executable->output_shapes();
+  ABSL_CHECK_EQ(  // CRASH_OK=Callers match executable output count.
+      output_shapes.size(), executable_output_shapes.size())
+      << "Expected output_shapes size to match executable output count. This "
+         "is a TorchTPU bug.";
   // Create a set of output DeviceBufferRefs to hold the materialized results.
   std::vector<DeviceBufferRef> outputs;
   outputs.reserve(output_shapes.size());
-  for (const auto& shape : output_shapes) {
+  for (size_t i = 0; i < output_shapes.size(); ++i) {
     // Create pending buffer lists to hold the results.
-    TT_ASSIGN_OR_RETURN(DeviceBufferRef output_ref,
-                        DeviceBufferList::CreatePendingExecution(
-                            shape, device_index, stream_id));
+    TT_ASSIGN_OR_RETURN(
+        DeviceBufferRef output_ref,
+        DeviceBufferList::CreatePendingExecution(
+            output_shapes[i], device_index, stream_id,
+            GetPendingExecutionShapeKind(executable_output_shapes[i])));
     outputs.push_back(std::move(output_ref));
   }
   return EnqueueExecutableWithOutputs(
       std::move(executable), std::move(arguments), std::move(outputs),
-      device_index, stream_id, eager_mode, task_name);
+      device_index, stream_id, eager_mode, task_name, donation_policy,
+      std::move(non_donatable_parameters));
 }
 
 absl::StatusOr<EventSnapshot> MaterializeStream(

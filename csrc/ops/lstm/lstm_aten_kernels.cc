@@ -215,7 +215,7 @@ constexpr int64_t kLstmUnrollFactor = 8;
 // match expected 3D rank and shapes:
 // - c_0: [num_layers * num_directions, batch, hidden_size]
 // - h_0: [num_layers * num_directions, batch, out_size] where out_size is
-//   proj_size if proj_size > 0, else hidden_size.
+//   proj_size when projected (out_h != hidden_size), else hidden_size.
 absl::Status ValidateLstmTensorShapes(const at::TensorList hx,
                                       const int64_t num_layers,
                                       const c10::SymInt& batch,
@@ -262,11 +262,11 @@ absl::Status ValidateLstmTensorShapes(const at::TensorList hx,
 }
 
 // Validates that weights and biases conform to PyTorch's parameter layout:
-// - Without proj_size:
+// - Without projection (out_h == hidden):
 //   - Without bias (2 tensors/layer/direction): {W_ih_l, W_hh_l}
 //   - With bias (4 tensors/layer/direction):    {W_ih_l, W_hh_l, b_ih_l,
 //   b_hh_l}
-// - With proj_size (proj_size > 0):
+// - With projection (out_h != hidden):
 //   - Without bias (3 tensors/layer/direction): {W_ih_l, W_hh_l, W_hr_l}
 //   - With bias (5 tensors/layer/direction):    {W_ih_l, W_hh_l, b_ih_l,
 //   b_hh_l, W_hr_l}
@@ -274,19 +274,19 @@ absl::Status ValidateLstmTensorShapes(const at::TensorList hx,
 // - Layer 0: W_ih has shape [4*H, input_size]
 // - Layer >0: W_ih has shape [4*H, out_h * num_directions]
 // - All layers: W_hh has shape [4*H, out_h], biases have shape [4*H]
-// - When proj_size > 0: W_hr has shape [proj_size, H]
+// - When is_projected (out_h != hidden): W_hr has shape [out_h, H]
 absl::Status ValidateLstmWeights(const at::TensorList params,
                                  const bool has_biases,
                                  const int64_t num_layers,
                                  const c10::SymInt& input_size,
                                  const c10::SymInt& hidden,
-                                 const c10::SymInt& proj_size = 0,
-                                 const bool bidirectional = false) {
+                                 const c10::SymInt& out_h,
+                                 const bool bidirectional) {
   const int64_t num_directions = bidirectional ? 2 : 1;
+  const bool is_projected = (out_h != hidden);
   const size_t params_per_direction =
-      has_biases ? (proj_size > 0 ? 5 : 4) : (proj_size > 0 ? 3 : 2);
+      has_biases ? (is_projected ? 5 : 4) : (is_projected ? 3 : 2);
   const size_t params_per_layer = params_per_direction * num_directions;
-  const c10::SymInt out_h = (proj_size > 0) ? proj_size : hidden;
   TT_RET_CHECK(
       params.size() == static_cast<size_t>(num_layers * params_per_layer),
       error::kInvalidArgument)
@@ -329,23 +329,23 @@ absl::Status ValidateLstmWeights(const at::TensorList params,
             << dir_str << " direction) to have shape [" << 4 * hidden
             << "], got " << ToString(params[p_offset + 3].sym_sizes());
 
-        if (proj_size > 0) {
+        if (is_projected) {
           TT_RET_CHECK(params[p_offset + 4].sym_sizes() ==
-                           c10::SymIntArrayRef({proj_size, hidden}),
+                           c10::SymIntArrayRef({out_h, hidden}),
                        error::kInvalidArgument)
               << "expected the recurrent projection weight tensor of layer "
-              << l << " (" << dir_str << " direction) to have shape ["
-              << proj_size << ", " << hidden << "], got "
+              << l << " (" << dir_str << " direction) to have shape [" << out_h
+              << ", " << hidden << "], got "
               << ToString(params[p_offset + 4].sym_sizes());
         }
       } else {
-        if (proj_size > 0) {
+        if (is_projected) {
           TT_RET_CHECK(params[p_offset + 2].sym_sizes() ==
-                           c10::SymIntArrayRef({proj_size, hidden}),
+                           c10::SymIntArrayRef({out_h, hidden}),
                        error::kInvalidArgument)
               << "expected the recurrent projection weight tensor of layer "
-              << l << " (" << dir_str << " direction) to have shape ["
-              << proj_size << ", " << hidden << "], got "
+              << l << " (" << dir_str << " direction) to have shape [" << out_h
+              << ", " << hidden << "], got "
               << ToString(params[p_offset + 2].sym_sizes());
         }
       }
@@ -420,16 +420,12 @@ absl::Status ValidateLstmInputs(const at::Tensor& input,
          "got "
       << dropout;
 
-  const int64_t hidden =
-      hx[1].dim() == 3 ? hx[1].sym_size(2).guard_int(__FILE__, __LINE__) : 0;
-  const int64_t out_h =
-      hx[0].dim() == 3 ? hx[0].sym_size(2).guard_int(__FILE__, __LINE__) : 0;
-  const int64_t proj_size =
-      (hx[0].dim() == 3 && hx[1].dim() == 3 && out_h < hidden) ? out_h : 0;
   TT_RETURN_IF_ERROR(
       ValidateLstmTensorShapes(hx, num_layers, batch, bidirectional));
+  const int64_t hidden = hx[1].sym_size(2).guard_int(__FILE__, __LINE__);
+  const int64_t out_h = hx[0].sym_size(2).guard_int(__FILE__, __LINE__);
   return ValidateLstmWeights(params, has_biases, num_layers, input_size, hidden,
-                             proj_size, bidirectional);
+                             out_h, bidirectional);
 }
 
 // Constructs StableHLO DotDimensionNumbersAttr for matrix contractions.
@@ -6213,8 +6209,11 @@ AtenLstmInputForwardCached(const at::Tensor& input, const at::TensorList hx,
                     DispatchRngOpGeneral(
                         /*generator=*/std::nullopt,
                         [&]  // REF_CAPTURE_OK=called synchronously
-                        (at::Tensor rng_state) {
-                          saved_rng_state = rng_state;
+                        (at::Tensor rng_state)
+                            -> absl::StatusOr<std::vector<DeviceBufferRef>> {
+                          TT_ASSIGN_OR_RETURN(
+                              saved_rng_state,
+                              SnapshotRngStateForBackward(rng_state));
                           return LstmInputForwardCachedImpl(
                               input, hx, params, has_biases, num_layers,
                               dropout, train, bidirectional, batch_first,

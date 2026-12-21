@@ -101,11 +101,14 @@ class _DefaultGeneratorsProperty:
       return ()
     _device_ops_backend._get_current_device_id()  # pylint: disable=protected-access
     # Generators exist only for addressable devices.
-    device_count = _device_ops_backend._get_addressable_device_count()  # pylint: disable=protected-access
+    device_count = _device_ops_backend.get_addressable_device_count()
     if (
         execution_mode.eager_mode
         == execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
     ):
+      isolated = (
+          _device_ops_backend._has_isolated_export_mode_generator()  # pylint: disable=protected-access
+      )
       generators = []
       for i in range(device_count):
         try:
@@ -114,9 +117,10 @@ class _DefaultGeneratorsProperty:
           export_gen = (
               _device_ops_backend.make_export_mode_placeholder_generator(i)
           )
-          _device_ops_backend.set_export_mode_default_device_generator(
-              export_gen, i
-          )
+          if not isolated:
+            _device_ops_backend.set_export_mode_default_device_generator(
+                export_gen, i
+            )
           generators.append(export_gen)
       return tuple(generators)
 
@@ -987,6 +991,12 @@ class _DeviceModule(abc.ABC, metaclass=_DeviceModuleMeta):
   @classmethod
   def _shutdown_runtime(cls):
     if cls._public_module().is_initialized():
+      compiler_mod = sys.modules.get("torch_tpu._internal.compile.compiler")
+      if compiler_mod is not None:
+        compiler_mod.StaticCompiler.shutdown_async_compile_executor()
+      backend_mod = sys.modules.get("torch_tpu._internal.compile._backend")
+      if backend_mod is not None:
+        backend_mod.shutdown_cache_save_executor()
       # Ensure clear_compiled_executables() executes before
       # _shutdown_runtime().
       exec_mod = sys.modules.get(

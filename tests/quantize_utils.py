@@ -156,6 +156,41 @@ def decode_sub_byte_tensor(t: torch.Tensor) -> torch.Tensor:
   return t
 
 
+def swizzle_block_scale(
+    logical_scale: torch.Tensor, *, transpose_rhs: bool = False
+) -> torch.Tensor:
+  """Converts a 2D logical block scale to NVIDIA SWIZZLE_32_4_4 flat layout.
+
+  SWIZZLE_32_4_4 pads the matrix to (128, 4) tile multiples and rearranges each
+  128-row tile into 4 interleaved 32-row chunks. For RHS scales of shape
+  `(K_blocks, N)`, pass `transpose_rhs=True` to tile along the non-contraction
+  dimension `N`.
+
+  Args:
+    logical_scale: 2D logical scale tensor of shape `(M, K_blocks)` (LHS) or
+      `(K_blocks, N)` (RHS when `transpose_rhs=True`).
+    transpose_rhs: If True, transposes `logical_scale` before swizzling.
+
+  Returns:
+    A 1D flat tensor of padded swizzled scale elements.
+  """
+  scale = logical_scale.t().contiguous() if transpose_rhs else logical_scale
+  outer, k_logical = scale.shape
+  outer_blocks = (outer + 127) // 128
+  k_blocks = (k_logical + 3) // 4
+  padded_outer = outer_blocks * 128
+  padded_k = k_blocks * 4
+  if (outer, k_logical) != (padded_outer, padded_k):
+    padded = torch.zeros(
+        (padded_outer, padded_k), dtype=scale.dtype, device=scale.device
+    )
+    padded[:outer, :k_logical] = scale
+  else:
+    padded = scale
+  tiles = padded.view(outer_blocks, 128, k_blocks, 4).transpose(1, 2)
+  return tiles.reshape(-1, 4, 32, 4).transpose(1, 2).reshape(-1)
+
+
 # Maps a sub-byte dtype to a conversion function from the fallback dtype to
 # the sub-byte dtype.  Used by the test framework to produce sample inputs
 # for dtypes that torch.testing cannot generate directly.

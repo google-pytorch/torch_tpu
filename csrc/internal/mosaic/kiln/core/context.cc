@@ -16,6 +16,7 @@
 
 #include "csrc/internal/mosaic/kiln/core/context.h"
 
+#include <cstdint>
 #include <string_view>
 
 #include "absl/log/absl_check.h"
@@ -24,6 +25,7 @@
 #include "csrc/internal/mosaic/kiln/core/literal.h"
 #include "csrc/internal/mosaic/kiln/core/shape.h"
 #include "csrc/internal/mosaic/kiln/core/value_handle.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/IR/ArithAttributes.h"
@@ -37,6 +39,7 @@
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Support/DebugStringHelper.h"
+#include "xla/mosaic/dialect/tpu/tpu_dialect.h"
 
 namespace torch_tpu::kiln::internal {
 namespace {
@@ -157,11 +160,23 @@ mlir::Value EmitCast(mlir::Value value, DType source, DType target) {
 mlir::Value EmitBitcast(mlir::Value value, DType source, DType target) {
   ABSL_CHECK(source.IsIntOrFloat() && target.IsIntOrFloat())  // CRASH_OK
       << "Bitcast() requires integer or floating-point types";
-  ABSL_CHECK_EQ(source.GetIntOrFloatBitWidth(),  // CRASH_OK
-                target.GetIntOrFloatBitWidth())
-      << "Bitcast() requires source and target types to have the same bit "
-         "width";
+  const unsigned src_bits = source.GetIntOrFloatBitWidth();
+  const unsigned dst_bits = target.GetIntOrFloatBitWidth();
   mlir::ImplicitLocOpBuilder& b = CurrentBuilder();
+  if (src_bits != dst_bits) {
+    auto vec_ty = llvm::dyn_cast<mlir::VectorType>(value.getType());
+    ABSL_CHECK(vec_ty != nullptr && vec_ty.getRank() >= 2)  // CRASH_OK
+        << "Cross-bitwidth Bitcast() requires a Tile of rank >= 2";
+    llvm::SmallVector<int64_t, 4> shape(vec_ty.getShape());
+    const int64_t total_bits = shape[shape.size() - 2] * src_bits;
+    ABSL_CHECK_EQ(total_bits % dst_bits, 0)  // CRASH_OK
+        << "Cross-bitwidth Bitcast() requires sublane dim * src_bits to be "
+           "divisible by dst_bits";
+    shape[shape.size() - 2] = total_bits / dst_bits;
+    auto dst_vec_ty =
+        mlir::VectorType::get(shape, ToMlirType(target, b.getContext()));
+    return mlir::tpu::BitcastOp::create(b, dst_vec_ty, value);
+  }
   mlir::Type dst_mlir_type = WithElementType(value.getType(), target);
   if (dst_mlir_type == value.getType()) {
     return value;

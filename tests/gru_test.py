@@ -446,6 +446,68 @@ class GruOpTest(seed_test_utils.RepeatableTest):
     assert_close(out_tpu.cpu(), out_cpu, atol=5e-3, rtol=5e-3)
     assert_close(hy_tpu.cpu(), hy_cpu, atol=5e-3, rtol=5e-3)
 
+  def _assert_bidirectional_backward_parity(
+      self,
+      *,
+      seq_len: int,
+      num_layers: int,
+      batch_first: bool,
+      bias: bool,
+      use_random_grad: bool,
+  ):
+    batch = 3
+    input_size = 8
+    hidden_size = 16
+
+    cpu_gru, tpu_gru = self._create_models(
+        input_size=input_size,
+        hidden_size=hidden_size,
+        num_layers=num_layers,
+        bias=bias,
+        batch_first=batch_first,
+        dtype=torch.float32,
+        bidirectional=True,
+    )
+
+    x_shape = (
+        (batch, seq_len, input_size)
+        if batch_first
+        else (seq_len, batch, input_size)
+    )
+    x_cpu = torch.randn(*x_shape, requires_grad=True)
+    h0_cpu = torch.randn(2 * num_layers, batch, hidden_size, requires_grad=True)
+
+    x_tpu = x_cpu.detach().clone().to("tpu").requires_grad_(True)
+    h0_tpu = h0_cpu.detach().clone().to("tpu").requires_grad_(True)
+
+    out_cpu, hy_cpu = cpu_gru(x_cpu, h0_cpu)
+    out_tpu, hy_tpu = tpu_gru(x_tpu, h0_tpu)
+
+    assert_close(out_tpu.cpu(), out_cpu, atol=5e-3, rtol=5e-3)
+    assert_close(hy_tpu.cpu(), hy_cpu, atol=5e-3, rtol=5e-3)
+
+    if use_random_grad:
+      grad_out_cpu = torch.randn_like(out_cpu)
+      grad_hy_cpu = torch.randn_like(hy_cpu)
+      loss_cpu = (out_cpu * grad_out_cpu).sum() + (hy_cpu * grad_hy_cpu).sum()
+      loss_tpu = (out_tpu * grad_out_cpu.to("tpu")).sum() + (
+          hy_tpu * grad_hy_cpu.to("tpu")
+      ).sum()
+    else:
+      loss_cpu = out_cpu.sum() + hy_cpu.sum()
+      loss_tpu = out_tpu.sum() + hy_tpu.sum()
+    loss_cpu.backward()
+    loss_tpu.backward()
+
+    assert_close(x_tpu.grad.cpu(), x_cpu.grad, atol=5e-3, rtol=5e-3)
+    assert_close(h0_tpu.grad.cpu(), h0_cpu.grad, atol=5e-3, rtol=5e-3)
+
+    for (name_c, p_cpu), (name_t, p_tpu) in zip(
+        cpu_gru.named_parameters(), tpu_gru.named_parameters(), strict=True
+    ):
+      self.assertEqual(name_c, name_t)
+      assert_close(p_tpu.grad.cpu(), p_cpu.grad, atol=5e-2, rtol=5e-2)
+
   def test_bidirectional_training_backward_parity(self):
     """Validates bidirectional GRU training forward and BPTT backward gradients.
 
@@ -466,47 +528,31 @@ class GruOpTest(seed_test_utils.RepeatableTest):
       - Parameter gradients for both forward and reverse directions match CPU
       reference (atol=5e-2).
     """
-    batch = 3
-    seq_len = 10
-    input_size = 8
-    hidden_size = 16
-    num_layers = 1
-
-    cpu_gru, tpu_gru = self._create_models(
-        input_size=input_size,
-        hidden_size=hidden_size,
-        num_layers=num_layers,
-        bias=True,
+    self._assert_bidirectional_backward_parity(
+        seq_len=10,
+        num_layers=1,
         batch_first=False,
-        dtype=torch.float32,
-        bidirectional=True,
+        bias=True,
+        use_random_grad=False,
     )
 
-    x_cpu = torch.randn(seq_len, batch, input_size, requires_grad=True)
-    h0_cpu = torch.randn(2, batch, hidden_size, requires_grad=True)
-
-    x_tpu = x_cpu.detach().clone().to("tpu").requires_grad_(True)
-    h0_tpu = h0_cpu.detach().clone().to("tpu").requires_grad_(True)
-
-    out_cpu, hy_cpu = cpu_gru(x_cpu, h0_cpu)
-    out_tpu, hy_tpu = tpu_gru(x_tpu, h0_tpu)
-
-    assert_close(out_tpu.cpu(), out_cpu, atol=5e-3, rtol=5e-3)
-    assert_close(hy_tpu.cpu(), hy_cpu, atol=5e-3, rtol=5e-3)
-
-    loss_cpu = out_cpu.sum() + hy_cpu.sum()
-    loss_tpu = out_tpu.sum() + hy_tpu.sum()
-    loss_cpu.backward()
-    loss_tpu.backward()
-
-    assert_close(x_tpu.grad.cpu(), x_cpu.grad, atol=5e-3, rtol=5e-3)
-    assert_close(h0_tpu.grad.cpu(), h0_cpu.grad, atol=5e-3, rtol=5e-3)
-
-    for (name_c, p_cpu), (name_t, p_tpu) in zip(
-        cpu_gru.named_parameters(), tpu_gru.named_parameters()
-    ):
-      self.assertEqual(name_c, name_t)
-      assert_close(p_tpu.grad.cpu(), p_cpu.grad, atol=5e-2, rtol=5e-2)
+  @parameterized.named_parameters(
+      ("seq16_seq_first_1layer", 16, 1, False, True),
+      ("seq19_batch_first_1layer", 19, 1, True, True),
+      ("seq19_seq_first_2layers", 19, 2, False, True),
+      ("seq25_batch_first_no_bias", 25, 1, True, False),
+  )
+  def test_bidirectional_multichunk_backward_parity(
+      self, seq_len: int, num_layers: int, batch_first: bool, bias: bool
+  ):
+    """Validates multi-chunk bidirectional GRU forward and BPTT backward parity."""
+    self._assert_bidirectional_backward_parity(
+        seq_len=seq_len,
+        num_layers=num_layers,
+        batch_first=batch_first,
+        bias=bias,
+        use_random_grad=True,
+    )
 
   def test_bidirectional_eval_parity(self):
     """Validates bidirectional GRU inference forward pass across multiple layers.

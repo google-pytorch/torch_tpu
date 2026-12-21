@@ -2,88 +2,88 @@
   "gcs_bucket": "torchtpu-goldens",
   "goldens": {
     "ops_test_gpu_golden0.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden0.gz",
-      "sha256": "471de1f7c5449225ab7132a7bc3283a3d1802a3fe871854e61d8424f2cebe90e"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden0.gz",
+      "sha256": "12408dca0ae5a3668fc6a17fcadacd692da5751f58b1290dd58915c745beed40"
     },
     "ops_test_gpu_golden1.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden1.gz",
-      "sha256": "f90fd2756cae697af29a6c14c3199f5a6f70642a7d6781a2133808ea93c08328"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden1.gz",
+      "sha256": "ca538c143e5f4851612024406e1e98228e297fe92e8f04578f09580e8ac663c3"
     },
     "ops_test_gpu_golden2.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden2.gz",
-      "sha256": "1586c033abb97bb4ebcc0cb6bbc002a1c5731343146c41100e03959adc74c8ae"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden2.gz",
+      "sha256": "bd650f36b38a69f63fc47be1d187b6b6db87654958268871074e398c177c1aaf"
     },
     "ops_test_gpu_golden3.gz": {
-      "gcs_path": "ops_test/20261210_004236/ops_test_gpu_golden3.gz",
-      "sha256": "08c3d6b16dcd8c58fcba5ddeffc14cb40fb73a5da4a26f1afd8dbef4be20e6e1"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden3.gz",
+      "sha256": "29ee6d260d57428b935e3a4540051b9249e15eaa2383417feaaea2cd5fb36865"
     },
     "ops_test_gpu_golden4.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden4.gz",
-      "sha256": "2294b4149dba456ae2734b506d6a4c0010e7b34c48b1df606aac78900ab9712e"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden4.gz",
+      "sha256": "2cfcb5cd69ba16d8205c62ef6526f4d8b9548de3deb65297375d7743e5ce913a"
     },
     "ops_test_gpu_golden5.gz": {
-      "gcs_path": "ops_test/20261210_004236/ops_test_gpu_golden5.gz",
-      "sha256": "6a32e35defda4cdc5d8328c4ee34596e02f04566315713e6d43ce5c91a7f3290"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden5.gz",
+      "sha256": "a5d399feb556034127322dcd76031cadf926468597a706872b718806026d498a"
     },
     "ops_test_gpu_golden_compiled0.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_compiled0.gz",
-      "sha256": "1afe5aa89322bf38920be6a335e42a1398de30432b31d44c5dd6920801fb4e32"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_compiled0.gz",
+      "sha256": "ff33ddb27674cd011900ee1cd383537a7ab4dc20065ada6582aab2f8c0dc480b"
     },
     "ops_test_gpu_golden_compiled1.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_compiled1.gz",
-      "sha256": "c3fa8d2802f4e69241b61692f1264d75b1645e60a1b9281aa0a83f923c866b04"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_compiled1.gz",
+      "sha256": "02671c6bfdcc78b5f159c9c139c16ed7256e56ab677043b192a6699732463696"
     },
     "ops_test_gpu_golden_compiled2.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_compiled2.gz",
-      "sha256": "e2490069b0beed87075f8180a84671069ce1bccf6f6d8630589a5997d0a803b7"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_compiled2.gz",
+      "sha256": "7f5628654145de6a6626efcd4e2d04ff1fe09bdd5c0f342e91d9a264f79719df"
     },
     "ops_test_gpu_golden_compiled3.gz": {
-      "gcs_path": "ops_test/20261210_004236/ops_test_gpu_golden_compiled3.gz",
-      "sha256": "75e526c5ea08110993c9cae09b5073e96f1cd8972c8289ff83d1accfb2c6c0f2"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_compiled3.gz",
+      "sha256": "664cee52b2f3585863a5d67511297c81785dcd1a57308458f785ab784b60ba67"
     },
     "ops_test_gpu_golden_compiled4.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_compiled4.gz",
-      "sha256": "2ee3cda9c5b75625ff85c9fd1b14361ab290a600386fd178da632626e60ca80a"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_compiled4.gz",
+      "sha256": "6eec31445c3c453aff14bd5abc25d9e8e6dc2e9205304cd2d5f5fd4909986976"
     },
     "ops_test_gpu_golden_compiled5.gz": {
-      "gcs_path": "ops_test/20261210_004236/ops_test_gpu_golden_compiled5.gz",
-      "sha256": "24e47609dfbfc4d4b3a462cd72b6b253e26415eb5e90d9b5809893f4cde1a590"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_compiled5.gz",
+      "sha256": "bc6ec40bf6c5cac71622c4a1c971cee9fd8f5130b5c7fc6b64458c7c26b83d71"
     },
     "ops_test_gpu_golden_compiled_hopper0.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_compiled_hopper0.gz",
-      "sha256": "3bc7c83d385edee8f54e0b09f11b6187f4a55b5440a244ece61d971f7fbba197"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_compiled_hopper0.gz",
+      "sha256": "143835520b3d7e538cb3b4fea50b50082835657c97ca8bb4e6701ff4f8725eb4"
     },
     "ops_test_gpu_golden_grad0.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_grad0.gz",
-      "sha256": "d4ad79d5237a008fe05bad461ef4847790085104d0eb8deb3bd8cee4e543ae99"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_grad0.gz",
+      "sha256": "c89ff568a5bf88c42368dc2cffa099a517dddba212131670ead66356f52f0c18"
     },
     "ops_test_gpu_golden_grad1.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_grad1.gz",
-      "sha256": "b43f366c3aeda58b1be6da767b809c8d4c942a672e25b97ccce6f19aa17232ae"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_grad1.gz",
+      "sha256": "5d8b6d9cc1c295ed619a1e94e4a3df578116926043cb82c043fce605d32fd5c3"
     },
     "ops_test_gpu_golden_grad2.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_grad2.gz",
-      "sha256": "02767d42918cf3b66c2f37c71116459216c344689db37bfc668791ac343c652f"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_grad2.gz",
+      "sha256": "72c725005912d821902d6e274103c188bd359ff23d0a50a589758636e38c351a"
     },
     "ops_test_gpu_golden_grad3.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_grad3.gz",
-      "sha256": "cfff4060501445e5418b2faa0f3131ccde9977f2bea9556a8e5b7c886b5851df"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_grad3.gz",
+      "sha256": "e20cb9e1b758c075b4070cb4ac813877eb7ff1c3f8299122926f26572870b607"
     },
     "ops_test_gpu_golden_grad4.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_grad4.gz",
-      "sha256": "520a0fe138c58df4f9dcaff13d519b57e646ef5218ef6636cc2173e99e7a4988"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_grad4.gz",
+      "sha256": "8eeadf31fddc36df7aefbcd06b48ee9f52643535430fd9875c4e51e1fec6c6fb"
     },
     "ops_test_gpu_golden_grad5.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_grad5.gz",
-      "sha256": "f99d848ed5e2cd97c608ce6b35b0de2e3ab03cfa9a7c35a3cf07ef402321ec12"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_grad5.gz",
+      "sha256": "a35a65530d105e6b4eaec554f3eb92d0abab7592ea498a264ff8e0bb7763f7bf"
     },
     "ops_test_gpu_golden_grad_hopper0.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_grad_hopper0.gz",
-      "sha256": "26d3774922df70a53684cb71d5b5c47a35b5bdc851a8ecd525821444ce880198"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_grad_hopper0.gz",
+      "sha256": "d6684dd1c6c152c9273b755adc8d63472d0d47edfcba62c3a8b3f7a3a758f271"
     },
     "ops_test_gpu_golden_hopper0.gz": {
-      "gcs_path": "ops_test/20261204_193109/ops_test_gpu_golden_hopper0.gz",
-      "sha256": "b716453ebc62161bef2ddd27f1ab273f5b7b1cdc30637bf2f950a087333a5d32"
+      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_hopper0.gz",
+      "sha256": "14a66545f3d530e17c66cb2ab16a781f11303fde766cfc8928a61f7bf1131de8"
     }
   },
   "version": 1

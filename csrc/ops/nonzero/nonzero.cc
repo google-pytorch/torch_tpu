@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -24,11 +25,9 @@
 #include "absl/status/statusor.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
-#include "csrc/common/utils.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/reductions/reductions.h"
 #include "csrc/ops/sort/sort.h"
-#include "csrc/ops/stride/stride_helper.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -52,21 +51,28 @@ absl::StatusOr<mlir::MlirOp> FlattenIfNeeded(mlir::MlirOp input) {
     return input;
   }
 
-  const int64_t num_elements = input_type.getNumElements();
-  return stablehlo::Reshape(input, {num_elements});
+  return Flatten(input);
 }
 
+// Unravels 1D `linear_indices` into `(N, rank)` coordinates for `input`.
+// Precondition: `input` has rank >= 1 and all runtime dimension sizes > 0.
 absl::StatusOr<mlir::MlirOp> UnravelIndices(mlir::MlirOp input,
                                             mlir::MlirOp linear_indices) {
   mlir::MlirBuilder& builder = input.getBuilder();
 
   const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
-  const int64_t num_elements = input_type.getNumElements();
+  const int64_t rank = input_type.getRank();
+  if (rank == 1) {
+    return Unsqueeze(linear_indices, /*dim=*/1);
+  }
+
   const mlir::Type orig_indices_type =
       GetTensorTypeOrDie(linear_indices).getElementType();
+  const absl::StatusOr<int64_t> max_num_elements =
+      NumElements(GetStaticShape(input));
   const bool downcast_to_i32 =
-      num_elements <= std::numeric_limits<int32_t>::max() &&
-      orig_indices_type.isInteger(64);
+      orig_indices_type.isInteger(64) && max_num_elements.ok() &&
+      *max_num_elements <= std::numeric_limits<int32_t>::max();
 
   // On TPU, 64-bit integer division and modulo are not supported natively and
   // get unrolled into extensive emulation loops in XLA, causing severe
@@ -78,20 +84,21 @@ absl::StatusOr<mlir::MlirOp> UnravelIndices(mlir::MlirOp input,
                             linear_indices, mlir::ElementType::I32)
                       : linear_indices;
 
-  Strides strides =
-      CalculateStridesContiguous(CopyIntVector(input_type.getShape()));
-
-  std::vector<mlir::MlirOp> dim_indices(input_type.getRank());
-
-  for (int64_t dim = 0; dim < input_type.getRank(); ++dim) {
-    // Support constant with bounded dynamism
-    mlir::MlirOp stride_constant =
-        MakeConstantLike(working_indices, strides[dim]);
-    mlir::MlirOp div_res = stablehlo::Div(working_indices, stride_constant);
-    mlir::MlirOp dim_constant =
-        MakeConstantLike(div_res, input_type.getShape()[dim]);
-    mlir::MlirOp rem_res = stablehlo::Rem(div_res, dim_constant);
-    TT_ASSIGN_OR_RETURN(dim_indices[dim], Unsqueeze(rem_res, /*dim=*/1));
+  std::vector<mlir::MlirOp> dim_indices(rank);
+  const mlir::Type working_element_type =
+      GetTensorTypeOrDie(working_indices).getElementType();
+  mlir::MlirOp remaining = working_indices;
+  for (int64_t dim = rank - 1; dim >= 0; --dim) {
+    if (dim == 0) {
+      TT_ASSIGN_OR_RETURN(dim_indices[0], Unsqueeze(remaining, /*dim=*/1));
+      break;
+    }
+    mlir::MlirOp dim_size = GetNumElements(input, working_element_type, {dim});
+    TT_ASSIGN_OR_RETURN(mlir::MlirOp dim_size_bcast,
+                        BroadcastIfNeeded(dim_size, remaining));
+    mlir::MlirOp coord = stablehlo::Rem(remaining, dim_size_bcast);
+    remaining = stablehlo::Div(remaining, dim_size_bcast);
+    TT_ASSIGN_OR_RETURN(dim_indices[dim], Unsqueeze(coord, /*dim=*/1));
   }
 
   mlir::MlirOp indices =
@@ -219,6 +226,20 @@ absl::StatusOr<mlir::MlirOp> BuildNonzeroShlo(int64_t output_size,
                         {output_size, input_type.getRank()});
   }
 
+  if (!input_type.hasStaticShape()) {
+    // Check the flattened upper bound before Flatten/Slice, since Flatten
+    // accumulates bounds in int (narrowing products above INT32_MAX) and
+    // MakeStaticAtBounds encodes them as i32.
+    TT_ASSIGN_OR_RETURN(const int64_t max_num_elements,
+                        NumElements(GetStaticShape(input)));
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Reaching BuildNonzeroShlo in eager
+                   // mode requires allocating a > INT32_MAX-element tensor.
+        max_num_elements <= std::numeric_limits<int32_t>::max(),
+        error::kInvalidArgument)
+        << "expected bounded dynamic tensor element count to fit in int32, got "
+        << max_num_elements;
+  }
+
   // STEP 1:
   // The input tensor is first flattened into a 1D array. A
   // boolean mask is generated, with True values marking the positions of
@@ -238,8 +259,9 @@ absl::StatusOr<mlir::MlirOp> BuildNonzeroShlo(int64_t output_size,
   // STEP 3:
   // Slice to take the first output_size indices.
   mlir::MlirOp input_linear_indices =
-      stablehlo::Slice(sort_shlo_outputs.indices, /*start_indices=*/{0},
-                       /*limit_indices=*/{output_size}, /*stride_indices=*/{1});
+      Slice(sort_shlo_outputs.indices, /*start_indices=*/{0},
+            /*limit_indices=*/{output_size}, /*strides=*/{1},
+            /*out_runtime_sizes=*/{std::nullopt});
 
   // STEP 4:
   // The linear indices are then converted back into multi-dimensional
@@ -255,6 +277,8 @@ absl::StatusOr<mlir::MlirOp> BuildNonzeroStaticShlo(int64_t size,
   mlir::MlirBuilder& builder = input.getBuilder();
   const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
   const int64_t rank = input_type.getRank();
+  // TODO: b/598609474 - Support bounded dynamic shapes in
+  // BuildNonzeroStaticShlo.
   const int64_t num_elements = input_type.getNumElements();
 
   if (size == 0 || rank == 0) {

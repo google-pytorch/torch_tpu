@@ -12,15 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Domain experts for this package:
-# yilingyuan
-# zhanyong-wan
-# haifeng-jin
-# cbasile-g
-# ghpvnist
-# adivinpatel04
-# chizhang529
-
 load("//build_files:build_defs.bzl", "torch_tpu_package_end", "torch_tpu_py_library", "torch_tpu_py_test")
 load("//shims/pybind11:pybind.bzl", "pybind_extension")
 

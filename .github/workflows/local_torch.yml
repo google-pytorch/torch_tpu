@@ -32,8 +32,9 @@ on:
     types: [opened, synchronize, reopened, labeled]
   schedule:
     # Stagger the schedule by 30 minutes to reduce contention with other nightly workflows.
-    # Run every 4 hours every day in UTC (starts at 00:30, 04:30, etc.).
+    # Run every 4 hours every day (starts at 00:30, 04:30, etc.).
     - cron: "30 */4 * * *"
+      timezone: "America/Los_Angeles"
 
 permissions:
   contents: read

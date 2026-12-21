@@ -2991,5 +2991,155 @@ TEST(KilnTest, SmemSliceFoldedInsideLoopDominance) {
   EXPECT_THAT(std::move(*kernel).Serialize(), IsOk());
 }
 
+TEST(KilnTest, MemRefCollapseAndExpandDynamicStridedBandDma) {
+  EXPECT_THAT(
+      CreateKernel(
+          GridSpec{.name = "strided_band_dma"}, ScalarPrefetchSpec{i32(3)},
+          InSpec::Hbm(u32({kDynamic, 1, 128})),
+          OutSpec::Hbm(u32({kDynamic, 1, 128})),
+          [](SmemRef meta, HbmRef in, HbmRef out) {
+            const Scalar bands = Load(meta(0));
+            const Scalar width = Load(meta(1));
+            const Scalar stride = Load(meta(2));
+            VmemRef stage = AllocaVmem(u32(512, 1, 128));
+            HbmRef in_bands = in(Slice(0, bands * stride), all, all)
+                                  .Collapse(0, 2)
+                                  .Expand(0, {bands, stride})(
+                                      Slice(0, bands), Slice(0, width), all);
+            VmemRef stage_bands = stage(Slice(0, bands * width), all, all)
+                                      .Collapse(0, 2)
+                                      .Expand(0, {bands, width});
+            SyncCopy(in_bands, stage_bands);
+            HbmRef out_bands = out(Slice(0, bands * stride), all, all)
+                                   .Collapse(0, 2)
+                                   .Expand(0, {bands, stride})(
+                                       Slice(0, bands), Slice(0, width), all);
+            static_assert(
+                std::is_same_v<decltype(Ref(out).Collapse(0, 2)), Ref>);
+            static_assert(
+                std::is_same_v<decltype(Ref(out).Expand(0, {bands, width})),
+                               Ref>);
+            SyncCopy(stage_bands, out_bands);
+          }),
+      IsOkAndMatchesIr(R"(
+    CHECK-LABEL: func.func @strided_band_dma
+    CHECK:         memref.collapse_shape %{{.*}} {{\[\[0, 1\], \[2\]\]}} : memref<?x1x128xi32, #tpu.memory_space<hbm>> into memref<?x128xi32, #tpu.memory_space<hbm>>
+    CHECK:         memref.expand_shape %{{.*}} {{\[\[0, 1\], \[2\]\]}} output_shape [%{{.*}}, %{{.*}}, 128] : memref<?x128xi32, #tpu.memory_space<hbm>> into memref<?x?x128xi32, #tpu.memory_space<hbm>>
+    CHECK:         memref.collapse_shape %{{.*}} {{\[\[0, 1\], \[2\]\]}} : memref<?x1x128xi32, #tpu.memory_space<vmem>> into memref<?x128xi32, #tpu.memory_space<vmem>>
+    CHECK:         memref.expand_shape %{{.*}} {{\[\[0, 1\], \[2\]\]}} output_shape [%{{.*}}, %{{.*}}, 128] : memref<?x128xi32, #tpu.memory_space<vmem>> into memref<?x?x128xi32, #tpu.memory_space<vmem>>
+  )"));
+}
+
+TEST(KilnTest, MemRefExpandPreservesUntouchedDynamicDims) {
+  EXPECT_THAT(
+      CreateKernel(
+          GridSpec{.name = "expand_inner_axis"}, ScalarPrefetchSpec{i32(2)},
+          InSpec::Hbm(u32({kDynamic, kDynamic, 128})),
+          OutSpec::Hbm(u32({kDynamic, kDynamic, 128})),
+          [](SmemRef meta, HbmRef in, HbmRef out) {
+            const Scalar bands = Load(meta(0));
+            const Scalar width = Load(meta(1));
+            HbmRef expanded = in.Expand(1, {bands, width});
+            HbmRef collapsed = expanded.Collapse(1, 3);
+            VmemRef stage = AllocaVmem(u32(64, 128));
+            SyncCopy(collapsed(0), stage(Slice(0, collapsed.Dim(1)), all));
+            SyncCopy(stage(Slice(0, collapsed.Dim(1)), all), out(0));
+          }),
+      IsOkAndMatchesIr(R"(
+    CHECK-LABEL: func.func @expand_inner_axis
+    CHECK:         %[[D0:.*]] = memref.dim %{{.*}}, %c0
+    CHECK:         %[[EXP:.*]] = memref.expand_shape %{{.*}} {{\[\[0\], \[1, 2\], \[3\]\]}} output_shape [%[[D0]], %{{.*}}, %{{.*}}, 128] : memref<?x?x128xi32, #tpu.memory_space<hbm>> into memref<?x?x?x128xi32, #tpu.memory_space<hbm>>
+    CHECK:         memref.collapse_shape %[[EXP]] {{\[\[0\], \[1, 2\], \[3\]\]}} : memref<?x?x?x128xi32, #tpu.memory_space<hbm>> into memref<?x?x128xi32, #tpu.memory_space<hbm>>
+  )"));
+}
+
+TEST(KilnTest, MemRefCollapseAndExpandStaticAndDynamicityCast) {
+  EXPECT_THAT(
+      CreateKernel(
+          GridSpec{.name = "collapse_expand_casts"}, ScalarPrefetchSpec{i32(2)},
+          InSpec::Hbm(u32({kDynamic, 128})), OutSpec::Hbm(u32({64, 128})),
+          [](SmemRef meta, HbmRef in, HbmRef out) {
+            const Scalar bands = Load(meta(0));
+            const Scalar width = Load(meta(1));
+            // Dynamic -> static expand emits a cast to static first.
+            HbmRef in_static = in.Expand(0, {4, 16}).Collapse(0, 2);
+            // Static -> dynamic expand emits a cast to dynamic first.
+            HbmRef out_dyn =
+                out.Collapse(0, 1).Expand(0, {64}).Expand(0, {bands, width});
+            VmemRef stage = AllocaVmem(u32(64, 128));
+            SyncCopy(in_static, stage);
+            SyncCopy(stage.Expand(0, {bands, width}), out_dyn);
+          }),
+      IsOkAndMatchesIr(R"(
+    CHECK-LABEL: func.func @collapse_expand_casts
+    CHECK:         %[[IN_STATIC:.*]] = memref.cast %{{.*}} : memref<?x128xi32, #tpu.memory_space<hbm>> to memref<64x128xi32, #tpu.memory_space<hbm>>
+    CHECK:         %[[IN_EXP:.*]] = memref.expand_shape %[[IN_STATIC]] {{\[\[0, 1\], \[2\]\]}} output_shape [4, 16, 128] : memref<64x128xi32, #tpu.memory_space<hbm>> into memref<4x16x128xi32, #tpu.memory_space<hbm>>
+    CHECK:         memref.collapse_shape %[[IN_EXP]] {{\[\[0, 1\], \[2\]\]}} : memref<4x16x128xi32, #tpu.memory_space<hbm>> into memref<64x128xi32, #tpu.memory_space<hbm>>
+    CHECK:         %[[OUT_DYN:.*]] = memref.cast %{{.*}} : memref<64x128xi32, #tpu.memory_space<hbm>> to memref<?x128xi32, #tpu.memory_space<hbm>>
+    CHECK:         memref.expand_shape %[[OUT_DYN]] {{\[\[0, 1\], \[2\]\]}} output_shape [%{{.*}}, %{{.*}}, 128] : memref<?x128xi32, #tpu.memory_space<hbm>> into memref<?x?x128xi32, #tpu.memory_space<hbm>>
+  )"));
+}
+
+TEST(KilnDeathTest, MemRefCollapseAndExpandValidationErrors) {
+  (void)CreateKernel(
+      GridSpec{.name = "collapse_expand_errors", .grid = {1}},
+      InSpec{u32(8, 128)}, OutSpec{u32(8, 128)}, [](VmemRef in, VmemRef out) {
+        EXPECT_DEATH(static_cast<void>(in.Collapse(-1, 1)),
+                     "start_dim must be non-negative");
+        EXPECT_DEATH(static_cast<void>(in.Collapse(1, 1)),
+                     "requires start_dim < end_dim");
+        EXPECT_DEATH(static_cast<void>(in.Collapse(0, 3)),
+                     "end_dim 3 out of bounds");
+        EXPECT_DEATH(static_cast<void>(in.Expand(-1, {2, 4})),
+                     "axis must be non-negative");
+        EXPECT_DEATH(static_cast<void>(in.Expand(2, {2, 4})),
+                     "axis 2 out of bounds");
+        EXPECT_DEATH(static_cast<void>(in.Expand(0, {})),
+                     "requires at least one dimension");
+        EXPECT_DEATH(static_cast<void>(in.Expand(0, {kDynamic, 4})),
+                     "Pass a runtime Scalar for dynamic dims");
+        EXPECT_DEATH(static_cast<void>(in.Expand(0, {3, 3})),
+                     "product of dims \\(9\\) must equal dimension 0 size "
+                     "\\(8\\)");
+        Store(out, Load(in));
+      });
+}
+
+TEST(KilnTest, CrossBitwidthTileBitcast) {
+  EXPECT_THAT(
+      CreateKernel(GridSpec{.name = "cross_bitwidth_bitcast", .grid = {1}},
+                   InSpec{u32(16, 128)}, OutSpec{u32(16, 128)},
+                   [](VmemRef in, VmemRef out) {
+                     Store(out, Load(in).Bitcast(bf16).Bitcast(u32));
+                   }),
+      IsOkAndMatchesIr(R"(
+    CHECK-LABEL: func.func @cross_bitwidth_bitcast
+    CHECK:         %[[X:.*]] = vector.load %{{.*}} : memref<16x128xi32, #tpu.memory_space<vmem>>, vector<16x128xi32>
+    CHECK:         %[[B:.*]] = tpu.bitcast %[[X]] : vector<16x128xi32> -> vector<32x128xbf16>
+    CHECK:         %[[W:.*]] = tpu.bitcast %[[B]] : vector<32x128xbf16> -> vector<16x128xi32>
+    CHECK:         tpu.vector_store %{{.*}}[{{.*}}], %[[W]]
+  )"));
+}
+
+TEST(KilnDeathTest, CrossBitwidthBitcastValidationErrors) {
+  EXPECT_THAT(
+      CreateKernel(
+          GridSpec{.name = "cross_bitwidth_bitcast_errors", .grid = {1}},
+          InSpec{u32(8, 128)}, OutSpec{u32(8, 128)},
+          [](VmemRef in, VmemRef out) {
+            EXPECT_DEATH(static_cast<void>(I32(0).Bitcast(bf16)),
+                         "Cross-bitwidth Bitcast\\(\\) requires a Tile of "
+                         "rank >= 2");
+            EXPECT_DEATH(static_cast<void>(Zeros(u32(128)).Bitcast(bf16)),
+                         "Cross-bitwidth Bitcast\\(\\) requires a Tile of "
+                         "rank >= 2");
+            EXPECT_DEATH(static_cast<void>(Zeros(bf16(3, 128)).Bitcast(u32)),
+                         "Cross-bitwidth Bitcast\\(\\) requires sublane dim "
+                         "\\* src_bits to be divisible by dst_bits");
+            Store(out, Load(in));
+          }),
+      IsOk());
+}
+
 }  // namespace
 }  // namespace torch_tpu::kiln

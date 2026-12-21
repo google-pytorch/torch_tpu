@@ -80,6 +80,11 @@ absl::Status GetActiveGraphCaptureError();
 absl::Status ValidateGraphCaptureStream(DeviceStreamId capture_stream,
                                         DeviceStreamId stream);
 
+// Returns the error for using the contents of a tensor that a graph capture in
+// progress read or wrote: until the capture ends, its contents are only known
+// to the captured graph.
+absl::Status TensorAccessedByGraphCaptureError();
+
 namespace internal {
 
 // Atomically checks that no process-wide graph capture is active, invokes
@@ -96,9 +101,9 @@ void ClearActiveGraphCaptureWithLock(absl::FunctionRef<void()> clear_streams);
 
 // Registers a callback invoked (after releasing the active-capture mutex)
 // whenever `ClearActiveGraphCaptureWithLock()` runs, receiving the capture ID
-// that was active if any. Used by `graph_capture_storage` to reset storage
-// tracking on `ClearAllStreams()` without introducing a BUILD cycle or
-// inverting lock order.
+// that was active if any. Used by subscribers such as `graph_capture_storage`
+// and `device_gen_impl` to reset capture tracking on `ClearAllStreams()`
+// without introducing a BUILD cycle or inverting lock order.
 void RegisterGraphCaptureClearHook(
     void (*hook)(std::optional<uint64_t> cleared_capture_id));
 
