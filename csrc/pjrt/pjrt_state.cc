@@ -423,6 +423,10 @@ absl::StatusOr<absl_nonnull std::shared_ptr<xla::PjRtClient>>
 PjrtBackend::GetSharedClient() {
   TT_RETURN_IF_ERROR(EnsureInitialized());
   absl::ReaderMutexLock lock(mutex_);
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Only reachable if Shutdown() races
+                 // with a successful EnsureInitialized().
+      client_ != nullptr, error::kInternal)
+      << "PjRt client is not initialized";
   return client_;
 }
 
