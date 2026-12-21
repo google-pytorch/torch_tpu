@@ -414,8 +414,13 @@ class CompilationCache {
   // Returns the singleton cache instance without performing full internal
   // initialization. Unlike GetInstance(), this function doesn't acquire any
   // locks.
-  [[nodiscard]] static absl_nonnull std::unique_ptr<CompilationCache>&
+  [[nodiscard]] static absl_nullable std::unique_ptr<CompilationCache>&
   GetInstanceNoLock();
+
+  // Tries to evict `key` from whichever tier-1 cache holds it. Returns true if
+  // the key was evicted or already absent; false if still in flight.
+  [[nodiscard]] bool TryEvictKeyLocked(const CompilationCacheKey& key)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(cache_mutex_);
 
   // Ensures that the internal resources (like thread pools) of the compilation
   // cache are initialized. This method is idempotent and is triggered by any
@@ -463,6 +468,16 @@ class CompilationCache {
   using BoundedDynamicCache =
       absl::flat_hash_map<ExtentlessKey, std::vector<BoundedDynamicCacheEntry>,
                           ExtentlessKey::Hash>;
+
+  // Looks up a compatible bounded dynamic cache entry in `dynamic_it` and
+  // returns its middle executable lookup if found.
+  std::optional<absl::StatusOr<CacheLookupInternal>>
+  TryLookupBoundedDynamicEntryLocked(const CompilationCacheKey& key,
+                                     const std::vector<Shape>& input_shapes,
+                                     const std::vector<Shape>& output_shapes,
+                                     BoundedDynamicCache::iterator dynamic_it)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(cache_mutex_);
+
   // Retrieves the bounded dynamic cache entries that match this key. If the
   // key is not found in the bounded dynamic cache, returns nullopt.
   std::optional<BoundedDynamicCache::iterator> GetBoundedDynamicCacheEntries(
@@ -620,8 +635,10 @@ class CompilationCache {
       const CompilationCacheKey& key, absl::StatusOr<std::string> read_result,
       LoadedExecutableBuilder executable_builder,
       UniqueCompileOptions compile_options,
-      const std::optional<xla::PjRtDeviceDimensions>& subslice_origin)
-      ABSL_LOCKS_EXCLUDED(cache_mutex_);
+      const std::optional<xla::PjRtDeviceDimensions>& subslice_origin,
+      const std::optional<xla::PjRtDeviceDimensions>& subslice_bounds,
+      const std::optional<std::vector<int64_t>>&  // INT_VEC_OK
+          resolved_device_assignment) ABSL_LOCKS_EXCLUDED(cache_mutex_);
 
   // After a tier-3 read timeout, races a backup local compilation against the
   // in-flight tier-3 read sharing rendezvous `state` and returns the winner.
@@ -638,8 +655,10 @@ class CompilationCache {
       const CompilationCacheKey& key,
       LoadedExecutableBuilder executable_builder,
       UniqueCompileOptions compile_options,
-      const std::optional<xla::PjRtDeviceDimensions>& subslice_origin)
-      ABSL_LOCKS_EXCLUDED(cache_mutex_);
+      const std::optional<xla::PjRtDeviceDimensions>& subslice_origin,
+      const std::optional<xla::PjRtDeviceDimensions>& subslice_bounds,
+      const std::optional<std::vector<int64_t>>&  // INT_VEC_OK
+          resolved_device_assignment) ABSL_LOCKS_EXCLUDED(cache_mutex_);
 
   // Writes the executable (or raw tier-3 bytes when present) to tier-2,
   // releases `lock`, and records tier-2 write stats on the tier-1 entry.
@@ -660,8 +679,8 @@ class CompilationCache {
   //  - `key` is not in the tier-2 cache.
   //  - `cache_mutex_` is not held.
   //  - `lock` is the lock for the tier-2 cache entry for `key` and held.
-  // `subslice_origin` is where a tier-3 cached executable is loaded (see
-  // GetSubsliceOrigin).
+  // `subslice_origin` and `subslice_bounds` record where a tier-3 cached
+  // executable is loaded (see GetSubslicePlacement).
   // After the compilation is done successfully, the cache entry for `key` will
   // be updated with the compiled executable.
   void GetFromTier3OrCompile(
@@ -669,6 +688,9 @@ class CompilationCache {
       LoadedExecutableBuilder executable_builder,
       UniqueCompileOptions compile_options,
       const std::optional<xla::PjRtDeviceDimensions>& subslice_origin,
+      const std::optional<xla::PjRtDeviceDimensions>& subslice_bounds,
+      const std::optional<std::vector<int64_t>>&  // INT_VEC_OK
+          resolved_device_assignment,
       Tier2CacheEntryLock& lock, absl::Time request_start)
       ABSL_LOCKS_EXCLUDED(cache_mutex_);
 

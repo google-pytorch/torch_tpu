@@ -83,7 +83,7 @@ csrc/api/tensor_buffer.cc: {total: 3, infeasible: 3}
 csrc/common/aten_utils.cc: {total: 4, infeasible: 0}
 csrc/common/aten_utils.h: {total: 6, infeasible: 1}
 csrc/common/cache_key.cc: {total: 3, infeasible: 3}
-csrc/common/compilation.cc: {total: 4, infeasible: 2}
+csrc/common/compilation.cc: {total: 6, infeasible: 4}
 csrc/common/compilation_cache.cc: {total: 2, infeasible: 1}
 csrc/common/compilation_cache_test_utils.cc: {total: 1, infeasible: 1}
 csrc/common/compilation_cache_utils.cc: {total: 1, infeasible: 1}
