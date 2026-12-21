@@ -2835,6 +2835,43 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
           atol=1e-12,
       )
 
+  def test_sigmoid_backward_broadcast_mixed_and_empty_out(self):
+    # 1. Broadcasted shapes
+    grad_bcast = torch.randn(2, 3, dtype=torch.float32)
+    out_bcast = torch.sigmoid(torch.randn(1, 3, dtype=torch.float32))
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.ops.aten.sigmoid_backward(
+            grad_bcast.to(device), out_bcast.to(device)
+        )
+    )
+
+    # 2. Empty pre-allocated grad_input resized by .grad_input
+    def run_out(device):
+      grad_in = torch.empty(0, dtype=torch.float32, device=device)
+      torch.ops.aten.sigmoid_backward.grad_input(
+          grad_bcast.to(device), out_bcast.to(device), grad_input=grad_in
+      )
+      return grad_in
+
+    self.assert_close_tpu_vs_cpu(run_out)
+
+    # 3. Mixed dtypes (float64 + float32, complex64 + float32, bf16 + float32)
+    for grad_dtype, output_dtype in (
+        (torch.float64, torch.float32),
+        (torch.complex64, torch.float32),
+        (torch.bfloat16, torch.float32),
+    ):
+      with self.subTest(grad_dtype=grad_dtype, output_dtype=output_dtype):
+        grad_output = torch.tensor([1.0, 2.0], dtype=grad_dtype)
+        output = torch.tensor([0.25, 0.5], dtype=output_dtype)
+        self.assert_close_tpu_vs_cpu(
+            lambda device, grad_output=grad_output, output=output: (
+                torch.ops.aten.sigmoid_backward(
+                    grad_output.to(device), output.to(device)
+                )
+            )
+        )
+
   @parameterized.product(
       op_and_domain=[
           ("acos", -0.99, 0.99),
