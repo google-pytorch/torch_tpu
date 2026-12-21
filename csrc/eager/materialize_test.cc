@@ -35,12 +35,17 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "c10/core/Device.h"
+#include "c10/core/Stream.h"
+#include "c10/core/StreamGuard.h"
+#include "c10/core/impl/DeviceGuardImplInterface.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_cache.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/compile_options_key.h"
 #include "csrc/common/context_states.h"
+#include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/shape.h"
@@ -1413,6 +1418,153 @@ TEST_F(MaterializeTest, PropagatesTraceMeProducerConsumerAcrossWorkerThreads) {
                event.stats.at("_ct") == kGenericType &&
                event.stats.at("_c") == compiled_ctx_id;
       }));
+}
+
+TEST_F(MaterializeTest, StreamGuardDoesNotThrowOnMaterializationError) {
+  const EagerMode prev_mode = GetEagerMode();
+  const c10::Device device(GetPrivateUse1DeviceType(), /*index=*/0);
+  const c10::impl::DeviceGuardImplInterface* const impl =
+      c10::impl::getDeviceGuardImpl(GetPrivateUse1DeviceType());
+  ASSERT_NE(impl, nullptr);
+  const c10::Stream default_stream = impl->getDefaultStream(device);
+  const absl::Cleanup restore = [&] {
+    SetEagerMode(prev_mode);
+    ExchangeCurrentStreamId(/*device_index=*/0, default_stream.id());
+  };
+  SetEagerMode(EagerMode::kDeferAndFuse);
+
+  const auto queue_failing_op = [](const std::string_view message,
+                                   const int64_t dim_size)
+      -> absl::StatusOr<std::vector<DeviceBufferRef>> {
+    const ScopedPythonContextCapturer capturer(OpName::kAdd);
+    TT_ASSIGN_OR_RETURN(std::vector<DeviceBufferRef> refs,
+                        DeviceBufferList::CreateDeferred(
+                            OpName::kAdd,
+                            [msg = std::string(message)](
+                                mlir::MlirBuilder&, absl::Span<mlir::MlirOp>)
+                                -> absl::StatusOr<DynamicMlirOpResults> {
+                              return TT_ERROR(error::kInvalidArgument) << msg;
+                            },
+                            /*inputs=*/{}, OpParamCacheKeys::Empty(),
+                            {Shape({dim_size}, mlir::ElementType::F32)}));
+    RecordDeferredOpCreated(refs[0].device_buffer_list());
+    return refs;
+  };
+
+  // 1. Exiting c10::StreamGuard (~InlineStreamGuard is noexcept) with a
+  // failing deferred op must not throw / std::terminate() and must preserve
+  // the error on the exited stream for the next sync.
+  const c10::Stream side_stream = impl->getNewStream(device, /*priority=*/0);
+  std::vector<DeviceBufferRef> guard_failed_refs;
+  {
+    const c10::StreamGuard guard(side_stream);
+    EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), side_stream.id());
+    TT_ASSERT_OK_AND_ASSIGN(guard_failed_refs,
+                            queue_failing_op("stream guard failure", 1));
+  }
+  EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), default_stream.id());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const EventSnapshot guard_snapshot,
+      MaterializeStream(/*device_index=*/0, side_stream.id(),
+                        MaterializationReason::kExplicitSync));
+  EXPECT_THAT(
+      guard_snapshot.Synchronize(),
+      absl_testing::StatusIs(error::kInvalidArgument,
+                             testing::HasSubstr("stream guard failure")));
+  // A subsequent sync on the same stream clears cleanly.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const EventSnapshot clean_snapshot,
+      MaterializeStream(/*device_index=*/0, side_stream.id(),
+                        MaterializationReason::kExplicitSync));
+  EXPECT_THAT(clean_snapshot.Synchronize(), absl_testing::IsOk());
+
+  // 2. Exiting c10::MultiStreamGuard (~InlineMultiStreamGuard is noexcept)
+  // with a failing deferred op must likewise not terminate and preserve errors.
+  const c10::Stream multi_stream = impl->getNewStream(device, /*priority=*/0);
+  std::vector<DeviceBufferRef> multi_failed_refs;
+  {
+    const c10::MultiStreamGuard guard({multi_stream});
+    EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), multi_stream.id());
+    TT_ASSERT_OK_AND_ASSIGN(multi_failed_refs,
+                            queue_failing_op("multi stream guard failure", 2));
+  }
+  EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), default_stream.id());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const EventSnapshot multi_snapshot,
+      MaterializeStream(/*device_index=*/0, multi_stream.id(),
+                        MaterializationReason::kExplicitSync));
+  EXPECT_THAT(
+      multi_snapshot.Synchronize(),
+      absl_testing::StatusIs(error::kInvalidArgument,
+                             testing::HasSubstr("multi stream guard failure")));
+
+  // 3. Direct exchangeStream away from a stream with a failing deferred op
+  // switches cleanly without throwing and defers the error to the old stream.
+  const c10::Stream target_stream = impl->getNewStream(device, /*priority=*/0);
+  TT_ASSERT_OK_AND_ASSIGN(const std::vector<DeviceBufferRef> direct_failed_refs,
+                          queue_failing_op("direct exchange failure", 3));
+  const c10::Stream prev_stream = impl->exchangeStream(target_stream);
+  EXPECT_EQ(prev_stream.id(), default_stream.id());
+  EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), target_stream.id());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const EventSnapshot direct_snapshot,
+      MaterializeStream(/*device_index=*/0, default_stream.id(),
+                        MaterializationReason::kExplicitSync));
+  EXPECT_THAT(
+      direct_snapshot.Synchronize(),
+      absl_testing::StatusIs(error::kInvalidArgument,
+                             testing::HasSubstr("direct exchange failure")));
+  EXPECT_EQ(impl->exchangeStream(default_stream).id(), target_stream.id());
+  EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), default_stream.id());
+  EXPECT_THAT(direct_failed_refs, testing::Not(testing::IsEmpty()));
+}
+
+TEST_F(MaterializeTest, ExchangeStreamAndStreamGuardSucceedDuringFxTrace) {
+  const EagerMode prev_mode = GetEagerMode();
+  const c10::Device device(GetPrivateUse1DeviceType(), /*index=*/0);
+  const c10::impl::DeviceGuardImplInterface* const impl =
+      c10::impl::getDeviceGuardImpl(GetPrivateUse1DeviceType());
+  ASSERT_NE(impl, nullptr);
+  const c10::Stream default_stream = impl->getDefaultStream(device);
+  const absl::Cleanup restore = [&] {
+    SetEagerMode(prev_mode);
+    ExchangeCurrentStreamId(/*device_index=*/0, default_stream.id());
+  };
+
+  const c10::Stream side_stream = impl->getNewStream(device, /*priority=*/0);
+
+  // Entering and exiting a StreamGuard during FX tracing must not throw,
+  // record a stream error, or corrupt current_stream_ids_.
+  SetEagerMode(EagerMode::kInternalCompileFxGraph);
+  {
+    const c10::StreamGuard guard(side_stream);
+    EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), side_stream.id());
+  }
+  EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), default_stream.id());
+
+  // Entering a StreamGuard before FX tracing and exiting while FX tracing is
+  // active must not std::terminate() or record a stream error.
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  {
+    const c10::StreamGuard guard(side_stream);
+    EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), side_stream.id());
+    SetEagerMode(EagerMode::kInternalCompileFxGraph);
+  }
+  EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), default_stream.id());
+
+  // Verify neither stream received a recorded materialization error during FX
+  // tracing.
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const EventSnapshot default_snapshot,
+      MaterializeStream(/*device_index=*/0, default_stream.id(),
+                        MaterializationReason::kExplicitSync));
+  EXPECT_THAT(default_snapshot.Synchronize(), absl_testing::IsOk());
+  TT_ASSERT_OK_AND_ASSIGN(
+      const EventSnapshot side_snapshot,
+      MaterializeStream(/*device_index=*/0, side_stream.id(),
+                        MaterializationReason::kExplicitSync));
+  EXPECT_THAT(side_snapshot.Synchronize(), absl_testing::IsOk());
 }
 
 }  // namespace

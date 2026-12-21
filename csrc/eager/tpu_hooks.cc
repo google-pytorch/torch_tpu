@@ -31,6 +31,7 @@
 #include "absl/base/nullability.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/time/time.h"
 #include "c10/core/Allocator.h"
 #include "c10/core/Device.h"
@@ -67,6 +68,7 @@
 #include "torch/headeronly/core/DeviceType.h"
 #include "torch/headeronly/core/ScalarType.h"
 #include "torch/headeronly/macros/Export.h"
+#include "xla/future.h"
 #include "xla/pjrt/pjrt_client.h"
 
 namespace torch_tpu {
@@ -293,19 +295,25 @@ c10::Stream TpuDeviceGuardImpl::GetNewStream(c10::Device d,
 
 c10::Stream TpuDeviceGuardImpl::ExchangeStream(c10::Stream s) const {
   ValidateDevice(s.device());
-  c10::StreamId old_stream_id =
-      ExchangeCurrentStreamId(s.device_index(), s.id());
+  const c10::StreamId old_stream_id = GetCurrentStreamId(s.device_index());
   if (s.id() == old_stream_id) {
     // No-op, the stream is already active.
     return s;
   }
 
-  // While a graph capture is active, switch streams without materializing:
-  // deferred ops on capturing streams belong to the graph and must not execute.
-  if (IsGraphCaptureActive()) {
+  // While a graph capture or FX trace is active, switch streams without
+  // materializing: deferred ops on capturing streams belong to the graph and
+  // FX tracing must not execute on device.
+  if (IsGraphCaptureActive() ||
+      GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+    ExchangeCurrentStreamId(s.device_index(), s.id());
     return c10::Stream(c10::Stream::UNSAFE, s.device(), old_stream_id);
   }
 
+  // Do not throw stream-exit materialization errors here: ExchangeStream is
+  // called by PyTorch's noexcept ~InlineStreamGuard / ~InlineMultiStreamGuard
+  // destructors (where throwing invokes std::terminate()). Record any error on
+  // old_stream_id via MarkStreamActive so the next sync surfaces it.
   if (GetBooleanEnvOnce<kTorchTpuInternalBlockOnStreamExitEnvVar>().value_or(
           true)) {
     // Defensively block the calling thread until all deferred ops on the old
@@ -317,23 +325,37 @@ c10::Stream TpuDeviceGuardImpl::ExchangeStream(c10::Stream s) const {
     // inserted automatically (see GlobalCollectivesOrder in events_queue.cc).
     // But it can be enabled for safety at the cost of performance for users
     // with both compiled collectives and multiple uncoordinated streams.
-    TT_ASSIGN_OR_THROW(EventSnapshot snapshot,
-                       MaterializeStream(s.device_index(), old_stream_id,
-                                         MaterializationReason::kExplicitSync));
-    TT_THROW_IF_ERROR(snapshot.BlockUntilStarted());
-    // Because we're dropping this snapshot without returning it to the user,
-    // any errors would be lost if we only chained the OkCallback. To ensure all
-    // errors are raised correctly we inject the full completion future into
-    // the stream so errors are picked up by the next snapshot.
-    internal::MarkStreamActive(s.device_index(), old_stream_id,
-                               snapshot.completion_future());
+    if (const absl::StatusOr<EventSnapshot> snapshot =
+            MaterializeStream(s.device_index(), old_stream_id,
+                              MaterializationReason::kExplicitSync);
+        !snapshot.ok()) {
+      internal::MarkStreamActive(s.device_index(), old_stream_id,
+                                 xla::Future<void>(snapshot.status()));
+    } else {
+      const absl::Status start_status = snapshot->BlockUntilStarted();
+      // Because we're dropping this snapshot without returning it to the user,
+      // any errors would be lost if we only chained the OkCallback. To ensure
+      // all errors are raised correctly we inject the full completion future
+      // (or synchronous start failure) into the stream so errors are picked up
+      // by the next snapshot.
+      internal::MarkStreamActive(s.device_index(), old_stream_id,
+                                 start_status.ok()
+                                     ? snapshot->completion_future()
+                                     : xla::Future<void>(start_status));
+    }
   } else {
     // Exiting a stream context acts as a natural graph break; this ensures that
     // the work created on the old stream will eventually be executed.
-    TT_THROW_IF_ERROR(EagerlyExecuteStream(
-        s.device_index(), old_stream_id, MaterializationReason::kExplicitSync));
+    if (const absl::Status status =
+            EagerlyExecuteStream(s.device_index(), old_stream_id,
+                                 MaterializationReason::kExplicitSync);
+        !status.ok()) {
+      internal::MarkStreamActive(s.device_index(), old_stream_id,
+                                 xla::Future<void>(status));
+    }
   }
 
+  ExchangeCurrentStreamId(s.device_index(), s.id());
   return c10::Stream(c10::Stream::UNSAFE, s.device(), old_stream_id);
 }
 
