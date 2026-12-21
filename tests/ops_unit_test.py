@@ -34003,6 +34003,148 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
     )
     self.assertNotIn("stablehlo.gather", mlir_text)
 
+  def test_cross_entropy_oob_int64_targets_no_i32_aliasing(self):
+    g = torch.Generator().manual_seed(42)
+    num_classes = 6
+    oob_targets = [
+        1 << 32,
+        (1 << 32) + 2,
+        -(1 << 32) + 3,
+        1 << 31,
+        -(1 << 63),
+        (1 << 63) - 1,
+        num_classes,
+        -1,
+    ]
+    all_targets = [0, 3, *oob_targets]
+    logits_2d = torch.randn(len(all_targets), num_classes, generator=g)
+    weight = torch.tensor([0.5, 1.0, 1.5, 2.0, 0.75, 1.25])
+
+    for use_weight in (False, True):
+      w_cpu = weight if use_weight else None
+      w_tpu = weight.to("tpu") if use_weight else None
+      t_tensor = torch.tensor(all_targets, dtype=torch.int64, device="tpu")
+      loss_tpu = torch.nn.functional.cross_entropy(
+          logits_2d.to("tpu"),
+          t_tensor,
+          weight=w_tpu,
+          reduction="none",
+          ignore_index=-100,
+      ).cpu()
+      ref_valid = torch.nn.functional.cross_entropy(
+          logits_2d[:2],
+          torch.tensor(all_targets[:2], dtype=torch.int64),
+          weight=w_cpu,
+          reduction="none",
+          ignore_index=-100,
+      )
+      self.assert_close(
+          golden_result=ref_valid,
+          torch_tpu_result=loss_tpu[:2],
+          rtol=1e-4,
+          atol=1e-4,
+      )
+      self.assertEqual(loss_tpu[2:].tolist(), [0.0] * len(oob_targets))
+
+    # 1D and 3D inputs and custom ignore_index interactions (`-1`, `0`, `1 << 32`).
+    logits_1d = torch.randn(num_classes, generator=g)
+    loss_1d = torch.nn.functional.cross_entropy(
+        logits_1d.to("tpu"),
+        torch.tensor(1 << 32, dtype=torch.int64, device="tpu"),
+        ignore_index=-100,
+    ).cpu()
+    self.assertEqual(loss_1d.item(), 0.0)
+
+    logits_3d = torch.randn(2, num_classes, 2, generator=g)
+    t_3d = torch.tensor(
+        [[0, 1 << 32], [(1 << 32) + 2, -1]], dtype=torch.int64, device="tpu"
+    )
+    loss_3d = torch.nn.functional.cross_entropy(
+        logits_3d.to("tpu"), t_3d, reduction="none", ignore_index=-100
+    ).cpu()
+    ref_3d_00 = torch.nn.functional.cross_entropy(
+        logits_3d[:1, :, :1],
+        torch.tensor([[0]], dtype=torch.int64),
+        reduction="none",
+    )
+    self.assert_close(
+        golden_result=ref_3d_00[0, 0],
+        torch_tpu_result=loss_3d[0, 0],
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    self.assertEqual(loss_3d[0, 1].item(), 0.0)
+    self.assertEqual(loss_3d[1, 0].item(), 0.0)
+    self.assertEqual(loss_3d[1, 1].item(), 0.0)
+
+    for ignore_idx, tgt_list in (
+        (-1, [0, -1, 1 << 32, 3]),
+        (0, [0, 2, 1 << 32, 3]),
+        (1 << 32, [0, 1 << 32, -1, 3]),
+    ):
+      x = logits_2d[:4]
+      got_none = torch.nn.functional.cross_entropy(
+          x.to("tpu"),
+          torch.tensor(tgt_list, dtype=torch.int64, device="tpu"),
+          reduction="none",
+          ignore_index=ignore_idx,
+      ).cpu()
+      expected_indices = [
+          i
+          for i, v in enumerate(tgt_list)
+          if 0 <= v < num_classes and v != ignore_idx
+      ]
+      for idx in expected_indices:
+        ref_elem = torch.nn.functional.cross_entropy(
+            x[idx : idx + 1],
+            torch.tensor([tgt_list[idx]], dtype=torch.int64),
+            reduction="none",
+        )
+        self.assert_close(
+            golden_result=ref_elem[0],
+            torch_tpu_result=got_none[idx],
+            rtol=1e-4,
+            atol=1e-4,
+        )
+      for idx in range(4):
+        if idx not in expected_indices:
+          self.assertEqual(got_none[idx].item(), 0.0)
+
+    # Verify custom ignore_index = 1 << 32 excludes the row from the mean
+    # denominator (divisor is 2, not 3).
+    ref_mean_ignored = torch.nn.functional.cross_entropy(
+        logits_2d[[0, 3]],
+        torch.tensor([0, 3], dtype=torch.int64),
+        reduction="mean",
+    )
+    got_mean_ignored = torch.nn.functional.cross_entropy(
+        logits_2d[[0, 1, 3]].to("tpu"),
+        torch.tensor([0, 1 << 32, 3], dtype=torch.int64, device="tpu"),
+        reduction="mean",
+        ignore_index=1 << 32,
+    ).cpu()
+    self.assert_close(
+        golden_result=ref_mean_ignored,
+        torch_tpu_result=got_mean_ignored,
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+    # Confirm the masked-sum path still avoids stablehlo.gather.
+    x_comp = logits_2d.to("tpu")
+    y_comp = torch.tensor(all_targets, dtype=torch.int64, device="tpu")
+    with torch.no_grad():
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+      ):
+        loss_comp = torch.nn.functional.cross_entropy(
+            x_comp, y_comp, reduction="none"
+        )
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([loss_comp], [x_comp, y_comp])
+    )
+    self.assertNotIn("stablehlo.gather", mlir_text)
+
   @parameterized.product(
       shape=[(100,), (0,), (2, 10, 5), (2, 2, 2, 2), (1, 0, 2)],
       return_inverse=[True, False],
