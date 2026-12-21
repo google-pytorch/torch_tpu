@@ -232,19 +232,47 @@ at::Tensor PyMakePlaceholder(const std::vector<int64_t>& sizes,  // INT_VEC_OK
   return prepared_tensor;
 }
 
+Dimensions ToPhysicalDimensions(absl::Span<const int64_t> sizes,
+                                mlir::ElementType element_type) {
+  Dimensions physical_sizes = CopyIntVector(sizes);
+  const int64_t packing_factor = TorchPackingFactor(element_type);
+  if (packing_factor > 1) {
+    TT_CHECK_THROW(!physical_sizes.empty(), error::kInvalidArgument)
+        << "expected tensors of float4_e2m1fn_x2 dtype to have at least 1 "
+           "dimension, got 0";
+    TT_ASSIGN_OR_THROW(physical_sizes.back(),
+                       SafeMultiply(physical_sizes.back(), packing_factor));
+  }
+  return physical_sizes;
+}
+
 at::Tensor PyMakeDynamicPlaceholder(
     const std::vector<int64_t>& sizes,  // INT_VEC_OK
     at::ScalarType dtype, const TensorBounds& bounds, bool requires_grad,
     bool is_pinned_host) {
   TT_ASSIGN_OR_THROW(const mlir::ElementType element_type,
                      ConvertTo<mlir::ElementType>(dtype));
-  Shape shape(CopyIntVector(sizes), element_type);
+  TT_CHECK_THROW(bounds.dynamic_dims.size() == bounds.upper_bounds.size(),
+                 error::kInvalidArgument)
+      << "expected dimension indices and upper bounds to have the same size, "
+         "got "
+      << bounds.dynamic_dims.size() << " and " << bounds.upper_bounds.size();
+  const int64_t packing_factor = TorchPackingFactor(element_type);
+  Dimensions physical_sizes = ToPhysicalDimensions(sizes, element_type);
+  const int64_t last_dim = static_cast<int64_t>(physical_sizes.size()) - 1;
+  Shape shape(std::move(physical_sizes), element_type);
   shape.dynamic_dimensions().reserve(bounds.dynamic_dims.size());
   for (size_t i = 0; i < bounds.dynamic_dims.size(); ++i) {
-    shape.dynamic_dimensions().push_back(
-        BoundedDynamicDimension{.dimension = bounds.dynamic_dims[i],
-                                .lower_bound = 2,  // Default lower bound
-                                .upper_bound = bounds.upper_bounds[i]});
+    const int64_t dim = bounds.dynamic_dims[i];
+    const int64_t scale =
+        (packing_factor > 1 && dim == last_dim) ? packing_factor : 1;
+    TT_ASSIGN_OR_THROW(const int64_t upper_bound,
+                       SafeMultiply(bounds.upper_bounds[i], scale));
+    shape.dynamic_dimensions().push_back(BoundedDynamicDimension{
+        .dimension = dim,
+        .lower_bound =
+            2,  // Physical XLA lower bound (1 packed FP4 element = 2)
+        .upper_bound = upper_bound});
   }
   TT_ASSIGN_OR_THROW(
       const at::Tensor prepared_tensor,
@@ -962,9 +990,11 @@ std::vector<Shape> MakePadDynamicShapes(
   for (int i = 0; i < tensor_info.size(); ++i) {
     const auto& dynamic_dims = bounds_list[i].dynamic_dims;
     const auto& upper_bounds = bounds_list[i].upper_bounds;
-    Dimensions dims = CopyIntVector(tensor_info[i].shape);
     TT_ASSIGN_OR_THROW(mlir::ElementType element_type,
                        ConvertTo<mlir::ElementType>(tensor_info[i].dtype));
+    const int64_t packing_factor = TorchPackingFactor(element_type);
+    Dimensions dims = ToPhysicalDimensions(tensor_info[i].shape, element_type);
+    const int64_t last_dim = static_cast<int64_t>(dims.size()) - 1;
     Shape shape(dims, element_type);
 
     TT_CHECK_THROW(dynamic_dims.size() == upper_bounds.size(),
@@ -975,20 +1005,24 @@ std::vector<Shape> MakePadDynamicShapes(
 
     for (int j = 0; j < dynamic_dims.size(); ++j) {
       const int64_t dim_index = dynamic_dims[j];
-      const int64_t dim_upper_bound = upper_bounds[j];
+      const int64_t scale =
+          (packing_factor > 1 && dim_index == last_dim) ? packing_factor : 1;
+      TT_ASSIGN_OR_THROW(const int64_t dim_upper_bound,
+                         SafeMultiply(upper_bounds[j], scale));
 
       TT_CHECK_THROW(dim_index >= 0 && dim_index < dims.size(),
                      error::kInvalidArgument)
           << "expected dimension index to be within bounds [0, "
           << dims.size() - 1 << "], got " << dim_index << " for input tensor "
-          << i << " with shape " << ToString(dims);
+          << i << " with shape " << ToString(tensor_info[i].shape);
 
-      const int64_t dim_size = dims[dim_index];
-      TT_CHECK_THROW(dim_upper_bound >= dim_size, error::kInvalidArgument)
+      const int64_t dim_size = tensor_info[i].shape[dim_index];
+      TT_CHECK_THROW(upper_bounds[j] >= dim_size, error::kInvalidArgument)
           << "expected upper bound to be >= the static shape's dimension size, "
              "got upper bound "
-          << dim_upper_bound << " for dimension " << dim_index
-          << " for input tensor " << i << " with shape " << ToString(dims);
+          << upper_bounds[j] << " for dimension " << dim_index
+          << " for input tensor " << i << " with shape "
+          << ToString(tensor_info[i].shape);
 
       shape.dynamic_dimensions().push_back(BoundedDynamicDimension{
           .dimension = dim_index,
@@ -1067,19 +1101,18 @@ SliceSubgraphInputs UnpackSliceInputs(
         << target.size() << " and " << padded.size() << " for tensor index "
         << i;
 
-    Dimensions target_dims = CopyIntVector(target);
-    Dimensions padded_dims = CopyIntVector(padded);
+    TT_ASSIGN_OR_THROW(mlir::ElementType element_type,
+                       internal::ToElementType(input_scalar_types[i]));
+    Dimensions target_dims = ToPhysicalDimensions(target, element_type);
+    Dimensions padded_dims = ToPhysicalDimensions(padded, element_type);
 
     for (size_t j = 0; j < target.size(); ++j) {
       TT_CHECK_THROW(padded[j] >= target[j], error::kInvalidArgument)
           << "expected padded shape dimension sizes to be >= target shape "
              "dimension sizes, got padded shape "
-          << ToString(padded_dims) << " and target shape "
-          << ToString(target_dims) << " for tensor index " << i;
+          << ToString(padded) << " and target shape " << ToString(target)
+          << " for tensor index " << i;
     }
-
-    TT_ASSIGN_OR_THROW(mlir::ElementType element_type,
-                       internal::ToElementType(input_scalar_types[i]));
 
     // Assemble both Shape vectors and primitive vectors in the same pass
     inputs.input_shapes.push_back(Shape(padded_dims, element_type));

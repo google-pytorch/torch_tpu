@@ -19,16 +19,15 @@
 #include <cstdint>
 #include <utility>
 
-#include "ATen/WrapDimUtils.h"
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "absl/status/statusor.h"
 #include "c10/core/ScalarType.h"
-#include "csrc/common/aten_utils.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fixed_size_span.h"
 #include "csrc/common/to_string.h"
+#include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
@@ -52,11 +51,24 @@ at::Tensor SetDimensionLogicalSize(const at::Tensor& input, int64_t dim,
         << ToString(size.scalar_type());
     TT_ASSIGN_OR_THROW(const mlir::ElementType mlir_dtype,
                        ConvertTo<mlir::ElementType>(input.scalar_type()));
-    const auto out_dims = CopyIntVector(input.sizes());
+    const int64_t packing_factor = TorchPackingFactor(mlir_dtype);
+    auto out_dims = CopyIntVector(input.sizes());
+    if (packing_factor > 1 && !out_dims.empty()) {
+      TT_ASSIGN_OR_THROW(out_dims.back(),
+                         SafeMultiply(out_dims.back(), packing_factor));
+    }
+    const bool scale_size =
+        packing_factor > 1 && dim == static_cast<int64_t>(out_dims.size()) - 1;
 
-    auto builder = [dim](FixedSizeSpan<mlir::MlirOp, 2> inputs)
+    auto builder = [dim, packing_factor,
+                    scale_size](FixedSizeSpan<mlir::MlirOp, 2> inputs)
         -> absl::StatusOr<mlir::MlirOp> {
-      return mlir::stablehlo::SetDimensionSize(inputs[0], inputs[1], dim);
+      mlir::MlirOp logical_size = inputs[1];
+      if (scale_size) {
+        logical_size = mlir::stablehlo::Mul(
+            logical_size, MakeConstantLike(logical_size, packing_factor));
+      }
+      return mlir::stablehlo::SetDimensionSize(inputs[0], logical_size, dim);
     };
 
     TT_ASSIGN_OR_THROW(

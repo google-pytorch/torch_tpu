@@ -659,18 +659,26 @@ absl::StatusOr<std::vector<Shape>> GetOutputShapes(
           << dimensions.size() << " and inferred dimensions "
           << result_shape.dimensions().size() << " for output tensor " << i;
 
-      for (size_t j = 0; j < dimensions.size(); ++j) {
+      Dimensions physical_dimensions = CopyIntVector(dimensions);
+      const int64_t packing_factor = TorchPackingFactor(result_shape.dtype());
+      if (packing_factor > 1) {
+        TT_ASSIGN_OR_RETURN(
+            physical_dimensions.back(),
+            SafeMultiply(physical_dimensions.back(), packing_factor));
+      }
+
+      for (size_t j = 0; j < physical_dimensions.size(); ++j) {
         int64_t result_dim = result_shape.dimensions()[j];
-        TT_RET_CHECK(dimensions[j] <= result_dim ||
+        TT_RET_CHECK(physical_dimensions[j] <= result_dim ||
                          result_dim == xla::Shape::kUnboundedSize,
                      error::kInvalidArgument)
             << "expected output shape dimension not to exceed the statically "
                "inferred bound, got output shape "
-            << ToString(dimensions) << " and inferred shape "
+            << ToString(physical_dimensions) << " and inferred shape "
             << ToString(result_shape.dimensions());
       }
 
-      result_shape.dimensions().assign(dimensions.begin(), dimensions.end());
+      result_shape.dimensions() = std::move(physical_dimensions);
     }
 
     result_shape.set_on_device_shape_is_dynamic(shape_spec.is_dynamic);

@@ -1996,6 +1996,72 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     dynamic_output = compiled_fn(dynamic_input)
     self.assertTrue(tpu_torch_compile.is_device_shape_dynamic(dynamic_output))
 
+  @parameterized.named_parameters(
+      ('leading_dim_even', 0, (4, 4), (6, 4)),
+      ('leading_dim_odd', 0, (4, 3), (6, 3)),
+      ('last_dim_even', 1, (4, 4), (4, 6)),
+      ('last_dim_odd', 1, (4, 3), (4, 5)),
+  )
+  def test_dynamic_compile_fp4(self, dynamic_dim, shape1, shape2):
+    torch._dynamo.reset()
+
+    @torch.compile(backend='tpu')
+    def fn(x):
+      return x.clone()
+
+    for idx, shape in enumerate((shape1, shape2)):
+      numel = shape[0] * shape[1]
+      raw = (torch.arange(numel, dtype=torch.uint8) * 17 + idx).reshape(shape)
+      x = raw.view(torch.float4_e2m1fn_x2).to(device='tpu')
+      if idx == 0:
+        torch._dynamo.mark_dynamic(x, dynamic_dim)
+      out = fn(x)
+      self.assertEqual(tuple(out.shape), shape)
+      self.assertEqual(out.dtype, torch.float4_e2m1fn_x2)
+      self.assertTrue(torch.equal(out.cpu().view(torch.uint8), raw))
+
+  @parameterized.named_parameters(
+      ('leading_dim_odd', 0, [4, 3], [8, 3], 8),
+      ('last_dim_odd', 1, [4, 3], [4, 6], 6),
+  )
+  def test_dynamic_pad_and_slice_fp4(
+      self, dynamic_dim, target_shape, padded_shape, upper_bound
+  ):
+    pad_result = tpu_torch_compile.get_dynamic_pad_module(
+        [(target_shape, torch.float4_e2m1fn_x2)],
+        [([dynamic_dim], [upper_bound])],
+    )
+    slice_result = tpu_torch_compile.get_or_compile_slice_module(
+        [target_shape],
+        [padded_shape],
+        [torch.float4_e2m1fn_x2],
+    )
+
+    numel = target_shape[0] * target_shape[1]
+    raw = (torch.arange(numel, dtype=torch.uint8) * 13 + 5).reshape(
+        target_shape
+    )
+    x = raw.view(torch.float4_e2m1fn_x2).to(device='tpu')
+
+    padded = tpu_torch_compile.execute(
+        pad_result.executable,
+        [x],
+        output_shapes=[tpu_torch_compile.OutputShape(is_dynamic=True)],
+    )[0]
+    self.assertEqual(tuple(padded.shape), tuple(padded_shape))
+    self.assertTrue(tpu_torch_compile.is_device_shape_dynamic(padded))
+
+    logical_size = torch.tensor(
+        target_shape[dynamic_dim], dtype=torch.int32, device='tpu'
+    )
+    marked = torch.ops.tpu._set_dimension_logical_size(
+        padded, dynamic_dim, logical_size
+    )
+    sliced = tpu_torch_compile.execute(slice_result.executable, [marked])[0]
+    self.assertEqual(tuple(sliced.shape), tuple(target_shape))
+    self.assertEqual(sliced.dtype, torch.float4_e2m1fn_x2)
+    self.assertTrue(torch.equal(sliced.cpu().view(torch.uint8), raw))
+
   def test_get_dynamic_pad_module(self):
     tensor_info = [([1, 4], torch.int32)]
     bounds_list = [([1], [8])]

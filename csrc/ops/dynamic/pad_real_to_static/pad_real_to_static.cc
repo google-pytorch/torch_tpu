@@ -132,7 +132,12 @@ at::Tensor PadRealToStatic(const at::Tensor& input,
         TT_ASSIGN_OR_THROW(const mlir::ElementType mlir_dtype,
                            ConvertTo<mlir::ElementType>(input.scalar_type()));
 
-        const auto out_dims = CopyIntVector(static_shape);
+        const int64_t packing_factor = TorchPackingFactor(mlir_dtype);
+        auto out_dims = CopyIntVector(static_shape);
+        if (packing_factor > 1 && !out_dims.empty()) {
+          TT_ASSIGN_OR_THROW(out_dims.back(),
+                             SafeMultiply(out_dims.back(), packing_factor));
+        }
         const std::vector<bool> is_dynamic_vec(is_dynamic.begin(),
                                                is_dynamic.end());
 
@@ -144,19 +149,28 @@ at::Tensor PadRealToStatic(const at::Tensor& input,
           all_inputs.push_back(t);
         }
 
-        auto builder = [out_dims, is_dynamic_vec](
+        auto builder = [out_dims, is_dynamic_vec, packing_factor](
                            absl::Span<mlir::MlirOp> inputs,
                            mlir::MlirBuilder& builder) {
-          auto custom_call_op =
-              BuildPadRealToStaticCustomCall(builder, inputs, out_dims);
+          std::vector<mlir::MlirOp> physical_inputs(inputs.begin(),
+                                                    inputs.end());
+          if (packing_factor > 1 && !out_dims.empty()) {
+            const size_t last_dim_input_idx = out_dims.size();
+            mlir::MlirOp factor_const = MakeConstantLike(
+                physical_inputs[last_dim_input_idx], packing_factor);
+            physical_inputs[last_dim_input_idx] = mlir::stablehlo::Mul(
+                physical_inputs[last_dim_input_idx], factor_const);
+          }
+          auto custom_call_op = BuildPadRealToStaticCustomCall(
+              builder, absl::MakeSpan(physical_inputs), out_dims);
 
           mlir::MlirOp current_op(builder, custom_call_op.getResult(0));
 
           // Set dimension sizes for dynamic dimensions
           for (size_t i = 0; i < out_dims.size(); ++i) {
             if (is_dynamic_vec[i]) {
-              current_op = mlir::stablehlo::SetDimensionSize(current_op,
-                                                             inputs[1 + i], i);
+              current_op = mlir::stablehlo::SetDimensionSize(
+                  current_op, physical_inputs[1 + i], i);
             }
           }
           return current_op;
