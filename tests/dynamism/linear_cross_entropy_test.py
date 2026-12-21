@@ -564,6 +564,190 @@ class DynamicLinearCrossEntropyTest(seed_test_utils.RepeatableTest):
 
     self.assertEqual(compile_counter.frame_count, 1)
 
+  def test_linear_cross_entropy_out_of_range_int64_targets_no_i32_aliasing(
+      self,
+  ):
+    """Ensures out-of-range int64 targets never alias valid classes via i32."""
+    x_cpu, w_cpu, b_cpu, cw_cpu, _ = self._make_inputs(
+        4, 8, 6, is_prob=False, seed=99
+    )
+
+    def run_static(
+        targets, *, use_weight: bool, reduction: str = "none", ignore_index=-100
+    ):
+      x = x_cpu.to(self.device).detach().requires_grad_(True)
+      w = w_cpu.to(self.device).detach().requires_grad_(True)
+      b = b_cpu.to(self.device).detach().requires_grad_(True)
+      cw = cw_cpu.to(self.device) if use_weight else None
+      loss = torch.nn.functional.linear_cross_entropy(
+          x,
+          w,
+          targets.to(self.device),
+          linear_bias=b,
+          weight=cw,
+          ignore_index=ignore_index,
+          reduction=reduction,
+          options=torch.nn.LinearCrossEntropyOptions(batch_chunk_size=2),
+      )
+      (loss.sum() if reduction == "none" else loss).backward()
+      return loss.detach().cpu(), x.grad.cpu(), w.grad.cpu(), b.grad.cpu()
+
+    t_wrapped = torch.tensor(
+        [1, 1 << 32, (1 << 32) + 2, -(1 << 32)], dtype=torch.int64
+    )
+    t_oob = torch.tensor([1, -100, -100, -100], dtype=torch.int64)
+    t_aliased = torch.tensor([1, 0, 2, 0], dtype=torch.int64)
+    t_boundaries = torch.tensor(
+        [1 << 31, -(1 << 63), (1 << 63) - 1, -(1 << 32) + 1], dtype=torch.int64
+    )
+    t_equal_c = torch.tensor([6, 6, -1, -1], dtype=torch.int64)
+
+    for use_weight in (False, True):
+      with self.subTest(use_weight=use_weight, reduction="none"):
+        loss_wrapped, gx_wrapped, gw_wrapped, gb_wrapped = run_static(
+            t_wrapped, use_weight=use_weight
+        )
+        loss_oob, gx_oob, gw_oob, gb_oob = run_static(
+            t_oob, use_weight=use_weight
+        )
+        loss_aliased, _, _, _ = run_static(t_aliased, use_weight=use_weight)
+
+        # Out-of-range targets produce zero loss and zero grad directly.
+        self.assertTrue(torch.equal(loss_wrapped[1:], torch.zeros(3)))
+        self.assertTrue(torch.equal(gx_wrapped[1:], torch.zeros(3, 8)))
+        utils.assert_close(loss_wrapped, loss_oob, rtol=1e-4, atol=1e-4)
+        utils.assert_close(gx_wrapped, gx_oob, rtol=1e-4, atol=1e-4)
+        utils.assert_close(gw_wrapped, gw_oob, rtol=1e-4, atol=1e-4)
+        utils.assert_close(gb_wrapped, gb_oob, rtol=1e-4, atol=1e-4)
+        self.assertGreater(
+            (loss_wrapped - loss_aliased).abs().max().item(), 1e-2
+        )
+
+        # Boundary int64 values and target == C must also yield zeros.
+        for t_zero_cases in (t_boundaries, t_equal_c):
+          loss_z, gx_z, _, _ = run_static(t_zero_cases, use_weight=use_weight)
+          self.assertTrue(torch.equal(loss_z, torch.zeros(4)))
+          self.assertTrue(torch.equal(gx_z, torch.zeros(4, 8)))
+
+      for reduction in ("mean", "sum"):
+        with self.subTest(use_weight=use_weight, reduction=reduction):
+          loss_w, gx_w, gw_w, gb_w = run_static(
+              t_wrapped, use_weight=use_weight, reduction=reduction
+          )
+          loss_o, gx_o, gw_o, gb_o = run_static(
+              t_oob, use_weight=use_weight, reduction=reduction
+          )
+          utils.assert_close(loss_w, loss_o, rtol=1e-4, atol=1e-4)
+          utils.assert_close(gx_w, gx_o, rtol=1e-4, atol=1e-4)
+          utils.assert_close(gw_w, gw_o, rtol=1e-4, atol=1e-4)
+          utils.assert_close(gb_w, gb_o, rtol=1e-4, atol=1e-4)
+
+    # Custom ignore_index values (-1, 0, 1 << 32).
+    for ignore_index, t_case, t_ref in (
+        (-1, [1, -1, 1 << 32, -2], [1, -1, -1, -1]),
+        (0, [1, 0, 1 << 32, -(1 << 32)], [1, 0, -1, -1]),
+        (1 << 32, [1, 1 << 32, 2, -1], [1, 1 << 32, 2, 1 << 32]),
+    ):
+      with self.subTest(ignore_index=ignore_index):
+        loss_c, gx_c, gw_c, gb_c = run_static(
+            torch.tensor(t_case, dtype=torch.int64),
+            use_weight=True,
+            ignore_index=ignore_index,
+        )
+        loss_r, gx_r, gw_r, gb_r = run_static(
+            torch.tensor(t_ref, dtype=torch.int64),
+            use_weight=True,
+            ignore_index=ignore_index,
+        )
+        utils.assert_close(loss_c, loss_r, rtol=1e-4, atol=1e-4)
+        utils.assert_close(gx_c, gx_r, rtol=1e-4, atol=1e-4)
+        utils.assert_close(gw_c, gw_r, rtol=1e-4, atol=1e-4)
+        utils.assert_close(gb_c, gb_r, rtol=1e-4, atol=1e-4)
+
+    x10_cpu, w10_cpu, b10_cpu, cw10_cpu, _ = self._make_inputs(
+        4, 8, 10, is_prob=False, seed=101
+    )
+    options = torch.nn.LinearCrossEntropyOptions(
+        batch_chunk_size=2, allow_retain_graph=True
+    )
+
+    for use_weight in (False, True):
+      with self.subTest(dynamic_c=True, use_weight=use_weight):
+
+        def fn(x, w, t, b, cw):
+          return torch.nn.functional.linear_cross_entropy(
+              x,
+              w,
+              t,
+              linear_bias=b,
+              weight=cw,
+              reduction="none",
+              options=options,
+          )
+
+        compile_counter = dynamo_testing.CompileCounterWithBackend("tpu")
+        compiled = torch.compile(fn, backend=compile_counter, fullgraph=True)
+
+        def run_dyn(
+            x_in, w_in, b_in, cw_in, targets, *, weighted: bool, cfn=compiled
+        ):
+          x_tpu = x_in.to(self.device).detach().requires_grad_(True)
+          w_tpu = w_in.to(self.device).detach().requires_grad_(True)
+          b_tpu = b_in.to(self.device).detach().requires_grad_(True)
+          cw_tpu = cw_in.to(self.device) if weighted else None
+          t_tpu = targets.to(self.device)
+          torch._dynamo.mark_dynamic(w_tpu, 0, min=2, max=12)
+          torch._dynamo.mark_dynamic(b_tpu, 0, min=2, max=12)
+          if cw_tpu is not None:
+            torch._dynamo.mark_dynamic(cw_tpu, 0, min=2, max=12)
+          loss = cfn(x_tpu, w_tpu, t_tpu, b_tpu, cw_tpu)
+          loss.sum().backward()
+          return (
+              loss.detach().cpu(),
+              x_tpu.grad.cpu(),
+              w_tpu.grad.cpu(),
+              b_tpu.grad.cpu(),
+          )
+
+        # c=6: target=6 and target=9 are >= c_runtime=6 and yield zero loss/grad.
+        t_wrapped_6 = torch.tensor([1, 1 << 32, 6, 9], dtype=torch.int64)
+        loss_6, gx_6, gw_6, gb_6 = run_dyn(
+            x_cpu, w_cpu, b_cpu, cw_cpu, t_wrapped_6, weighted=use_weight
+        )
+        loss_oob6, gx_oob6, gw_oob6, gb_oob6 = run_dyn(
+            x_cpu, w_cpu, b_cpu, cw_cpu, t_oob, weighted=use_weight
+        )
+        self.assertTrue(torch.equal(loss_6[1:], torch.zeros(3)))
+        self.assertTrue(torch.equal(gx_6[1:], torch.zeros(3, 8)))
+        utils.assert_close(loss_6, loss_oob6, rtol=1e-4, atol=1e-4)
+        utils.assert_close(gx_6, gx_oob6, rtol=1e-4, atol=1e-4)
+        utils.assert_close(gw_6, gw_oob6, rtol=1e-4, atol=1e-4)
+        utils.assert_close(gb_6, gb_oob6, rtol=1e-4, atol=1e-4)
+
+        # c=10 reuses the same compiled graph: target=6 flips to valid, 10 is OOB.
+        t_wrapped_10 = torch.tensor([1, 1 << 32, 6, 10], dtype=torch.int64)
+        t_ref_10 = torch.tensor([1, -100, 6, -100], dtype=torch.int64)
+        loss_10, gx_10, gw_10, gb_10 = run_dyn(
+            x10_cpu,
+            w10_cpu,
+            b10_cpu,
+            cw10_cpu,
+            t_wrapped_10,
+            weighted=use_weight,
+        )
+        loss_ref10, gx_ref10, gw_ref10, gb_ref10 = run_dyn(
+            x10_cpu, w10_cpu, b10_cpu, cw10_cpu, t_ref_10, weighted=use_weight
+        )
+        self.assertGreater(loss_10[2].abs().item(), 1e-2)
+        self.assertTrue(
+            torch.equal(loss_10[torch.tensor([1, 3])], torch.zeros(2))
+        )
+        utils.assert_close(loss_10, loss_ref10, rtol=1e-4, atol=1e-4)
+        utils.assert_close(gx_10, gx_ref10, rtol=1e-4, atol=1e-4)
+        utils.assert_close(gw_10, gw_ref10, rtol=1e-4, atol=1e-4)
+        utils.assert_close(gb_10, gb_ref10, rtol=1e-4, atol=1e-4)
+        self.assertEqual(compile_counter.frame_count, 1)
+
 
 if __name__ == "__main__":
   absltest.main()
