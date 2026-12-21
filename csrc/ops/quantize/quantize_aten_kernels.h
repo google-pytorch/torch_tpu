@@ -17,26 +17,29 @@
 #ifndef TORCH_TPU_CSRC_OPS_QUANTIZE_QUANTIZE_ATEN_KERNELS_H_
 #define TORCH_TPU_CSRC_OPS_QUANTIZE_QUANTIZE_ATEN_KERNELS_H_
 
-#include <cstdint>
-#include <vector>
-
-#include "ATen/core/ATen_fwd.h"
-#include "ATen/core/TensorBody.h"
-#include "c10/core/ScalarType.h"
+#include "ATen/core/dispatch/Dispatcher.h"
+#include "ATen/core/stack.h"
 #include "csrc/common/macro_utils.h"
 
 namespace torch_tpu {
 
 #if TT_TORCH_VERSION_GE(2, 16)
-std::vector<at::Tensor> AtenQuantizeTensor(
-    const at::Tensor& input, at::IntArrayRef dim, int64_t scaling_type,
-    at::ScalarType qdata_dtype, int64_t scaling_algorithm, int64_t swizzle_type,
-    bool scaling_type_use_square_block_size);
-
-std::vector<at::Tensor> AtenQuantizeTensorDual(
-    const at::Tensor& input, at::IntArrayRef dim, int64_t scaling_type,
-    at::ScalarType qdata_dtype, int64_t scaling_algorithm, int64_t swizzle_type,
-    bool scaling_type_use_square_block_size);
+// Boxed PrivateUse1 kernels for `aten::_quantize_tensor` and
+// `aten::_quantize_tensor_dual`. pytorch/pytorch#208182 appended
+// `Tensor[]? precalculated_scale` (and `precalculated_scale_reverse` for dual)
+// to the schemas, so a build or runtime may expose 7, 8 or 9 arguments. A boxed
+// kernel carries no C++ signature, so PyTorch does not check it against the
+// schema during static initialization and the same TorchTPU binary (including
+// an OSS wheel glue built against older headers) works with every variant.
+// TPU only implements MXFP8, which has no outer scales, so a non-None
+// `precalculated_scale*` argument is rejected after the dtype, format, axis
+// and swizzle checks, in the same order as upstream's validation.
+// TODO(b/599494065): Switch back to unboxed kernels once every supported
+// PyTorch pin includes pytorch/pytorch#208182.
+void AtenQuantizeTensorBoxed(const c10::OperatorHandle& op,
+                             torch::jit::Stack* stack);
+void AtenQuantizeTensorDualBoxed(const c10::OperatorHandle& op,
+                                 torch::jit::Stack* stack);
 #endif
 
 }  // namespace torch_tpu

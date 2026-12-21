@@ -11033,7 +11033,7 @@ class TpuProfilerConfigErrorsTest(et.TpuOnlyErrorTestBase):
 
 @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.quantize_tensor")
 class QuantizeTensorTpuErrorsTest(et.TpuOnlyErrorTestBase):
-  """TPU-only bounded-dynamism error tests for aten::_quantize_tensor."""
+  """TPU-only error tests for aten::_quantize_tensor and _quantize_tensor_dual."""
 
   @parameterized.named_parameters(
       dict(
@@ -11086,6 +11086,27 @@ class QuantizeTensorTpuErrorsTest(et.TpuOnlyErrorTestBase):
     compiled = torch.compile(fn, backend="tpu", dynamic=None)
     with et.assert_raises_message(NotImplementedError, tpu=expected_tpu):
       compiled(x)
+
+  @et.why_tpu_only(
+      "CUDA supports 32x32 square scaling in quantize_tensor_dual since"
+      " pytorch/pytorch#207889; TorchTPU does not."
+  )
+  def test_quantize_tensor_dual_rejects_square(self):
+    nn_functional = torch.nn.functional
+    x = torch.empty((64, 64), dtype=torch.bfloat16, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""quantize_tensor_dual(): expected scaling_type_use_square_block_size to be false, got true with swizzle_type=1""",
+    ):
+      nn_functional.quantize_tensor_dual(
+          x,
+          dim=(-2, -1),
+          scaling_type=nn_functional.ScalingType.BlockWise1x32,
+          qdata_dtype=torch.float8_e4m3fn,
+          scaling_algorithm=nn_functional.ScalingAlgorithm.MXFP_E8M0_RU,
+          swizzle_type=nn_functional.SwizzleType.SWIZZLE_32_4_4,
+          scaling_type_use_square_block_size=True,
+      )
 
 
 class ScaledMmV2TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):

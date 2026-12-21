@@ -421,7 +421,12 @@ def run_compile_spmd_safe_cloned_buffer_test():
 
   assert len(split_graphs) == 2, f"Expected fwd and bwd, got {split_graphs}"
   forward = split_graphs[0]
-  assert any("aten.clone.default" in ops for ops in forward), forward
+  # The mutated buffer is either cloned (placeholder both mutated and returned)
+  # or written back with `copy` (newer AOTAutograd keeps the mutation in-graph).
+  assert any(
+      "aten.clone.default" in ops or "aten.copy.default" in ops
+      for ops in forward
+  ), forward
   for graph in split_graphs:
     assert len(graph) == 1, f"Expected 1 submodule, got {graph}"
 
