@@ -39,6 +39,7 @@
 #include "csrc/common/utils.h"
 #include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/host_allocator.h"
@@ -155,6 +156,16 @@ absl::Status CopyDeviceBufferRefToCpuPtrImpl(
     return absl::OkStatus();
   }
 
+  // Reject FX trace mode before scheduling the transfer: on the blocking path
+  // below, MaterializeCurrentStream() fails in kInternalCompileFxGraph, which
+  // would leave an already-scheduled D2H callback holding raw `dest_ptr` armed
+  // on `src_buffer_ref` or in flight.
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=GetTransferSyncMode returns kIsolated
+                 // during FX trace
+      GetEagerMode() != EagerMode::kInternalCompileFxGraph,
+      error::kInvalidArgument)
+      << "cannot record EventSnapshot during an FX trace";
+
   // Ensure that src_buffer_ref is materialized.
   std::vector<SharedDeviceBufferList> must_materialize;
   const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
@@ -173,15 +184,28 @@ absl::Status CopyDeviceBufferRefToCpuPtrImpl(
   }
 
   // Schedule the copy from TPU to CPU.
+  const DeviceToHostTransfer::Handle transfer_handle = transfer.GetHandle();
   ScheduleDeviceToHostTransfer(std::move(transfer));
+  // Cancel an unstarted transfer or await an in-flight D2H DMA on error unwind
+  // so callers never free an unpinned `dest_ptr` while DMA or a callback can
+  // still write to it. Because snapshot.Synchronize() already waits on the
+  // transfer future on materialization errors, the kPending cancellation branch
+  // is reachable only if MaterializeCurrentStream() fails (e.g. concurrent
+  // graph capture, GetUniqueDeferredNodes, or EventSnapshot::Record) or if
+  // StreamState::Clear() cancels the unstarted snapshot early.
+  absl::Cleanup cancel_or_await_transfer = [&transfer_handle] {
+    transfer_handle.CancelOrAwait();
+  };
 
   // Then wait for the copy (and materialization, if on the same stream) to
   // complete, returning any errors.
   TT_ASSIGN_OR_RETURN(
-      EventSnapshot snapshot,
+      const EventSnapshot snapshot,
       MaterializeCurrentStream(MaterializationReason::kCpuTransfer,
                                GraphSplitMode::kSplitGraph, must_materialize));
-  return snapshot.Synchronize();
+  TT_RETURN_IF_ERROR(snapshot.Synchronize());
+  std::move(cancel_or_await_transfer).Cancel();
+  return absl::OkStatus();
 }
 
 // Materializes the base buffer of src, and copies it byte-for-byte into dest's

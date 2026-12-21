@@ -540,6 +540,73 @@ TEST_F(MaterializeTest, DeletedLastDeviceOutputResolvesSnapshotOk) {
   EXPECT_EQ(snapshot.Synchronize(), absl::OkStatus());
 }
 
+TEST_F(MaterializeTest,
+       SnapshotAwaitsPendingStreamFuturesOnMaterializationError) {
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+
+  // Enqueue a valid op before the failing op so `materialization_futures` and
+  // `last_device_output` are also populated in the same batch.
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef prior_ref,
+                          CreateIotaOp(/*record_on_stream=*/true, 65536));
+  ASSERT_EQ(InsertGraphBreak(device_index, stream_id,
+                             {prior_ref.device_buffer_list()},
+                             MaterializationReason::kExplicitSync,
+                             GraphSplitMode::kSplitGraph),
+            absl::OkStatus());
+
+  // Enqueue a deferred op that fails during ProcessEagerExecution. Use a
+  // distinct shape and evict the compilation cache so it cannot hit a cached
+  // executable from an earlier test with the same OpName and empty params.
+  CompilationCache::GetInstance().EvictAll();
+  const ScopedPythonContextCapturer capturer(OpName::kAdd);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> failing_refs,
+      DeviceBufferList::CreateDeferred(
+          OpName::kAdd,
+          [](mlir::MlirBuilder&,
+             absl::Span<mlir::MlirOp>) -> absl::StatusOr<DynamicMlirOpResults> {
+            return TT_ERROR(error::kInternal) << "injected lowering failure";
+          },
+          /*inputs=*/{}, OpParamCacheKeys::Empty(),
+          {Shape(Dimensions{7}, mlir::ElementType::F32)}));
+  const DeviceBufferRef& failing_ref = failing_refs[0];
+  RecordDeferredOpCreated(failing_ref.device_buffer_list());
+
+  // Record a pending stream future (as an in-flight D2H/H2D transfer does).
+  auto [promise, pending_future] = xla::MakePromise<void>();
+  internal::MarkStreamActive(device_index, stream_id,
+                             std::move(pending_future));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      EventSnapshot snapshot,
+      MaterializeCurrentStream(MaterializationReason::kExplicitSync,
+                               GraphSplitMode::kSplitGraph,
+                               {failing_ref.device_buffer_list()}));
+  ASSERT_EQ(snapshot.BlockUntilStarted(), absl::OkStatus());
+
+  // Snapshot must remain incomplete until the in-flight future finishes, even
+  // though ProcessEagerExecution already failed.
+  EXPECT_THAT(snapshot.Query(), absl_testing::IsOkAndHolds(false));
+
+  promise.Set(absl::OkStatus());
+  const absl::Status sync_status = snapshot.Synchronize();
+  EXPECT_EQ(sync_status.code(), error::kInternal);
+  EXPECT_THAT(sync_status.message(),
+              testing::HasSubstr("injected lowering failure"));
+
+  TT_ASSERT_OK_AND_ASSIGN(xla::PjRtBuffer* const prior_buf,
+                          prior_ref.AwaitBuffer());
+  EXPECT_TRUE(prior_buf->GetReadyFuture().IsKnownReady());
+  EXPECT_EQ(prior_buf->GetReadyFuture().Await(), absl::OkStatus());
+
+  // Subsequent snapshots on the stream must not see the consumed error again.
+  TT_ASSERT_OK_AND_ASSIGN(
+      EventSnapshot next_snapshot,
+      MaterializeCurrentStream(MaterializationReason::kExplicitSync,
+                               GraphSplitMode::kSplitGraph));
+  EXPECT_EQ(next_snapshot.Synchronize(), absl::OkStatus());
+}
+
 TEST_F(MaterializeTest, CompiledExecutionPreservesPriorLastDeviceOutput) {
   TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef tmp_tc, CreateIotaOp());
   std::optional<DeviceBufferRef> ref_tc = std::move(tmp_tc);
