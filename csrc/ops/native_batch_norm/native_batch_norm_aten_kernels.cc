@@ -17,6 +17,7 @@
 #include "csrc/ops/native_batch_norm/native_batch_norm_aten_kernels.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -362,6 +363,9 @@ absl::Status TpuBatchNormTrainingUpdateStats(
       destinations, out_dtypes, out_dims_list, inputs, OpSplitMode::kNone,
       donated_indices, output_donated);
 
+  internal::ScopedPostponedMaterialization postponed_materialization(
+      autodonated);
+
   std::optional<DeviceBufferRefArray<5>> results;
   TT_ASSIGN_OR_RETURN(results,
                       (DispatchOp<kDynamicSize, 5>(
@@ -371,6 +375,15 @@ absl::Status TpuBatchNormTrainingUpdateStats(
                            .op_param_cache_keys = std::move(param_keys),
                            .donated_indices = std::move(donated_indices),
                            .autodonated = autodonated})));
+  // Validate all defined destinations before mutating any output storage so a
+  // failure on a later destination cannot leave earlier outputs holding a
+  // multi-output op whose donated inputs were never replaced.
+  for (size_t i = 0; i < destinations.size(); ++i) {
+    if (destinations[i].defined()) {
+      TT_RETURN_IF_ERROR(internal::ValidateOutputForAssignment(destinations[i],
+                                                               (*results)[i]));
+    }
+  }
   for (int i = 0; i < 3; ++i) {
     if (outputs[i].defined()) {
       TT_RETURN_IF_ERROR(internal::AssignBufferToOutput(
@@ -387,10 +400,7 @@ absl::Status TpuBatchNormTrainingUpdateStats(
   TT_RETURN_IF_ERROR(AssignBufferToAtTensor(std::move((*results)[4]),
                                             running_variance, output_donated[4],
                                             /*bump_version=*/false));
-  if (autodonated) {
-    TT_RETURN_IF_ERROR(internal::RunPostponedMaterialization());
-  }
-  return absl::OkStatus();
+  return postponed_materialization.Run();
 }
 
 absl::StatusOr<DeviceBufferRefArray<3>> TpuBatchNorm(

@@ -24,6 +24,7 @@
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "c10/util/ArrayRef.h"
 #include "c10/util/Optional.h"
 #include "csrc/common/cache_key.h"
@@ -45,8 +46,16 @@
 #include "xla/xla_data.pb.h"
 
 namespace torch_tpu {
+namespace {
 
-absl::Status ResizeTensor(const at::Tensor& self, c10::IntArrayRef size) {
+struct ResizePlan {
+  Dimensions base_logical_dims;
+  int64_t required_storage_bytes = 0;
+  bool needs_growth = false;
+};
+
+absl::StatusOr<ResizePlan> PlanResizeTensor(const at::Tensor& self,
+                                            c10::IntArrayRef size) {
   // Validate the requested new size against the tensor's logical dtype.
   // Compare the required storage span in bytes (storage_offset plus the new
   // elements when non-empty) against the current physical storage capacity in
@@ -83,14 +92,32 @@ absl::Status ResizeTensor(const at::Tensor& self, c10::IntArrayRef size) {
     TT_ASSIGN_OR_RETURN(required_storage_bytes,
                         SafeAdd(offset_bytes, new_tensor_bytes));
   }
+  const bool needs_growth = required_storage_bytes > old_storage_capacity_bytes;
+  if (needs_growth) {
+    TT_RETURN_IF_ERROR(
+        ValidateStorageResizableDuringGraphCapture(self.storage()));
+  }
+  return ResizePlan{
+      .base_logical_dims = std::move(base_logical_dims),
+      .required_storage_bytes = required_storage_bytes,
+      .needs_growth = needs_growth,
+  };
+}
 
-  if (required_storage_bytes <= old_storage_capacity_bytes) {
+}  // namespace
+
+absl::Status ValidateResizeTensor(const at::Tensor& self,
+                                  c10::IntArrayRef size) {
+  return PlanResizeTensor(self, size).status();
+}
+
+absl::Status ResizeTensor(const at::Tensor& self, c10::IntArrayRef size) {
+  TT_ASSIGN_OR_RETURN(const ResizePlan plan, PlanResizeTensor(self, size));
+  if (!plan.needs_growth) {
     ABSL_VLOG(1) << "[C++ KERNEL AtenResize_] Required storage fits within "
                     "existing capacity. Updating layout on existing tensor "
                     "without allocating new storage.";
   } else {
-    TT_RETURN_IF_ERROR(
-        ValidateStorageResizableDuringGraphCapture(self.storage()));
     TT_ASSIGN_OR_RETURN(DeviceBufferRef base_buffer_ref, GetBaseBuffer(self));
     ABSL_VLOG(1) << "[C++ KERNEL AtenResize_] Resize is growing. Swapping "
                     "tensor storage with a new empty storage.";
@@ -108,7 +135,7 @@ absl::Status ResizeTensor(const at::Tensor& self, c10::IntArrayRef size) {
     // 1 before dividing computes ceil_div without signed overflow near
     // INT64_MAX.
     const int64_t base_elements_needed =
-        1 + (required_storage_bytes - 1) / base_element_size_bytes;
+        1 + (plan.required_storage_bytes - 1) / base_element_size_bytes;
     at::ScalarType base_scalar_type =
         ConvertTo<at::ScalarType>(base_buffer_ref.element_type());
     TT_ASSIGN_OR_RETURN(at::Tensor larger_empty,
@@ -116,10 +143,10 @@ absl::Status ResizeTensor(const at::Tensor& self, c10::IntArrayRef size) {
                                         base_scalar_type, self.device()));
 
     // Take a view on the new tensor corresponding to the existing data.
-    Strides base_strides = CalculateStridesContiguous(base_logical_dims);
+    Strides base_strides = CalculateStridesContiguous(plan.base_logical_dims);
     TT_ASSIGN_OR_RETURN(at::Tensor view_on_empty,
-                        AsStrided(larger_empty, base_logical_dims, base_strides,
-                                  /*storage_offset=*/0));
+                        AsStrided(larger_empty, plan.base_logical_dims,
+                                  base_strides, /*storage_offset=*/0));
 
     // Copy the existing data into the view window. This will leave some
     // elements uninitialized in the resized tensor.

@@ -26,7 +26,6 @@
 #include <vector>
 
 #include "ATen/core/ATen_fwd.h"
-#include "absl/base/optimization.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -311,6 +310,13 @@ absl::Span<const at::Tensor> GetTensorSpan(const OpInputs<kSize>& tensors) {
   }
 }
 
+// Validates that `output` can accept `result_buffer` without mutating any
+// tensor or storage state (checking device/storage, layout/non-overlapping view
+// for in-place writes, resize bounds when shapes differ, and the storage
+// accesses that a graph capture allows).
+absl::Status ValidateOutputForAssignment(const at::Tensor& output,
+                                         const DeviceBufferRef& result_buffer);
+
 // Resizes `output` (if shape differs) and assigns `result_buffer` to it.
 // If `enable_autodonation` is true, then the assignment will attempt to donate
 // the input buffer to the in-place write if it safe to do so. Donation is not
@@ -324,8 +330,10 @@ absl::Status AssignBufferToOutput(
     const at::Tensor& output, DeviceBufferRef result_buffer,
     bool enable_autodonation, VersionBump version_bump = VersionBump::kBump);
 
-// Resizes each defined tensor in `outputs` (if shape differs) and assigns the
-// corresponding result buffer to it.
+// Resizes each tensor in `outputs` (if shape differs) and assigns the
+// corresponding result buffer to it. All outputs must be defined. If there is
+// more than one, all are validated (see ValidateOutputForAssignment) before any
+// is modified.
 absl::Status AssignBuffersToOutputs(
     absl::Span<const at::Tensor> outputs,
     absl::Span<DeviceBufferRef> result_buffers,
@@ -351,10 +359,10 @@ void FilterCowDonatedIndices(absl::Span<const at::Tensor> inputs,
 // `float4_e2m1fn_x2`) is `TorchPackingFactor` times its PyTorch size.
 //
 // Returns true if any buffer was donated. Callers must then create their ops
-// with `autodonated` set and run RunPostponedMaterialization() once all
-// outputs have been assigned. Note that an output's base buffer may be donated
-// to its view-inversion write-back (`output_donated` is set) without any input
-// being donated (`donated_indices` stays empty).
+// with `autodonated` set, under a ScopedPostponedMaterialization whose Run()
+// they call once all outputs have been assigned. Note that an output's base
+// buffer may be donated to its view-inversion write-back (`output_donated` is
+// set) without any input being donated (`donated_indices` stays empty).
 //
 // IMPORTANT: A device buffer CANNOT be donated multiple times. In XLA, each
 // input buffer can be donated to at most ONE output buffer.
@@ -549,6 +557,11 @@ absl::Status DispatchOpOut(NAryMlirOpBuilder<kArity, kNumOutputs> op_builder,
     version_bump = options.version_bump;
   }
 
+  // Resume suspended repeated-ops graph breaks on error. Declared before
+  // `result_bufs` so any failed op's buffers are dropped first.
+  internal::ScopedPostponedMaterialization postponed_materialization(
+      autodonated);
+
   TT_ASSIGN_OR_RETURN(auto result_bufs,
                       (DispatchOp<kArity, kNumOutputs>(
                           std::move(op_builder), inputs, std::move(options))));
@@ -561,10 +574,7 @@ absl::Status DispatchOpOut(NAryMlirOpBuilder<kArity, kNumOutputs> op_builder,
     TT_RETURN_IF_ERROR(internal::AssignBuffersToOutputs(
         outputs_span, absl::MakeSpan(result_bufs), output_donated));
   }
-  if (autodonated) {
-    TT_RETURN_IF_ERROR(internal::RunPostponedMaterialization());
-  }
-  return absl::OkStatus();
+  return postponed_materialization.Run();
 }
 
 // Creates an at::Tensor from an at::Scalar.
