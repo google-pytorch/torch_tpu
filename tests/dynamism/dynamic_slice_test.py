@@ -315,6 +315,7 @@ class HandleSliceLikeOpsPassTest(seed_test_utils.RepeatableTest):
     self.assertLen(bwd_nodes, 1)
     self.assertEqual(bwd_nodes[0].args[3], 4)
 
+    # TODO(b/582377587): Remove when enabling test_dynamic_start_slice_backward.
     # On the dynamic dim the normalized start is symbolic, which the
     # slice_backward lowering must reject instead of lowering it against the
     # upper bound.
@@ -1181,6 +1182,153 @@ class BoundedDynamicSliceTest(seed_test_utils.RepeatableTest):
       fn(x_tpu, k_tpu)
     self.assertIsInstance(cm.exception.inner_exception, NotImplementedError)
     self.assertIn("non-unit step", str(cm.exception.inner_exception))
+
+  @parameterized.named_parameters(
+      (
+          "start_sign_flip",
+          lambda x, a, b: x[:, a.shape[-1] - b.shape[-1] :] * 2.0,
+      ),
+      (
+          "end_sign_flip",
+          lambda x, a, b: x[:, : a.shape[-1] - b.shape[-1]] * 2.0,
+      ),
+  )
+  def test_slice_index_changing_sign_recompiles(
+      self,
+      fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+  ) -> None:
+    """Tests that flipping a symbolic slice bound's sign recompiles cleanly."""
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(fn, backend=counter, dynamic=None)
+    compilations: list[int] = []
+    with torch.no_grad():
+      # Alternates between positive (a > b) and negative (a < b) differences so
+      # Dynamo must recompile on the sign guard rather than reusing the wrong
+      # normalization, and reuse once each sign regime is promoted to dynamic.
+      for x_len, a_len, b_len in (
+          (14, 10, 4),
+          (16, 12, 5),
+          (14, 4, 10),
+          (16, 5, 12),
+          (18, 11, 3),
+      ):
+        x_cpu = torch.arange(2 * x_len, dtype=torch.float32).reshape(2, x_len)
+        a_cpu = torch.ones(1, a_len)
+        b_cpu = torch.ones(1, b_len)
+        before = counter.frame_count
+        out_tpu = fn_tpu(
+            x_cpu.to(self.device), a_cpu.to(self.device), b_cpu.to(self.device)
+        )
+        compilations.append(counter.frame_count - before)
+        utils.assert_close(out_tpu.cpu(), fn(x_cpu, a_cpu, b_cpu))
+    self.assertEqual(compilations, [1, 1, 1, 0, 0])
+
+  @absltest.skip("TODO(b/582377587): Enable with strided slice lowering.")
+  def test_returned_strided_view_reflects_base_mutation(self) -> None:
+    """Tests that a returned step=2 slice observes subsequent base mutation."""
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+      v = x[:, ::2]
+      x.add_(1.0)
+      return v
+
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(fn, backend=counter, dynamic=None)
+    with torch.no_grad():
+      for n in (10, 11, 12, 13, 15):
+        x_cpu = torch.arange(2 * n, dtype=torch.float32).reshape(2, n)
+        x_tpu = x_cpu.clone().to(self.device)
+        torch._dynamo.mark_dynamic(x_tpu, 1, min=6, max=24)
+        out_tpu = fn_tpu(x_tpu)
+        out_cpu = fn(x_cpu)
+        utils.assert_close(out_tpu.cpu(), out_cpu)
+        utils.assert_close(x_tpu.cpu(), x_cpu)
+    self.assertEqual(counter.frame_count, 1)
+
+  @parameterized.named_parameters(
+      ("f32_dst_bf16_src", torch.float32, torch.bfloat16),
+      ("bf16_dst_f32_src", torch.bfloat16, torch.float32),
+  )
+  @absltest.skip("TODO(b/582377587): Enable with slice_scatter lowering.")
+  def test_mixed_dtype_strided_slice_scatter_no_recompile(
+      self, dst_dtype: torch.dtype, src_dtype: torch.dtype
+  ) -> None:
+    """Tests strided slice_scatter when src dtype differs from base dtype."""
+
+    def fn(x: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+      return torch.slice_scatter(x, src, dim=1, start=0, end=x.shape[1], step=2)
+
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(fn, backend=counter, dynamic=None)
+    with torch.no_grad():
+      for n in (10, 11, 12, 13, 15):
+        src_len = (n + 1) // 2
+        x_cpu = torch.arange(2 * n, dtype=dst_dtype).reshape(2, n)
+        src_cpu = (
+            torch.arange(2 * src_len, dtype=src_dtype).reshape(2, src_len)
+            + 10.0
+        )
+        x_tpu = x_cpu.to(self.device)
+        src_tpu = src_cpu.to(self.device)
+        torch._dynamo.mark_dynamic(x_tpu, 1, min=6, max=24)
+        torch._dynamo.mark_dynamic(src_tpu, 1, min=3, max=12)
+        out_tpu = fn_tpu(x_tpu, src_tpu)
+        self.assertEqual(out_tpu.dtype, dst_dtype)
+        utils.assert_close(out_tpu.cpu(), fn(x_cpu, src_cpu))
+    self.assertEqual(counter.frame_count, 1)
+
+  @absltest.skip("TODO(b/582377587): Enable with slice_scatter lowering.")
+  def test_strided_slice_scatter_single_element_src(self) -> None:
+    """Tests strided slice_scatter with length-1 src into dynamic x."""
+
+    def fn(x: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+      return torch.slice_scatter(x, src, dim=1, start=1, end=3, step=2)
+
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(fn, backend=counter, dynamic=None)
+    with torch.no_grad():
+      for n in (8, 9, 12, 15):
+        x_cpu = torch.arange(2 * n, dtype=torch.float32).reshape(2, n)
+        src_cpu = torch.tensor([[100.0], [200.0]], dtype=torch.float32)
+        x_tpu = x_cpu.to(self.device)
+        torch._dynamo.mark_dynamic(x_tpu, 1, min=4, max=24)
+        utils.assert_close(
+            fn_tpu(x_tpu, src_cpu.to(self.device)).cpu(), fn(x_cpu, src_cpu)
+        )
+    self.assertEqual(counter.frame_count, 1)
+
+  @parameterized.named_parameters(
+      ("step1_neg_dynamic_start", lambda x, k: x[:, -k.shape[-1] :] * 2.0),
+      ("step2_dynamic_start", lambda x, k: x[:, k.shape[-1] :: 2] * 2.0),
+  )
+  @absltest.skip(
+      "TODO(b/582377587): Enable once slice_backward supports dynamic start"
+      " via slice_scatter lowering."
+  )
+  def test_dynamic_start_slice_backward(
+      self, fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+  ) -> None:
+    """Tests forward and backward of dynamic-start slicing (step 1 and 2)."""
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(fn, backend=counter, dynamic=None)
+    # Covers all four (n % 2, k_len % 2) parity pairs and both odd/even spans
+    # (n - k_len in [7, 8, 12, 9, 12]).
+    for n, k_len in ((10, 3), (12, 4), (15, 3), (11, 2), (14, 2)):
+      x_base = torch.arange(1, 2 * n + 1, dtype=torch.float32).reshape(2, n)
+      k_cpu = torch.ones(1, k_len)
+      x_cpu = x_base.clone().requires_grad_(True)
+      out_cpu = fn(x_cpu, k_cpu)
+      (out_cpu**2).sum().backward()
+
+      x_tpu = x_base.clone().to(self.device).requires_grad_(True)
+      k_tpu = k_cpu.to(self.device)
+      torch._dynamo.mark_dynamic(x_tpu, 1, min=6, max=24)
+      torch._dynamo.mark_dynamic(k_tpu, 1, min=2, max=8)
+      out_tpu = fn_tpu(x_tpu, k_tpu)
+      utils.assert_close(out_tpu.detach().cpu(), out_cpu.detach())
+      (out_tpu**2).sum().backward()
+      utils.assert_close(x_tpu.grad.cpu(), x_cpu.grad)
+    self.assertEqual(counter.frame_count, 1)
 
 
 if __name__ == "__main__":

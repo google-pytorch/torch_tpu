@@ -684,6 +684,18 @@ class DynamicViewTest(seed_test_utils.RepeatableTest):
               step_size, dtype=torch.float32, device=dev
           ).unfold(0, 4, 1),
       ),
+      # Reachable via standard slice + view (PyTorch test_as_strided.py):
+      # shape (2, s, 2), strides (2*s + 1, 2, 1), where the outer stride is not
+      # divisible by the inner contiguous block stride 2.
+      (
+          "reachable_non_multiple_3d_slice_view",
+          (4, 6),
+          lambda step_size, dev: torch.arange(
+              2 * (2 * step_size + 1), dtype=torch.float32, device=dev
+          )
+          .reshape(2, 2 * step_size + 1)[:, : 2 * step_size]
+          .view(2, step_size, 2),
+      ),
   )
   def test_unsupported_graph_input_view_raises(
       self,
@@ -725,6 +737,207 @@ class DynamicViewTest(seed_test_utils.RepeatableTest):
         torch._dynamo.mark_dynamic(x_tpu, 1, min=4, max=32)  # pylint: disable=protected-access
         out_tpu = compiled_model(x_tpu)
         utils.assert_close(out_tpu.cpu(), model_cpu(x_cpu))
+
+  # TODO(b/582377587): Remove or convert to a positive test when enabling
+  # test_disjoint_aliased_inputs_mutation (synthetic base support).
+  def test_overlapping_aliased_inputs_mutation_raises(self):
+    """Pins current fail-fast error on mutating overlapping aliased inputs."""
+
+    def mutate_aliased(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+      a.add_(1.0)
+      return a + b
+
+    torch._dynamo.reset()
+    fn_tpu = torch.compile(mutate_aliased, backend="tpu", dynamic=None)
+    with torch.no_grad():
+      base_tpu = torch.arange(
+          4 * 32, dtype=torch.float32, device=self.device
+      ).reshape(4, 32)
+      a_tpu = base_tpu[:, :6]
+      b_tpu = base_tpu[:, 2:8]
+      torch._dynamo.mark_dynamic(a_tpu, 1, min=4, max=16)
+      torch._dynamo.mark_dynamic(b_tpu, 1, min=4, max=16)
+      with self.assertRaises(  # ASSERT_RAISES_OK=Negative contract test.
+          torch._dynamo.exc.BackendCompilerFailed
+      ) as cm:
+        fn_tpu(a_tpu, b_tpu)
+    self.assertIsInstance(cm.exception.inner_exception, NotImplementedError)
+    self.assertIn("unhandled SymInt usage", str(cm.exception.inner_exception))
+
+  @absltest.skip(
+      "TODO(b/582377587): Enable once disjoint aliased input mutation"
+      " (synthetic base) is supported."
+  )
+  def test_disjoint_aliased_inputs_mutation(self):
+    """Tests mutating one of two disjoint split views of a dynamic base."""
+
+    def mutate_first_split(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+      q.add_(1.0)
+      return q + k
+
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(mutate_first_split, backend=counter, dynamic=None)
+    with torch.no_grad():
+      for seq_len in (8, 12, 16, 20):
+        qkv_cpu = torch.arange(
+            2 * 3 * seq_len * 4, dtype=torch.float32
+        ).reshape(2, 3 * seq_len, 4)
+        qkv_tpu = qkv_cpu.clone().to(self.device)
+        q_cpu, k_cpu, _ = qkv_cpu.split(seq_len, dim=1)
+        q_tpu, k_tpu, _ = qkv_tpu.split(seq_len, dim=1)
+        out_tpu = fn_tpu(q_tpu, k_tpu)
+        out_cpu = mutate_first_split(q_cpu, k_cpu)
+        utils.assert_close(out_tpu.cpu(), out_cpu)
+        utils.assert_close(qkv_tpu.cpu(), qkv_cpu)
+    self.assertEqual(counter.frame_count, 2)
+
+  @absltest.skip("TODO(b/582377587): Enable with general view decomposition.")
+  def test_broadcast_view_input_inplace_mutation_raises(self):
+    """Tests that in-place write-back to a dynamic stride-0 broadcast raises."""
+
+    def mutate_broadcast(v: torch.Tensor) -> torch.Tensor:
+      v.add_(1.0)
+      return v
+
+    torch._dynamo.reset()
+    fn_tpu = torch.compile(mutate_broadcast, backend="tpu", dynamic=None)
+    with torch.no_grad():
+      base_tpu = torch.arange(8, dtype=torch.float32, device=self.device).view(
+          1, 8
+      )
+      v_tpu = base_tpu.expand(6, 8)
+      torch._dynamo.mark_dynamic(v_tpu, 0, min=2, max=32)
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Negative contract test.
+          RuntimeError,
+          "inplace writes to overlapping views are undefined behavior",
+      ):
+        fn_tpu(v_tpu)
+
+  def test_contiguity_flip_same_shape_unit_slice(self):
+    """Tests inputs flipping between contiguous and sliced non-contiguous."""
+
+    def make_inputs(cols: int, dev: torch.device):
+      base = torch.arange(4 * cols, dtype=torch.float32).reshape(4, cols)
+      return (base[:, :8],), (base.to(dev)[:, :8],)
+
+    # Same shape (4, 8): contiguous stride (8, 1) vs sliced stride (16, 1) each
+    # compile once, then reuse without recompiling.
+    self._assert_view_input_compiles(
+        _add_one, (8, 16, 8, 16), make_inputs, [1, 1, 0, 0]
+    )
+
+  @absltest.skip("TODO(b/582377587): Enable with strided dynamic view support.")
+  def test_contiguity_flip_1d_dynamic_strided(self):
+    """Tests 1-D dynamic input flipping between stride 1 and stride 2."""
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(_add_one, backend=counter, dynamic=None)
+    with torch.no_grad():
+      # Base lengths alternate even/odd (20, 21, 28, 29), producing both even
+      # and odd slice lengths (10, 11, 14, 15) across both stride-1 and
+      # stride-2 inputs.
+      for base_len in (20, 21, 28, 29):
+        n = (base_len + 1) // 2
+        base_cpu = torch.arange(base_len, dtype=torch.float32)
+        base_tpu = base_cpu.to(self.device)
+        contig_cpu, contig_tpu = base_cpu[:n], base_tpu[:n]
+        strided_cpu, strided_tpu = base_cpu[::2], base_tpu[::2]
+        torch._dynamo.mark_dynamic(contig_tpu, 0, min=4, max=32)
+        torch._dynamo.mark_dynamic(strided_tpu, 0, min=4, max=32)
+        utils.assert_close(fn_tpu(contig_tpu).cpu(), _add_one(contig_cpu))
+        utils.assert_close(fn_tpu(strided_tpu).cpu(), _add_one(strided_cpu))
+    # One dynamic compilation for stride-1 and one for stride-2, then reuse.
+    self.assertEqual(counter.frame_count, 2)
+
+  @parameterized.named_parameters(
+      (
+          "view_split_contiguous_dim",
+          lambda x, n: x.expand(n, 4).view(n, 2, 2) + 1.0,
+      ),
+      (
+          "reshape_across_broadcast_dim",
+          lambda x, n: x.expand(n, 4).reshape(2 * n, 2) + 1.0,
+      ),
+  )
+  def test_expand_then_view_or_reshape_dynamic(
+      self,
+      op_fn: Callable[[torch.Tensor, int | torch.SymInt], torch.Tensor],
+  ):
+    """Tests in-graph expand followed by view/reshape on a dynamic dim."""
+    x_cpu = torch.arange(4, dtype=torch.float32).view(1, 4)
+    x_tpu = x_cpu.to(self.device)
+
+    def make_inputs(n: int, dev: torch.device):
+      ref_cpu = torch.ones(n)
+      ref_tpu = ref_cpu.to(dev)
+      torch._dynamo.mark_dynamic(ref_tpu, 0, min=2, max=32)
+      return (x_cpu, ref_cpu), (x_tpu, ref_tpu)
+
+    self._assert_view_input_compiles(
+        lambda x, ref: op_fn(x, ref.shape[0]),
+        (4, 7, 10, 13),
+        make_inputs,
+        [1, 0, 0, 0],
+    )
+
+  def test_out_variant_transposed_view(self):
+    """Tests `out=` writing into a transposed view with dynamic shapes."""
+
+    def add_out(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+      return torch.add(x, 1.0, out=y.T)
+
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fn_tpu = torch.compile(add_out, backend=counter, dynamic=None)
+    with torch.no_grad():
+      for n in (4, 7, 10):
+        x_cpu = torch.arange(n * 6, dtype=torch.float32).reshape(n, 6)
+        y_cpu = torch.zeros(6, n, dtype=torch.float32)
+        y_tpu = y_cpu.clone().to(self.device)
+        x_tpu = x_cpu.to(self.device)
+        torch._dynamo.mark_dynamic(x_tpu, 0, min=2, max=32)
+        torch._dynamo.mark_dynamic(y_tpu, 1, min=2, max=32)
+        out_tpu = fn_tpu(x_tpu, y_tpu)
+        out_cpu = add_out(x_cpu, y_cpu)
+        utils.assert_close(out_tpu.cpu(), out_cpu)
+        utils.assert_close(y_tpu.cpu(), y_cpu)
+    self.assertEqual(counter.frame_count, 1)
+
+  @absltest.skip(
+      "TODO(b/582377587): Enable with SplitCompiler dynamic backward output"
+      " normalization."
+  )
+  def test_saved_noncontiguous_activation_symbolic_stride_backward(self):
+    """Tests backward with a saved permuted activation of symbolic stride."""
+
+    def fwd(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+      h = torch.tanh(x).permute(0, 2, 1)
+      return h @ w
+
+    torch._dynamo.reset()
+    counter = dynamo_testing.CompileCounterWithBackend("tpu")
+    fwd_tpu = torch.compile(fwd, backend=counter, dynamic=None)
+    for n in (10, 14, 18):
+      x_base = torch.randn(2, n, 12)
+      w_base = torch.randn(2, n, 8)
+      x_cpu = x_base.clone().requires_grad_(True)
+      w_cpu = w_base.clone().requires_grad_(True)
+      out_cpu = fwd(x_cpu, w_cpu)
+      out_cpu.sum().backward()
+
+      x_tpu = x_base.clone().to(self.device).requires_grad_(True)
+      w_tpu = w_base.clone().to(self.device).requires_grad_(True)
+      torch._dynamo.mark_dynamic(x_tpu, 1, min=4, max=32)
+      torch._dynamo.mark_dynamic(w_tpu, 1, min=4, max=32)
+      out_tpu = fwd_tpu(x_tpu, w_tpu)
+      utils.assert_close(
+          out_tpu.detach().cpu(), out_cpu.detach(), rtol=3e-2, atol=3e-2
+      )
+      out_tpu.sum().backward()
+      utils.assert_close(x_tpu.grad.cpu(), x_cpu.grad, rtol=3e-2, atol=3e-2)
+      utils.assert_close(w_tpu.grad.cpu(), w_cpu.grad, rtol=3e-2, atol=3e-2)
+    self.assertEqual(counter.frame_count, 1)
 
 
 def _storage_numel(tensor: torch.Tensor) -> int:
