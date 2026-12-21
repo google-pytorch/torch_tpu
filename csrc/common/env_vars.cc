@@ -16,6 +16,7 @@
 
 #include "csrc/common/env_vars.h"
 
+#include <cstddef>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -27,6 +28,7 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/absl_check.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
@@ -67,6 +69,32 @@ void CheckEnvVarNotMemoized(std::string_view name) {
       << " after its value was memoized by GetEnvOnce(). The new value would "
          "be ignored by GetEnvOnce(). If TorchTPU needs to change the env var "
          "at runtime, read it with std::getenv instead of GetEnvOnce().";
+}
+
+bool IsFlagNameChar(const unsigned char c) {
+  return absl::ascii_isascii(c) &&
+         (c == '-' || c == '_' || absl::ascii_isalnum(c));
+}
+
+std::string DecodeQuotedXlaFlag(const std::string_view flags,
+                                const size_t start, const size_t quote_pos,
+                                size_t& pos) {
+  const char quote = flags[quote_pos];
+  std::string decoded(flags.substr(start, quote_pos - start));
+  size_t cur = quote_pos + 1;
+  for (; cur < flags.size() && flags[cur] != quote; ++cur) {
+    char c = flags[cur];
+    if (quote == '"' && c == '\\' && cur + 1 < flags.size()) {
+      ++cur;
+      c = flags[cur];
+    }
+    decoded.push_back(c);
+  }
+  if (cur < flags.size()) {
+    ++cur;
+  }
+  pos = cur;
+  return decoded;
 }
 
 }  // namespace
@@ -150,6 +178,35 @@ static void ExpandRankInEnvVar(const int rank) {
   std::string new_val(env_val);
   absl::StrReplaceAll({{"${RANK}", absl::StrCat(rank)}}, &new_val);
   SafeSetEnv<env_var_name>(new_val);
+}
+
+std::optional<std::string> NextXlaFlagToken(const std::string_view flags,
+                                            size_t& pos) {
+  while (pos < flags.size() &&
+         absl::ascii_isspace(static_cast<unsigned char>(flags[pos]))) {
+    ++pos;
+  }
+  // Match XLA's ParseArgvFromString, which stops at the first token that does
+  // not begin with `-`.
+  if (pos >= flags.size() || flags[pos] != '-') {
+    return std::nullopt;
+  }
+  const size_t start = pos;
+  size_t e = pos;
+  while (e < flags.size() &&
+         internal::IsFlagNameChar(static_cast<unsigned char>(flags[e]))) {
+    ++e;
+  }
+  if (e < flags.size() && flags[e] == '=' && e + 1 < flags.size() &&
+      (flags[e + 1] == '\'' || flags[e + 1] == '"')) {
+    return internal::DecodeQuotedXlaFlag(flags, start, e + 1, pos);
+  }
+  while (e < flags.size() &&
+         !absl::ascii_isspace(static_cast<unsigned char>(flags[e]))) {
+    ++e;
+  }
+  pos = e;
+  return std::string(flags.substr(start, pos - start));
 }
 
 void EnsureRankIsExpandedInEnvVars() {

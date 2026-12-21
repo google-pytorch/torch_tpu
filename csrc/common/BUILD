@@ -400,7 +400,10 @@ torch_tpu_cc_library(
     hdrs = ["compilation_spec.h"],
     deps = [
         ":compile_options_key",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/synchronization",
         "@xla//xla/pjrt:pjrt_executable",
     ],
 )
@@ -464,6 +467,7 @@ torch_tpu_cc_library(
         ":env_vars",
         ":error_utils",
         "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/strings",
         "@xla//xla/client:executable_build_options",
     ],
 )
@@ -539,18 +543,39 @@ torch_tpu_cc_library(
     ],
 )
 
+torch_tpu_cc_library(
+    name = "tpu_subslice_test_helper",
+    testonly = True,
+    hdrs = ["tpu_subslice_test_helper.h"],
+    deps = [
+        ":error_utils",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@xla//xla:shape_util",
+        "@xla//xla:xla_data_proto_cc",
+        "@xla//xla/pjrt:pjrt_client",
+        "@xla//xla/pjrt:pjrt_common",
+        "@xla//xla/pjrt:pjrt_compiler",
+        "@xla//xla/pjrt:pjrt_device_description",
+        "@xla//xla/pjrt:pjrt_device_dimensions",
+        "@xla//xla/runtime:device_id",
+    ],
+)
+
 torch_tpu_cc_test(
     name = "tpu_subslice_utils_test",
     srcs = ["tpu_subslice_utils_test.cc"],
     deps = [
         ":error_utils",
+        ":status_test_utils",
+        ":tpu_subslice_test_helper",
         ":tpu_subslice_utils",
         "//csrc/common:oss_test_main",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
-        "@xla//xla:shape_util",
         "@xla//xla:xla_data_proto_cc",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_common",
@@ -611,7 +636,12 @@ torch_tpu_cc_test(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
+        "@xla//xla:shape_util",
+        "@xla//xla:xla_data_proto_cc",
+        "@xla//xla/hlo/builder:xla_builder",
+        "@xla//xla/hlo/builder:xla_computation",
         "@xla//xla/pjrt:pjrt_client",
+        "@xla//xla/pjrt:pjrt_device_dimensions",
     ],
 )
 
@@ -1776,6 +1806,38 @@ torch_tpu_cc_test(
     ],
 )
 
+# Tests that GetAllowExcessPrecisionUnmemoized parses XLA_FLAGS without
+# expanding `${RANK}` in `XLA_FLAGS` or `LIBTPU_INIT_ARGS`.
+torch_tpu_cc_test(
+    name = "compilation_excess_precision_env_rank_placeholder_test",
+    srcs = ["compilation_excess_precision_env_test.cc"],
+    env = {
+        "EXPECTED_VALUE": "true",
+        "EXPECT_UNEXPANDED_RANK": "true",
+        "LIBTPU_INIT_ARGS": "--log_dir=/tmp/libtpu_${RANK}",
+        "XLA_FLAGS": "--xla_disable_hlo_passes=alice's_pass --xla_dump_to=/tmp/dump_${RANK} --xla_allow_excess_precision=\"true\"",
+    },
+    deps = [
+        ":excess_precision",
+        "//csrc/common:oss_test_main",
+    ],
+)
+
+# Tests that a flag-like token embedded inside a quoted path value is ignored
+# by both the unmemoized and memoized excess precision readers.
+torch_tpu_cc_test(
+    name = "compilation_excess_precision_env_quoted_path_test",
+    srcs = ["compilation_excess_precision_env_test.cc"],
+    env = {
+        "EXPECTED_VALUE": "false",
+        "XLA_FLAGS": "--xla_dump_to=\"/tmp/a --xla_allow_excess_precision=true b\"",
+    },
+    deps = [
+        ":excess_precision",
+        "//csrc/common:oss_test_main",
+    ],
+)
+
 torch_tpu_cc_test(
     name = "compilation_test",
     srcs = ["compilation_test.cc"],
@@ -1786,16 +1848,22 @@ torch_tpu_cc_test(
         "requires-tpu-v5lite",
     ],
     deps = [
+        ":cache_key",
         ":compilation",
+        ":compilation_cache_utils",
         ":compilation_spec",
         ":compilation_test_helper",
+        ":compile_options_key",
         ":context_manager",
+        ":dimension_types",
         ":error_utils",
         ":excess_precision",
         ":fingerprint_utils",
         ":mlir_test_modules",
         ":shape",
         ":status_test_utils",
+        ":tpu_subslice_test_helper",
+        ":tpu_subslice_utils",
         "//csrc/common:oss_test_main",
         "//csrc/eager:device_assignment",
         "//csrc/ops:op_builder_utils",
@@ -1818,6 +1886,7 @@ torch_tpu_cc_test(
         "@xla//xla/hlo/ir:hlo",
         "@xla//xla/pjrt:maybe_owning_mlir_module",
         "@xla//xla/pjrt:pjrt_client",
+        "@xla//xla/pjrt:pjrt_device_dimensions",
         "@xla//xla/pjrt:pjrt_executable",
         "@xla//xla/pjrt/plugin/xla_tpu:xla_tpu_pjrt_client",  # buildcleaner: keep
         "@xla//xla/service:computation_layout",
