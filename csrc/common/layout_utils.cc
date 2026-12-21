@@ -118,9 +118,7 @@ absl::StatusOr<TpuLayout> ResolveTpuLayout(const at::Tensor& tensor) {
     //    element offsets now that the packed dimension size has doubled.
     // 3. Double the storage offset to convert it from packed element offset
     //    to unpacked element offset.
-    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=PyTorch core rejects 0D FP4 tensors
-                   // generally on all devices.
-        !sizes.empty(), error::kInvalidArgument)
+    TT_RET_CHECK(!sizes.empty(), error::kInvalidArgument)
         << "expected float4_e2m1fn_x2 tensors to be at least 1D, "
            "got 0D";
     const int64_t packed_dim = FindFp4PackedDim(tensor);
