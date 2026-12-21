@@ -74,12 +74,17 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/OwningOpRef.h"
+#include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
+#include "mlir/IR/ValueRange.h"
 #include "mlir/IR/Verifier.h"
+#include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "mlir/Support/LLVM.h"
+#include "mlir/Support/TypeID.h"
 #include "mlir/Support/WalkResult.h"
+#include "stablehlo/dialect/ChloOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/dialect/Version.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
@@ -189,7 +194,7 @@ std::complex<T> ToStdComplex(const c10::complex<T>& complex_value) {
 // will skip: i.e. `file.py -> file` and /path/file -> file`.
 std::string GetBasename(std::string_view filename) {
   // Parse fullpath
-  filename = tsl::io::Basename({filename.data(), filename.size()});
+  filename = tsl::io::Basename(filename);
 
   // Parse extension - TSL tools don't support optional extension parsing.
   const auto ext_dot = filename.rfind('.');
@@ -461,6 +466,100 @@ absl::Status ValidateConvolutionBounds(
         << kSupportedBounds;
   }
   return absl::OkStatus();
+}
+
+// Infers the result type of a ragged dot from `lhs`, `rhs`, and `group_sizes`
+// via CHLO's shape inference, attaching `#stablehlo.bounds<...>` encoding when
+// any output dimension is bounded dynamic.
+//
+// Precondition: paired dimensions (batching, contracting and group dimensions)
+// have matching boundedness and upper bounds, so taking batch bounds from `lhs`
+// matches `rhs`.
+absl::StatusOr<mlir::RankedTensorType> InferRaggedDotResultType(
+    mlir::MlirOp lhs, mlir::MlirOp rhs, mlir::MlirOp group_sizes,
+    const mlir::chlo::RaggedDotDimensionNumbersAttr dimension_numbers,
+    const mlir::ArrayAttr precision_config,
+    const mlir::Type result_element_type) {
+  mlir::MLIRContext& ctx = lhs.getContext();
+  mlir::chlo::RaggedDotOp::Properties props;
+  props.ragged_dot_dimension_numbers = dimension_numbers;
+  props.precision_config = precision_config;
+  mlir::Value operands[3] = {lhs.getValue(), rhs.getValue(),
+                             group_sizes.getValue()};
+  llvm::SmallVector<mlir::ShapedTypeComponents, 1> inferred_shapes;
+  mlir::BaseScopedDiagnosticHandler diag_handler(&ctx);
+  const mlir::LogicalResult status =
+      mlir::chlo::RaggedDotOp::inferReturnTypeComponents(
+          &ctx, lhs.getValue().getLoc(), mlir::ValueRange(operands),
+          mlir::DictionaryAttr(),
+          mlir::PropertyRef(
+              mlir::TypeID::get<mlir::chlo::RaggedDotOp::Properties>(), &props),
+          /*regions=*/{}, inferred_shapes);
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=covered in op_builder_utils_test.
+      mlir::succeeded(status) && inferred_shapes.size() == 1,
+      error::kInvalidArgument)
+      << ConsumeMlirDiagnostics(diag_handler,
+                                /*context=*/"failed to infer ragged_dot shape");
+
+  const mlir::ArrayRef<int64_t> inferred_dims = inferred_shapes[0].getDims();
+  if (!llvm::any_of(inferred_dims, mlir::ShapedType::isDynamic)) {
+    return mlir::RankedTensorType::get(inferred_dims, result_element_type);
+  }
+
+  // Match the output dimension order of `inferRaggedDotOutputDimensions` in
+  // ChloOps.cpp.
+  const mlir::RankedTensorType lhs_type = GetTensorTypeOrDie(lhs);
+  const mlir::RankedTensorType rhs_type = GetTensorTypeOrDie(rhs);
+  const mlir::RankedTensorType group_sizes_type =
+      GetTensorTypeOrDie(group_sizes);
+  const stablehlo::Dimensions lhs_dims = GetDimensions(lhs);
+  const stablehlo::Dimensions rhs_dims = GetDimensions(rhs);
+  const stablehlo::Dimensions group_sizes_dims = GetDimensions(group_sizes);
+  const mlir::ArrayRef<int64_t> lhs_batch_dims =
+      dimension_numbers.getLhsBatchingDimensions();
+  const mlir::ArrayRef<int64_t> rhs_batch_dims =
+      dimension_numbers.getRhsBatchingDimensions();
+  const mlir::ArrayRef<int64_t> lhs_contracting_dims =
+      dimension_numbers.getLhsContractingDimensions();
+  const mlir::ArrayRef<int64_t> rhs_contracting_dims =
+      dimension_numbers.getRhsContractingDimensions();
+  const mlir::ArrayRef<int64_t> rhs_group_dims =
+      dimension_numbers.getRhsGroupDimensions();
+  const int64_t lhs_ragged_dim =
+      dimension_numbers.getLhsRaggedDimensions().front();
+
+  llvm::SmallVector<int64_t> bounds;
+  bounds.reserve(inferred_dims.size());
+  auto append_bound = [&bounds](const mlir::RankedTensorType type,
+                                const stablehlo::Dimensions& dims,
+                                const int64_t dim) {
+    bounds.push_back(type.isDynamicDim(dim) ? dims[dim].size
+                                            : mlir::ShapedType::kDynamic);
+  };
+  if (llvm::is_contained(lhs_contracting_dims, lhs_ragged_dim)) {
+    append_bound(group_sizes_type, group_sizes_dims,
+                 group_sizes_type.getRank() - 1);
+  }
+  for (const int64_t dim : lhs_batch_dims) {
+    append_bound(lhs_type, lhs_dims, dim);
+  }
+  for (int64_t i = 0; i < lhs_type.getRank(); ++i) {
+    if (!llvm::is_contained(lhs_batch_dims, i) &&
+        !llvm::is_contained(lhs_contracting_dims, i)) {
+      append_bound(lhs_type, lhs_dims, i);
+    }
+  }
+  for (int64_t i = 0; i < rhs_type.getRank(); ++i) {
+    if (!llvm::is_contained(rhs_batch_dims, i) &&
+        !llvm::is_contained(rhs_contracting_dims, i) &&
+        !llvm::is_contained(rhs_group_dims, i)) {
+      append_bound(rhs_type, rhs_dims, i);
+    }
+  }
+
+  const auto encoding = mlir::stablehlo::TypeExtensionsAttr::get(&ctx, bounds);
+  return mlir::RankedTensorType::get(inferred_dims, result_element_type,
+                                     encoding);
 }
 
 }  // namespace
@@ -1316,6 +1415,23 @@ absl::StatusOr<stablehlo::Dimensions> InferBroadcastDimensions(
     result[res_idx] = dim_a;
   }
   return result;
+}
+
+absl::StatusOr<mlir::MlirOp> RaggedDotLike(
+    mlir::MlirOp lhs, mlir::MlirOp rhs, mlir::MlirOp group_sizes,
+    const mlir::chlo::RaggedDotDimensionNumbersAttr dimension_numbers,
+    const mlir::ArrayAttr precision_config,
+    const std::optional<mlir::ElementType> preferred_element_type) {
+  const mlir::Type result_element_type =
+      preferred_element_type.has_value()
+          ? mlir::getElementType(lhs.getContext(), *preferred_element_type)
+          : GetTensorTypeOrDie(lhs).getElementType();
+  TT_ASSIGN_OR_RETURN(
+      const mlir::RankedTensorType result_type,
+      InferRaggedDotResultType(lhs, rhs, group_sizes, dimension_numbers,
+                               precision_config, result_element_type));
+  return mlir::chlo::RaggedDot(result_type, lhs, rhs, group_sizes,
+                               dimension_numbers, precision_config);
 }
 
 absl::StatusOr<mlir::MlirOp> BroadcastIfNeeded(
