@@ -88,6 +88,8 @@ class TpuKinetoProfilerSession : public libkineto::IActivityProfilerSession {
     // Custom output directory from `run_dir`, or empty to fall back to
     // `activities_log_file_`.
     std::string run_dir;
+    // Optional session directory name under `plugins/profile/`.
+    std::optional<std::string> session_id;
     // Optional worker rank suffix from `worker_rank` for XPlane hostnames.
     std::optional<std::string> worker_rank;
     // Whether the custom config explicitly set `python_tracer_level`, which
@@ -146,9 +148,16 @@ class TpuProfiler : public libkineto::IActivityProfiler {
 // TMPDIR, or defaulting to "/tmp".
 [[nodiscard]] std::string GetProfilerBaseOutputDir(std::string_view run_dir);
 
-// Parses `custom_config` into `opts`, `out_run_dir`, and `out_worker_rank`,
-// and sets `out_python_tracer_level_set` to whether `custom_config` explicitly
-// sets `python_tracer_level`.
+// Parses `custom_config` into `opts`, `out_run_dir`, `out_worker_rank`,
+// `out_session_id`, and sets `out_python_tracer_level_set` to whether
+// `custom_config` explicitly sets `python_tracer_level`.
+absl::Status UpdateProfileOptions(std::string_view custom_config,
+                                  tensorflow::ProfileOptions& opts,
+                                  std::string& out_run_dir,
+                                  std::optional<std::string>& out_worker_rank,
+                                  std::optional<std::string>& out_session_id,
+                                  bool& out_python_tracer_level_set);
+
 absl::Status UpdateProfileOptions(std::string_view custom_config,
                                   tensorflow::ProfileOptions& opts,
                                   std::string& out_run_dir,
@@ -158,6 +167,15 @@ absl::Status UpdateProfileOptions(std::string_view custom_config,
 absl::Status UpdateProfileOptions(std::string_view custom_config,
                                   tensorflow::ProfileOptions& opts,
                                   std::string& out_run_dir);
+
+// Formats the session directory name for `session_id` and `cycle`: cycle 0
+// returns `session_id` unchanged; cycles >= 1 append `_cycle_<NNNN>` with
+// 4-digit zero-padding for lexicographical sorting in XProf.
+[[nodiscard]] std::string FormatSessionDirName(std::string_view session_id,
+                                               uint64_t cycle);
+
+// Resets the per-(base_dir, session_id) cycle counters (for unit tests).
+void ResetSessionCycleCountersForTesting();
 
 // Sanitizes a string stat value for Kineto activity metadata. Kineto's
 // ChromeTraceLogger runs sanitizeStrForJSON() which replaces all backslashes

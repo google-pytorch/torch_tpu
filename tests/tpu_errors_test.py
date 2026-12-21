@@ -9221,6 +9221,14 @@ class InternalApiTpuErrorsTest(et.TpuOnlyErrorTestBase):
               " characters, got 'foo:ü' where 'ü' is not ASCII"
           ),
       ),
+      dict(
+          testcase_name="invalid_session_id",
+          custom_config='session_id:"a/b"',
+          expected_msg=(
+              "configure(): expected session_id to be a non-empty directory"
+              " name without path separators or control characters, got 'a/b'"
+          ),
+      ),
   )
   @et.why_tpu_only("TPU Kineto profiler plugin only runs for TPU activity.")
   def test_tpu_profiler_plugin_invalid_custom_config(
@@ -10799,6 +10807,34 @@ class TpuProfilerConfigErrorsTest(et.TpuOnlyErrorTestBase):
         tpu=f"""TpuProfilerConfig(): expected experimental option key to contain no ':' or ',', got '{key}'""",
     ):
       torch.tpu.profiler.TpuProfilerConfig(experimental_options={key: "value"})
+
+  @et.why_tpu_only("TpuProfilerConfig is a TPU-specific profiler config.")
+  def test_tpu_profiler_config_session_id_not_str(self):
+    bad_session_id: Any = 123
+    with et.assert_raises_message(
+        TypeError,
+        tpu="""TpuProfilerConfig(): expected session_id to be a str, got int""",
+    ):
+      torch.tpu.profiler.TpuProfilerConfig(session_id=bad_session_id)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="empty", session_id=""),
+      dict(testcase_name="dot", session_id="."),
+      dict(testcase_name="dotdot", session_id=".."),
+      dict(testcase_name="slash", session_id="a/b"),
+      dict(testcase_name="backslash", session_id="a\\b"),
+      dict(testcase_name="colon", session_id="a:b"),
+      dict(testcase_name="comma", session_id="a,b"),
+      dict(testcase_name="nul", session_id="..\x00"),
+      dict(testcase_name="newline", session_id="a\nb"),
+  )
+  @et.why_tpu_only("TpuProfilerConfig is a TPU-specific profiler config.")
+  def test_tpu_profiler_config_session_id_invalid(self, session_id):
+    with et.assert_raises_message(
+        ValueError,
+        tpu=f"""TpuProfilerConfig(): expected session_id to be a non-empty directory name without path separators, control characters, ':', or ',', got {session_id!r}""",
+    ):
+      torch.tpu.profiler.TpuProfilerConfig(session_id=session_id)
 
 
 @utils.skip_if_torch_lt((2, 16), require_attr="nn.functional.quantize_tensor")

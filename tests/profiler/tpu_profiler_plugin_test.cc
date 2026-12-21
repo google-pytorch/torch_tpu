@@ -17,6 +17,9 @@
 #include "csrc/internal/profiler/tpu_profiler_plugin.h"
 
 // clang-format off
+#include <unistd.h>
+
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <set>
@@ -26,13 +29,17 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/status/status.h"
+#include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 #include <kineto/ActivityType.h>
 #include <kineto/Config.h>
 #include <kineto/GenericTraceActivity.h>
 #include <kineto/IActivityProfiler.h>
 #include "csrc/common/error_utils.h"
+#include "xla/tsl/platform/env.h"
+#include "tsl/platform/path.h"
 #include "tsl/profiler/protobuf/profiler_options.pb.h"
+#include "tsl/profiler/protobuf/xplane.pb.h"
 // clang-format on
 
 namespace torch_tpu {
@@ -411,6 +418,128 @@ TEST(TpuProfilerPluginTest, AddActivityStringMetadata) {
   AddActivityStringMetadata(activity, "details",
                             "name: \"linear\"\nparams: 1024\r\n");
   EXPECT_EQ(activity.getMetadataValue("details"), "name: 'linear'params: 1024");
+}
+
+TEST(TpuProfilerPluginTest, UpdateProfileOptionsSessionId) {
+  tensorflow::ProfileOptions opts;
+  std::string run_dir;
+  std::optional<std::string> worker_rank;
+  std::optional<std::string> session_id;
+  bool python_tracer_level_set = false;
+
+  EXPECT_TRUE(UpdateProfileOptions(
+                  "session_id:\"diagon_run_1\",worker_rank:\"3\"", opts,
+                  run_dir, worker_rank, session_id, python_tracer_level_set)
+                  .ok());
+  EXPECT_EQ(session_id, "diagon_run_1");
+  EXPECT_EQ(worker_rank, "3");
+
+  for (std::string_view bad :
+       {"\"\"", "\".\"", "\"..\"", "\"a/b\"", "\"a\\\\b\"", "\"a\nb\""}) {
+    absl::Status s = UpdateProfileOptions(
+        std::string("session_id:") + std::string(bad), opts, run_dir,
+        worker_rank, session_id, python_tracer_level_set);
+    EXPECT_FALSE(s.ok()) << "Expected failure for session_id=" << bad;
+  }
+  // Reject embedded NUL byte that could truncate POSIX paths to "..".
+  std::string nul_cfg("session_id:\"..");
+  nul_cfg.push_back('\0');
+  nul_cfg.push_back('"');
+  EXPECT_FALSE(UpdateProfileOptions(nul_cfg, opts, run_dir, worker_rank,
+                                    session_id, python_tracer_level_set)
+                   .ok());
+}
+
+TEST(TpuProfilerPluginTest, FormatSessionDirNameZeroPaddedSorting) {
+  EXPECT_EQ(FormatSessionDirName("run_abc", 0), "run_abc");
+  EXPECT_EQ(FormatSessionDirName("run_abc", 1), "run_abc_cycle_0001");
+  EXPECT_EQ(FormatSessionDirName("run_abc", 2), "run_abc_cycle_0002");
+  EXPECT_EQ(FormatSessionDirName("run_abc", 10), "run_abc_cycle_0010");
+  EXPECT_LT(FormatSessionDirName("run_abc", 0),
+            FormatSessionDirName("run_abc", 1));
+  EXPECT_LT(FormatSessionDirName("run_abc", 2),
+            FormatSessionDirName("run_abc", 10));
+}
+
+TEST(TpuProfilerPluginTest, SessionIdCyclesKeyedByBaseDirAndOverwriteGuard) {
+  ResetSessionCycleCountersForTesting();
+  tsl::Env* env = tsl::Env::Default();
+  const std::string base =
+      tsl::io::JoinPath(testing::TempDir(), "tpu_profiler_session_cycles");
+  int64_t undeleted_files = 0;
+  int64_t undeleted_dirs = 0;
+  env->DeleteRecursively(base, &undeleted_files, &undeleted_dirs).IgnoreError();
+  const std::string run_dir_a = tsl::io::JoinPath(base, "run_a");
+  const std::string run_dir_b = tsl::io::JoinPath(base, "run_b");
+
+  TpuProfiler profiler;
+  const std::set<libkineto::ActivityType> active_types = {
+      libkineto::ActivityType::PRIVATEUSE1_RUNTIME};
+
+  auto run_session = [&](const std::string& dir, std::string_view extra_cfg) {
+    libkineto::Config config;
+    std::string cfg = "run_dir:" + dir + "," + std::string(extra_cfg);
+    config.parse("CUSTOM_CONFIG = " + cfg);
+    auto session = profiler.configure(active_types, config);
+    session->start();
+    session->stop();
+    return session;
+  };
+
+  // Cycle 0 in run_a omits suffix and defaults filename suffix to PID.
+  auto s0 = run_session(run_dir_a, "session_id:\"sess1\"");
+  EXPECT_TRUE(s0->errors().empty());
+  const std::string cycle0_dir =
+      tsl::io::JoinPath(run_dir_a, "plugins", "profile", "sess1");
+  ASSERT_TRUE(env->IsDirectory(cycle0_dir).ok());
+  const std::string pid_suffix = "_" + std::to_string(getpid());
+  const std::string expected_pid_file_suffix = pid_suffix + ".xplane.pb";
+  std::vector<std::string> children;
+  ASSERT_TRUE(env->GetChildren(cycle0_dir, &children).ok());
+  std::string written_file;
+  for (const std::string& child : children) {
+    if (absl::EndsWith(child, expected_pid_file_suffix)) {
+      written_file = tsl::io::JoinPath(cycle0_dir, child);
+    }
+  }
+  ASSERT_FALSE(written_file.empty());
+
+  // Verify xspace.hostnames() also receives the _<pid> suffix when unset.
+  tensorflow::profiler::XSpace xspace;
+  ASSERT_TRUE(tsl::ReadBinaryProto(env, written_file, &xspace).ok());
+  for (const std::string& hostname : xspace.hostnames()) {
+    EXPECT_TRUE(absl::EndsWith(hostname, pid_suffix))
+        << "Expected hostname '" << hostname << "' to end with '" << pid_suffix
+        << "'";
+  }
+
+  // Cycle 1 in run_a uses _cycle_0001.
+  auto s1 = run_session(run_dir_a, "session_id:\"sess1\"");
+  EXPECT_TRUE(s1->errors().empty());
+  EXPECT_TRUE(env->IsDirectory(tsl::io::JoinPath(run_dir_a, "plugins",
+                                                 "profile", "sess1_cycle_0001"))
+                  .ok());
+
+  // Same session_id in a different base_dir (run_b) starts fresh at cycle 0.
+  auto s_b0 = run_session(run_dir_b, "session_id:\"sess1\"");
+  EXPECT_TRUE(s_b0->errors().empty());
+  EXPECT_TRUE(env->IsDirectory(tsl::io::JoinPath(run_dir_b, "plugins",
+                                                 "profile", "sess1"))
+                  .ok());
+
+  // Overwrite protection: reset counter so cycle 0 targets the existing file in
+  // run_a, place sentinel content, and verify stop() refuses to overwrite it.
+  ResetSessionCycleCountersForTesting();
+  ASSERT_TRUE(tsl::WriteStringToFile(env, written_file, "SENTINEL").ok());
+  auto s_dup = run_session(run_dir_a, "session_id:\"sess1\"");
+  EXPECT_THAT(s_dup->errors(),
+              testing::ElementsAre(testing::HasSubstr(
+                  "Refusing to overwrite existing XPlane file")));
+  std::string contents;
+  ASSERT_TRUE(tsl::ReadFileToString(env, written_file, &contents).ok());
+  EXPECT_EQ(contents, "SENTINEL");
+
+  env->DeleteRecursively(base, &undeleted_files, &undeleted_dirs).IgnoreError();
 }
 
 }  // namespace

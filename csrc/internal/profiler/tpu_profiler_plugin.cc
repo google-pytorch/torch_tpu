@@ -36,6 +36,8 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/no_destructor.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/absl_log.h"
 #include "absl/log/log.h"
@@ -45,6 +47,7 @@
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
@@ -92,6 +95,7 @@ constexpr std::string_view kDeviceTracerLevel = "device_tracer_level";
 constexpr std::string_view kHostTracerLevel = "host_tracer_level";
 constexpr std::string_view kPythonTracerLevel = "python_tracer_level";
 constexpr std::string_view kRunDir = "run_dir";
+constexpr std::string_view kSessionId = "session_id";
 constexpr std::string_view kWorkerRank = "worker_rank";
 
 // Represents a parsed custom configuration option.
@@ -314,8 +318,10 @@ absl::Status UpdateProfileOptions(std::string_view custom_config,
                                   tensorflow::ProfileOptions& opts,
                                   std::string& out_run_dir,
                                   std::optional<std::string>& out_worker_rank,
+                                  std::optional<std::string>& out_session_id,
                                   bool& out_python_tracer_level_set) {
   out_worker_rank = std::nullopt;
+  out_session_id = std::nullopt;
   out_python_tracer_level_set = false;
   TT_RETURN_IF_ERROR(ValidateAsciiConfig(custom_config));
   for (std::string_view item : SplitConfig(custom_config, ',')) {
@@ -327,6 +333,34 @@ absl::Status UpdateProfileOptions(std::string_view custom_config,
 
     if (name == kRunDir) {
       out_run_dir = std::string(val);
+      continue;
+    }
+    if (name == kSessionId) {
+      std::string parsed_session_id;
+      if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
+        absl::StatusOr<std::string> unescaped =
+            UnescapeString(val.substr(1, val.size() - 2));
+        if (!unescaped.ok()) {
+          return unescaped.status();
+        }
+        parsed_session_id = *std::move(unescaped);
+      } else {
+        parsed_session_id = std::string(val);
+      }
+      const bool has_control_char = std::any_of(
+          parsed_session_id.begin(), parsed_session_id.end(), [](char c) {
+            return absl::ascii_iscntrl(static_cast<unsigned char>(c));
+          });
+      if (parsed_session_id.empty() || parsed_session_id == "." ||
+          parsed_session_id == ".." || has_control_char ||
+          absl::StrContains(parsed_session_id, '/') ||
+          absl::StrContains(parsed_session_id, '\\')) {
+        return TT_ERROR(error::kInvalidArgument)
+               << "expected session_id to be a non-empty directory name "
+                  "without path separators or control characters, got '"
+               << parsed_session_id << "'";
+      }
+      out_session_id = std::move(parsed_session_id);
       continue;
     }
     if (name == kWorkerRank) {
@@ -353,11 +387,23 @@ absl::Status UpdateProfileOptions(std::string_view custom_config,
 
 absl::Status UpdateProfileOptions(std::string_view custom_config,
                                   tensorflow::ProfileOptions& opts,
+                                  std::string& out_run_dir,
+                                  std::optional<std::string>& out_worker_rank,
+                                  bool& out_python_tracer_level_set) {
+  std::optional<std::string> dummy_session_id;
+  return UpdateProfileOptions(custom_config, opts, out_run_dir, out_worker_rank,
+                              dummy_session_id, out_python_tracer_level_set);
+}
+
+absl::Status UpdateProfileOptions(std::string_view custom_config,
+                                  tensorflow::ProfileOptions& opts,
                                   std::string& out_run_dir) {
   std::optional<std::string> dummy_worker_rank;
+  std::optional<std::string> dummy_session_id;
   bool dummy_python_tracer_level_set = false;
   return UpdateProfileOptions(custom_config, opts, out_run_dir,
-                              dummy_worker_rank, dummy_python_tracer_level_set);
+                              dummy_worker_rank, dummy_session_id,
+                              dummy_python_tracer_level_set);
 }
 
 // Resolves the base output directory for profiling artifacts.
@@ -383,26 +429,59 @@ std::string GetProfilerBaseOutputDir(std::string_view run_dir) {
 
 namespace {
 
+struct SessionCycleKey {
+  std::string base_dir;
+  std::string session_id;
+
+  bool operator==(const SessionCycleKey& other) const = default;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const SessionCycleKey& key) {
+    return H::combine(std::move(h), key.base_dir, key.session_id);
+  }
+};
+
+struct SessionCycleState {
+  absl::Mutex mu;
+  absl::flat_hash_map<SessionCycleKey, uint64_t> counters ABSL_GUARDED_BY(mu);
+};
+
+SessionCycleState& GlobalSessionCycleState() {
+  static absl::NoDestructor<SessionCycleState> state;
+  return *state;
+}
+
+uint64_t NextCycleForSession(std::string_view base_dir,
+                             std::string_view session_id) {
+  auto& state = GlobalSessionCycleState();
+  absl::MutexLock lock(state.mu);
+  return state.counters[SessionCycleKey{std::string(base_dir),
+                                        std::string(session_id)}]++;
+}
+
 // Helper to determine the output path for the XPlane file.
-// It follows the TensorBoard XProf convention used in TensorFlow/XLA to save
-// data under <run_dir>/plugins/profile/<timestamp>/<hostname>.xplane.pb.
-// The <timestamp> format is YYYY_MM_DD_HH_MM_SS in the local time zone,
-// matching XLA's behavior.
+// Follows the TensorBoard XProf convention:
+//   <base_dir>/plugins/profile/<session_dir>/<hostname>_<worker_suffix>.xplane.pb
 //
-// The base directory is determined in order of priority:
-// 1. TORCH_TPU_PROFILER_OUTPUT_DIR environment variable (if set and non-empty)
-// 2. The provided `run_dir` (if not empty and not "/tmp").
-// 3. TMPDIR environment variable (if set).
-// 4. Default to "/tmp".
+// When `session_id` is provided, `<session_dir>` is `<session_id>` on cycle 0
+// and `<session_id>_cycle_<NNNN>` for subsequent cycles under the same
+// `(base_dir, session_id)`. Otherwise, `<session_dir>` defaults to the local
+// timestamp `YYYY_MM_DD_HH_MM_SS` matching XLA/JAX.
 absl::StatusOr<std::string> GetXPlaneOutputPath(
-    std::string_view run_dir, std::optional<std::string_view> worker_rank) {
+    std::string_view run_dir, std::optional<std::string_view> session_id,
+    std::string_view worker_suffix) {
   std::string base_dir = GetProfilerBaseOutputDir(run_dir);
 
-  absl::Time now = absl::Now();
-  // Match %E4Y format used in
-  // tensorflow/compiler/xla/tsl/profiler/rpc/client/save_profile.cc
-  std::string timestamp =
-      absl::FormatTime("%E4Y_%m_%d_%H_%M_%S", now, absl::LocalTimeZone());
+  std::string session_dir_name;
+  if (session_id.has_value() && !session_id->empty()) {
+    const uint64_t cycle = NextCycleForSession(base_dir, *session_id);
+    session_dir_name = FormatSessionDirName(*session_id, cycle);
+  } else {
+    // Match %E4Y format used in
+    // tensorflow/compiler/xla/tsl/profiler/rpc/client/save_profile.cc
+    session_dir_name = absl::FormatTime("%E4Y_%m_%d_%H_%M_%S", absl::Now(),
+                                        absl::LocalTimeZone());
+  }
 
   char hostname[1024];
   if (gethostname(hostname, sizeof(hostname)) != 0) {
@@ -411,7 +490,7 @@ absl::StatusOr<std::string> GetXPlaneOutputPath(
   hostname[sizeof(hostname) - 1] = '\0';
 
   std::string profile_dir =
-      tsl::io::JoinPath(base_dir, "plugins", "profile", timestamp);
+      tsl::io::JoinPath(base_dir, "plugins", "profile", session_dir_name);
 
   tsl::Env* env = tsl::Env::Default();
   absl::Status status = env->RecursivelyCreateDir(profile_dir);
@@ -422,9 +501,7 @@ absl::StatusOr<std::string> GetXPlaneOutputPath(
   }
 
   std::string file_name =
-      worker_rank.has_value()
-          ? absl::StrCat(hostname, "_", *worker_rank, ".xplane.pb")
-          : absl::StrCat(hostname, ".xplane.pb");
+      absl::StrCat(hostname, "_", worker_suffix, ".xplane.pb");
   // Windows file names do not support colons.
   absl::StrReplaceAll({{":", "_"}}, &file_name);
 
@@ -540,10 +617,10 @@ void TpuKinetoProfilerSession::stop() {
       session_.reset();
       return;
     }
-    if (parsed_config_.worker_rank.has_value()) {
-      for (std::string& hostname : *xspace_.mutable_hostnames()) {
-        absl::StrAppend(&hostname, "_", *parsed_config_.worker_rank);
-      }
+    const std::string worker_suffix =
+        parsed_config_.worker_rank.value_or(std::to_string(getpid()));
+    for (std::string& hostname : *xspace_.mutable_hostnames()) {
+      absl::StrAppend(&hostname, "_", worker_suffix);
     }
     status_ = libkineto::TraceStatus::READY;
 
@@ -553,7 +630,7 @@ void TpuKinetoProfilerSession::stop() {
             : std::string(tsl::io::Dirname(activities_log_file_));
 
     absl::StatusOr<std::string> resolved_path =
-        GetXPlaneOutputPath(run_dir, parsed_config_.worker_rank);
+        GetXPlaneOutputPath(run_dir, parsed_config_.session_id, worker_suffix);
     if (!resolved_path.ok()) {
       errors_.push_back(absl::StrCat("Failed to get XPlane output path: ",
                                      resolved_path.status().ToString()));
@@ -561,16 +638,23 @@ void TpuKinetoProfilerSession::stop() {
                       << resolved_path.status();
     } else {
       std::string output_path = *resolved_path;
-      ABSL_VLOG(1) << "Attempting to write XPlane to " << output_path;
-      absl::Status s =
-          tsl::WriteBinaryProto(tsl::Env::Default(), output_path, xspace_);
-      if (!s.ok()) {
-        errors_.push_back(
-            absl::StrCat("Failed to write XSpace to file: ", output_path));
-        ABSL_LOG(ERROR) << "Failed to write XSpace to file: " << output_path
-                        << ". Error: " << s;
+      tsl::Env* env = tsl::Env::Default();
+      if (env->FileExists(output_path).ok()) {
+        std::string err = absl::StrCat(
+            "Refusing to overwrite existing XPlane file: ", output_path);
+        errors_.push_back(err);
+        ABSL_LOG(ERROR) << err;
       } else {
-        ABSL_LOG(INFO) << "Successfully wrote XPlane to " << output_path;
+        ABSL_VLOG(1) << "Attempting to write XPlane to " << output_path;
+        absl::Status s = tsl::WriteBinaryProto(env, output_path, xspace_);
+        if (!s.ok()) {
+          errors_.push_back(
+              absl::StrCat("Failed to write XSpace to file: ", output_path));
+          ABSL_LOG(ERROR) << "Failed to write XSpace to file: " << output_path
+                          << ". Error: " << s;
+        } else {
+          ABSL_LOG(INFO) << "Successfully wrote XPlane to " << output_path;
+        }
       }
     }
   }
@@ -825,9 +909,22 @@ TpuKinetoProfilerSession::ParseCustomConfig(std::string_view custom_config) {
         parsed.opts.set_raise_error_on_start_failure(true);
         TT_THROW_IF_ERROR(UpdateProfileOptions(
             custom_config, parsed.opts, parsed.run_dir, parsed.worker_rank,
-            parsed.python_tracer_level_set));
+            parsed.session_id, parsed.python_tracer_level_set));
         return parsed;
       });
+}
+
+std::string FormatSessionDirName(std::string_view session_id, uint64_t cycle) {
+  if (cycle == 0) {
+    return std::string(session_id);
+  }
+  return absl::StrFormat("%s_cycle_%04u", session_id, cycle);
+}
+
+void ResetSessionCycleCountersForTesting() {
+  auto& state = GlobalSessionCycleState();
+  absl::MutexLock lock(state.mu);
+  state.counters.clear();
 }
 
 namespace {
