@@ -22,6 +22,8 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
+#include "absl/base/no_destructor.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -30,6 +32,7 @@
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
 #include "csrc/experimental/precompiled_kernels/kernel_utils.h"
@@ -212,9 +215,9 @@ absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>> ToLogicalOutputs(
   return results;
 }
 
-bool IsCompatible(absl::Span<const Shape> input_shapes,
-                  absl::Span<const Shape> output_shapes) {
-  // The extentless key already fixes one rank-1 S32 input, and S32 and S64
+bool IsShapeSupported(absl::Span<const Shape> input_shapes,
+                      absl::Span<const Shape> output_shapes) {
+  // `IsCompatible` already fixes one rank-1 S32 input, and S32 and S64
   // rank-1 outputs.
   return input_shapes[0].dimensions()[0] == kTile &&
          HasDeviceLayouts(input_shapes, {VectorLayout()}) &&
@@ -226,61 +229,70 @@ UnboundedDynamicExecutionMetadata MakeSortMetadata() {
       .logical_input_to_pjrt_param = {0},
       .pjrt_param_shapes = {InputShape()},
       .output_transform = ToLogicalOutputs,
-      .is_compatible = IsCompatible,
   };
 }
 
-// Returns the ExtentlessKey of the graph that `torch.sort` traces for a 1-D
-// int32 input with these arguments.
-ExtentlessKey SortCacheKey(std::optional<bool> stable_opt, int64_t dim,
-                           bool descending) {
+// Returns the op param cache keys of `torch.sort` with these arguments.
+OpParamCacheKeys SortParamCacheKeys(std::optional<bool> stable_opt, int64_t dim,
+                                    bool descending) {
   absl::StatusOr<OpParamCacheKeys> param_keys =
       *OpParamCacheKeysBuilder()
            .SetParam("stable_opt", stable_opt)
            .SetParam("dim", dim)
            .SetParam("descending", descending);
-  ABSL_CHECK_OK(param_keys);  // CRASH_OK=static-init registration bug
-  // Only ranks and dtypes reach the extentless key, so the extents are
-  // placeholders.
-  const Dimensions dims = {-1};
-  GraphSignature graph;
-  graph.SetCorePinningMode(CorePinningMode::kUnpinned);
-  const int in = graph.AddInput(dims, mlir::ElementType::I32);
-  int values = -1;
-  int indices = -1;
-  graph.AddOp(
-      OpName::kSortValuesStable, *std::move(param_keys),
-      /*donated_inputs=*/{},
-      [in, &dims, &values, &indices](GraphSignature::OpSignatureBuilder& op) {
-        op.AddInput(in);
-        values = op.AddOutput(dims, mlir::ElementType::I32);
-        indices = op.AddOutput(dims, mlir::ElementType::I64);
-      });
-  graph.AddGraphOutput(values);
-  graph.AddGraphOutput(indices);
-  return graph.GetKey().extentless_key();
+  ABSL_CHECK_OK(param_keys);  // CRASH_OK=constant sort params
+  return *std::move(param_keys);
+}
+
+// Whether the kernel serves `request`. It requires the op params of stable or
+// unstable sorts along the last dimension in ascending order, one rank-1 S32
+// input, and rank-1 S32 and S64 outputs.
+bool IsCompatible(const UnboundedDynamicKernelRequest& request) {
+  // Built once, because each lookup runs this under the cache mutex.
+  static const absl::NoDestructor<OpParamCacheKeys> kStableParams(
+      SortParamCacheKeys(/*stable_opt=*/true, /*dim=*/-1,
+                         /*descending=*/false));
+  static const absl::NoDestructor<OpParamCacheKeys> kUnstableParams(
+      SortParamCacheKeys(/*stable_opt=*/false, /*dim=*/-1,
+                         /*descending=*/false));
+  const OpParamCacheKeys* params = request.op_param_cache_keys;
+  if (params == nullptr || request.input_shapes.size() != 1 ||
+      request.output_shapes.size() != 2) {
+    return false;
+  }
+  // Unstable sorts also use the kernel.
+  if (!absl::c_equal(*params, *kStableParams) &&
+      !absl::c_equal(*params, *kUnstableParams)) {
+    return false;
+  }
+  const auto is_vector = [](const Shape& shape, const mlir::ElementType dtype) {
+    return shape.dtype() == dtype && shape.dimensions().size() == 1;
+  };
+  return is_vector(request.input_shapes[0], mlir::ElementType::I32) &&
+         is_vector(request.output_shapes[0], mlir::ElementType::I32) &&
+         is_vector(request.output_shapes[1], mlir::ElementType::I64) &&
+         IsShapeSupported(request.input_shapes, request.output_shapes);
+}
+
+std::optional<UnboundedDynamicKernel> BuildSortUnboundedDynamicKernel(
+    const UnboundedDynamicKernelRequest& /*request*/) {
+  return UnboundedDynamicKernel{
+      .key = MakeUnboundedDynamicKernelCacheKey(
+          ExtentlessKey(Fingerprint(OpName::kSortValuesStable)),
+          static_cast<int>(SortKernelId::kSort1024)),
+      .build = BuildSortExecutable,
+      .make_metadata = MakeSortMetadata,
+      .enabled_by_default = false,
+  };
 }
 
 }  // namespace
 
-LegacyUnboundedDynamicKernelRegistration GetSortUnboundedDynamicKernel() {
-  const ExtentlessKey stable_key =
-      SortCacheKey(/*stable_opt=*/true, /*dim=*/-1, /*descending=*/false);
-  const ExtentlessKey unstable_key =
-      SortCacheKey(/*stable_opt=*/false, /*dim=*/-1, /*descending=*/false);
-  LegacyUnboundedDynamicKernel kernel = {
-      .build = BuildSortExecutable,
-      .metadata = MakeSortMetadata(),
-      // Keyed like stable sorts were when they had a kernel of their
-      // own, so that its persisted cache entries stay valid.
-      .key = MakeUnboundedDynamicKernelCacheKey(
-          stable_key, static_cast<int>(SortKernelId::kSort1024)),
-      .enabled_by_default = false,
-  };
-  // Unstable sorts also find it, through their own extentless key.
+KernelBuilderRegistration GetSortUnboundedDynamicKernel() {
   return {
-      .kernel = std::move(kernel),
-      .additional_search_keys = {unstable_key},
+      .op_name = OpName::kSortValuesStable,
+      .is_compatible = IsCompatible,
+      .builder = BuildSortUnboundedDynamicKernel,
   };
 }
 

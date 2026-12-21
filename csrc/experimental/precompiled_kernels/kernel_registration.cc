@@ -141,7 +141,7 @@ class LegacyUnboundedDynamicKernelRegistrar {
 
 TT_REGISTER_DYNAMIC_KERNEL(GetMatmulUnboundedDynamicKernel());
 TT_REGISTER_DYNAMIC_KERNEL(GetNonzeroUnboundedDynamicKernel());
-TT_REGISTER_LEGACY_DYNAMIC_KERNEL(GetSortUnboundedDynamicKernel());
+TT_REGISTER_DYNAMIC_KERNEL(GetSortUnboundedDynamicKernel());
 TT_REGISTER_DYNAMIC_KERNELS(GetUniqueUnboundedDynamicKernels());
 
 }  // namespace
