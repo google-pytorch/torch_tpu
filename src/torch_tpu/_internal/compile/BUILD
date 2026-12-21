@@ -267,6 +267,7 @@ pybind_extension(
         "//csrc/ops/view_decomposition:contiguous_to_view",
         "//csrc/ops/view_decomposition:decomposition",
         "//csrc/ops/view_decomposition:strided_layout",
+        "//csrc/pjrt:pjrt_execute",
         "//csrc/pjrt:pjrt_state",
         "//shims/torch",
         "//shims/torch:aten",

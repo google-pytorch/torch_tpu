@@ -900,10 +900,13 @@ TEST_F(MaterializeTest,
   TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef mismatched_out,
                           DeviceBufferList::CreatePendingExecution(
                               out_shape0_, device_index, stream_id));
-  TT_ASSERT_OK_AND_ASSIGN(ExecutionTask mismatched_task,
-                          ExecutionTask::FromExecutable(
-                              mismatched_consumer_executable, {out0},
-                              {mismatched_out}, "test_mismatched_consumer"));
+  TT_ASSERT_OK_AND_ASSIGN(
+      ExecutionTask mismatched_task,
+      ExecutionTask::FromExecutable(
+          mismatched_consumer_executable, {out0}, {mismatched_out},
+          "test_mismatched_consumer", BufferDonationPolicy::kAllow,
+          /*non_donatable_parameters=*/{},
+          ArgumentLayoutValidation::kValidateStrict));
   EXPECT_THAT(
       mismatched_task.Run(),
       absl_testing::StatusIs(
