@@ -39,6 +39,7 @@ from jax.sharding import PartitionSpec as P
 import torch
 from torch import distributed as dist
 import torch.multiprocessing as mp
+from torch_tpu._internal import dynamism
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal import pallas
 from torch_tpu._internal import testing as tt_testing
@@ -841,6 +842,46 @@ def run_process_group_validation_errors() -> None:
   ):
     pg.broadcast([x, x], dist.BroadcastOptions())
 
+  bad_bcast_opts = dist.BroadcastOptions()
+  bad_bcast_opts.rootRank = world_size
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu=f"""distributed.broadcast(): expected root rank in [0, {world_size}), got {world_size}""",
+  ):
+    pg.broadcast([x], bad_bcast_opts)
+
+  @torch.tpu.distributed.spmd_safe
+  def _spmd_broadcast_dynamic(dim: int) -> None:
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      dyn_x = torch.ones((2, 4), dtype=torch.float32, device="tpu")
+      dynamism.mark_dynamic(dyn_x, dim, 2, 8)
+      dist.broadcast(dyn_x, src=0)
+      dyn_x.cpu()
+
+  for dyn_dim in (0, 1):
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""distributed.broadcast(): expected static tensor shape for broadcast, got dynamic shape""",
+    ):
+      _spmd_broadcast_dynamic(dyn_dim)
+
+  fp4_0d = (
+      torch.tensor([0x11], dtype=torch.uint8)
+      .view(torch.float4_e2m1fn_x2)
+      .to("tpu")
+      .squeeze(0)
+  )
+
+  @torch.tpu.distributed.spmd_safe
+  def _spmd_broadcast_tensor(t: torch.Tensor) -> None:
+    dist.broadcast(t, src=0)
+
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu="""distributed.broadcast(): expected float4_e2m1fn_x2 tensors to be at least 1D, got 0D""",
+  ):
+    _spmd_broadcast_tensor(fp4_0d)
+
   with et.assert_raises_message(
       RuntimeError,
       tpu="""distributed.all_gather_into_tensor(): expected inputs and outputs to have the same size, got 2 vs 1""",
@@ -914,6 +955,27 @@ def run_process_group_validation_errors() -> None:
       tpu="""distributed.barrier(): expected device in barrier options to be unset, got 'tpu:0'""",
   ):
     backend.barrier(barrier_device_opts)
+
+  fp4_0d = (
+      torch.tensor([0x11], dtype=torch.uint8)
+      .view(torch.float4_e2m1fn_x2)
+      .to("tpu")
+      .squeeze(0)
+  )
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu="""recv(): expected float4_e2m1fn_x2 tensors to be at least 1D, got 0D""",
+  ):
+    dist.recv(fp4_0d, src=(rank + 1) % world_size)
+
+  fp4_strided = torch.zeros((4,), dtype=torch.uint8, device="tpu").view(
+      torch.float4_e2m1fn_x2
+  )[::2]
+  with et.assert_raises_message(
+      RuntimeError,
+      tpu="""recv(): expected packed dimension to be contiguous (stride 1) for float4_e2m1fn_x2 view, got strides [2]""",
+  ):
+    dist.recv(fp4_strided, src=(rank + 1) % world_size)
 
 
 def run_conflicting_device_assignments_error() -> None:
@@ -1790,6 +1852,162 @@ class CollectiveErrorsTest(
             work.wait()
         finally:
           store.set_timeout(self.timeout)
+    finally:
+      dist.destroy_process_group(pg)
+
+  def test_p2p_rank_out_of_bounds_errors(self):
+    world_size = dist.get_world_size()
+    if dist.get_rank() == 0:
+      t = torch.ones((4,), dtype=torch.float32, device="tpu")
+      for bad_rank in (-1, world_size):
+        with self.subTest(bad_rank=bad_rank):
+          with et.assert_raises_message(
+              RuntimeError,
+              tpu=f"""send(): expected dst rank in [0, {world_size}), got {bad_rank}""",
+          ):
+            dist.send(t, group_dst=bad_rank)
+          with et.assert_raises_message(
+              RuntimeError,
+              tpu=f"""recv(): expected src rank in [0, {world_size}), got {bad_rank}""",
+          ):
+            dist.recv(t, group_src=bad_rank)
+
+    if world_size >= 2:
+      half = world_size // 2
+      low = dist.new_group(ranks=list(range(half)))
+      high = dist.new_group(ranks=list(range(half, world_size)))
+      try:
+        if dist.get_rank() == 0:
+          t = torch.ones((4,), dtype=torch.float32, device="tpu")
+          for bad_rank in (-1, half):
+            with self.subTest(subgroup_bad_rank=bad_rank):
+              with et.assert_raises_message(
+                  RuntimeError,
+                  tpu=f"""send(): expected dst rank in [0, {half}), got {bad_rank}""",
+              ):
+                dist.send(t, group_dst=bad_rank, group=low)
+              with et.assert_raises_message(
+                  RuntimeError,
+                  tpu=f"""recv(): expected src rank in [0, {half}), got {bad_rank}""",
+              ):
+                dist.recv(t, group_src=bad_rank, group=low)
+      finally:
+        dist.destroy_process_group(low)
+        dist.destroy_process_group(high)
+
+  def test_p2p_wait_timeout(self):
+    rank = dist.get_rank()
+    store = dist.distributed_c10d._get_default_store()  # pylint: disable=protected-access
+    pg = dist.new_group()
+    store_keys = (
+        "p2p_wait_timeout_threw",
+        "p2p_wait_timeout_drained",
+        "p2p_send_timeout_threw",
+        "p2p_send_timeout_drained",
+    )
+    try:
+      x = torch.arange(4, dtype=torch.float32, device="tpu")
+      if rank == 1:
+        buf = torch.zeros_like(x)
+        work = dist.irecv(buf, src=0, group=pg, tag=79)
+        try:
+          with et.assert_raises_message(
+              RuntimeError,
+              tpu="""wait(): timed out waiting for p2p operation after 150 ms""",
+          ):
+            work.wait(datetime.timedelta(milliseconds=150))
+          store.set("p2p_wait_timeout_threw", "OK")
+        # Catch all exceptions so rank 1 always notifies the store and rank 0
+        # never hangs waiting on `store.get("p2p_wait_timeout_threw")`.
+        except Exception as exc:  # pylint: disable=broad-except
+          store.set("p2p_wait_timeout_threw", f"ERR:{exc!r}")
+          raise
+        finally:
+          store.wait(["p2p_wait_timeout_drained"])
+        work.wait()
+        self.assertTrue(work.wait(datetime.timedelta(seconds=5)))
+        utils.assert_close(buf.cpu(), x.cpu())
+      elif rank == 0:
+        try:
+          status = store.get("p2p_wait_timeout_threw").decode("utf-8")
+          if status == "OK":
+            dist.send(x, dst=1, group=pg, tag=79)
+        finally:
+          store.set("p2p_wait_timeout_drained", "1")
+
+      x_send = x + 10.0
+      if rank == 0:
+        send_work = dist.isend(x_send, dst=1, group=pg, tag=80)
+        try:
+          with et.assert_raises_message(
+              RuntimeError,
+              tpu="""wait(): timed out waiting for p2p operation after 150 ms""",
+          ):
+            send_work.wait(datetime.timedelta(milliseconds=150))
+          store.set("p2p_send_timeout_threw", "OK")
+        # Catch all exceptions so rank 0 always notifies the store and rank 1
+        # never hangs waiting on `store.get("p2p_send_timeout_threw")`.
+        except Exception as exc:  # pylint: disable=broad-except
+          store.set("p2p_send_timeout_threw", f"ERR:{exc!r}")
+          raise
+        finally:
+          store.wait(["p2p_send_timeout_drained"])
+        send_work.wait()
+        self.assertTrue(send_work.wait(datetime.timedelta(seconds=5)))
+      elif rank == 1:
+        recv_buf = torch.zeros_like(x_send)
+        try:
+          status = store.get("p2p_send_timeout_threw").decode("utf-8")
+          if status == "OK":
+            dist.recv(recv_buf, src=0, group=pg, tag=80)
+        finally:
+          store.set("p2p_send_timeout_drained", "1")
+        utils.assert_close(recv_buf.cpu(), x_send.cpu())
+
+      dist.barrier(group=pg)
+      if rank == 0:
+        for key in store_keys:
+          store.delete_key(key)
+    finally:
+      dist.destroy_process_group(pg)
+
+  def test_p2p_recv_validation_error_preserves_seq(self):
+    if dist.get_world_size() < 2:
+      return
+    rank = dist.get_rank()
+    pg = dist.new_group()
+    try:
+      valid = torch.arange(4, dtype=torch.float32, device="tpu")
+      if rank == 1:
+        first = torch.zeros_like(valid)
+        fp4_strided = torch.zeros((4,), dtype=torch.uint8, device="tpu").view(
+            torch.float4_e2m1fn_x2
+        )[::2]
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""recv(): expected packed dimension to be contiguous (stride 1) for float4_e2m1fn_x2 view, got strides [2]""",
+        ):
+          pg.recv([first, fp4_strided], 0, 23)
+        cpu_tensor = torch.zeros((4,), dtype=torch.float32)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""recv(): expected tensor to be on tpu, got cpu""",
+        ):
+          pg.recv([first, cpu_tensor], 0, 23)
+        overlapping = torch.zeros(
+            (1, 4), dtype=torch.float32, device="tpu"
+        ).expand(2, 4)
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""recv(): inplace writes to overlapping views are undefined behavior and are not supported""",
+        ):
+          pg.recv([first, overlapping], 0, 23)
+        utils.assert_close(first.cpu(), torch.zeros_like(valid.cpu()))
+        out = torch.zeros_like(valid)
+        dist.recv(out, src=0, group=pg, tag=23)
+        utils.assert_close(out.cpu(), valid.cpu())
+      elif rank == 0:
+        dist.send(valid, dst=1, group=pg, tag=23)
     finally:
       dist.destroy_process_group(pg)
 

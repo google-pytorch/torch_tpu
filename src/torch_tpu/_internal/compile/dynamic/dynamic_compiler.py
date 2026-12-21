@@ -416,6 +416,12 @@ class DynamicCompiler(compiler.Compiler):
         for symbol_bounds in bucketed_symbol_bounds
     ]
 
+    # Snapshot C++ thread-local TorchTPU context states (e.g. `spmd_safe`,
+    # custom compiler options, precision) so lazy bucket compilation in
+    # `DynamicTpuCompiledExecutable._compile_bucket` sees the same state as
+    # `StaticCompiler.__call__`.
+    context_state = tpu_torch_compile.capture_context_state()
+
     return DynamicTpuCompiledExecutable(
         static_compiler=self.static_compiler,
         example_inputs=example_inputs,
@@ -426,4 +432,5 @@ class DynamicCompiler(compiler.Compiler):
         use_pad_real_to_static=use_pad_real_to_static,
         module_name=module_name,
         num_lookahead_buckets=self._num_lookahead_buckets,
+        context_state=context_state,
     )

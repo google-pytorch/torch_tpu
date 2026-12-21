@@ -27,6 +27,7 @@
 #include "ATen/core/Generator.h"
 #include "ATen/detail/PrivateUse1HooksInterface.h"
 #include "ATen/ops/empty.h"
+#include "absl/base/call_once.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "absl/log/absl_log.h"
@@ -93,6 +94,13 @@ void ValidateDeviceIndex(c10::DeviceIndex device_index) {
   TT_CHECK_THROW(device_index < kMaxDevices, error::kInvalidArgument)
       << "device index " << static_cast<int>(device_index)
       << " is out of bounds of the maximum device count " << kMaxDevices;
+
+  // During offline deviceless FX tracing, placeholders are traced without
+  // acquiring live TPU hardware; avoid lazily initializing `PjrtBackend` on
+  // TPU-equipped hosts.
+  if (IsDevicelessTracing()) {
+    return;
+  }
 
   const absl::StatusOr<xla::PjRtClient* absl_nonnull> pjrt_client_or =
       PjrtBackend::GetInstance().GetClient();
@@ -640,8 +648,11 @@ at::PrivateUse1HooksInterface* GetTpuHooks() {
 }  // namespace
 
 absl::Status AddTpuHooks() {
-  at::RegisterPrivateUse1HooksInterface(GetTpuHooks());
-  RegisterTpuGraphImpl();
+  static absl::once_flag registered;
+  absl::call_once(registered, []() {
+    at::RegisterPrivateUse1HooksInterface(GetTpuHooks());
+    RegisterTpuGraphImpl();
+  });
 
   return absl::OkStatus();
 }

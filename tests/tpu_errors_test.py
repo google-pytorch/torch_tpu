@@ -75,6 +75,7 @@ from torch_tpu._internal.compile import torch_tpu_compiled_executable
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.compiler import StaticCompiler
 from torch_tpu._internal.device import _device_ops_backend
+from torch_tpu._internal.distributed import collective_ops
 from torch_tpu._internal.distributed import distributed as internal_distributed
 from torch_tpu._internal.distributed import spmd_util
 from torch_tpu._internal.export import export as torch_tpu_export
@@ -3288,7 +3289,7 @@ Please use clone() or contiguous() to copy the tensor before writing""",
     xs = torch.ones((4, 10), device="cpu").to(device=device)
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""traverse_and_compile(): failed to validate and reorder traversal inputs: identified an argument that was not provided: 10xfloat32""",
+        tpu="""build_mlir(): failed to validate and reorder inputs: identified an argument that was not provided: 10xfloat32""",
     ):
       with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
         torch.ops.higher_order.scan(gm, [init], [xs], [])
@@ -8763,6 +8764,69 @@ class SpmdSafeCompileErrorsTest(et.TpuOnlyErrorTestBase):
     ):
       compiled_fn(x)
 
+  @et.why_tpu_only("`_BroadcastRemapMode` is part of TPU `spmd_safe` tracing.")
+  def test_spmd_safe_broadcast_remap_errors(self):
+    """Tests unsupported `dist.broadcast` kwargs during `spmd_safe` tracing."""
+
+    class AsyncBroadcastModel(torch.nn.Module):
+
+      @distributed.spmd_safe
+      def forward(self, t: torch.Tensor) -> torch.Tensor:
+        dist.broadcast(t, src=0, async_op=True)
+        return t
+
+    class ConfigBroadcastModel(torch.nn.Module):
+
+      @distributed.spmd_safe
+      def forward(self, t: torch.Tensor) -> torch.Tensor:
+        dist.broadcast(t, src=0, config=object())
+        return t
+
+    x = torch.ones((2, 2), device=et.device())
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""spmd_safe(): tracing dist.broadcast(..., async_op=True) is not supported""",
+    ):
+      torch.export.export(AsyncBroadcastModel(), (x,), strict=False)
+
+    if "config" in inspect.signature(dist.broadcast).parameters:
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""spmd_safe(): tracing dist.broadcast(..., config=...) is not supported""",
+      ):
+        torch.export.export(ConfigBroadcastModel(), (x,), strict=False)
+
+
+class DevicelessTracingErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests deviceless FX tracing placeholder error messages on TPU."""
+
+  @et.why_tpu_only("Tests TPU deviceless placeholder generator bounds check.")
+  def test_deviceless_placeholder_generator_negative_device_index(self):
+    with (
+        execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH),
+        torch_tpu_export.deviceless_tracing(),
+    ):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""make_export_mode_placeholder_generator(): expected device_index >= 0, got -2""",
+      ):
+        tpu_torch_compile.make_export_mode_placeholder_generator(-2)
+
+  @et.why_tpu_only(
+      "Tests TPU deviceless placeholder generator device index mismatch."
+  )
+  def test_deviceless_placeholder_generator_device_index_mismatch(self):
+    with (
+        execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH),
+        torch_tpu_export.deviceless_tracing(),
+    ):
+      gen = tpu_torch_compile.make_export_mode_placeholder_generator(0)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""set_export_mode_default_device_generator(): generator device index (0) does not match target device index (1)""",
+      ):
+        tpu_torch_compile.set_export_mode_default_device_generator(gen, 1)
+
 
 class DimensionalCollectivesErrorTest(et.TpuOnlyErrorTestBase):
   """Tests dimensional collective error handling on TPU."""
@@ -8897,6 +8961,29 @@ class DimensionalCollectivesErrorTest(et.TpuOnlyErrorTestBase):
         tpu="""reduce_scatter_dim(): expected the TPU backend of process group 0 to be an unwrapped ProcessGroupTpu, got a wrapped or non-TPU backend""",
     ):
       torch.ops.tpu._reduce_scatter_dim(x, "sum", 0, 2, "0")
+
+  @et.why_tpu_only("collective_ops P2P FX classifier is TPU-specific.")
+  def test_mixed_p2p_and_collective_wait_tensors_error(self):
+    # pylint: disable=protected-access
+    isend_op = getattr(torch.ops._c10d_functional, "isend", None)
+    wait_tensors_op = getattr(torch.ops._c10d_functional, "wait_tensors", None)
+    if isend_op is None or wait_tensors_op is None:
+      self.skipTest(
+          "torch.ops._c10d_functional.isend and wait_tensors are required"
+      )
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    send_node = graph.call_function(isend_op, (x, 1, 0, "0"))
+    ar_node = graph.call_function(
+        torch.ops._c10d_functional.all_reduce, (x, "sum", "0")
+    )
+    mixed_wait = graph.call_function(wait_tensors_op, ([send_node, ar_node],))
+    # pylint: enable=protected-access
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""is_p2p_wait_node(): mixed P2P and non-P2P wait_tensors is not supported""",
+    ):
+      collective_ops.is_p2p_wait_node(mixed_wait)
 
 
 class MaxPoolErrorsTest(et.TpuOnlyErrorTestBase):
@@ -9182,6 +9269,44 @@ class InternalApiTpuErrorsTest(et.TpuOnlyErrorTestBase):
         tpu="""force_strides(): expected target_storage_offset to be >= 0, got -1""",
     ):
       tpu_torch_compile.force_strides(x, [3, 1], -1)
+
+  @et.why_tpu_only("tpu_torch_compile.force_strides is a TPU-only API.")
+  def test_force_strides_negative_stride(self):
+    x = torch.empty((1, 2), device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""force_strides(): expected target_strides to be >= 0, got [-1, 1]""",
+    ):
+      tpu_torch_compile.force_strides(x, [-1, 1], 0)
+
+  @et.why_tpu_only("tpu_torch_compile.force_strides is a TPU-only API.")
+  def test_force_strides_float4_non_contiguous(self):
+    fp4_tpu = torch.empty(
+        (4, 2), dtype=torch.float4_e2m1fn_x2, device=et.device()
+    )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""force_strides(): non-contiguous or offset strided view reconstruction is not supported for float4_e2m1fn_x2""",
+    ):
+      tpu_torch_compile.force_strides(fp4_tpu, [2, 1], 1)
+
+  @parameterized.named_parameters(
+      ("no_stride_1_dim", (1, 1), [2, 2]),
+      ("empty_no_stride_1_dim", (0, 4), [4, 2]),
+      ("changes_packed_dim", (1, 4), [1, 1]),
+  )
+  @et.why_tpu_only("tpu_torch_compile.force_strides is a TPU-only API.")
+  def test_force_strides_float4_invalid_alias_packed_dim(
+      self, shape: tuple[int, ...], target_strides: list[int]
+  ):
+    fp4_tpu = torch.empty(
+        shape, dtype=torch.float4_e2m1fn_x2, device=et.device()
+    )
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""force_strides(): non-contiguous or offset strided view reconstruction is not supported for float4_e2m1fn_x2""",
+    ):
+      tpu_torch_compile.force_strides(fp4_tpu, target_strides, 0)
 
   @parameterized.named_parameters(
       dict(

@@ -252,7 +252,7 @@ CompilationCache::~CompilationCache() {
 
 absl::Mutex CompilationCache::cache_instance_mutex_(absl::kConstInit);
 
-absl_nonnull std::unique_ptr<CompilationCache>&
+absl_nullable std::unique_ptr<CompilationCache>&
 CompilationCache::GetInstanceNoLock() {
   static absl::NoDestructor<std::unique_ptr<CompilationCache>> instance(
       // Cannot call std::make_unique here as the ctor is private.
@@ -324,6 +324,28 @@ static void TrySetExecutablePromise(
   }
 }
 
+bool CompilationCache::TryEvictKeyLocked(const CompilationCacheKey& key) {
+  // A key lives in at most one of the tier-1 maps.
+  for (auto* cache : {&executable_cache_, &unbounded_dynamic_cache_}) {
+    const auto it = cache->find(key);
+    if (it == cache->end()) {
+      continue;
+    }
+    ABSL_VLOG_EVERY_N(1, 100) << "Evicting compilation future for key: " << key;
+    if (IsFutureReady(it->second.executable_future())) {
+      // The compilation is completed, so we can evict it immediately.
+      cache->erase(it);
+      ABSL_VLOG(1) << "Evicted compilation future for key: " << key;
+      return true;
+    }
+    ABSL_VLOG_EVERY_N(1, 100)
+        << "Waiting for compilation to complete for key: " << key;
+    return false;
+  }
+  ABSL_VLOG(1) << "Key already evicted by another thread: " << key;
+  return true;
+}
+
 void CompilationCache::EvictAll() {
   {
     auto stats = GetCacheStats();
@@ -357,29 +379,7 @@ void CompilationCache::EvictAll() {
     // Loop over a copy of keys_to_evict, as we will modify it during
     // the loop and invalidate its iterator.
     for (const auto& key : keys) {
-      // A key lives in at most one of the tier-1 maps.
-      bool found = false;
-      for (auto* cache : {&executable_cache_, &unbounded_dynamic_cache_}) {
-        const auto it = cache->find(key);
-        if (it == cache->end()) {
-          continue;
-        }
-        found = true;
-        ABSL_VLOG_EVERY_N(1, 100)
-            << "Evicting compilation future for key: " << key;
-        if (IsFutureReady(it->second.executable_future())) {
-          // The compilation is completed, so we can evict it immediately.
-          cache->erase(it);
-          keys_to_evict.erase(key);
-          ABSL_VLOG(1) << "Evicted compilation future for key: " << key;
-        } else {
-          ABSL_VLOG_EVERY_N(1, 100)
-              << "Waiting for compilation to complete for key: " << key;
-        }
-        break;
-      }
-      if (!found) {
-        ABSL_VLOG(1) << "Key already evicted by another thread: " << key;
+      if (TryEvictKeyLocked(key)) {
         keys_to_evict.erase(key);
       }
     }
@@ -638,6 +638,32 @@ CompilationCache::GetOrCreateUnboundedDynamicCacheEntry(
   return std::nullopt;
 }
 
+std::optional<absl::StatusOr<CompilationCache::CacheLookupInternal>>
+CompilationCache::TryLookupBoundedDynamicEntryLocked(
+    const CompilationCacheKey& key, const std::vector<Shape>& input_shapes,
+    const std::vector<Shape>& output_shapes,
+    const BoundedDynamicCache::iterator dynamic_it) {
+  for (const auto& entry : dynamic_it->second) {
+    if (entry.shape_dynamism_metadata.IsStaticShapeCompatible(input_shapes) &&
+        entry.middle_executable_key.compile_options_key() ==
+            key.compile_options_key()) {
+      ABSL_VLOG(2) << "Compilation cache DYNAMIC HIT for key: " << key;
+
+      // The registry is only consulted for the original request (step 2),
+      // so the middle executable is only looked up statically.
+      absl::StatusOr<CacheLookupInternal> cache_lookup = GetOrCreateCacheEntry(
+          entry.middle_executable_key, input_shapes, output_shapes,
+          /*unbounded_dynamic_op_info=*/std::nullopt,
+          /*skip_dynamic_lookup_and_compilation=*/true);
+      if (cache_lookup.ok()) {
+        cache_lookup->shape_dynamism_metadata = entry.shape_dynamism_metadata;
+      }
+      return cache_lookup;
+    }
+  }
+  return std::nullopt;
+}
+
 absl::StatusOr<CompilationCache::CacheLookupInternal>
 CompilationCache::GetOrCreateCacheEntry(
     const CompilationCacheKey& key, const std::vector<Shape>& input_shapes,
@@ -689,23 +715,10 @@ CompilationCache::GetOrCreateCacheEntry(
           ? std::nullopt
           : GetBoundedDynamicCacheEntries(key.graph_key().extentless_key());
   if (dynamic_it.has_value()) {
-    for (const auto& entry : (*dynamic_it)->second) {
-      if (entry.shape_dynamism_metadata.IsStaticShapeCompatible(input_shapes) &&
-          entry.middle_executable_key.compile_options_key() ==
-              key.compile_options_key()) {
-        ABSL_VLOG(2) << "Compilation cache DYNAMIC HIT for key: " << key;
-
-        // The registry is only consulted for the original request (step 2),
-        // so the middle executable is only looked up statically.
-        TT_ASSIGN_OR_RETURN(
-            auto cache_lookup,
-            GetOrCreateCacheEntry(
-                entry.middle_executable_key, input_shapes, output_shapes,
-                /*unbounded_dynamic_op_info=*/std::nullopt,
-                /*skip_dynamic_lookup_and_compilation=*/true));
-        cache_lookup.shape_dynamism_metadata = entry.shape_dynamism_metadata;
-        return cache_lookup;
-      }
+    if (auto lookup = TryLookupBoundedDynamicEntryLocked(
+            key, input_shapes, output_shapes, *dynamic_it);
+        lookup.has_value()) {
+      return *std::move(lookup);
     }
   }
 
@@ -1196,13 +1209,13 @@ bool CompilationCache::ShouldUseTier2Cache() const {
   return allow_cache && UsesTier2CompilationCache();
 }
 
-// Returns the subslice origin that executables compiled with `options` are
-// loaded at (see GetSubsliceOrigin).
-static absl::StatusOr<std::optional<xla::PjRtDeviceDimensions>>
-GetSubsliceOriginForCompileOptions(const xla::CompileOptions& options) {
+// Returns the subslice placement (origin and bounds) for executables compiled
+// with `options` (see GetSubslicePlacement).
+static absl::StatusOr<std::optional<SubslicePlacement>>
+GetSubslicePlacementForCompileOptions(const xla::CompileOptions& options) {
   TT_ASSIGN_OR_RETURN(xla::PjRtClient* const client,
                       PjrtBackend::GetInstance().GetClient());
-  return GetSubsliceOrigin(*client, options);
+  return GetSubslicePlacement(*client, options);
 }
 
 void CompilationCache::GetFromTier2OrCompile(
@@ -1221,17 +1234,29 @@ void CompilationCache::GetFromTier2OrCompile(
     return;
   }
 
-  // The subslice origin to load cached executables at. If it cannot be
-  // computed, skip the persistent caches; the compilation reports the error.
-  absl::StatusOr<std::optional<xla::PjRtDeviceDimensions>> subslice_origin =
-      GetSubsliceOriginForCompileOptions(*compile_options);
-  if (!subslice_origin.ok()) {
+  // The subslice placement (origin and bounds) for loading cached executables.
+  // If it cannot be computed, skip the persistent caches; the compilation
+  // reports the error.
+  absl::StatusOr<std::optional<SubslicePlacement>> placement =
+      GetSubslicePlacementForCompileOptions(*compile_options);
+  if (!placement.ok()) {
     ABSL_LOG(WARNING) << "Not using the tier-2/3 caches for key " << key
-                      << ": cannot compute the TPU subslice origin: "
-                      << subslice_origin.status();
+                      << ": cannot compute the TPU subslice placement: "
+                      << placement.status();
     Compile(key, kind, std::move(executable_builder),
             std::move(compile_options));
     return;
+  }
+  const std::optional<xla::PjRtDeviceDimensions> subslice_origin =
+      placement->has_value() ? std::optional((*placement)->origin)
+                             : std::nullopt;
+  const std::optional<xla::PjRtDeviceDimensions> subslice_bounds =
+      placement->has_value() ? std::optional((*placement)->bounds)
+                             : std::nullopt;
+  std::optional<std::vector<int64_t>> resolved_device_assignment;  // INT_VEC_OK
+  if (compile_options->executable_build_options.has_device_assignment()) {
+    resolved_device_assignment = FlattenDeviceAssignment(
+        compile_options->executable_build_options.device_assignment());
   }
 
   // Using tier-2 cache.
@@ -1240,7 +1265,8 @@ void CompilationCache::GetFromTier2OrCompile(
   // Check 1: if the compilation result is already in the tier-2 cache, use it.
   Tier2CacheEntryStats tier2_stats;
   auto executable_or =
-      GetFromTier2Cache(key, request_start, tier2_stats, *subslice_origin);
+      GetFromTier2Cache(key, request_start, tier2_stats, subslice_origin,
+                        subslice_bounds, resolved_device_assignment);
   if (executable_or.ok()) {
     SetExecutable(key, kind, std::move(executable_or),
                   {.tier2 = std::move(tier2_stats)});
@@ -1260,7 +1286,8 @@ void CompilationCache::GetFromTier2OrCompile(
       // released the lock.
       Tier2CacheEntryStats tier2_stats;
       auto executable_or =
-          GetFromTier2Cache(key, request_start, tier2_stats, *subslice_origin);
+          GetFromTier2Cache(key, request_start, tier2_stats, subslice_origin,
+                            subslice_bounds, resolved_device_assignment);
       if (executable_or.ok()) {
         SetExecutable(key, kind, std::move(executable_or),
                       {.tier2 = std::move(tier2_stats)});
@@ -1269,7 +1296,8 @@ void CompilationCache::GetFromTier2OrCompile(
     }
 
     GetFromTier3OrCompile(key, kind, std::move(executable_builder),
-                          std::move(compile_options), *subslice_origin, lock,
+                          std::move(compile_options), subslice_origin,
+                          subslice_bounds, resolved_device_assignment, lock,
                           request_start);
   }  // End of critical section.
 }
@@ -1287,6 +1315,9 @@ class CompilationCache::Tier3ReadState {
   // backup compile race).
   void RunRead(const CompilationCacheKey& key,
                const std::optional<xla::PjRtDeviceDimensions>& subslice_origin,
+               const std::optional<xla::PjRtDeviceDimensions>& subslice_bounds,
+               const std::optional<std::vector<int64_t>>&  // INT_VEC_OK
+                   resolved_device_assignment,
                const Tier3Reader* absl_nullable reader)
       ABSL_LOCKS_EXCLUDED(mu_) {
     {
@@ -1321,7 +1352,8 @@ class CompilationCache::Tier3ReadState {
 
     absl::StatusOr<SharedLoadedExecutableWithMetadata> loaded =
         LoadSerializedExecutable(CacheTier::kTier3, key, *bytes,
-                                 subslice_origin);
+                                 subslice_origin, subslice_bounds,
+                                 resolved_device_assignment);
     absl::MutexLock lock(mu_);
     read_finished_ = true;
     if (!loaded.ok()) {
@@ -1444,11 +1476,15 @@ CompilationCache::HandleFastTier3ReadResult(
     const CompilationCacheKey& key, absl::StatusOr<std::string> read_result,
     LoadedExecutableBuilder executable_builder,
     UniqueCompileOptions compile_options,
-    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin) {
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin,
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_bounds,
+    const std::optional<std::vector<int64_t>>&  // INT_VEC_OK
+        resolved_device_assignment) {
   if (read_result.ok()) {
     absl::StatusOr<SharedLoadedExecutableWithMetadata> loaded =
         LoadSerializedExecutable(CacheTier::kTier3, key, *read_result,
-                                 subslice_origin);
+                                 subslice_origin, subslice_bounds,
+                                 resolved_device_assignment);
     if (loaded.ok()) {
       ABSL_VLOG(1) << "Tier-3 cache HIT for key " << key;
       return Tier3OrCompileResult{
@@ -1508,7 +1544,10 @@ CompilationCache::Tier3OrCompileResult
 CompilationCache::ResolveFromTier3OrCompile(
     const CompilationCacheKey& key, LoadedExecutableBuilder executable_builder,
     UniqueCompileOptions compile_options,
-    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin) {
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_origin,
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_bounds,
+    const std::optional<std::vector<int64_t>>&  // INT_VEC_OK
+        resolved_device_assignment) {
   absl::Duration grace_timeout;
   absl_nullable std::shared_ptr<const Tier3Reader> reader;
   absl_nullable std::shared_ptr<const Tier3ReadDoneCallback> read_done;
@@ -1524,23 +1563,25 @@ CompilationCache::ResolveFromTier3OrCompile(
          "enabled. This is a TorchTPU bug.";
   absl_nonnull std::shared_ptr<Tier3ReadState> state =
       std::make_shared<Tier3ReadState>();
-  tier3_read_pool_->Schedule([key, subslice_origin, state,
-                              reader = std::move(reader),
-                              read_done = std::move(read_done)]() {
-    DisallowThisThreadToAccessContextState();
-    RouteWarningsOnThisThreadToDispatchThread();
-    state->RunRead(key, subslice_origin, reader.get());
-    if (read_done != nullptr) {
-      (*read_done)();
-    }
-  });
+  tier3_read_pool_->Schedule(
+      [key, subslice_origin, subslice_bounds, resolved_device_assignment, state,
+       reader = std::move(reader), read_done = std::move(read_done)]() {
+        DisallowThisThreadToAccessContextState();
+        RouteWarningsOnThisThreadToDispatchThread();
+        state->RunRead(key, subslice_origin, subslice_bounds,
+                       resolved_device_assignment, reader.get());
+        if (read_done != nullptr) {
+          (*read_done)();
+        }
+      });
 
   if (std::optional<absl::StatusOr<std::string>> fast_read_result =
           state->WaitForFastRead(grace_timeout);
       fast_read_result.has_value()) {
     return HandleFastTier3ReadResult(
         key, std::move(*fast_read_result), std::move(executable_builder),
-        std::move(compile_options), subslice_origin);
+        std::move(compile_options), subslice_origin, subslice_bounds,
+        resolved_device_assignment);
   }
   return RunBackupCompileRace(key, grace_timeout, std::move(state),
                               std::move(executable_builder),
@@ -1594,14 +1635,19 @@ void CompilationCache::GetFromTier3OrCompile(
     LoadedExecutableBuilder executable_builder,
     UniqueCompileOptions compile_options,
     const std::optional<xla::PjRtDeviceDimensions>& subslice_origin,
+    const std::optional<xla::PjRtDeviceDimensions>& subslice_bounds,
+    const std::optional<std::vector<int64_t>>&  // INT_VEC_OK
+        resolved_device_assignment,
     Tier2CacheEntryLock& lock, const absl::Time request_start) {
   const absl::Duration pre_compile_duration = absl::Now() - request_start;
   Tier3OrCompileResult result =
-      [this, &key, &subslice_origin, builder = std::move(executable_builder),
+      [this, &key, &subslice_origin, &subslice_bounds,
+       &resolved_device_assignment, builder = std::move(executable_builder),
        options = std::move(compile_options)]() mutable {
         if (UsesTier3CompilationCache()) {
-          return ResolveFromTier3OrCompile(key, std::move(builder),
-                                           std::move(options), subslice_origin);
+          return ResolveFromTier3OrCompile(
+              key, std::move(builder), std::move(options), subslice_origin,
+              subslice_bounds, resolved_device_assignment);
         }
         LocalCompileResult local =
             CompileLocal(std::move(builder), std::move(options));

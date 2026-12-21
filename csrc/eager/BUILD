@@ -1027,6 +1027,9 @@ torch_tpu_cc_library(
         "//csrc/ops/xlogy:xlogy_aten_kernels",
         "@xla//xla:xla_data_proto_cc",
     ],
+    # Standalone C++ hosts rely on TORCH_LIBRARY_IMPL static initializers without
+    # calling any C++ symbols directly.
+    alwayslink = True,
 )
 
 torch_tpu_cc_library(
@@ -1042,6 +1045,8 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:absl_log",
     ],
+    # Retain TORCH_LIBRARY_IMPL AutocastPrivateUse1 static initializers.
+    alwayslink = True,
 )
 
 torch_tpu_cc_library(
@@ -1188,6 +1193,7 @@ torch_tpu_cc_library(
         "//shims/torch/c10/macros",
         "//shims/torch/c10/util:base_headers",
         "//shims/torch/torch/headeronly:torch_headeronly",
+        "@com_google_absl//absl/base",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/base:nullability",
@@ -1226,6 +1232,26 @@ torch_tpu_cc_library(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
         "@stablehlo//:stablehlo_ops",
+    ],
+)
+
+torch_tpu_cc_library(
+    name = "prepare_traversal",
+    srcs = ["prepare_traversal.cc"],
+    hdrs = ["prepare_traversal.h"],
+    deps = [
+        ":device_buffer",
+        ":tensor_to_buffer",
+        ":traversal",
+        "//csrc/common:dimension_types",
+        "//csrc/common:error_utils",
+        "//csrc/common:to_string",
+        "//csrc/common:utils",
+        "//shims/torch:aten_headers",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
