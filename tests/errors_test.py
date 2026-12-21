@@ -12792,6 +12792,149 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       _run_native_layer_norm(inp, normalized_shape)
 
+  def test_native_layer_norm_shape_mismatch(self):
+    inp = torch.ones(2, 8, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""layer_norm(): expected trailing dimensions of input to match normalized_shape [4], got input shape [2, 8]""",
+        gpu="""Given normalized_shape=[4], expected input with shape [*, 4], but got input of size[2, 8]""",
+    ):
+      _run_native_layer_norm(inp, (4,))
+
+    bad_w = torch.ones(4, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""layer_norm(): expected weight to have shape [8], got [4]""",
+        gpu="""Expected weight to be of same shape as normalized_shape, but got weight of shape [4] and normalized_shape = [8]""",
+    ):
+      _run_native_layer_norm(inp, (8,), weight=bad_w)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""layer_norm(): expected bias to have shape [8], got [4]""",
+        gpu="""Expected bias to be of same shape as normalized_shape, but got bias of shape [4] and normalized_shape = [8]""",
+    ):
+      _run_native_layer_norm(inp, (8,), bias=bad_w)
+
+  def test_native_layer_norm_backward_shape_mismatch(self):
+    inp = torch.ones(2, 8, device=et.device())
+    mean = torch.zeros(2, 1, device=et.device())
+    rstd = torch.ones(2, 1, device=et.device())
+    bad_dy = torch.ones(2, 4, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""native_layer_norm_backward(): expected grad_out shape to match input shape [2, 8], got [2, 4]""",
+        gpu="""Expected dY.numel() == M * N to be true, but got false.  (Could this error message be improved?  If so, please report an enhancement request to PyTorch.)""",
+    ):
+      torch.ops.aten.native_layer_norm_backward(
+          bad_dy, inp, [8], mean, rstd, None, None, [True, False, False]
+      )
+
+    dy = torch.ones(2, 8, device=et.device())
+    bad_mean = torch.zeros(3, 1, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""native_layer_norm_backward(): expected mean to have shape [2, 1], got [3, 1]""",
+        gpu="""Expected mean.numel() == M to be true, but got false.  (Could this error message be improved?  If so, please report an enhancement request to PyTorch.)""",
+    ):
+      torch.ops.aten.native_layer_norm_backward(
+          dy, inp, [8], bad_mean, rstd, None, None, [True, False, False]
+      )
+
+    bad_rstd = torch.ones(3, 1, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""native_layer_norm_backward(): expected rstd to have shape [2, 1], got [3, 1]""",
+        gpu="""Expected rstd.numel() == M to be true, but got false.  (Could this error message be improved?  If so, please report an enhancement request to PyTorch.)""",
+    ):
+      torch.ops.aten.native_layer_norm_backward(
+          dy, inp, [8], mean, bad_rstd, None, None, [True, False, False]
+      )
+
+  def test_native_layer_norm_backward_dtype_mismatch(self):
+    inp = torch.ones(2, 8, device=et.device())
+    dy = torch.ones(2, 8, device=et.device())
+    mean = torch.zeros(2, 1, device=et.device())
+    rstd = torch.ones(2, 1, device=et.device())
+
+    int_dy = torch.ones(2, 8, device=et.device(), dtype=torch.int32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""native_layer_norm_backward(): expected grad_out dtype to match input dtype float32, got int32""",
+        gpu="""expected scalar type Float but found Int""",
+    ):
+      torch.ops.aten.native_layer_norm_backward(
+          int_dy, inp, [8], mean, rstd, None, None, [True, False, False]
+      )
+
+    bf16_dy = torch.ones(2, 8, device=et.device(), dtype=torch.bfloat16)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""native_layer_norm_backward(): expected grad_out dtype to match input dtype float32, got bfloat16""",
+        gpu="""expected scalar type Float but found BFloat16""",
+    ):
+      torch.ops.aten.native_layer_norm_backward(
+          bf16_dy, inp, [8], mean, rstd, None, None, [True, False, False]
+      )
+
+    f64_mean = torch.zeros(2, 1, device=et.device(), dtype=torch.float64)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""native_layer_norm_backward(): expected mean dtype to be float32, got float64""",
+        gpu="""expected scalar type Float but found Double""",
+    ):
+      torch.ops.aten.native_layer_norm_backward(
+          dy, inp, [8], f64_mean, rstd, None, None, [True, False, False]
+      )
+
+    f64_rstd = torch.ones(2, 1, device=et.device(), dtype=torch.float64)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""native_layer_norm_backward(): expected rstd dtype to be float32, got float64""",
+        gpu="""expected scalar type Float but found Double""",
+    ):
+      torch.ops.aten.native_layer_norm_backward(
+          dy, inp, [8], mean, f64_rstd, None, None, [True, False, False]
+      )
+
+    bf16_inp = torch.ones(2, 8, device=et.device(), dtype=torch.bfloat16)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""native_layer_norm_backward(): expected mean dtype to be float32 or bfloat16, got float64""",
+        gpu="""expected scalar type Float but found Double""",
+    ):
+      torch.ops.aten.native_layer_norm_backward(
+          bf16_dy,
+          bf16_inp,
+          [8],
+          f64_mean,
+          rstd,
+          None,
+          None,
+          [True, False, False],
+      )
+
+  def test_native_layer_norm_float8_not_implemented(self):
+    inp = torch.empty((2, 8), dtype=torch.float8_e4m3fn, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""layer_norm(): not implemented for float8_e4m3fn""",
+        gpu=""""LayerNormKernelImpl" not implemented for 'Float8_e4m3fn'""",
+    ):
+      _run_native_layer_norm(inp, (8,))
+
+    dy = torch.empty((2, 8), dtype=torch.float8_e4m3fn, device=et.device())
+    mean = torch.zeros(2, 1, device=et.device())
+    rstd = torch.ones(2, 1, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""native_layer_norm_backward(): not implemented for float8_e4m3fn""",
+        gpu=""""LayerNormBackwardKernelImpl" not implemented for 'Float8_e4m3fn'""",
+    ):
+      torch.ops.aten.native_layer_norm_backward(
+          dy, inp, [8], mean, rstd, None, None, [True, False, False]
+      )
+
   def test_native_layer_norm_backward_normalized_shape_too_large(self):
     inp = torch.ones(5, 5, device=et.device())
     normalized_shape = (5, 3, 3)

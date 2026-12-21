@@ -18,7 +18,9 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -46,32 +48,44 @@
 #include "csrc/ops/op_names.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
+#include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
 
 namespace {
 
-absl::Status ValidateInputs(const at::Tensor& input,
-                            const at::IntArrayRef normalized_shape,
-                            const std::optional<at::Tensor>& weight,
-                            const std::optional<at::Tensor>& bias) {
+absl::Status ValidateInputDtypes(const at::Tensor& input,
+                                 const std::optional<at::Tensor>& weight,
+                                 const std::optional<at::Tensor>& bias) {
   TT_RET_CHECK(IsFloatingPoint(input), error::kInvalidArgument)
       << "expected the input dtype to be floating point, got "
       << ToString(input.scalar_type());
+  TT_RETURN_IF_ERROR(ValidateNotLowPrecisionFloat(input));
 
   // The parameters may have a different floating point dtype than the input
   // (e.g. float32 parameters with a bfloat16 input under autocast), but must
   // not be silently converted from a non-floating point dtype.
-  TT_RET_CHECK(!weight.has_value() || IsFloatingPoint(*weight),
-               error::kInvalidArgument)
-      << "expected the weight dtype to be floating point, got "
-      << ToString(weight->scalar_type());
+  if (weight.has_value()) {
+    TT_RET_CHECK(IsFloatingPoint(*weight), error::kInvalidArgument)
+        << "expected the weight dtype to be floating point, got "
+        << ToString(weight->scalar_type());
+    TT_RETURN_IF_ERROR(ValidateNotLowPrecisionFloat(*weight));
+  }
 
-  TT_RET_CHECK(!bias.has_value() || IsFloatingPoint(*bias),
-               error::kInvalidArgument)
-      << "expected the bias dtype to be floating point, got "
-      << ToString(bias->scalar_type());
+  if (bias.has_value()) {
+    TT_RET_CHECK(IsFloatingPoint(*bias), error::kInvalidArgument)
+        << "expected the bias dtype to be floating point, got "
+        << ToString(bias->scalar_type());
+    TT_RETURN_IF_ERROR(ValidateNotLowPrecisionFloat(*bias));
+  }
 
+  return absl::OkStatus();
+}
+
+absl::Status ValidateInputShapes(const at::Tensor& input,
+                                 const at::IntArrayRef normalized_shape,
+                                 const std::optional<at::Tensor>& weight,
+                                 const std::optional<at::Tensor>& bias) {
   TT_RET_CHECK(!normalized_shape.empty(), error::kInvalidArgument)
       << "the normalized shape must have >= 1 dimensions";
 
@@ -79,6 +93,26 @@ absl::Status ValidateInputs(const at::Tensor& input,
       << "expected the normalized shape to have <= " << input.dim()
       << " dimensions, got " << normalized_shape.size()
       << " dimensions of shape " << ToString(normalized_shape);
+
+  const int64_t axis =
+      input.dim() - static_cast<int64_t>(normalized_shape.size());
+  for (size_t i = 0; i < normalized_shape.size(); ++i) {
+    TT_RET_CHECK(input.size(axis + i) == normalized_shape[i],
+                 error::kInvalidArgument)
+        << "expected trailing dimensions of input to match normalized_shape "
+        << ToString(normalized_shape) << ", got input shape "
+        << ToString(input.sizes());
+  }
+
+  TT_RET_CHECK(!weight.has_value() || weight->sizes() == normalized_shape,
+               error::kInvalidArgument)
+      << "expected weight to have shape " << ToString(normalized_shape)
+      << ", got " << ToString(weight->sizes());
+
+  TT_RET_CHECK(!bias.has_value() || bias->sizes() == normalized_shape,
+               error::kInvalidArgument)
+      << "expected bias to have shape " << ToString(normalized_shape)
+      << ", got " << ToString(bias->sizes());
 
   return absl::OkStatus();
 }
@@ -94,8 +128,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenNativeLayerNorm(
       (input, normalized_shape, weight_opt, bias_opt, eps), {
         const auto sanitized_weight = SanitizeOptionalTensor(weight_opt);
         const auto sanitized_bias = SanitizeOptionalTensor(bias_opt);
-        TT_THROW_IF_ERROR(ValidateInputs(input, normalized_shape,
-                                         sanitized_weight, sanitized_bias));
+        TT_THROW_IF_ERROR(
+            ValidateInputDtypes(input, sanitized_weight, sanitized_bias));
+        TT_THROW_IF_ERROR(ValidateInputShapes(
+            input, normalized_shape, sanitized_weight, sanitized_bias));
 
         const bool has_weight = sanitized_weight.has_value();
         const bool has_bias = sanitized_bias.has_value();
@@ -205,8 +241,55 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> AtenLayerNormBackward(
         // from dy.
         const auto sanitized_bias = SanitizeOptionalTensor(bias_opt);
         const auto sanitized_weight = SanitizeOptionalTensor(weight_opt);
-        TT_THROW_IF_ERROR(ValidateInputs(input, normalized_shape,
-                                         sanitized_weight, sanitized_bias));
+        TT_THROW_IF_ERROR(
+            ValidateInputDtypes(x, sanitized_weight, sanitized_bias));
+        TT_CHECK_THROW(dY.scalar_type() == x.scalar_type(),
+                       error::kInvalidArgument)
+            << "expected grad_out dtype to match input dtype "
+            << ToString(x.scalar_type()) << ", got "
+            << ToString(dY.scalar_type());
+        const at::ScalarType stats_dtype =
+            InferComputationDtype(x.scalar_type());
+        const bool stats_allows_input_dtype = stats_dtype != x.scalar_type();
+        TT_CHECK_THROW(mean.scalar_type() == stats_dtype ||
+                           mean.scalar_type() == x.scalar_type(),
+                       error::kInvalidArgument)
+            << "expected mean dtype to be " << ToString(stats_dtype)
+            << (stats_allows_input_dtype ? " or " : "")
+            << (stats_allows_input_dtype ? ToString(x.scalar_type())
+                                         : std::string_view{})
+            << ", got " << ToString(mean.scalar_type());
+        TT_CHECK_THROW(rstd.scalar_type() == stats_dtype ||
+                           rstd.scalar_type() == x.scalar_type(),
+                       error::kInvalidArgument)
+            << "expected rstd dtype to be " << ToString(stats_dtype)
+            << (stats_allows_input_dtype ? " or " : "")
+            << (stats_allows_input_dtype ? ToString(x.scalar_type())
+                                         : std::string_view{})
+            << ", got " << ToString(rstd.scalar_type());
+        TT_THROW_IF_ERROR(ValidateInputShapes(
+            x, normalized_shape, sanitized_weight, sanitized_bias));
+        TT_CHECK_THROW(dY.sizes() == x.sizes(), error::kInvalidArgument)
+            << "expected grad_out shape to match input shape "
+            << ToString(x.sizes()) << ", got " << ToString(dY.sizes());
+        const size_t norm_dims = normalized_shape.size();
+        const size_t x_dims = x.dim();
+        Dimensions expected_stats_shape;
+        expected_stats_shape.reserve(x_dims);
+        for (size_t i = 0; i < x_dims - norm_dims; ++i) {
+          expected_stats_shape.push_back(x.size(i));
+        }
+        for (size_t i = x_dims - norm_dims; i < x_dims; ++i) {
+          expected_stats_shape.push_back(1);
+        }
+        TT_CHECK_THROW(mean.sizes() == expected_stats_shape,
+                       error::kInvalidArgument)
+            << "expected mean to have shape " << ToString(expected_stats_shape)
+            << ", got " << ToString(mean.sizes());
+        TT_CHECK_THROW(rstd.sizes() == expected_stats_shape,
+                       error::kInvalidArgument)
+            << "expected rstd to have shape " << ToString(expected_stats_shape)
+            << ", got " << ToString(rstd.sizes());
 
         const bool compute_dbeta = sanitized_bias.has_value();
         const bool has_weight = sanitized_weight.has_value();
