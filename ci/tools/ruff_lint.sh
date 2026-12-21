@@ -27,14 +27,33 @@
 #   - 'fix'    : Used locally by developers. Automatically applies ruff lint fixes
 #                to modified Python files in-place without failing.
 
-set -e
+set -euo pipefail
 
 # Fall back to origin/main if BASE_SHA isn't passed by CI.
 BASE_SHA="${BASE_SHA:-origin/main}"
-MODE="${1}"
+# Default to empty so an omitted mode reaches the usage help message
+# instead of aborting with an "unbound variable" error.
+MODE="${1:-}"
 
-# Get the list of added, copied, modified, or renamed Python files
-PYTHON_FILES=$(git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD -- "*.py" 2>/dev/null || true)
+# Validate mode before resolving BASE_SHA so invalid CLI invocations fail fast
+# with usage help.
+case "$MODE" in
+  lint|fix) ;;
+  *)
+    echo "ERROR: Unknown mode '$MODE'. Explicit arguments required: 'lint' or 'fix'." >&2
+    echo "Usage: $0 {lint|fix}" >&2
+    exit 2
+    ;;
+esac
+
+if ! git rev-parse --verify "${BASE_SHA}^{commit}" >/dev/null 2>&1; then
+    echo "ERROR: Base commit '${BASE_SHA}' could not be resolved. Set BASE_SHA=<ref> (e.g. BASE_SHA=upstream/main) or fetch the base branch." >&2
+    exit 2
+fi
+
+# Diff BASE_SHA against the working tree (not HEAD) so uncommitted tracked
+# edits on disk are inspected too.
+PYTHON_FILES=$(git diff --name-only --diff-filter=ACMR "$BASE_SHA" -- "*.py")
 
 # Ensure a valid mode is explicitly passed; fail on unexpected args.
 case "$MODE" in
@@ -69,11 +88,5 @@ case "$MODE" in
         echo "INFO: No modified Python files found in git diff against $BASE_SHA."
     fi
     echo "INFO: Python lint fixes complete."
-    ;;
-
-  *)
-    echo "ERROR: Unknown mode '$MODE'. Explicit arguments required: 'lint' or 'fix'." >&2
-    echo "Usage: $0 {lint|fix}" >&2
-    exit 2
     ;;
 esac
