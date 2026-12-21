@@ -9623,6 +9623,40 @@ class NativeBatchNormErrorsTest(et.TpuOnlyErrorTestBase):
         )
 
   @et.why_tpu_only(
+      "CUDA doesn't detect overlapping views with non-zero strides (for which"
+      " at::has_internal_overlap returns TooHard) and writes them."
+  )
+  def test_native_batch_norm_training_overlapping_out(self):
+    buf = torch.arange(8, dtype=torch.float32, device=et.device())
+    inp = buf.as_strided((2, 3, 2, 2), (1, 1, 1, 1))
+    running_mean = torch.zeros((3,), device=et.device())
+    running_var = torch.ones((3,), device=et.device())
+    save_mean = torch.empty((3,), device=et.device())
+    save_invstd = torch.empty((3,), device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""native_batch_norm(): unsupported operation: more than one element of the written-to tensor refers to a single memory location""",
+    ):
+      torch.ops.aten.native_batch_norm.out(
+          inp,
+          None,
+          None,
+          running_mean,
+          running_var,
+          True,
+          0.3,
+          1e-5,
+          out=inp,
+          save_mean=save_mean,
+          save_invstd=save_invstd,
+      )
+    # The kernel rejects `out` before writing anything.
+    self.assertEqual(running_mean.tolist(), [0.0, 0.0, 0.0])
+    self.assertEqual(running_var.tolist(), [1.0, 1.0, 1.0])
+    self.assertEqual(buf.tolist(), list(range(8)))
+
+  @et.why_tpu_only(
       "CUDA's training batch_norm_update_stats_and_invert only dispatches on"
       " running_mean's dtype and silently accepts complex64 running_var,"
       " whereas TPU validates all parameter dtypes."

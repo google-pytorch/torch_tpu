@@ -17,6 +17,7 @@
 #include "csrc/ops/native_batch_norm/native_batch_norm_aten_kernels.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -37,6 +38,7 @@
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fixed_size_span.h"
+#include "csrc/common/layout_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
@@ -47,6 +49,7 @@
 #include "csrc/ops/native_batch_norm/native_batch_norm.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
+#include "csrc/ops/stride/stride_helper.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "torch/headeronly/core/ScalarType.h"
@@ -284,9 +287,69 @@ bool ShouldUpdateRunningStats(const at::Tensor& input,
   return training && running_mean && running_variance && input.numel() > 0;
 }
 
+// Appends `tensor` to `inputs` if present and returns its index, or -1.
+int AppendOptionalTensor(std::vector<at::Tensor>& inputs,
+                         const std::optional<at::Tensor>& tensor) {
+  if (!tensor.has_value()) {
+    return -1;
+  }
+  const int index = static_cast<int>(inputs.size());
+  inputs.push_back(*tensor);
+  return index;
+}
+
+// Returns an error if `destination` can't be written by
+// `TpuBatchNormTrainingUpdateStats`.
+absl::Status ValidateTrainingDestination(const at::Tensor& destination) {
+  TT_RETURN_IF_ERROR(PeekBaseBuffer(destination).status());
+  TT_RETURN_IF_ERROR(ValidateNoOutOverlap(destination, /*inputs=*/{}));
+  // `ValidateNoOutOverlap` misses overlapping views with non-zero strides.
+  TT_ASSIGN_OR_RETURN(const TpuLayout layout, ResolveTpuLayout(destination));
+  TT_RET_CHECK(!IsOverlapping(layout.sizes, layout.strides),
+               error::kInvalidArgument)
+      << "unsupported operation: more than one element of the written-to "
+         "tensor refers to a single memory location";
+  return absl::OkStatus();
+}
+
+// Assigns `results[i]` to `*destinations[i]`, first the destinations whose base
+// buffers are donated: assigning a destination that isn't donated can write it
+// back into its base and execute the stream in DeferNever, which must not
+// consume a donated base that is still unassigned. An undefined destination is
+// set to a new tensor. The first `num_running_stats` destinations are updated
+// without bumping their version counters, like PyTorch's CPU and CUDA kernels
+// do: autograd saves the running stats for the backward.
+absl::Status AssignResultsDonatedFirst(
+    absl::Span<at::Tensor* const> destinations,
+    absl::Span<std::optional<DeviceBufferRef>> results,
+    absl::Span<const bool> donated, const size_t num_running_stats) {
+  for (const bool donated_pass : {true, false}) {
+    for (size_t i = 0; i < destinations.size(); ++i) {
+      if (donated[i] != donated_pass) {
+        continue;
+      }
+      if (!destinations[i]->defined()) {
+        *destinations[i] = MakeTensor(*std::move(results[i]));
+        continue;
+      }
+      TT_RETURN_IF_ERROR(internal::AssignBufferToOutput(
+          *destinations[i], *std::move(results[i]), donated[i],
+          i < num_running_stats ? VersionBump::kSkip : VersionBump::kBump));
+    }
+  }
+  return absl::OkStatus();
+}
+
 // Runs training-mode batch norm, and writes the updated running stats into
 // `running_mean` and `running_variance` in place, as PyTorch's CPU and CUDA
 // kernels do.
+//
+// The outputs of one op share a `DeviceBufferList`, which frees its device
+// memory only when all of them are dead. So the batch statistics and the
+// running stats update (all of shape [C]) are dispatched as one op, and the
+// activation-sized `out` as another op that reads them. Otherwise `out` would
+// stay allocated for as long as the persistent running stats, or the saved
+// stats that autograd keeps for the backward, live.
 //
 // `outputs` holds (out, save_mean, save_invstd). A defined tensor is an out
 // tensor: it gets the result, resized if needed. An undefined one is set to a
@@ -294,10 +357,25 @@ bool ShouldUpdateRunningStats(const at::Tensor& input,
 absl::Status TpuBatchNormTrainingUpdateStats(
     const at::Tensor& input, std::optional<at::Tensor> weight,
     std::optional<at::Tensor> bias, const at::Tensor& running_mean,
-    const at::Tensor& running_variance, double momentum, double eps,
+    const at::Tensor& running_variance, const double momentum, const double eps,
     OpParamCacheKeys param_keys, std::array<at::Tensor, 3>& outputs) {
   TT_RETURN_IF_ERROR(ValidateBatchNormForwardInputs(
       input, weight, bias, running_mean, running_variance, /*training=*/true));
+  // Validate the destinations before `AutoDonateInPlaceBuffers` and the first
+  // op (`GetBaseDonation` treats non-TPU tensors as donatable), so that
+  // assigning the results can't fail once the ops have donated buffers.
+  for (const at::Tensor* tensor : std::array<const at::Tensor*, 5>{
+           &running_mean, &running_variance, &outputs[0], &outputs[1],
+           &outputs[2]}) {
+    if (tensor->defined()) {
+      TT_RETURN_IF_ERROR(ValidateTrainingDestination(*tensor));
+    }
+  }
+  for (const std::optional<at::Tensor>* param : {&weight, &bias}) {
+    if (param->has_value()) {
+      TT_RETURN_IF_ERROR(PeekBaseBuffer(**param).status());
+    }
+  }
   TT_ASSIGN_OR_RETURN(const auto input_dtype,
                       ConvertTo<mlir::ElementType>(input.scalar_type()));
   const auto acc_type = ToAccumulateType(input.scalar_type());
@@ -315,82 +393,128 @@ absl::Status TpuBatchNormTrainingUpdateStats(
   TT_ASSIGN_OR_RETURN(const at::Tensor momentum_tensor,
                       PromoteScalar(at::Scalar(momentum)).GetTensor(acc_type));
 
-  std::vector<at::Tensor> inputs = {input, running_mean, running_variance,
-                                    momentum_tensor};
-  inputs.reserve(6);
+  const std::array<at::Tensor, 4> stats_inputs = {
+      input, running_mean, running_variance, momentum_tensor};
+  auto stats_op_builder =
+      [eps, acc_dtype](FixedSizeSpan<mlir::MlirOp, 4> mlir_inputs) {
+        return BuildBatchNormTrainingStats(
+            /*input=*/mlir_inputs[0], /*running_mean=*/mlir_inputs[1],
+            /*running_variance=*/mlir_inputs[2], /*momentum=*/mlir_inputs[3],
+            eps, acc_dtype);
+      };
+  const std::array<mlir::ElementType, 4> stats_out_dtypes = {
+      acc_dtype, acc_dtype, running_mean_dtype, running_var_dtype};
+  const std::array<absl::Span<const int64_t>, 4> stats_out_dims = {
+      features_dims, features_dims, features_dims, features_dims};
 
-  const int weight_idx = weight ? inputs.size() : -1;
-  if (weight) {
-    inputs.push_back(*weight);
-  }
-
-  const int bias_idx = bias ? inputs.size() : -1;
-  if (bias) {
-    inputs.push_back(*bias);
-  }
-
-  auto op_builder =
-      [weight_idx, bias_idx, eps, acc_dtype](
+  // The saved stats are appended last, once the stats op has produced them, so
+  // that the indices of the other inputs stay valid for donation.
+  std::vector<at::Tensor> output_inputs;
+  output_inputs.reserve(5);
+  output_inputs.push_back(input);
+  const int weight_idx = AppendOptionalTensor(output_inputs, weight);
+  const int bias_idx = AppendOptionalTensor(output_inputs, bias);
+  const int save_mean_idx = static_cast<int>(output_inputs.size());
+  auto output_op_builder =
+      [weight_idx, bias_idx, save_mean_idx, acc_dtype](
           absl::Span<mlir::MlirOp> mlir_inputs,
-          mlir::MlirBuilder& builder) -> absl::StatusOr<MlirOpResults<5>> {
-    std::optional<mlir::MlirOp> weight_op =
-        GetOptionalMlirOp(mlir_inputs, weight_idx);
-    std::optional<mlir::MlirOp> bias_op =
-        GetOptionalMlirOp(mlir_inputs, bias_idx);
-    return BuildBatchNormTrainingAndUpdateStats(
-        /*input=*/mlir_inputs[0], weight_op, bias_op,
-        /*running_mean=*/mlir_inputs[1], /*running_variance=*/mlir_inputs[2],
-        /*momentum=*/mlir_inputs[3], eps, acc_dtype);
+          mlir::MlirBuilder& /*builder*/) -> absl::StatusOr<mlir::MlirOp> {
+    return BuildBatchNormTrainingOutput(
+        /*input=*/mlir_inputs[0], GetOptionalMlirOp(mlir_inputs, weight_idx),
+        GetOptionalMlirOp(mlir_inputs, bias_idx),
+        /*save_mean=*/mlir_inputs[save_mean_idx],
+        /*save_invstd=*/mlir_inputs[save_mean_idx + 1], acc_dtype);
   };
-
-  const std::array<mlir::ElementType, 5> out_dtypes = {
-      input_dtype, acc_dtype, acc_dtype, running_mean_dtype, running_var_dtype};
-  const std::array<absl::Span<const int64_t>, 5> out_dims_list = {
-      input.sizes(), features_dims, features_dims, features_dims,
-      features_dims};
+  const absl::Span<const int64_t> output_dims = input.sizes();
 
   // Like DispatchOpOut, donate the buffers of the tensors written in place
   // (the running stats, and out tensors that alias an input) in eager mode.
   // DispatchOpOut itself is not used, as it bumps the version counters.
-  const std::array<at::Tensor, 5> destinations = {
-      outputs[0], outputs[1], outputs[2], running_mean, running_variance};
-  std::vector<uint8_t> output_donated(destinations.size(), 0);
-  Indices donated_indices;
-  // An output's base buffer may be donated to its write-back even when no
-  // input is donated, so use the result rather than `donated_indices`.
-  const bool autodonated = internal::AutoDonateInPlaceBuffers(
-      destinations, out_dtypes, out_dims_list, inputs, OpSplitMode::kNone,
-      donated_indices, output_donated);
+  // Both ops run in the same graph whenever either donates, so a base buffer
+  // that both would donate (e.g. `out` and `running_mean` are slices of one
+  // tensor) is donated once.
+  const std::array<at::Tensor, 1> output_destinations = {outputs[0]};
+  const std::array<at::Tensor, 4> stats_destinations = {
+      outputs[1], outputs[2], running_mean, running_variance};
 
-  std::optional<DeviceBufferRefArray<5>> results;
-  TT_ASSIGN_OR_RETURN(results,
-                      (DispatchOp<kDynamicSize, 5>(
-                          std::move(op_builder), inputs,
-                          {.out_dtypes = out_dtypes,
-                           .out_dims_list = out_dims_list,
-                           .op_param_cache_keys = std::move(param_keys),
-                           .donated_indices = std::move(donated_indices),
-                           .autodonated = autodonated})));
-  for (int i = 0; i < 3; ++i) {
-    if (outputs[i].defined()) {
-      TT_RETURN_IF_ERROR(internal::AssignBufferToOutput(
-          outputs[i], std::move((*results)[i]), output_donated[i]));
-    } else {
-      outputs[i] = MakeTensor(std::move((*results)[i]));
-    }
-  }
-  // Like PyTorch's CPU and CUDA kernels, update the running stats without
-  // bumping their version counters: autograd saves them for the backward.
-  TT_RETURN_IF_ERROR(AssignBufferToAtTensor(std::move((*results)[3]),
-                                            running_mean, output_donated[3],
-                                            /*bump_version=*/false));
-  TT_RETURN_IF_ERROR(AssignBufferToAtTensor(std::move((*results)[4]),
-                                            running_variance, output_donated[4],
-                                            /*bump_version=*/false));
+  std::vector<uint8_t> stats_output_donated(stats_destinations.size(), 0);
+  Indices stats_donated_indices;
+  const bool stats_autodonated = internal::AutoDonateInPlaceBuffers(
+      stats_destinations, stats_out_dtypes, stats_out_dims, stats_inputs,
+      OpSplitMode::kNone, stats_donated_indices, stats_output_donated);
+  std::vector<uint8_t> output_donated(output_destinations.size(), 0);
+  Indices output_donated_indices;
+  const bool output_autodonated = internal::AutoDonateInPlaceBuffers(
+      output_destinations, absl::MakeConstSpan(&input_dtype, 1),
+      absl::MakeConstSpan(&output_dims, 1), output_inputs, OpSplitMode::kNone,
+      output_donated_indices, output_donated);
+  // Postpone materialization across both ops whenever either donates a buffer,
+  // so no graph break runs before all destination tensors are reassigned (and
+  // DeferNever executes the pair in one graph with separate DeviceBufferLists).
+  const bool autodonated = stats_autodonated || output_autodonated;
+
+  // The "stage" key tells the two ops apart in the compilation cache.
+  OpParamCacheKeys stats_param_keys = param_keys.Clone();
+  TT_RETURN_IF_ERROR(stats_param_keys.SetParam("stage", "stats"));
+  TT_RETURN_IF_ERROR(param_keys.SetParam("stage", "output"));
+
+  // Run postponed materialization even on error (after dropping result refs)
+  // so `kDeferAndFuse` breaks resume and `kDeferNever` flushes reassigned outs.
+  absl::Status status =
+      [&]() -> absl::Status {  // REF_CAPTURE_OK=called locally
+    // Dispatch the stats op before assigning `outputs` so an `out=` tensor
+    // aliasing `running_mean` or `running_variance` cannot overwrite them.
+    TT_ASSIGN_OR_RETURN(
+        DeviceBufferRefArray<4> stats_results,
+        (DispatchOp<4, 4>(
+            std::move(stats_op_builder),
+            {input, running_mean, running_variance, momentum_tensor},
+            {.out_dtypes = stats_out_dtypes,
+             .out_dims_list = stats_out_dims,
+             .op_param_cache_keys = std::move(stats_param_keys),
+             .donated_indices = std::move(stats_donated_indices),
+             .autodonated = autodonated})));
+    // The saved-stats tensors, and `output_keep_alive` below, keep both ops'
+    // results referenced until every destination is assigned: assigning a view
+    // destination can execute the stream in DeferNever, which must materialize
+    // the results that are not assigned yet. They are dropped when this lambda
+    // returns, before `RunPostponedMaterialization()`.
+    std::vector<at::Tensor> op_inputs = std::move(output_inputs);
+    op_inputs.push_back(MakeTensor(stats_results[0]));
+    op_inputs.push_back(MakeTensor(stats_results[1]));
+    TT_ASSIGN_OR_RETURN(
+        DeviceBufferRef output_result,
+        DispatchOp<kDynamicSize>(
+            std::move(output_op_builder), op_inputs,
+            {.out_dtype = input_dtype,
+             .out_dims = output_dims,
+             .op_param_cache_keys = std::move(param_keys),
+             .donated_indices = std::move(output_donated_indices),
+             .autodonated = autodonated}));
+    const at::Tensor output_keep_alive = MakeTensor(output_result);
+
+    // Within each pass of `AssignResultsDonatedFirst`, the running stats come
+    // first. Handles to the running stats, which share their storage.
+    at::Tensor running_mean_handle = running_mean;
+    at::Tensor running_variance_handle = running_variance;
+    const std::array<at::Tensor*, 5> destinations = {
+        &running_mean_handle, &running_variance_handle, &outputs[1],
+        &outputs[2], &outputs[0]};
+    std::array<std::optional<DeviceBufferRef>, 5> results = {
+        std::move(stats_results[2]), std::move(stats_results[3]),
+        std::move(stats_results[0]), std::move(stats_results[1]),
+        std::move(output_result)};
+    const std::array<bool, 5> donated = {
+        stats_output_donated[2] != 0, stats_output_donated[3] != 0,
+        stats_output_donated[0] != 0, stats_output_donated[1] != 0,
+        output_donated[0] != 0};
+    return AssignResultsDonatedFirst(destinations, absl::MakeSpan(results),
+                                     donated, /*num_running_stats=*/2);
+  }();
   if (autodonated) {
-    TT_RETURN_IF_ERROR(internal::RunPostponedMaterialization());
+    status.Update(internal::RunPostponedMaterialization());
   }
-  return absl::OkStatus();
+  return status;
 }
 
 absl::StatusOr<DeviceBufferRefArray<3>> TpuBatchNorm(
@@ -447,17 +571,6 @@ absl::Status TpuBatchNormOut(const at::Tensor& input,
       {.out_dtypes = p.output_dtypes,
        .out_dims_list = output_dims,
        .op_param_cache_keys = std::move(param_keys)});
-}
-
-// Appends `tensor` to `inputs` if present and returns its index, or -1.
-int AppendOptionalTensor(std::vector<at::Tensor>& inputs,
-                         const std::optional<at::Tensor>& tensor) {
-  if (!tensor.has_value()) {
-    return -1;
-  }
-  const int index = static_cast<int>(inputs.size());
-  inputs.push_back(*tensor);
-  return index;
 }
 
 // Scalar configuration and optional-input indices shared by the backward
