@@ -21,16 +21,20 @@ import os
 import pickle
 import re
 import types
+from unittest import mock
 import warnings
 
 from absl.testing import absltest
 import torch
 from torch.utils import checkpoint
+import torch.utils._pytree as pytree
 from torch_tpu._internal import compile as compile_lib
+from torch_tpu._internal import execution_mode
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import _backend
 from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import nested_compile_region
+from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.torch_tpu_compiled_executable import NoOpCompiledArtifact
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
@@ -737,7 +741,7 @@ class FunctionTest(seed_test_utils.RepeatableTest):
     self.assertNotEmpty(nested_compile_region._NESTED_REGION_COMPILE_CACHE)
     self.assertLen(
         {
-            entry.mlir_fingerprint
+            tpu_torch_compile.serialize_mlir_text(entry.module)
             for entry in (
                 nested_compile_region._NESTED_REGION_COMPILE_CACHE.values()
             )
@@ -781,11 +785,14 @@ class FunctionTest(seed_test_utils.RepeatableTest):
     )
 
     # 2D transposed FP4 skips force_strides (avoiding AssignBufferToAtTensor
-    # abort) and fails cleanly with a refinement error instead of crashing.
+    # abort) and fails cleanly with a shape validation error instead of
+    # crashing.
     x_2d = torch.empty((2, 4), dtype=torch.float4_e2m1fn_x2, device="tpu").t()
     nested_compile_region.clear_cache()
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=no FP4 abort
-        RuntimeError, "invalid refinement"
+        RuntimeError,
+        r"create_invoke_subgraph_op\(\): failed to validate input 0: "
+        r"expected shape to be \[4, 4\], got \[8, 2\]",
     ):
       nested_compile_region.handle_invoke_subgraph(
           gm, "transposed_fp4_2d", x_2d
@@ -858,9 +865,10 @@ class FunctionTest(seed_test_utils.RepeatableTest):
   def test_nested_compile_region_cache_key_layout_edge_cases(self):
     gm = torch.fx.symbolic_trace(lambda x: x)
 
-    def key_for(tensor: torch.Tensor) -> str | None:
+    def key_for(tensor: torch.Tensor) -> str:
+      flat_bound, spec = pytree.tree_flatten([tensor])
       return nested_compile_region._compute_cache_key(
-          gm, "layout_edge_region", [tensor]
+          gm, "layout_edge_region", flat_bound, spec
       )
 
     # Dense non-overlapping permutations get distinct keys from contiguous.
@@ -988,6 +996,472 @@ class FunctionTest(seed_test_utils.RepeatableTest):
     self.assertNotEmpty(debugs[0].stablehlo_backward_text)
     self.assertIn(
         "stablehlo.optimization_barrier", debugs[0].stablehlo_backward_text[0]
+    )
+
+  def test_nested_compile_region_rng_state_advancement(self):
+    @torch.compiler.nested_compile_region
+    def rng_kernel(x):
+      return x + torch.rand_like(x)
+
+    def fn(x):
+      return rng_kernel(x), rng_kernel(x)
+
+    x = torch.ones(4, 8, device="tpu")
+    torch.manual_seed(1234)
+    eager1, eager2 = fn(x)
+    eager3, eager4 = fn(x)
+    eager_next = torch.rand_like(x)
+
+    nested_compile_region.clear_cache()
+    compiled = torch.compile(fn, backend="tpu")
+    torch.manual_seed(1234)
+    with _patch_inline_subgraph():
+      comp1, comp2 = compiled(x)
+      self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 1)
+      comp3, comp4 = compiled(x)
+    comp_next = torch.rand_like(x)
+
+    self.assertFalse(torch.equal(comp1.to("cpu"), comp2.to("cpu")))
+    self.assertFalse(torch.equal(comp1.to("cpu"), comp3.to("cpu")))
+    self.assertFalse(torch.equal(comp3.to("cpu"), comp4.to("cpu")))
+    utils.assert_close(comp1.to("cpu"), eager1.to("cpu"))
+    utils.assert_close(comp2.to("cpu"), eager2.to("cpu"))
+    utils.assert_close(comp3.to("cpu"), eager3.to("cpu"))
+    utils.assert_close(comp4.to("cpu"), eager4.to("cpu"))
+    utils.assert_close(comp_next.to("cpu"), eager_next.to("cpu"))
+
+  def test_nested_compile_region_hierarchical_rng(self):
+    @torch.compiler.nested_compile_region
+    def inner_rng(x):
+      return x * 0.5 + torch.rand_like(x)
+
+    @torch.compiler.nested_compile_region
+    def outer_rng(x):
+      a = inner_rng(x)
+      b = torch.rand_like(x)
+      c = inner_rng(x)
+      return a, b, c
+
+    def fn(x):
+      return outer_rng(x), outer_rng(x)
+
+    x = torch.ones(4, 8, device="tpu")
+    torch.manual_seed(4321)
+    eager_first, eager_second = fn(x)
+    eager_after = torch.rand_like(x)
+
+    nested_compile_region.clear_cache()
+    compiled = torch.compile(fn, backend="tpu")
+    torch.manual_seed(4321)
+    with _patch_inline_subgraph():
+      comp_first, comp_second = compiled(x)
+      self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 2)
+    comp_after = torch.rand_like(x)
+
+    e_first_0, e_first_1, e_first_2 = eager_first
+    c_first_0, c_first_1, c_first_2 = comp_first
+    utils.assert_close(c_first_0.to("cpu"), e_first_0.to("cpu"))
+    utils.assert_close(c_first_1.to("cpu"), e_first_1.to("cpu"))
+    utils.assert_close(c_first_2.to("cpu"), e_first_2.to("cpu"))
+
+    e_second_0, e_second_1, e_second_2 = eager_second
+    c_second_0, c_second_1, c_second_2 = comp_second
+    utils.assert_close(c_second_0.to("cpu"), e_second_0.to("cpu"))
+    utils.assert_close(c_second_1.to("cpu"), e_second_1.to("cpu"))
+    utils.assert_close(c_second_2.to("cpu"), e_second_2.to("cpu"))
+    utils.assert_close(comp_after.to("cpu"), eager_after.to("cpu"))
+
+    self.assertFalse(
+        torch.equal(comp_first[0].to("cpu"), comp_first[2].to("cpu"))
+    )
+    self.assertFalse(
+        torch.equal(comp_first[1].to("cpu"), comp_second[1].to("cpu"))
+    )
+
+  def test_nested_compile_region_explicit_generator(self):
+    graph = torch.fx.Graph()
+    x_node = graph.placeholder("x")
+    gen_node = graph.placeholder("gen")
+    rand_node = graph.call_function(
+        torch.randn,
+        args=((4, 8),),
+        kwargs={"generator": gen_node, "device": "tpu", "dtype": torch.float32},
+    )
+    add_node = graph.call_function(torch.add, args=(x_node, rand_node))
+    graph.output((add_node,))
+    sub_gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    x = torch.ones(4, 8, device="tpu")
+    eager_gen = torch.Generator(device="tpu").manual_seed(9876)
+    eager_out1 = x + torch.randn(
+        (4, 8), generator=eager_gen, device="tpu", dtype=torch.float32
+    )
+    eager_out2 = x + torch.randn(
+        (4, 8), generator=eager_gen, device="tpu", dtype=torch.float32
+    )
+
+    nested_compile_region.clear_cache()
+    sub_gen = torch.Generator(device="tpu").manual_seed(9876)
+    (out1,) = nested_compile_region.handle_invoke_subgraph(
+        sub_gm, "explicit_gen", x, sub_gen
+    )
+    (out2,) = nested_compile_region.handle_invoke_subgraph(
+        sub_gm, "explicit_gen", x, sub_gen
+    )
+    self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 1)
+    utils.assert_close(out1.to("cpu"), eager_out1.to("cpu"))
+    utils.assert_close(out2.to("cpu"), eager_out2.to("cpu"))
+    self.assertFalse(torch.equal(out1.to("cpu"), out2.to("cpu")))
+
+  def test_nested_compile_region_embedded_constant_cache_reuse(self):
+    def make_region(vals):
+      @torch.compiler.nested_compile_region
+      def add_const(x):
+        return x + torch.tensor(vals, device=x.device)
+
+      return add_const
+
+    region_a = make_region((2.0, 3.0))
+    region_same = make_region((2.0, 3.0))
+    region_diff = make_region((10.0, 20.0))
+
+    def fn1(x):
+      return region_a(x * 1.0)
+
+    def fn2(x):
+      return region_same(x + 1.0)
+
+    def fn3(x):
+      return region_diff(x * 1.0)
+
+    x = torch.tensor([1.0, 4.0], device="tpu")
+    nested_compile_region.clear_cache()
+
+    c1 = torch.compile(fn1, backend="tpu", options={"serializable": False})
+    c2 = torch.compile(fn2, backend="tpu", options={"serializable": False})
+    c3 = torch.compile(fn3, backend="tpu", options={"serializable": False})
+
+    with _patch_inline_subgraph():
+      out1 = c1(x).to("cpu")
+      self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 1)
+      out2 = c2(x).to("cpu")
+      self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 1)
+      out3 = c3(x).to("cpu")
+      self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 2)
+
+    utils.assert_close(out1, torch.tensor([3.0, 7.0]))
+    utils.assert_close(out2, torch.tensor([4.0, 8.0]))
+    utils.assert_close(out3, torch.tensor([11.0, 24.0]))
+
+  def test_nested_compile_region_empty_outputs(self):
+    class EmptySubmod(torch.nn.Module):
+
+      def forward(self, x):
+        return ()
+
+    sub_gm = torch.fx.symbolic_trace(EmptySubmod())
+    x = torch.tensor([1.0, 2.0, 3.0], device="tpu")
+
+    nested_compile_region.clear_cache()
+    self.assertEqual(
+        nested_compile_region.handle_invoke_subgraph(sub_gm, "empty_out", x),
+        (),
+    )
+    self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 1)
+    entry = next(
+        iter(nested_compile_region._NESTED_REGION_COMPILE_CACHE.values())
+    )
+    self.assertIsNone(entry.module)
+
+    self.assertEqual(
+        nested_compile_region.handle_invoke_subgraph(sub_gm, "empty_out", x),
+        (),
+    )
+    self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 1)
+
+  def test_nested_compile_region_cache_key_length_prefix_boundary(self):
+    graph_a = torch.fx.Graph()
+    x_a = graph_a.placeholder("x")
+    graph_a.output((x_a,))
+    gm_a = torch.fx.GraphModule(torch.nn.Module(), graph_a)
+    gm_a._code = "c"
+
+    graph_b = torch.fx.Graph()
+    x_b = graph_b.placeholder("x")
+    graph_b.output((x_b,))
+    gm_b = torch.fx.GraphModule(torch.nn.Module(), graph_b)
+    gm_b._code = "bc"
+
+    flat_bound, spec = pytree.tree_flatten(
+        [torch.ones(2, device="tpu", dtype=torch.float32)]
+    )
+    key_a = nested_compile_region._compute_cache_key(
+        gm_a, "ab", flat_bound, spec
+    )
+    key_b = nested_compile_region._compute_cache_key(
+        gm_b, "a", flat_bound, spec
+    )
+    self.assertNotEqual(key_a, key_b)
+
+  def test_nested_compile_region_get_default_generator_device_index(self):
+    gen0 = torch.Generator(device="cpu")
+    gen1 = torch.Generator(device="cpu")
+    with (
+        mock.patch.object(
+            torch.accelerator,
+            "current_accelerator",
+            return_value=torch.device("tpu", 1),
+        ),
+        mock.patch.object(
+            torch.tpu,
+            "default_generators",
+            (gen0, gen1),
+        ),
+    ):
+      gen, idx = nested_compile_region._get_default_generator()
+    self.assertIs(gen, gen1)
+    self.assertEqual(idx, 1)
+
+  def test_nested_compile_region_hierarchical_inner_region_cache_key(self):
+    def make_outer(scale: float):
+      @torch.compiler.nested_compile_region
+      def inner_region(x):
+        return x * scale
+
+      @torch.compiler.nested_compile_region
+      def outer_region(x):
+        return inner_region(x) + 1.0
+
+      def model_fn(x):
+        return outer_region(x)
+
+      return model_fn
+
+    x = torch.tensor([1.0, 2.0, 3.0], device="tpu")
+    nested_compile_region.clear_cache()
+
+    c1 = torch.compile(
+        make_outer(2.0), backend="tpu", options={"serializable": False}
+    )
+    c2 = torch.compile(
+        make_outer(5.0), backend="tpu", options={"serializable": False}
+    )
+
+    with _patch_inline_subgraph():
+      out1 = c1(x).to("cpu")
+      self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 2)
+      out2 = c2(x).to("cpu")
+      self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 4)
+
+    utils.assert_close(out1, torch.tensor([3.0, 5.0, 7.0]))
+    utils.assert_close(out2, torch.tensor([6.0, 11.0, 16.0]))
+
+  def test_nested_compile_region_pinned_host_placeholder_cache_key(self):
+    def identity(x):
+      return x
+
+    sub_gm = torch.fx.symbolic_trace(identity)
+    device_ph = tpu_torch_compile.placeholder(
+        [4], torch.float32, False, is_pinned_host=False
+    )
+    pinned_ph = tpu_torch_compile.placeholder(
+        [4], torch.float32, False, is_pinned_host=True
+    )
+
+    nested_compile_region.clear_cache()
+    try:
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+      ):
+        _ = nested_compile_region.handle_invoke_subgraph(
+            sub_gm, "pinned_test", device_ph
+        )
+        self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 1)
+        _ = nested_compile_region.handle_invoke_subgraph(
+            sub_gm, "pinned_test", pinned_ph
+        )
+        self.assertLen(nested_compile_region._NESTED_REGION_COMPILE_CACHE, 2)
+    finally:
+      tpu_torch_compile.clear_export_mode_default_device_generators()
+
+  def test_nested_compile_region_explicit_and_implicit_generators(self):
+    graph = torch.fx.Graph()
+    x_node = graph.placeholder("x")
+    gen_node = graph.placeholder("gen")
+    explicit_rand = graph.call_function(
+        torch.randn,
+        args=((4, 8),),
+        kwargs={"generator": gen_node, "device": "tpu", "dtype": torch.float32},
+    )
+    implicit_rand = graph.call_function(
+        torch.randn,
+        args=((4, 8),),
+        kwargs={"device": "tpu", "dtype": torch.float32},
+    )
+    sum_rand = graph.call_function(
+        torch.add, args=(explicit_rand, implicit_rand)
+    )
+    out_node = graph.call_function(torch.add, args=(x_node, sum_rand))
+    graph.output((out_node,))
+    sub_gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    x = torch.ones(4, 8, device="tpu")
+    torch.manual_seed(5555)
+    eager_gen = torch.Generator(device="tpu").manual_seed(7777)
+    eager_out = (
+        x
+        + torch.randn(
+            (4, 8), generator=eager_gen, device="tpu", dtype=torch.float32
+        )
+        + torch.randn((4, 8), device="tpu", dtype=torch.float32)
+    )
+    eager_next_explicit = torch.randn(
+        (4, 8), generator=eager_gen, device="tpu", dtype=torch.float32
+    )
+    eager_next_default = torch.randn((4, 8), device="tpu", dtype=torch.float32)
+
+    nested_compile_region.clear_cache()
+    torch.manual_seed(5555)
+    sub_gen = torch.Generator(device="tpu").manual_seed(7777)
+    (out,) = nested_compile_region.handle_invoke_subgraph(
+        sub_gm, "mixed_gen", x, sub_gen
+    )
+    comp_next_explicit = torch.randn(
+        (4, 8), generator=sub_gen, device="tpu", dtype=torch.float32
+    )
+    comp_next_default = torch.randn((4, 8), device="tpu", dtype=torch.float32)
+    utils.assert_close(out.to("cpu"), eager_out.to("cpu"))
+    utils.assert_close(
+        comp_next_explicit.to("cpu"), eager_next_explicit.to("cpu")
+    )
+    utils.assert_close(
+        comp_next_default.to("cpu"), eager_next_default.to("cpu")
+    )
+
+    # Also verify passing the default generator explicitly while the region uses
+    # implicit RNG succeeds both on cache miss and cache hit.
+    nested_compile_region.clear_cache()
+    default_gen = torch.tpu.default_generators[0]
+    (out_def1,) = nested_compile_region.handle_invoke_subgraph(
+        sub_gm, "mixed_default_gen", x, default_gen
+    )
+    (out_def2,) = nested_compile_region.handle_invoke_subgraph(
+        sub_gm, "mixed_default_gen", x, default_gen
+    )
+    self.assertEqual(out_def1.shape, (4, 8))
+    self.assertEqual(out_def2.shape, (4, 8))
+
+  def _make_gen_submod(
+      self, num_gens: int, *, with_implicit: bool
+  ) -> torch.fx.GraphModule:
+    graph = torch.fx.Graph()
+    kw = {"device": "tpu", "dtype": torch.float32}
+    outs = [
+        graph.call_function(
+            torch.randn,
+            args=((4, 8),),
+            kwargs={"generator": graph.placeholder(f"gen_{i}"), **kw},
+        )
+        for i in range(num_gens)
+    ]
+    if with_implicit:
+      outs.append(graph.call_function(torch.randn, args=((4, 8),), kwargs=kw))
+    graph.output(tuple(outs))
+    return torch.fx.GraphModule(torch.nn.Module(), graph)
+
+  def _assert_gen_region_parity(
+      self,
+      call_specs: Sequence[Sequence[int | None]],
+      with_implicit: bool,
+      expected_cache_len: int,
+  ) -> None:
+    sub_gm = self._make_gen_submod(
+        len(call_specs[0]), with_implicit=with_implicit
+    )
+    default_gen = torch.tpu.default_generators[0]
+
+    def draw(gen=None):
+      return torch.randn(
+          (4, 8), generator=gen, device="tpu", dtype=torch.float32
+      )
+
+    def run_sequence(use_subgraph: bool):
+      torch.manual_seed(1111)
+      gens = [
+          torch.Generator(device="tpu").manual_seed(s) for s in (2222, 3333)
+      ]
+      outputs = []
+      for spec in call_specs:
+        call_gens = [default_gen if i is None else gens[i] for i in spec]
+        if use_subgraph:
+          res = nested_compile_region.handle_invoke_subgraph(
+              sub_gm, "gen_test", *call_gens
+          )
+        else:
+          res = [draw(g) for g in call_gens]
+          if with_implicit:
+            res.append(draw())
+        outputs.extend(t.to("cpu") for t in res)
+      outputs.extend(draw(g).to("cpu") for g in gens)
+      outputs.append(draw().to("cpu"))
+      return outputs
+
+    expected = run_sequence(use_subgraph=False)
+    nested_compile_region.clear_cache()
+    actual = run_sequence(use_subgraph=True)
+    self.assertLen(
+        nested_compile_region._NESTED_REGION_COMPILE_CACHE, expected_cache_len
+    )
+    for got, exp in zip(actual, expected, strict=True):
+      utils.assert_close(got, exp)
+
+  def test_nested_compile_region_generator_cache_key(self):
+    cases = (
+        ("explicit_then_default", ((0,), (None,)), True, 2),
+        ("default_then_explicit", ((None,), (0,)), True, 2),
+        ("distinct_explicit_reuse", ((0,), (1,)), True, 1),
+        ("distinct_then_aliased", ((0, 1), (0, 0)), False, 2),
+        ("aliased_then_distinct", ((0, 0), (0, 1)), False, 2),
+        ("aliased_explicit_and_default", ((0, 0), (None, None)), True, 2),
+    )
+    for name, call_specs, with_implicit, expected_cache_len in cases:
+      with self.subTest(name):
+        self._assert_gen_region_parity(
+            call_specs, with_implicit, expected_cache_len
+        )
+
+    # Inside an outer export context, default vs. non-default export generators
+    # produce distinct cache entries with matching implicit-default flags.
+    sub_gm = self._make_gen_submod(1, with_implicit=True)
+    non_default = torch.Generator(device="tpu").manual_seed(2222)
+    nested_compile_region.clear_cache()
+    try:
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+      ):
+        exp_def = torch.tpu.default_generators[0]
+        exp_g = tpu_torch_compile.make_export_mode_device_generator(non_default)
+        for gen in (exp_def, exp_g):
+          _ = nested_compile_region.handle_invoke_subgraph(
+              sub_gm, "outer_export", gen
+          )
+    finally:
+      tpu_torch_compile.clear_export_mode_default_device_generators()
+    entries = nested_compile_region._NESTED_REGION_COMPILE_CACHE.values()
+    self.assertEqual(
+        [e.updates_default_generator_state for e in entries], [False, True]
+    )
+
+    # Distinguish which earlier generator an alias refers to (not just bool).
+    g1, g2 = torch.Generator(device="tpu"), torch.Generator(device="tpu")
+    empty_gm = torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
+    self.assertNotEqual(
+        nested_compile_region._compute_cache_key(
+            empty_gm, "three_gen", *pytree.tree_flatten([g1, g2, g1])
+        ),
+        nested_compile_region._compute_cache_key(
+            empty_gm, "three_gen", *pytree.tree_flatten([g1, g2, g2])
+        ),
     )
 
   def test_fx_graph_generates_more_than_one_graph_to_compile(self):

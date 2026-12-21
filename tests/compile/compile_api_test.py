@@ -1269,6 +1269,48 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     constant_tpu = tpu_torch_compile.make_constant_tensor(cpu_t)
     self.assertTrue(tpu_torch_compile.is_constant_tensor(constant_tpu))
 
+  def test_constant_tensor_fingerprint(self):
+    cpu_t = torch.tensor([[1, 2], [3, 4]], dtype=torch.float32, device='cpu')
+    self.assertIsNone(tpu_torch_compile.constant_tensor_fingerprint(cpu_t))
+
+    tpu_device = torch.device('tpu')
+    regular_tpu = torch.ones((2, 2), dtype=torch.float32, device=tpu_device)
+    self.assertIsNone(
+        tpu_torch_compile.constant_tensor_fingerprint(regular_tpu)
+    )
+    placeholder_tpu = tpu_torch_compile.placeholder(
+        [2, 2], torch.float32, False
+    )
+    self.assertIsNone(
+        tpu_torch_compile.constant_tensor_fingerprint(placeholder_tpu)
+    )
+
+    const_a = tpu_torch_compile.make_constant_tensor(cpu_t)
+    const_b = tpu_torch_compile.make_constant_tensor(cpu_t.clone())
+    const_diff_val = tpu_torch_compile.make_constant_tensor(
+        torch.tensor([[1, 2], [3, 5]], dtype=torch.float32, device='cpu')
+    )
+    const_diff_shape = tpu_torch_compile.make_constant_tensor(
+        torch.tensor([1, 2, 3, 4], dtype=torch.float32, device='cpu')
+    )
+    const_diff_dtype = tpu_torch_compile.make_constant_tensor(
+        torch.tensor([[1, 2], [3, 4]], dtype=torch.int32, device='cpu')
+    )
+
+    fp_a = tpu_torch_compile.constant_tensor_fingerprint(const_a)
+    fp_b = tpu_torch_compile.constant_tensor_fingerprint(const_b)
+    self.assertIsInstance(fp_a, int)
+    self.assertEqual(fp_a, fp_b)
+    self.assertNotEqual(
+        fp_a, tpu_torch_compile.constant_tensor_fingerprint(const_diff_val)
+    )
+    self.assertNotEqual(
+        fp_a, tpu_torch_compile.constant_tensor_fingerprint(const_diff_shape)
+    )
+    self.assertNotEqual(
+        fp_a, tpu_torch_compile.constant_tensor_fingerprint(const_diff_dtype)
+    )
+
   def test_assign_constant_tensor_non_contiguous(self):
     # Arrange
     tpu_device = torch.device('tpu')

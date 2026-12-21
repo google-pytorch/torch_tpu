@@ -29,7 +29,7 @@ _internal/compile/flex_attention.py: {total: 2, infeasible: 0}
 _internal/compile/fx_passes/mark_activation_checkpoints.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/compile/fx_passes/sink_get_attr_constants.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/compile/meta_registration_overrides.py: {not_covered: 1, total: 2, infeasible: 1}
-_internal/compile/nested_compile_region.py: {not_covered: 2, total: 2, infeasible: 0}
+_internal/compile/nested_compile_region.py: {not_covered: 2, total: 3, infeasible: 0}
 _internal/compile/scan.py: {not_covered: 4, total: 4, infeasible: 0}
 _internal/compile/split_compiler.py: {not_covered: 13, total: 14, infeasible: 0}
 _internal/compile/torch_tpu_compiled_executable.py: {not_covered: 2, total: 2, infeasible: 0}
@@ -89,7 +89,7 @@ csrc/common/compilation_cache_test_utils.cc: {total: 1, infeasible: 1}
 csrc/common/compilation_cache_utils.cc: {total: 1, infeasible: 1}
 csrc/common/const_tensor.cc: {total: 10, infeasible: 10}
 csrc/common/discovery.cc: {total: 1, infeasible: 1}
-csrc/common/dtype.cc: {total: 6, infeasible: 4}
+csrc/common/dtype.cc: {total: 6, infeasible: 3}
 csrc/common/dynamism_utils.cc: {total: 1, infeasible: 1}
 csrc/common/environment.cc: {total: 2, infeasible: 2}
 csrc/common/error_utils.cc: {total: 9, infeasible: 4}
@@ -127,7 +127,7 @@ csrc/experimental/batch_transfer/batch_transfer.cc: {total: 19, infeasible: 2}
 csrc/experimental/precompiled_kernels/kernel_utils.cc: {total: 2, infeasible: 2}
 csrc/experimental/precompiled_kernels/mosaic_custom_call.cc: {total: 1, infeasible: 1}
 csrc/internal/compile/compiled_mode.cc: {total: 17, infeasible: 1}
-csrc/internal/compile/dispatch_invoke_subgraph.cc: {total: 17, infeasible: 17}
+csrc/internal/compile/dispatch_invoke_subgraph.cc: {total: 17, infeasible: 0}
 csrc/internal/compile/dispatch_scan.cc: {total: 19, infeasible: 19}
 csrc/internal/compile/dispatch_while_loop.cc: {total: 30, infeasible: 28}
 csrc/internal/compile/tpu_torch_compile.cc: {total: 24, infeasible: 3}

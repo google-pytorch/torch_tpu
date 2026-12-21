@@ -12,35 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""In-graph custom call lowering for torch.compiler.nested_compile_region."""
+"""In-graph invoke_subgraph lowering for nested_compile_region."""
 
-from collections.abc import Sequence
-import ctypes
+from collections.abc import Callable, Sequence
 import dataclasses
 import hashlib
 from typing import Any
 import torch
 import torch.utils._pytree as pytree
+from torch_tpu._internal import errors as tt_errors
+from torch_tpu._internal import execution_mode
+from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.fx_passes import mark_embedded_constants
 from torch_tpu._internal.export import export
-from torch_tpu._internal.pallas import tpu_torch_pallas
 
 
 @dataclasses.dataclass(frozen=True)
 class _CachedNestedRegion:
-  """Cached metadata and fingerprint for a compiled nested region."""
+  """Cached MLIR module and output reconstructor for a nested region."""
 
-  kernel_name: str
-  mlir_fingerprint: str
-  output_shapes: Any
-  reconstruct_fn: Any
-
-  def __repr__(self) -> str:
-    return (
-        f"_CachedNestedRegion(kernel_name={self.kernel_name!r},"
-        f" mlir_fingerprint={self.mlir_fingerprint!r})"
-    )
+  module: tpu_torch_compile.ContextedModule | None
+  reconstruct_fn: Callable[[Sequence[Any], Sequence[torch.Tensor]], Any]
+  updates_default_generator_state: bool = False
 
 
 _NESTED_REGION_COMPILE_CACHE: dict[str, _CachedNestedRegion] = {}
@@ -52,149 +46,179 @@ __all__ = [
 
 
 def clear_cache() -> None:
-  """Clears the nested compile region compilation cache."""
+  """Clears the nested compile region cache."""
   _NESTED_REGION_COMPILE_CACHE.clear()
 
 
-def _hash_tensor_bytes(hasher: Any, tensor: torch.Tensor) -> None:
-  """Hashes raw tensor bytes using a zero-copy ctypes buffer over CPU memory."""
-  t_cpu = tensor.detach().cpu().contiguous()
-  nbytes = t_cpu.numel() * t_cpu.element_size()
-  if nbytes > 0:
-    buf = (ctypes.c_char * nbytes).from_address(t_cpu.data_ptr())
-    hasher.update(buf)
+def _hash_length_prefixed_str(hasher: Any, value: str) -> None:
+  """Appends a UTF-8 string preceded by its byte length (`<len>:<bytes>`).
+
+  Length-prefixing prevents collisions across adjacent variable-length fields
+  (e.g. `("ab", "c")` vs. `("a", "bc")`).
+  """
+  encoded = value.encode("utf-8")
+  hasher.update(f"{len(encoded)}:".encode("utf-8"))
+  hasher.update(encoded)
 
 
 def _get_target_attr(module: torch.nn.Module, target: str) -> Any:
-  """Safely retrieves a potentially nested attribute target from an FX module."""
+  """Retrieves a potentially nested attribute target from an FX module."""
   try:
     return torch.fx.graph_module._get_attr(module, target)
   except (AttributeError, AssertionError):
     return None
 
 
+def _hash_module_tensor(
+    hasher: Any, kind: str, name: str, tensor: torch.Tensor
+) -> None:
+  """Hashes a module tensor attribute into `hasher`.
+
+  Constant TPU tensors (created by `mark_embedded_constants`) are hashed by
+  their content fingerprint so identical embedded constants share cache entries.
+  Other tensors (such as parameters and mutable buffers) are hashed by buffer
+  identity (`data_ptr`), device, shape, dtype, and pinned-host status.
+  """
+  constant_fingerprint = tpu_torch_compile.constant_tensor_fingerprint(tensor)
+  if constant_fingerprint is not None:
+    _hash_length_prefixed_str(
+        hasher,
+        f"{kind}:{name}:const:{constant_fingerprint}:"
+        f"{tuple(tensor.shape)}:{tensor.dtype}",
+    )
+    return
+  is_pinned = compiler.is_pinned_host_tensor(tensor)
+  _hash_length_prefixed_str(
+      hasher,
+      f"{kind}:{name}:dev:{tensor.device}:{tensor.data_ptr()}:"
+      f"{tuple(tensor.shape)}:{tensor.dtype}:{tensor.requires_grad}:"
+      f"{is_pinned}",
+  )
+
+
+def _get_default_generator() -> tuple[torch.Generator, int]:
+  """Returns the active accelerator's default generator and device index.
+
+  When called during `export.fx_to_mlir`, `default_generators` returns the
+  export-mode override generator installed for the device.
+  """
+  device = torch.accelerator.current_accelerator()
+  # pyrefly: ignore[missing-attribute]
+  device_module = getattr(torch, device.type)
+  # pyrefly: ignore[missing-attribute]
+  default_device_index = device.index or 0
+  return (
+      device_module.default_generators[default_device_index],
+      default_device_index,
+  )
+
+
+def _hash_subgraph_module(hasher: Any, subgraph: torch.fx.GraphModule) -> None:
+  """Hashes a GraphModule's code, tensor attributes, and nested submodules."""
+  _hash_length_prefixed_str(hasher, subgraph.code)
+
+  for name, param in subgraph.named_parameters():
+    _hash_module_tensor(hasher, "param", name, param)
+  for name, buf in subgraph.named_buffers():
+    _hash_module_tensor(hasher, "buf", name, buf)
+  for node in subgraph.graph.nodes:
+    if node.op == "get_attr":
+      target_name = str(node.target)
+      attr = _get_target_attr(subgraph, target_name)
+      if isinstance(attr, torch.Tensor):
+        _hash_module_tensor(hasher, "attr", target_name, attr)
+      elif isinstance(attr, torch.fx.GraphModule):
+        _hash_length_prefixed_str(hasher, f"submod:{target_name}")
+        _hash_subgraph_module(hasher, attr)
+      elif attr is not None and not isinstance(attr, torch.nn.Module):
+        _hash_length_prefixed_str(
+            hasher,
+            f"attr_prim:{target_name}:{type(attr).__qualname__}:{attr!r}",
+        )
+
+
 def _compute_cache_key(
     subgraph: torch.fx.GraphModule,
     identifier: str,
-    bound_operands: Sequence[Any],
-) -> str | None:
-  """Computes a robust cache key including subgraph code, constants, and bound operands."""
-  if not hasattr(subgraph, "code"):
-    return None
-
+    flat_bound: Sequence[Any],
+    spec: pytree.TreeSpec,
+) -> str:
+  """Computes a cache key over subgraph code, attributes, and bound operands."""
+  # Ensure any lifted constants in the subgraph are converted to constant ops
+  # BEFORE computing the cache key so the graph is in its canonical state.
+  mark_embedded_constants.apply(subgraph)
   hasher = hashlib.blake2b(digest_size=16)
-  hasher.update(str(identifier).encode("utf-8"))
-  hasher.update(subgraph.code.encode("utf-8"))
+  _hash_length_prefixed_str(hasher, identifier)
+  _hash_subgraph_module(hasher, subgraph)
 
-  # Include constants, parameters, and buffers
-  for name, param in subgraph.named_parameters():
-    hasher.update(f"param_{name}_{param.shape}_{param.dtype}".encode("utf-8"))
-    if param.device.type == "cpu" and param.numel() <= 1024:
-      _hash_tensor_bytes(hasher, param)
-    else:
-      hasher.update(
-          f"dev_{param.device}_{param.data_ptr()}_{param.shape}_{param.dtype}"
-          .encode("utf-8")
-      )
-  for name, buf in subgraph.named_buffers():
-    hasher.update(f"buf_{name}_{buf.shape}_{buf.dtype}".encode("utf-8"))
-    if buf.device.type == "cpu" and buf.numel() <= 1024:
-      _hash_tensor_bytes(hasher, buf)
-    else:
-      hasher.update(
-          f"dev_{buf.device}_{buf.data_ptr()}_{buf.shape}_{buf.dtype}".encode(
-              "utf-8"
-          )
-      )
-  for node in subgraph.graph.nodes:
-    if node.op == "get_attr":
-      val = _get_target_attr(subgraph, str(node.target))
-      if isinstance(val, torch.Tensor):
-        hasher.update(
-            f"attr_{node.target}_{val.shape}_{val.dtype}".encode("utf-8")
-        )
-        if val.device.type == "cpu" and val.numel() <= 1024:
-          _hash_tensor_bytes(hasher, val)
-        else:
-          hasher.update(
-              f"dev_{val.device}_{val.data_ptr()}_{val.shape}_{val.dtype}"
-              .encode("utf-8")
-          )
-
+  _hash_length_prefixed_str(hasher, f"spec:{spec!r}")
   # Include active TPU autocast state because subgraph tracing dispatches
   # through AutocastPrivateUse1.
   autocast_enabled = torch.is_autocast_enabled("tpu")
   autocast_dtype = torch.get_autocast_dtype("tpu") if autocast_enabled else None
-  hasher.update(f"autocast_{autocast_enabled}_{autocast_dtype}".encode("utf-8"))
+  _hash_length_prefixed_str(
+      hasher, f"autocast:{autocast_enabled}:{autocast_dtype}"
+  )
 
-  # Include all bound operands (already ordered and defaults applied)
-  flat_items, _ = pytree.tree_flatten(bound_operands)
-  for item in flat_items:
+  default_gen: torch.Generator | None = None
+  seen_generators: dict[int, int] = {}
+  for item in flat_bound:
     if isinstance(item, torch.Tensor):
+      is_pinned = compiler.is_pinned_host_tensor(item)
       traced_strides = export.effective_traced_strides(item)
-      hasher.update(
-          (
-              f"tensor_{item.shape}_{item.dtype}_"
-              f"{traced_strides}_{item.requires_grad}"
-          ).encode("utf-8")
+      _hash_length_prefixed_str(
+          hasher,
+          f"tensor:{item.device}:{tuple(item.shape)}:{item.dtype}:"
+          f"{traced_strides}:{item.requires_grad}:{is_pinned}",
+      )
+    elif isinstance(item, torch.Generator):
+      if default_gen is None and torch.accelerator.is_available():
+        default_gen, _ = _get_default_generator()
+      first_pos = seen_generators.setdefault(id(item), len(seen_generators))
+      _hash_length_prefixed_str(
+          hasher, f"gen:{item.device}:{item is default_gen}:{first_pos}"
       )
     else:
-      hasher.update(f"prim_{type(item)}_{item}".encode("utf-8"))
+      _hash_length_prefixed_str(
+          hasher, f"prim:{type(item).__qualname__}:{item!r}"
+      )
 
   return hasher.hexdigest()
 
 
-def handle_invoke_subgraph(
-    subgraph: Any,
-    identifier: str | None,
-    *operands: Any,
-    **kwargs: Any,
-) -> Any:
-  """Handles torch.ops.higher_order.invoke_subgraph during FX graph translation to MLIR."""
-  if not isinstance(subgraph, torch.fx.GraphModule):
-    raise TypeError(f"Expected GraphModule, got {type(subgraph)}")
+def _to_placeholder(op: Any) -> Any:
+  """Returns `op` as a like-shaped placeholder if it is a tensor."""
+  if not isinstance(op, torch.Tensor):
+    return op
+  return tpu_torch_compile.placeholder(
+      list(op.shape),
+      op.dtype,
+      op.requires_grad,
+      is_pinned_host=compiler.is_pinned_host_tensor(op),
+  )
 
-  identifier = identifier or "subgraph"
 
-  # Bind operands and kwargs to placeholder arguments
-  placeholders = [n for n in subgraph.graph.nodes if n.op == "placeholder"]
-  bound_operands = list(operands)
-  for p in placeholders[len(bound_operands) :]:
-    if p.target in kwargs:
-      bound_operands.append(kwargs[p.target])
-    elif len(p.args) > 0:
-      bound_operands.append(p.args[0])
-    else:
-      raise TypeError(f"Missing required argument: {p.target}")
+def _export_and_cache_nested_region(
+    subgraph: torch.fx.GraphModule,
+    bound_operands: Sequence[Any],
+    cache_key: str,
+) -> _CachedNestedRegion:
+  """Exports `subgraph` to MLIR and stores the result in the region cache."""
+  subgraph_sample_args = [_to_placeholder(op) for op in bound_operands]
 
-  flat_bound, _ = pytree.tree_flatten(bound_operands)
-  tensor_operands = [x for x in flat_bound if isinstance(x, torch.Tensor)]
-
-  # Ensure any lifted constants in the subgraph are converted to constant ops
-  # BEFORE computing the cache key so the graph is in its canonical state.
-  mark_embedded_constants.apply(subgraph)
-
-  # Check compile cache
-  cache_key = _compute_cache_key(subgraph, identifier, bound_operands)
-
-  if cache_key and cache_key in _NESTED_REGION_COMPILE_CACHE:
-    cached = _NESTED_REGION_COMPILE_CACHE[cache_key]
-    kernel_name = cached.kernel_name
-    mlir_fingerprint = cached.mlir_fingerprint
-    output_shapes = cached.output_shapes
-    reconstruct_fn = cached.reconstruct_fn
-  else:
-    # Keep base placeholders contiguous at logical shape to match
-    # call_custom_kernel inputs, and restore operand strides during tracing.
-    subgraph_sample_args = [
-        tpu_torch_compile.placeholder(
-            list(op.shape), op.dtype, op.requires_grad
-        )
-        if isinstance(op, torch.Tensor)
-        else op
-        for op in bound_operands
-    ]
-    # Recursively compile subgraph to MLIR
+  # TODO: b/584354834 - Restore the export-mode default generator inside
+  # fx_to_mlir so nested exports (including scan) do not need this workaround.
+  in_export_mode = (
+      execution_mode.eager_mode
+      # pylint: disable-next=protected-access
+      == execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+  )
+  saved_default_gen = (
+      _get_default_generator()
+      if in_export_mode and torch.accelerator.is_available()
+      else None
+  )
+  try:
     subgraph_exported_mlir = export.fx_to_mlir(
         subgraph,
         args=subgraph_sample_args,
@@ -205,41 +229,127 @@ def handle_invoke_subgraph(
             for op in bound_operands
         ],
     )
-    mlir_text = subgraph_exported_mlir.serialize_text()
-
-    mlir_fingerprint = hashlib.blake2b(
-        mlir_text.encode("utf-8"), digest_size=16
-    ).hexdigest()
-    kernel_name = f"nested_region_{identifier or 'subgraph'}"
-
-    # Register kernel with the custom kernel registry (tpu_torch_pallas pybind binding)
-    tpu_torch_pallas.register_custom_kernel(
-        kernel_name,
-        mlir_fingerprint,
-        serialized_mlir_module=mlir_text,
-    )
-
-    output_shapes = subgraph_exported_mlir.mlir_result_tensors
-    reconstruct_fn = subgraph_exported_mlir.reconstruct_fx_outputs_fn
-
-    if cache_key:
-      _NESTED_REGION_COMPILE_CACHE[cache_key] = _CachedNestedRegion(
-          kernel_name=kernel_name,
-          mlir_fingerprint=mlir_fingerprint,
-          output_shapes=output_shapes,
-          reconstruct_fn=reconstruct_fn,
+  finally:
+    if saved_default_gen is not None:
+      tpu_torch_compile.set_export_mode_default_device_generator(
+          *saved_default_gen
       )
 
-  # Call custom kernel via CustomKernelRegistry
-  results = tpu_torch_pallas.call_custom_kernel(
-      kernel_name,
-      mlir_fingerprint,
-      inputs=tensor_operands,
-      output_shapes=output_shapes,
+  cached = _CachedNestedRegion(
+      module=subgraph_exported_mlir.module,
+      reconstruct_fn=subgraph_exported_mlir.reconstruct_fx_outputs_fn,
+      updates_default_generator_state=(
+          subgraph_exported_mlir.updates_default_generator_state
+      ),
   )
+  _NESTED_REGION_COMPILE_CACHE[cache_key] = cached
+  return cached
 
-  # Reconstruct the original output structure
-  return reconstruct_fn(bound_operands, results)
+
+def _invoke_cached_subgraph(
+    cached: _CachedNestedRegion,
+    identifier: str,
+    bound_operands: Sequence[Any],
+    tensor_operands: Sequence[torch.Tensor],
+    explicit_generators: Sequence[torch.Generator],
+) -> Any:
+  """Dispatches `create_invoke_subgraph_op` and threads RNG generator state."""
+  if cached.module is None:
+    return cached.reconstruct_fn(bound_operands, [])
+
+  generators = list(explicit_generators)
+  if cached.updates_default_generator_state:
+    default_gen, _ = _get_default_generator()
+    generators.append(default_gen)
+
+  # export.fx_to_mlir keeps duplicate argument_generators; TraverseAndCompile
+  # deduplicates RNG inputs while outputs keep all entries.
+  rng_inputs = [
+      tpu_torch_compile.get_device_state_tensor(g)
+      for g in dict.fromkeys(generators)
+  ]
+  results = tpu_torch_compile.create_invoke_subgraph_op(
+      inputs=list(tensor_operands) + rng_inputs,
+      subgraph_module=cached.module,
+      identifier=identifier,
+  )
+  if generators:
+    num_gens = len(generators)
+    updated_rng_states = results[-num_gens:]
+    results = results[:-num_gens]
+    for gen, state in zip(generators, updated_rng_states, strict=True):
+      tpu_torch_compile.set_device_state_tensor(gen, state)
+
+  return cached.reconstruct_fn(bound_operands, results)
+
+
+def handle_invoke_subgraph(
+    subgraph: Any,
+    identifier: str | None,
+    *operands: Any,
+    **kwargs: Any,
+) -> Any:
+  """Lowers `torch.ops.higher_order.invoke_subgraph` to MLIR.
+
+  Args:
+    subgraph: The `torch.fx.GraphModule` representing the nested region.
+    identifier: Optional region identifier used in the cache key and function
+      symbol name. Defaults to `"subgraph"` when `None`.
+    *operands: Positional arguments bound to `subgraph` placeholders.
+    **kwargs: Keyword arguments bound to `subgraph` placeholders.
+
+  Returns:
+    The reconstructed output structure produced by `subgraph`.
+
+  Raises:
+    TypeError: If `subgraph` is not a `GraphModule` or required arguments are
+      missing.
+    NotImplementedError: If any tensor operand has a dynamic shape.
+  """
+  if not isinstance(subgraph, torch.fx.GraphModule):
+    raise TypeError(f"Expected GraphModule, got {type(subgraph)}")
+
+  identifier = identifier or "subgraph"
+
+  # Bind operands and kwargs to placeholder arguments.
+  placeholders = [n for n in subgraph.graph.nodes if n.op == "placeholder"]
+  bound_operands = list(operands)
+  for p in placeholders[len(bound_operands) :]:
+    if p.target in kwargs:
+      bound_operands.append(kwargs[p.target])
+    elif len(p.args) > 0:
+      bound_operands.append(p.args[0])
+    else:
+      raise TypeError(f"Missing required argument: {p.target}")
+
+  tensor_operands = [x for x in bound_operands if isinstance(x, torch.Tensor)]
+  # TODO: b/556849778 - Support bounded-dynamic operands in
+  # nested_compile_region by propagating dynamic dimension bounds into
+  # placeholders, fx_to_mlir (use_stablehlo_bounds=True), and the cache key.
+  for i, op in enumerate(tensor_operands):
+    if op.device.type == "tpu" and tpu_torch_compile.has_dynamic_shape(op):
+      raise tt_errors.tt_error(
+          NotImplementedError,
+          "dynamic-shaped tensor inputs are not yet supported"
+          f" (got dynamic shape at tensor operand {i})",
+          api_name="nested_compile_region",
+      )
+
+  explicit_generators = [
+      x for x in bound_operands if isinstance(x, torch.Generator)
+  ]
+
+  flat_bound, spec = pytree.tree_flatten(bound_operands)
+  cache_key = _compute_cache_key(subgraph, identifier, flat_bound, spec)
+  cached = _NESTED_REGION_COMPILE_CACHE.get(cache_key)
+  if cached is None:
+    cached = _export_and_cache_nested_region(
+        subgraph, bound_operands, cache_key
+    )
+
+  return _invoke_cached_subgraph(
+      cached, identifier, bound_operands, tensor_operands, explicit_generators
+  )
 
 
 for _key in (

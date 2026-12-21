@@ -4400,6 +4400,310 @@ module {
     ):
       tpu_torch_compile.compile_mlir(module, argument_layouts=[[1, 0]])
 
+  @et.why_tpu_only("For testing TPU compile API validation.")
+  def test_create_invoke_subgraph_op_null_module(self):
+    x = torch.ones(2, 3, device=et.device(), dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""create_invoke_subgraph_op(): subgraph_module must not be null""",
+    ):
+      tpu_torch_compile.create_invoke_subgraph_op([x], None)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="missing_main",
+          arg_type="tensor<2x3xf32>",
+          func_name="not_main",
+          input_shape=(2, 3),
+          expected_msg=(
+              "create_invoke_subgraph_op(): subgraph_module must define a"
+              " @main function"
+          ),
+      ),
+      dict(
+          testcase_name="unsupported_dtype",
+          arg_type="tensor<2xi17>",
+          input_shape=(2,),
+          expected_msg=(
+              "create_invoke_subgraph_op(): failed to validate input 0:"
+              " failed to parse subgraph_module @main argument: unsupported"
+              " MLIR type: i17"
+          ),
+      ),
+      dict(
+          testcase_name="arg_unranked",
+          arg_type="tensor<*xf32>",
+          input_shape=(2,),
+          expected_msg=(
+              "create_invoke_subgraph_op(): failed to validate input 0:"
+              " failed to parse subgraph_module @main argument: must be a"
+              " ranked tensor type"
+          ),
+      ),
+      dict(
+          testcase_name="arg_unbounded",
+          arg_type="tensor<?xf32>",
+          input_shape=(2,),
+          expected_msg=(
+              "create_invoke_subgraph_op(): failed to validate input 0:"
+              " failed to parse subgraph_module @main argument: has"
+              " unbounded dynamic dimensions, which are not supported"
+          ),
+      ),
+      dict(
+          testcase_name="arg_partial_unbounded",
+          arg_type=(
+              "tensor<2x?xf32, #stablehlo.type_extensions<bounds = [?, ?]>>"
+          ),
+          input_shape=(2, 3),
+          expected_msg=(
+              "create_invoke_subgraph_op(): failed to validate input 0:"
+              " failed to parse subgraph_module @main argument: has an"
+              " unbounded dynamic dimension at axis 1"
+          ),
+      ),
+      dict(
+          testcase_name="arg_small_bound",
+          arg_type="tensor<?xf32, #stablehlo.type_extensions<bounds = [1]>>",
+          input_shape=(1,),
+          expected_msg=(
+              "create_invoke_subgraph_op(): failed to validate input 0:"
+              " failed to parse subgraph_module @main argument: expected"
+              " bounded dynamic dimension upper bound at axis 0 to be >= 2,"
+              " got 1"
+          ),
+      ),
+      dict(
+          testcase_name="result_unranked",
+          arg_type="tensor<2xf32>",
+          result_type="tensor<*xf32>",
+          input_shape=(2,),
+          expected_msg=(
+              "create_invoke_subgraph_op(): subgraph_module @main result 0"
+              " must be a ranked tensor type"
+          ),
+      ),
+      dict(
+          testcase_name="result_unbounded",
+          arg_type="tensor<2xf32>",
+          result_type="tensor<?xf32>",
+          input_shape=(2,),
+          expected_msg=(
+              "create_invoke_subgraph_op(): subgraph_module @main result 0"
+              " has dynamic dimensions, which are not supported"
+          ),
+      ),
+  )
+  @et.why_tpu_only("For testing TPU compile API malformed MLIR validation.")
+  def test_create_invoke_subgraph_op_module_validation(
+      self,
+      arg_type: str,
+      input_shape: tuple[int, ...],
+      expected_msg: str,
+      result_type: str | None = None,
+      func_name: str = "main",
+  ):
+    if result_type is None:
+      mlir_text = (
+          f"module {{\n  func.func @{func_name}(%arg0: {arg_type}) ->"
+          f" {arg_type} {{\n    return %arg0 : {arg_type}\n  }}\n}}"
+      )
+    else:
+      mlir_text = (
+          f"module {{\n  func.func @{func_name}(%arg0: {arg_type}) ->"
+          f" {result_type} {{\n    %0 = tensor.cast %arg0 : {arg_type} to"
+          f" {result_type}\n    return %0 : {result_type}\n  }}\n}}"
+      )
+    module = tpu_torch_compile.parse_mlir_text(mlir_text)
+    x = torch.ones(input_shape, device=et.device(), dtype=torch.float32)
+    with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+      tpu_torch_compile.create_invoke_subgraph_op([x], module)
+
+  @et.why_tpu_only("For testing TPU compile API dynamic output validation.")
+  def test_create_invoke_subgraph_op_dynamic_output_unsupported(self):
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      p = tpu_torch_compile.dynamic_placeholder(
+          [2], torch.float32, ([0], [4]), False, False
+      )
+      module = tpu_torch_compile.traverse_and_compile(
+          [p + p], [p], build_mlir_module=True, use_stablehlo_bounds=True
+      ).module
+    x = torch.ones((2,), device=et.device(), dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""create_invoke_subgraph_op(): subgraph_module @main result 0 has dynamic dimensions, which are not supported""",
+    ):
+      tpu_torch_compile.create_invoke_subgraph_op([x], module)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="input_count_mismatch",
+          num_subgraph_inputs=2,
+          input_shape=(2, 3),
+          expected_msg="create_invoke_subgraph_op(): expected 2 inputs, got 1",
+      ),
+      dict(
+          testcase_name="cpu_tensor",
+          input_shape=(2, 3),
+          device="cpu",
+          expected_msg=(
+              "create_invoke_subgraph_op(): expected tensor to be on tpu,"
+              " got cpu"
+          ),
+      ),
+      dict(
+          testcase_name="bad_dtype",
+          input_shape=(2, 3),
+          dtype=torch.int32,
+          expected_msg=(
+              "create_invoke_subgraph_op(): failed to validate input 0:"
+              " expected dtype to be float32, got int32"
+          ),
+      ),
+      dict(
+          testcase_name="bad_rank",
+          input_shape=(6,),
+          expected_msg=(
+              "create_invoke_subgraph_op(): failed to validate input 0:"
+              " expected rank to be 2, got 1"
+          ),
+      ),
+      dict(
+          testcase_name="bad_shape",
+          input_shape=(3, 2),
+          expected_msg=(
+              "create_invoke_subgraph_op(): failed to validate input 0:"
+              " expected shape to be [2, 3], got [3, 2]"
+          ),
+      ),
+      dict(
+          testcase_name="bad_static_dim",
+          subgraph_dynamic_bounds=([0], [4]),
+          input_shape=(2, 2),
+          expected_msg=(
+              "create_invoke_subgraph_op(): failed to validate input 0:"
+              " expected dimension 1 to be 3, got 2"
+          ),
+      ),
+      dict(
+          testcase_name="exceeds_bound",
+          subgraph_dynamic_bounds=([0], [4]),
+          input_shape=(5, 3),
+          expected_msg=(
+              "create_invoke_subgraph_op(): failed to validate input 0:"
+              " expected dimension 0 to be at most 4, got 5"
+          ),
+      ),
+      dict(
+          testcase_name="dyn_for_static",
+          input_shape=(2, 3),
+          dynamic_spec=(0, 2, 3),
+          expected_msg=(
+              "create_invoke_subgraph_op(): failed to validate input 0:"
+              " expected shape to be static [2, 3], got dynamic shape"
+          ),
+      ),
+      dict(
+          testcase_name="dyn_on_static_axis",
+          subgraph_dynamic_bounds=([0], [4]),
+          input_shape=(2, 3),
+          dynamic_spec=(1, 2, 5),
+          expected_msg=(
+              "create_invoke_subgraph_op(): failed to validate input 0:"
+              " expected dimension 1 to be static 3, got dynamic dimension"
+              " with upper bound 5"
+          ),
+      ),
+      dict(
+          testcase_name="dyn_exceeds_bound",
+          subgraph_dynamic_bounds=([0], [4]),
+          input_shape=(2, 3),
+          dynamic_spec=(0, 2, 5),
+          expected_msg=(
+              "create_invoke_subgraph_op(): failed to validate input 0:"
+              " expected dimension 0 to be at most 4, got 5"
+          ),
+      ),
+  )
+  @et.why_tpu_only("For testing TPU compile API validation.")
+  def test_create_invoke_subgraph_op_input_validation(
+      self,
+      input_shape: tuple[int, ...],
+      expected_msg: str,
+      num_subgraph_inputs: int = 1,
+      subgraph_dynamic_bounds: (
+          tuple[Sequence[int], Sequence[int]] | None
+      ) = None,
+      dtype: torch.dtype = torch.float32,
+      device: str | None = None,
+      dynamic_spec: tuple[int, int, int] | None = None,
+  ):
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      if subgraph_dynamic_bounds is None:
+        placeholders = [
+            tpu_torch_compile.placeholder([2, 3], torch.float32, False)
+            for _ in range(num_subgraph_inputs)
+        ]
+        out_tensor = placeholders[0]
+        for p in placeholders[1:]:
+          out_tensor = out_tensor + p
+        module = tpu_torch_compile.build_mlir([out_tensor], placeholders)
+      else:
+        p = tpu_torch_compile.dynamic_placeholder(
+            [2, 3], torch.float32, subgraph_dynamic_bounds, False, False
+        )
+        module = tpu_torch_compile.traverse_and_compile(
+            [p.sum()], [p], build_mlir_module=True, use_stablehlo_bounds=True
+        ).module
+    x = torch.ones(
+        input_shape,
+        device=et.device() if device is None else device,
+        dtype=dtype,
+    )
+    if dynamic_spec is not None:
+      dim, lower_bound, upper_bound = dynamic_spec
+      dynamism.mark_dynamic(
+          x,
+          dimension=dim,
+          lower_bound=lower_bound,
+          upper_bound=upper_bound,
+      )
+    with et.assert_raises_message(RuntimeError, tpu=expected_msg):
+      tpu_torch_compile.create_invoke_subgraph_op([x], module)
+
+  @et.why_tpu_only("For testing TPU compile API lowering validation.")
+  def test_create_invoke_subgraph_op_lowering_dynamic_input_to_static_subgraph(
+      self,
+  ):
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      p = tpu_torch_compile.placeholder([4], torch.float32, False)
+      module = tpu_torch_compile.build_mlir([p + p], [p])
+      x = tpu_torch_compile.placeholder([4], torch.float32, False)
+      size = tpu_torch_compile.placeholder([], torch.int32, False)
+      x_dyn = torch.ops.tpu._set_dimension_logical_size(x, 0, size)
+      out = tpu_torch_compile.create_invoke_subgraph_op([x_dyn], module)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""create_invoke_subgraph_op(): input 0 MLIR type tensor<?xf32, #stablehlo.bounds<4>> is incompatible with subgraph_module @main argument type tensor<4xf32>; the subgraph was exported with a static or smaller-bounded shape, but this input is dynamic""",
+    ):
+      tpu_torch_compile.build_mlir(out, [x, size])
+
+  @et.why_tpu_only("For testing TPU nested_compile_region dynamism validation.")
+  def test_nested_compile_region_dynamic_input_unsupported(self):
+    class AddOne(torch.nn.Module):
+
+      def forward(self, x: torch.Tensor):
+        return (x + 1.0,)
+
+    gm = torch.fx.symbolic_trace(AddOne())
+    x = torch.ones((4, 8), device=et.device(), dtype=torch.float32)
+    dynamism.mark_dynamic(x, dimension=0, lower_bound=2, upper_bound=8)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""nested_compile_region(): dynamic-shaped tensor inputs are not yet supported (got dynamic shape at tensor operand 0)""",
+    ):
+      torch.ops.higher_order.invoke_subgraph(gm, "subgraph", x)
+
   # PyTorch CPU does not raise an error when 1D g size does not match the size
   # of weight in the normalization dimension. TPU validates this strictly to
   # avoid division shape mismatches during StableHLO compilation.
