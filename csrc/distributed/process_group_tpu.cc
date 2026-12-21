@@ -18,6 +18,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>  // NOLINT - needed for PyTorch API
@@ -720,7 +721,8 @@ absl::StatusOr<std::vector<int32_t>> SynchronizeOutputOffsets(
   my_payload[2 * group_size + 1] = output_buffer_size;
 
   std::vector<uint8_t> my_bytes(payload_ints * sizeof(int32_t));
-  std::memcpy(my_bytes.data(), my_payload.data(), my_bytes.size());
+  std::copy_n(reinterpret_cast<const uint8_t*>(my_payload.data()),
+              my_bytes.size(), my_bytes.data());
   store->set(my_key, my_bytes);
 
   // 2. Fetch destination offsets and metadata from all peer ranks.
@@ -1272,6 +1274,58 @@ const std::vector<int64_t>& GetGlobalRankToDeviceId() {  // INT_VEC_OK
   return WorldTopology().rank_to_device_id;
 }
 
+int64_t GetGlobalWorldRank() { return WorldTopology().world_rank; }
+
+namespace {
+
+struct LiveProcessGroupRegistry {
+  absl::Mutex mutex;
+  absl::flat_hash_map<int64_t, ProcessGroupTpu::LiveProcessGroupSnapshot>
+      snapshots ABSL_GUARDED_BY(mutex);
+};
+
+LiveProcessGroupRegistry& GetLiveProcessGroupRegistry() {
+  static absl::NoDestructor<LiveProcessGroupRegistry> registry;
+  return *registry;
+}
+
+void RegisterLiveProcessGroup(
+    ProcessGroupTpu::LiveProcessGroupSnapshot snapshot) {
+  LiveProcessGroupRegistry& registry = GetLiveProcessGroupRegistry();
+  absl::MutexLock lock(registry.mutex);
+  const int64_t pg_id = snapshot.pg_id;
+  registry.snapshots.insert_or_assign(pg_id, std::move(snapshot));
+}
+
+void UnregisterLiveProcessGroup(int64_t pg_id) {
+  if (pg_id < 0) {
+    return;
+  }
+  LiveProcessGroupRegistry& registry = GetLiveProcessGroupRegistry();
+  absl::MutexLock lock(registry.mutex);
+  registry.snapshots.erase(pg_id);
+}
+
+}  // namespace
+
+std::vector<ProcessGroupTpu::LiveProcessGroupSnapshot>
+ProcessGroupTpu::GetLiveProcessGroupSnapshots() {
+  std::vector<LiveProcessGroupSnapshot> result;
+  {
+    LiveProcessGroupRegistry& registry = GetLiveProcessGroupRegistry();
+    absl::MutexLock lock(registry.mutex);
+    result.reserve(registry.snapshots.size());
+    for (const auto& [id, snapshot] : registry.snapshots) {
+      result.push_back(snapshot);
+    }
+  }
+  absl::c_sort(result, [](const LiveProcessGroupSnapshot& a,
+                          const LiveProcessGroupSnapshot& b) {
+    return a.pg_id < b.pg_id;
+  });
+  return result;
+}
+
 absl::StatusOr<std::vector<int64_t>> GetWorldDeviceAssignment() {  // INT_VEC_OK
   TT_ASSIGN_OR_RETURN(const int num_devices,
                       PjrtBackend::GetInstance().GetGlobalDeviceCount());
@@ -1560,6 +1614,249 @@ std::string DescribeMissingKeys(const std::vector<std::string>& peer_keys,
 // A leader that fails forwards an ERR table to its workers (and, if it is the
 // collector, to the world table) so that they fail promptly instead of timing
 // out.
+namespace {
+
+absl::Status UnpackNodeBlobsBatch(
+    absl::Span<const ByteVector> blobs,
+    const absl::flat_hash_map<std::string_view, size_t>& key_to_index,
+    std::vector<ByteVector>& values, std::vector<bool>& filled,
+    int64_t& num_filled) {
+  for (const ByteVector& blob : blobs) {
+    TT_ASSIGN_OR_RETURN(const std::vector<ByteVector> entries,
+                        UnpackAllValues(blob));
+    for (const ByteVector& packed_entry : entries) {
+      TT_ASSIGN_OR_RETURN(KeyAndValue entry, UnpackKeyAndValue(packed_entry));
+      const auto it = key_to_index.find(entry.key);
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Covered by process_group_tpu_test
+          it != key_to_index.end(), error::kFailedPrecondition)
+          << "unknown key " << entry.key;
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Covered by process_group_tpu_test
+          !filled[it->second], error::kFailedPrecondition)
+          << "duplicate key " << entry.key;
+      values[it->second] = std::move(entry.value);
+      filled[it->second] = true;
+      ++num_filled;
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::vector<ByteVector>> CollectNodeBlobsFromWorldStore(
+    c10d::Store* world_store, std::string_view scope_key,
+    std::string_view count_key, const std::vector<std::string>& peer_keys,
+    int64_t start_ms, int64_t& num_nodes) {
+  const int64_t num_peers = static_cast<int64_t>(peer_keys.size());
+  absl::flat_hash_map<std::string_view, size_t> key_to_index;
+  key_to_index.reserve(peer_keys.size());
+  for (size_t i = 0; i < peer_keys.size(); ++i) {
+    key_to_index.emplace(peer_keys[i], i);
+  }
+  std::vector<ByteVector> values(peer_keys.size());
+  std::vector<bool> filled(peer_keys.size(), false);
+  int64_t num_filled = 0;
+
+  const auto node_key = [scope_key](int64_t slot) {
+    return absl::StrCat("nlag:", scope_key, ":node:", slot);
+  };
+  const auto run = [&]() -> absl::Status {  // REF_CAPTURE_OK=called locally
+    while (num_filled < num_peers) {
+      const std::string next_key = node_key(num_nodes);
+      TT_RETURN_IF_ERROR(CallStore(absl::StrCat("world_store wait ", next_key),
+                                   [&] {  // REF_CAPTURE_OK=called synchronously
+                                     world_store->wait({next_key});
+                                   }));
+      TT_ASSIGN_OR_RETURN(
+          const int64_t avail,
+          CallStore(absl::StrCat("world_store add ", count_key),
+                    [&] {  // REF_CAPTURE_OK=called synchronously
+                      return world_store->add(std::string(count_key), 0);
+                    }));
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal invariant: slots are
+                     // claimed only by this gather's peers
+          avail <= num_peers, error::kFailedPrecondition)
+          << avail << " nodes published for " << num_peers
+          << " peer keys (scope reused, or too many nodes)";
+      std::vector<std::string> batch_keys;
+      batch_keys.reserve(avail - num_nodes);
+      for (int64_t slot = num_nodes; slot < avail; ++slot) {
+        batch_keys.push_back(node_key(slot));
+      }
+      TT_ASSIGN_OR_RETURN(
+          const std::vector<ByteVector> blobs,
+          CallStore("world_store multiGet node blobs",
+                    [&] {  // REF_CAPTURE_OK=called synchronously
+                      return world_store->multiGet(batch_keys);
+                    }));
+      TT_RETURN_IF_ERROR(UnpackNodeBlobsBatch(blobs, key_to_index, values,
+                                              filled, num_filled));
+      num_nodes = avail;
+      ABSL_VLOG(1) << "AllGatherViaNodeLocalStore(" << scope_key
+                   << "): collector has " << num_filled << "/" << num_peers
+                   << " entries from " << num_nodes << " nodes after "
+                   << NowMs() - start_ms << " ms";
+    }
+    return absl::OkStatus();
+  };
+  if (absl::Status status = run(); !status.ok()) {
+    return TT_ERROR(status.code()) << absl::StrFormat(
+               "collector (node holding %s): failed after %dms with %d/%d "
+               "peer keys filled from %d arrived nodes; missing keys %s: %s",
+               peer_keys[0], NowMs() - start_ms, num_filled, num_peers,
+               num_nodes,
+               DescribeMissingKeys(peer_keys, filled, /*max_keys=*/16),
+               status.message());
+  }
+  return values;
+}
+
+absl::Status GatherLocalNodeEntries(c10d::Store* local_store,
+                                    int64_t local_world_size,
+                                    std::string_view scope_key,
+                                    std::string_view collector_key,
+                                    std::vector<ByteVector>& node_entries,
+                                    bool& is_collector) {
+  std::vector<std::string> up_keys;
+  up_keys.reserve(local_world_size - 1);
+  for (int64_t lr = 1; lr < local_world_size; ++lr) {
+    up_keys.push_back(absl::StrCat("local_up:", scope_key, ":", lr));
+  }
+  absl::StatusOr<std::vector<ByteVector>> up_entries =
+      CallStore("local_store multiGet",
+                [&] {  // REF_CAPTURE_OK=called synchronously
+                  return local_store->multiGet(up_keys);
+                });
+  if (!up_entries.ok()) {
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=needs a local rank that never
+                      // joins; blocks for the 300s FileStore timeout
+               up_entries.status().code())
+           << absl::StrFormat(
+                  "leader failed collecting %d local ranks for scope %s "
+                  "(node-local store /dev/shm/torch_tpu_pg_store_%d): %s",
+                  local_world_size - 1, scope_key, getppid(),
+                  up_entries.status().message());
+  }
+  for (ByteVector& packed_entry : *up_entries) {
+    TT_ASSIGN_OR_RETURN(const KeyAndValue entry,
+                        UnpackKeyAndValue(packed_entry));
+    is_collector = is_collector || entry.key == collector_key;
+    node_entries.push_back(std::move(packed_entry));
+  }
+  return absl::OkStatus();
+}
+
+void ForwardAllGatherErrorTables(c10d::Store* world_store,
+                                 c10d::Store* local_store,
+                                 std::string_view my_key,
+                                 std::string_view world_table_key,
+                                 std::string_view local_down_key,
+                                 const absl::Status& status) {
+  const ByteVector err_table = EncodeErrTable(
+      absl::StrCat("node leader (my_key=", my_key, "): ", status.message()));
+  if (!world_table_key.empty()) {
+    CallStore("world_store set error table",
+              [&] {  // REF_CAPTURE_OK=called synchronously
+                world_store->set(std::string(world_table_key), err_table);
+              })
+        .IgnoreError();  // IGNORE_ERROR_OK=best effort; original error returned
+  }
+  if (!local_down_key.empty()) {
+    CallStore("local_store set error table",
+              [&] {  // REF_CAPTURE_OK=called synchronously
+                local_store->set(std::string(local_down_key), err_table);
+              })
+        .IgnoreError();  // IGNORE_ERROR_OK=best effort; original error returned
+  }
+}
+
+absl::StatusOr<std::vector<ByteVector>> RunAllGatherLeaderSequence(
+    c10d::Store* world_store, c10d::Store* local_store,
+    int64_t local_world_size, std::string_view scope_key,
+    std::string_view my_key, std::string_view my_value,
+    const std::vector<std::string>& peer_keys, int64_t start_ms,
+    bool& is_collector, int64_t& num_nodes) {
+  const bool use_local = local_store != nullptr && local_world_size > 1;
+  const std::string count_key = absl::StrCat("nlag:", scope_key, ":count");
+  const std::string table_key = absl::StrCat("nlag:", scope_key, ":table");
+  const std::string down_key = absl::StrCat("local_down:", scope_key);
+  bool world_table_written = false;
+  bool local_down_written = false;
+
+  const auto run_sequence = [&]  // REF_CAPTURE_OK=called synchronously
+      () -> absl::StatusOr<std::vector<ByteVector>> {
+    const int64_t num_peers = static_cast<int64_t>(peer_keys.size());
+    std::vector<ByteVector> node_entries = {PackKeyAndValue(my_key, my_value)};
+    if (use_local) {
+      TT_RETURN_IF_ERROR(GatherLocalNodeEntries(local_store, local_world_size,
+                                                scope_key, peer_keys[0],
+                                                node_entries, is_collector));
+    }
+
+    // Publish this node's entries as one blob in a slot claimed with add().
+    TT_ASSIGN_OR_RETURN(const int64_t count,
+                        CallStore(absl::StrCat("world_store add ", count_key),
+                                  [&] {  // REF_CAPTURE_OK=called synchronously
+                                    return world_store->add(count_key, 1);
+                                  }));
+    const int64_t slot = count - 1;
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal invariant: slots are claimed
+                   // only by this gather's peers
+        slot < num_peers, error::kFailedPrecondition)
+        << "claimed node slot " << slot << " but there are only " << num_peers
+        << " peer keys (scope " << scope_key << " reused, or too many nodes)";
+    const std::string blob_key =
+        absl::StrCat("nlag:", scope_key, ":node:", slot);
+    TT_RETURN_IF_ERROR(CallStore(absl::StrCat("world_store set ", blob_key),
+                                 [&] {  // REF_CAPTURE_OK=called synchronously
+                                   world_store->set(
+                                       blob_key, PackValueList(node_entries));
+                                 }));
+    ABSL_VLOG(1) << "AllGatherViaNodeLocalStore(" << scope_key
+                 << "): leader published " << node_entries.size()
+                 << " entries in node slot " << slot;
+
+    ByteVector table;
+    if (is_collector) {
+      TT_ASSIGN_OR_RETURN(
+          const std::vector<ByteVector> values,
+          CollectNodeBlobsFromWorldStore(world_store, scope_key, count_key,
+                                         peer_keys, start_ms, num_nodes));
+      table = EncodeOkTable(values);
+      TT_RETURN_IF_ERROR(CallStore(absl::StrCat("world_store set ", table_key),
+                                   [&] {  // REF_CAPTURE_OK=called synchronously
+                                     world_store->set(table_key, table);
+                                   }));
+      world_table_written = true;
+    } else {
+      TT_ASSIGN_OR_RETURN(
+          table, CallStore(absl::StrCat("world_store get ", table_key),
+                           [&] {  // REF_CAPTURE_OK=called synchronously
+                             return world_store->get(table_key);
+                           }));
+    }
+    // Forward the table before decoding it so workers also see errors.
+    if (use_local) {
+      TT_RETURN_IF_ERROR(CallStore(absl::StrCat("local_store set ", down_key),
+                                   [&] {  // REF_CAPTURE_OK=called synchronously
+                                     local_store->set(down_key, table);
+                                   }));
+      local_down_written = true;
+    }
+    return DecodeTable(table, peer_keys.size());
+  };
+
+  absl::StatusOr<std::vector<ByteVector>> result = run_sequence();
+  if (!result.ok()) {
+    ForwardAllGatherErrorTables(
+        world_store, local_store, my_key,
+        is_collector && !world_table_written ? table_key : std::string_view{},
+        use_local && !local_down_written ? down_key : std::string_view{},
+        result.status());
+  }
+  return result;
+}
+
+}  // namespace
+
 absl::StatusOr<std::vector<std::vector<uint8_t>>> AllGatherViaNodeLocalStore(
     c10d::Store* world_store, c10d::Store* local_store, int64_t local_rank,
     int64_t local_world_size, std::string_view my_key,
@@ -1587,11 +1884,11 @@ absl::StatusOr<std::vector<std::vector<uint8_t>>> AllGatherViaNodeLocalStore(
   }
 
   const std::string scope_key = absl::StrCat(peer_keys[0], ":", num_peers);
-  const std::string down_key = absl::StrCat("local_down:", scope_key);
 
   if (use_local && local_rank != 0) {
     const std::string up_key =
         absl::StrCat("local_up:", scope_key, ":", local_rank);
+    const std::string down_key = absl::StrCat("local_down:", scope_key);
     TT_RETURN_IF_ERROR(
         CallStore(absl::StrCat("local_store set ", up_key),
                   [&] {  // REF_CAPTURE_OK=called synchronously
@@ -1605,203 +1902,14 @@ absl::StatusOr<std::vector<std::vector<uint8_t>>> AllGatherViaNodeLocalStore(
     return DecodeTable(table, peer_keys.size());
   }
 
-  const std::string count_key = absl::StrCat("nlag:", scope_key, ":count");
-  const std::string table_key = absl::StrCat("nlag:", scope_key, ":table");
-  const auto node_key = [&scope_key](int64_t slot) {
-    return absl::StrCat("nlag:", scope_key, ":node:", slot);
-  };
   bool is_collector = my_key == peer_keys[0];
-  bool world_table_written = false;
-  bool local_down_written = false;
   int64_t num_nodes = 0;
 
-  // Reads node blobs until every peer key is filled. Collector only.
-  const auto collect = [&]  // REF_CAPTURE_OK=called locally
-      () -> absl::StatusOr<std::vector<ByteVector>> {
-    absl::flat_hash_map<std::string_view, size_t> key_to_index;
-    key_to_index.reserve(peer_keys.size());
-    for (size_t i = 0; i < peer_keys.size(); ++i) {
-      key_to_index.emplace(peer_keys[i], i);
-    }
-    std::vector<ByteVector> values(peer_keys.size());
-    std::vector<bool> filled(peer_keys.size(), false);
-    int64_t num_filled = 0;
-    const auto run = [&]() -> absl::Status {  // REF_CAPTURE_OK=called locally
-      while (num_filled < num_peers) {
-        const std::string next_key = node_key(num_nodes);
-        TT_RETURN_IF_ERROR(
-            CallStore(absl::StrCat("world_store wait ", next_key),
-                      [&] {  // REF_CAPTURE_OK=called synchronously
-                        world_store->wait({next_key});
-                      }));
-        TT_ASSIGN_OR_RETURN(
-            const int64_t avail,
-            CallStore(absl::StrCat("world_store add ", count_key),
-                      [&] {  // REF_CAPTURE_OK=called synchronously
-                        return world_store->add(count_key, 0);
-                      }));
-        TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal invariant: slots are
-                       // claimed only by this gather's peers
-            avail <= num_peers, error::kFailedPrecondition)
-            << avail << " nodes published for " << num_peers
-            << " peer keys (scope reused, or too many nodes)";
-        std::vector<std::string> batch_keys;
-        batch_keys.reserve(avail - num_nodes);
-        for (int64_t slot = num_nodes; slot < avail; ++slot) {
-          batch_keys.push_back(node_key(slot));
-        }
-        TT_ASSIGN_OR_RETURN(
-            const std::vector<ByteVector> blobs,
-            CallStore("world_store multiGet node blobs",
-                      [&] {  // REF_CAPTURE_OK=called synchronously
-                        return world_store->multiGet(batch_keys);
-                      }));
-        for (const ByteVector& blob : blobs) {
-          TT_ASSIGN_OR_RETURN(const std::vector<ByteVector> entries,
-                              UnpackAllValues(blob));
-          for (const ByteVector& packed_entry : entries) {
-            TT_ASSIGN_OR_RETURN(KeyAndValue entry,
-                                UnpackKeyAndValue(packed_entry));
-            const auto it = key_to_index.find(entry.key);
-            TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Covered by
-                           // process_group_tpu_test
-                it != key_to_index.end(), error::kFailedPrecondition)
-                << "unknown key " << entry.key;
-            TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Covered by
-                           // process_group_tpu_test
-                !filled[it->second], error::kFailedPrecondition)
-                << "duplicate key " << entry.key;
-            values[it->second] = std::move(entry.value);
-            filled[it->second] = true;
-            ++num_filled;
-          }
-        }
-        num_nodes = avail;
-        ABSL_VLOG(1) << "AllGatherViaNodeLocalStore(" << scope_key
-                     << "): collector has " << num_filled << "/" << num_peers
-                     << " entries from " << num_nodes << " nodes after "
-                     << NowMs() - start_ms << " ms";
-      }
-      return absl::OkStatus();
-    };
-    if (absl::Status status = run(); !status.ok()) {
-      return TT_ERROR(status.code()) << absl::StrFormat(
-                 "collector (node holding %s): failed after %dms with %d/%d "
-                 "peer keys filled from %d arrived nodes; missing keys %s: %s",
-                 peer_keys[0], NowMs() - start_ms, num_filled, num_peers,
-                 num_nodes,
-                 DescribeMissingKeys(peer_keys, filled,
-                                     /*max_keys=*/16),
-                 status.message());
-    }
-    return values;
-  };
-
-  // The leader's whole sequence. Any error is forwarded below.
-  const auto lead = [&]  // REF_CAPTURE_OK=called locally
-      () -> absl::StatusOr<std::vector<ByteVector>> {
-    std::vector<ByteVector> node_entries = {PackKeyAndValue(my_key, my_value)};
-    if (use_local) {
-      std::vector<std::string> up_keys;
-      up_keys.reserve(local_world_size - 1);
-      for (int64_t lr = 1; lr < local_world_size; ++lr) {
-        up_keys.push_back(absl::StrCat("local_up:", scope_key, ":", lr));
-      }
-      absl::StatusOr<std::vector<ByteVector>> up_entries =
-          CallStore("local_store multiGet",
-                    [&] {  // REF_CAPTURE_OK=called synchronously
-                      return local_store->multiGet(up_keys);
-                    });
-      if (!up_entries.ok()) {
-        return TT_ERROR(  // ERROR_COV_INFEASIBLE=needs a local rank that never
-                          // joins; blocks for the 300s FileStore timeout
-                   up_entries.status().code())
-               << absl::StrFormat(
-                      "leader failed collecting %d local ranks for scope %s "
-                      "(node-local store /dev/shm/torch_tpu_pg_store_%d): %s",
-                      local_world_size - 1, scope_key, getppid(),
-                      up_entries.status().message());
-      }
-      for (ByteVector& packed_entry : *up_entries) {
-        TT_ASSIGN_OR_RETURN(const KeyAndValue entry,
-                            UnpackKeyAndValue(packed_entry));
-        is_collector = is_collector || entry.key == peer_keys[0];
-        node_entries.push_back(std::move(packed_entry));
-      }
-    }
-
-    // Publish this node's entries as one blob in a slot claimed with add().
-    TT_ASSIGN_OR_RETURN(const int64_t count,
-                        CallStore(absl::StrCat("world_store add ", count_key),
-                                  [&] {  // REF_CAPTURE_OK=called synchronously
-                                    return world_store->add(count_key, 1);
-                                  }));
-    const int64_t slot = count - 1;
-    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal invariant: slots are
-                   // claimed only by this gather's peers
-        slot < num_peers, error::kFailedPrecondition)
-        << "claimed node slot " << slot << " but there are only " << num_peers
-        << " peer keys (scope " << scope_key << " reused, or too many nodes)";
-    const std::string blob_key = node_key(slot);
-    TT_RETURN_IF_ERROR(CallStore(absl::StrCat("world_store set ", blob_key),
-                                 [&] {  // REF_CAPTURE_OK=called synchronously
-                                   world_store->set(
-                                       blob_key, PackValueList(node_entries));
-                                 }));
-    ABSL_VLOG(1) << "AllGatherViaNodeLocalStore(" << scope_key
-                 << "): leader published " << node_entries.size()
-                 << " entries in node slot " << slot;
-
-    ByteVector table;
-    if (is_collector) {
-      TT_ASSIGN_OR_RETURN(const std::vector<ByteVector> values, collect());
-      table = EncodeOkTable(values);
-      TT_RETURN_IF_ERROR(CallStore(absl::StrCat("world_store set ", table_key),
-                                   [&] {  // REF_CAPTURE_OK=called synchronously
-                                     world_store->set(table_key, table);
-                                   }));
-      world_table_written = true;
-    } else {
-      TT_ASSIGN_OR_RETURN(
-          table, CallStore(absl::StrCat("world_store get ", table_key),
-                           [&] {  // REF_CAPTURE_OK=called synchronously
-                             return world_store->get(table_key);
-                           }));
-    }
-    // Forward the table before decoding it so workers also see errors.
-    if (use_local) {
-      TT_RETURN_IF_ERROR(CallStore(absl::StrCat("local_store set ", down_key),
-                                   [&] {  // REF_CAPTURE_OK=called synchronously
-                                     local_store->set(down_key, table);
-                                   }));
-      local_down_written = true;
-    }
-    return DecodeTable(table, peer_keys.size());
-  };
-
-  absl::StatusOr<std::vector<ByteVector>> result = lead();
-  if (!result.ok()) {
-    // Best effort: failures to forward the error are ignored.
-    const ByteVector err_table = EncodeErrTable(absl::StrCat(
-        "node leader (my_key=", my_key, "): ", result.status().message()));
-    if (is_collector && !world_table_written) {
-      CallStore("world_store set error table",
-                [&] {  // REF_CAPTURE_OK=called synchronously
-                  world_store->set(table_key, err_table);
-                })
-          .IgnoreError();  // IGNORE_ERROR_OK=best effort; original error
-                           // returned
-    }
-    if (use_local && !local_down_written) {
-      CallStore("local_store set error table",
-                [&] {  // REF_CAPTURE_OK=called synchronously
-                  local_store->set(down_key, err_table);
-                })
-          .IgnoreError();  // IGNORE_ERROR_OK=best effort; original error
-                           // returned
-    }
-    return result.status();
-  }
+  TT_ASSIGN_OR_RETURN(
+      std::vector<ByteVector> result,
+      RunAllGatherLeaderSequence(world_store, local_store, local_world_size,
+                                 scope_key, my_key, my_value, peer_keys,
+                                 start_ms, is_collector, num_nodes));
   if (is_collector) {
     ABSL_LOG(INFO) << "AllGatherViaNodeLocalStore(" << scope_key
                    << "): gathered " << num_peers << " entries from "
@@ -2104,6 +2212,41 @@ absl::StatusOr<DeviceGroup> ProcessGroupTpu::GatherMemberWorldRanks() {
   return member_world_ranks;
 }
 
+namespace {
+
+absl::StatusOr<std::vector<DeviceGroup>> ParseUniqueSubgroups(
+    absl::Span<const std::string> subgroup_csvs, int64_t world_size) {
+  std::vector<DeviceGroup> unique_subgroups;
+  absl::flat_hash_set<int64_t> seen_ranks;
+  for (std::string_view payload : subgroup_csvs) {
+    DeviceGroup group;
+    for (std::string_view p : absl::StrSplit(payload, ',')) {
+      int64_t r = 0;
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=defensive check on internally
+                     // serialized store payload
+          absl::SimpleAtoi(p, &r), error::kInternal)
+          << "Failed to parse subgroup world rank from store: " << p;
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal rank range invariant
+          r >= 0 && r < world_size, error::kInternal)
+          << "subgroup world rank " << r << " out of range for world size "
+          << world_size;
+      group.push_back(r);
+    }
+    if (group.empty() || seen_ranks.contains(group[0])) {
+      continue;
+    }
+    for (int64_t r : group) {
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal partition invariant
+          seen_ranks.insert(r).second, error::kInvalidArgument)
+          << "Overlapping subgroups are not supported in SPMD.";
+    }
+    unique_subgroups.push_back(std::move(group));
+  }
+  return unique_subgroups;
+}
+
+}  // namespace
+
 absl::StatusOr<DeviceGroupList> ProcessGroupTpu::GatherAllSubgroups(
     const DeviceGroup& member_world_ranks, int64_t world_size) {
   c10::intrusive_ptr<c10d::Store> root_store = store_;
@@ -2114,7 +2257,8 @@ absl::StatusOr<DeviceGroupList> ProcessGroupTpu::GatherAllSubgroups(
 
   const auto& topo = WorldTopology();
   const int64_t num_subgroups = world_size / size_;
-  const int64_t gather_id = next_subgroup_gather_id.fetch_add(1);
+  const int64_t gather_id =
+      next_subgroup_gather_id.fetch_add(1, std::memory_order_relaxed);
   const std::string subgroup_store_key =
       absl::StrFormat("all_subgroups:%d", gather_id);
 
@@ -2171,31 +2315,8 @@ absl::StatusOr<DeviceGroupList> ProcessGroupTpu::GatherAllSubgroups(
     }
   }
 
-  std::vector<DeviceGroup> unique_subgroups;
-  absl::flat_hash_set<int64_t> seen_ranks;
-  for (std::string_view payload : subgroup_csvs) {
-    DeviceGroup group;
-    for (std::string_view p : absl::StrSplit(payload, ',')) {
-      int64_t r = 0;
-      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=defensive check on internally
-                     // serialized store payload
-          absl::SimpleAtoi(p, &r), error::kInternal)
-          << "Failed to parse subgroup world rank from store: " << p;
-      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal rank range invariant
-          r >= 0 && r < world_size, error::kInternal)
-          << "subgroup world rank " << r << " out of range for world size "
-          << world_size;
-      group.push_back(r);
-    }
-    if (!group.empty() && !seen_ranks.contains(group[0])) {
-      for (int64_t r : group) {
-        TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal partition invariant
-            seen_ranks.insert(r).second, error::kInvalidArgument)
-            << "Overlapping subgroups are not supported in SPMD.";
-      }
-      unique_subgroups.push_back(std::move(group));
-    }
-  }
+  TT_ASSIGN_OR_RETURN(std::vector<DeviceGroup> unique_subgroups,
+                      ParseUniqueSubgroups(subgroup_csvs, world_size));
 
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=internal partition invariant
       static_cast<int64_t>(unique_subgroups.size()) * size_ == world_size,
@@ -2229,7 +2350,8 @@ ProcessGroupTpu::ProcessGroupTpu(c10::intrusive_ptr<c10d::Store> store,
 
 void ProcessGroupTpu::Init(int rank, int group_size) {
   static std::atomic<int64_t> next_pg_id{0};
-  const int64_t pg_id = next_pg_id.fetch_add(1);
+  const int64_t pg_id = next_pg_id.fetch_add(1, std::memory_order_relaxed);
+  pg_id_.store(pg_id, std::memory_order_relaxed);
   const int64_t ctor_t0 = NowMs();
   ABSL_VLOG(1) << "[ProcessGroupTpu] ctor: "
                << "rank: " << rank << ", group size: " << group_size;
@@ -2290,7 +2412,8 @@ void ProcessGroupTpu::Init(int rank, int group_size) {
              dynamic_cast<c10d::PrefixStore*>(store_.get()) != nullptr) {
     TT_ASSIGN_OR_THROW(const NodeLocalStoreConfig local,
                        GetNodeLocalStore(world_size));
-    const int64_t gather_id = next_subgroup_gather_id.fetch_add(1);
+    const int64_t gather_id =
+        next_subgroup_gather_id.fetch_add(1, std::memory_order_relaxed);
     TT_THROW_IF_ERROR(GatherSubgroupsViaNodeLocalStore(
         store_.get(), local.store, local.local_rank, local.local_world_size,
         rank_, size_, topo.world_rank, topo.rank_to_device_id,
@@ -2320,6 +2443,12 @@ void ProcessGroupTpu::Init(int rank, int group_size) {
   DeviceGroup local_partitions(size_);
   std::iota(local_partitions.begin(), local_partitions.end(), 0);
   replica_groups_ = DeviceGroupList({std::move(local_partitions)});
+  RegisterLiveProcessGroup(LiveProcessGroupSnapshot{
+      .pg_id = pg_id,
+      .member_world_ranks = member_world_ranks_,
+      .subgroup_member_world_ranks = subgroup_member_world_ranks,
+      .device_assignment = device_assignment_,
+  });
   ABSL_VLOG(1) << "[ProcessGroupTpu] ctor done: pg_id=" << pg_id
                << ", elapsed=" << NowMs() - ctor_t0
                << " ms, num_subgroups=" << subgroup_member_world_ranks.size();
@@ -2335,7 +2464,13 @@ void ProcessGroupTpu::Init(int rank, int group_size) {
                << ", replica groups: " << ToString(replica_groups_);
 }
 
-void ProcessGroupTpu::shutdown() { p2p_send_queue_.Shutdown(); }
+void ProcessGroupTpu::shutdown() {
+  const int64_t pg_id = pg_id_.exchange(-1, std::memory_order_relaxed);
+  if (pg_id >= 0) {
+    UnregisterLiveProcessGroup(pg_id);
+  }
+  p2p_send_queue_.Shutdown();
+}
 
 ProcessGroupTpu::~ProcessGroupTpu() { shutdown(); }
 
@@ -3229,7 +3364,8 @@ absl::StatusOr<DeviceBufferRef> ProcessGroupTpu::AllToAllBaseUnevenSplits(
   TT_ASSIGN_OR_RETURN(
       auto offsets,
       ComputeRaggedAllToAllOffsets(
-          store_.get(), getRank(), alltoall_seq_.fetch_add(1), send_sizes,
+          store_.get(), getRank(),
+          alltoall_seq_.fetch_add(1, std::memory_order_relaxed), send_sizes,
           recv_sizes, input_buffer_size, output_buffer_size));
 
   TT_ASSIGN_OR_RETURN(auto param_keys,
