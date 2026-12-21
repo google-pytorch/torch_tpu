@@ -93,7 +93,7 @@ torch_tpu_py_library(
     deps = [
         ":findings",
         ":jaxpr_model",
-        "@pypi//ortools",  # build_cleaner: keep
+        "//shims/ortools:optional",  # build_cleaner: keep
     ],
 )
 

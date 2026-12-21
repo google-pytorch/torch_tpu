@@ -1,0 +1,74 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//:visibility.bzl", "PACKAGE_DEFAULT_VISIBILITY")
+
+package(default_visibility = PACKAGE_DEFAULT_VISIBILITY)
+
+selects.config_setting_group(
+    name = "is_python_3_15_freethreaded",
+    match_all = [
+        "@rules_python//python/config_settings:is_python_3.15",
+        "@rules_python//python/config_settings:is_py_freethreaded",
+    ],
+)
+
+selects.config_setting_group(
+    name = "is_python_3_15_aarch64",
+    match_all = [
+        "@rules_python//python/config_settings:is_python_3.15",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+selects.config_setting_group(
+    name = "ortools_unavailable",
+    match_any = [
+        ":is_python_3_15_freethreaded",
+        ":is_python_3_15_aarch64",
+    ],
+)
+
+# ortools==10.0.0rc1 (used on Python 3.15) publishes x86_64 cp315 wheels only
+# (no cp315t wheels, no linux_aarch64 wheels, and no sdists), whereas Python
+# 3.11-3.14t use ortools==9.15.6755 which ships manylinux_2_26_aarch64 wheels.
+#
+# `:optional` omits `@pypi//ortools` when ortools is unavailable without marking
+# downstream targets incompatible, so `torch_tpu` (which imports `ortools`
+# optionally at runtime in `smt_checker.py`) stays buildable on Python 3.15t
+# and Python 3.15 on aarch64 while keeping `@pypi//ortools` enabled on GIL
+# Python 3.15 x86_64 and earlier versions.
+#
+# `:ortools` additionally sets `target_compatible_with` to skip tests that
+# require CP-SAT (`cp_model`) at runtime when ortools is unavailable.
+py_library(
+    # PY_LIBRARY_OK=OSS optional dependency shim over Python/CPU
+    name = "optional",
+    deps = select({
+        ":ortools_unavailable": [],
+        "//conditions:default": ["@pypi//ortools"],
+    }),
+)
+
+py_library(
+    # PY_LIBRARY_OK=OSS dependency shim with target_compatible_with
+    name = "ortools",
+    target_compatible_with = select({
+        ":ortools_unavailable": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    deps = [":optional"],
+)

@@ -191,7 +191,10 @@ torch_tpu_py_test(
     # Interpret-mode cases are slow under ASan; 4 shards hit the timeout.
     shard_count = 8,
     tags = ["notsan"],  # TODO(b/584257115): Fails under OSS TSan.
-    deps = [
+    deps = if_oss(
+        ["//shims/ortools"],
+        [],
+    ) + [
         "//shims/absl_py/testing:absltest",
         "//shims/jax:pallas",
         "//shims/jax:pallas_tpu",
