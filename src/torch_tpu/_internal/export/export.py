@@ -706,6 +706,7 @@ def fx_to_mlir(
     module_name: str | None = None,
     write_back_mutated_inputs: bool = False,
     arg_strides: Sequence[Sequence[int] | None] | None = None,
+    compute_friendly_output_layouts: bool = False,
 ) -> ExportedMlir:
   """Converts an FX graph module to MLIR using TorchTPU's FX-tracing mode.
 
@@ -734,6 +735,9 @@ def fx_to_mlir(
       empty tensors, packed `float4_e2m1fn_x2` tensors, and non-dense or
       overlapping strides leave the corresponding argument unchanged (contiguous
       for placeholder inputs).
+    compute_friendly_output_layouts: Whether the executable returns its outputs
+      in the layouts that it computes them in instead of the device's default
+      layouts (see `OutputLayoutPolicy` in csrc/eager/traversal.h).
 
   Returns:
     An `ExportedMlir` object containing the MLIR representation of the graph and
@@ -891,6 +895,7 @@ def fx_to_mlir(
         if donated_inputs is not None
         else [],
         module_name=module_name,
+        compute_friendly_output_layouts=compute_friendly_output_layouts,
     )
 
     return ExportedMlir(

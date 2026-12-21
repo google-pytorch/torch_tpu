@@ -136,9 +136,7 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
     )
 
     # Cache for compiled executables: (bucket_idx, layout_key) -> executable.
-    self._model_executables: dict[
-        tuple[int, tuple[tuple[int, ...], ...]], Any
-    ] = {}
+    self._model_executables: dict[tuple[int, tuple[Any, ...]], Any] = {}
 
     self._dynamic_outputs = [
         out_shape.is_dynamic for out_shape in output_sym_shapes
@@ -357,8 +355,9 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
 
   def _get_model_inputs_layouts(
       self, model_inputs: Sequence[Any]
-  ) -> tuple[tuple[tuple[int, ...], ...], Sequence[Sequence[int]]]:
-    argument_layouts = []
+  ) -> tuple[tuple[Any, ...], Sequence[Any]]:
+    argument_layouts: list[Any] = []
+    layout_key_parts: list[Any] = []
     for idx, val in enumerate(model_inputs):
       if isinstance(val, torch.Tensor):
         is_dynamic = idx in self._dynamic_target_indices
@@ -373,12 +372,20 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
             minor_to_major = (
                 default_layout_info[0] if default_layout_info else []
             )
+          argument_layouts.append(minor_to_major)
+          layout_key_parts.append(tuple(minor_to_major))
         else:
-          minor_to_major = []
-        argument_layouts.append(minor_to_major)
+          layout = compiler.get_non_default_device_layout(val)
+          if layout is not None:
+            argument_layouts.append(layout)
+            layout_key_parts.append(
+                (tuple(layout[0]), tuple(map(tuple, layout[1])), layout[2])
+            )
+          else:
+            argument_layouts.append([])
+            layout_key_parts.append(())
 
-    layout_key = tuple(tuple(l) for l in argument_layouts)
-    return layout_key, argument_layouts
+    return tuple(layout_key_parts), argument_layouts
 
   def _compute_output_shapes(
       self,
@@ -440,14 +447,14 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
   def _find_wide_bucket_plane_overflow(
       self,
       bucket_idx: int,
-      argument_layouts: Sequence[Sequence[int]] | None,
+      argument_layouts: Sequence[Any] | None,
   ) -> str | None:
     """Returns an error message if a wide dynamic bucket input hits 2 GiB.
 
     Args:
       bucket_idx: Index into `self._bucket_specs`.
-      argument_layouts: Resolved per-tensor minor-to-major layouts aligned with
-        tensor entries in `spec.bounded_model_inputs`, or `None`.
+      argument_layouts: Resolved per-tensor layouts aligned with tensor entries
+        in `spec.bounded_model_inputs`, or `None`.
 
     Returns:
       The formatted error message for the first overflowing wide dynamic input,
@@ -460,16 +467,20 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
     ):
       if not isinstance(val, torch.Tensor):
         continue
-      arg_layout = None
-      if (
-          argument_layouts is not None
-          and tensor_idx < len(argument_layouts)
-          and argument_layouts[tensor_idx]
-      ):
-        arg_layout = list(argument_layouts[tensor_idx])
+      cur_tensor_idx = tensor_idx
       tensor_idx += 1
       if bounds is None or val.dtype.itemsize not in (8, 16):
         continue
+      arg_layout = None
+      if (
+          argument_layouts is not None
+          and cur_tensor_idx < len(argument_layouts)
+          and argument_layouts[cur_tensor_idx]
+      ):
+        raw_layout = argument_layouts[cur_tensor_idx]
+        arg_layout = list(
+            raw_layout[0] if isinstance(raw_layout, tuple) else raw_layout
+        )
       bounded_shape = list(val.shape)
       plane_bytes = wide_plane_bounds.max_padded_plane_bytes(
           bounded_shape, val.dtype, arg_layout
@@ -485,7 +496,7 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
   def _compile_bucket(
       self,
       bucket_idx: int,
-      argument_layouts: Sequence[Sequence[int]] | None = None,
+      argument_layouts: Sequence[Any] | None = None,
   ) -> compiler.CompiledArtifact:
     """Compiles the pre-transformed FX graph for `bucket_idx` and `argument_layouts`."""
     if (
@@ -511,8 +522,8 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
 
   def get_executable(
       self,
-      layout_key: tuple[tuple[int, ...], ...],
-      argument_layouts: Sequence[Sequence[int]] | None = None,
+      layout_key: tuple[Any, ...],
+      argument_layouts: Sequence[Any] | None = None,
       bucket_idx: int = 0,
   ) -> Any:
     """Returns the resolved compiled executable for `(bucket_idx, layout_key)`, compiling if needed."""
@@ -521,7 +532,7 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
         cache_key not in self._model_executables
         or not getattr(self._model_executables[cache_key], "is_resolved", True)
     )
-    submitted_lookahead_keys: list[tuple[int, tuple[tuple[int, ...], ...]]] = []
+    submitted_lookahead_keys: list[tuple[int, tuple[Any, ...]]] = []
     try:
       if cache_key not in self._model_executables:
         logging.debug(

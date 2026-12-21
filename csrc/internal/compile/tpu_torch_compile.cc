@@ -789,7 +789,8 @@ TraverseAndCompileOptions ConvertTraverseAndCompileOptions(
     bool build_mlir_module, bool use_stablehlo_bounds,
     std::optional<std::vector<py::object>> argument_layouts_opt = std::nullopt,
     const std::vector<int64_t>& donated_inputs = {},  // INT_VEC_OK
-    const std::optional<std::string>& module_name = std::nullopt) {
+    const std::optional<std::string>& module_name = std::nullopt,
+    const bool compute_friendly_output_layouts = false) {
   return TraverseAndCompileOptions{
       .compilation_mode = fast_compile ? CompilationMode::kFastCompile
                                        : CompilationMode::kFastRuntime,
@@ -799,6 +800,7 @@ TraverseAndCompileOptions ConvertTraverseAndCompileOptions(
           argument_tensors, std::move(argument_layouts_opt)),
       .donated_inputs = CopyIntVector(donated_inputs),
       .module_name = module_name,
+      .compute_friendly_output_layouts = compute_friendly_output_layouts,
   };
 }
 
@@ -808,7 +810,8 @@ AsyncCompileResult PyAsyncTraverseAndCompile(
     bool build_mlir_module = false, bool use_stablehlo_bounds = false,
     std::optional<std::vector<py::object>> argument_layouts_opt = std::nullopt,
     const std::vector<int64_t>& donated_inputs = {},  // INT_VEC_OK
-    const std::optional<std::string>& module_name = std::nullopt) {
+    const std::optional<std::string>& module_name = std::nullopt,
+    const bool compute_friendly_output_layouts = false) {
   // Capture the Python traceback while the GIL is held; symbolization calls
   // into CPython. Once captured, the context is a pure-C++ snapshot on a
   // thread-local stack, so the traversal and MLIR lowering below can read it
@@ -819,7 +822,8 @@ AsyncCompileResult PyAsyncTraverseAndCompile(
 
   auto options = ConvertTraverseAndCompileOptions(
       argument_tensors, fast_compile, build_mlir_module, use_stablehlo_bounds,
-      std::move(argument_layouts_opt), donated_inputs, module_name);
+      std::move(argument_layouts_opt), donated_inputs, module_name,
+      compute_friendly_output_layouts);
 
   absl::StatusOr<AsyncCompileResult> status_or;
   {
@@ -838,11 +842,12 @@ CompileResult PyTraverseAndCompile(
     bool build_mlir_module = false, bool use_stablehlo_bounds = false,
     std::optional<std::vector<py::object>> argument_layouts_opt = std::nullopt,
     const std::vector<int64_t>& donated_inputs = {},  // INT_VEC_OK
-    const std::optional<std::string>& module_name = std::nullopt) {
+    const std::optional<std::string>& module_name = std::nullopt,
+    const bool compute_friendly_output_layouts = false) {
   AsyncCompileResult async_result = PyAsyncTraverseAndCompile(
       result_tensors, argument_tensors, fast_compile, build_mlir_module,
       use_stablehlo_bounds, std::move(argument_layouts_opt), donated_inputs,
-      module_name);
+      module_name, compute_friendly_output_layouts);
 
   absl::StatusOr<SharedLoadedExecutableWithMetadata> status_or;
   {
@@ -2585,6 +2590,7 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         py::arg("argument_layouts") = py::none(),
         py::arg("donated_inputs") = std::vector<int64_t>{},  // INT_VEC_OK
         py::arg("module_name") = py::none(),
+        py::arg("compute_friendly_output_layouts") = false,
         "Traverses the graph from outputs to arguments and compiles it. \n\n"
         "Args:\n"
         "  result_tensors: The output tensors to compile.\n"
@@ -2597,6 +2603,9 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         "    empty, the size must match the number of arguments.\n"
         "  donated_inputs: Optional list of argument indices to donate.\n"
         "  module_name: Optional name for the compiled MLIR module.\n"
+        "  compute_friendly_output_layouts: Whether to return the outputs in"
+        "    the layouts that the program computes them in instead of the"
+        "    device's default layouts.\n"
         "Returns:\n"
         "  CompileResult: The compiled module and executable.");
 
@@ -2607,6 +2616,7 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         py::arg("argument_layouts") = py::none(),
         py::arg("donated_inputs") = std::vector<int64_t>{},  // INT_VEC_OK
         py::arg("module_name") = py::none(),
+        py::arg("compute_friendly_output_layouts") = false,
         "Traverses the graph from outputs to arguments and starts compiling "
         "it, without waiting for compilation to finish.\n"
         "Args:\n"
@@ -2622,6 +2632,9 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         "    empty, the size must match the number of arguments.\n"
         "  donated_inputs: Optional list of argument indices to donate.\n"
         "  module_name: Optional name for the compiled MLIR module.\n"
+        "  compute_friendly_output_layouts: Whether to return the outputs in"
+        "    the layouts that the program computes them in instead of the"
+        "    device's default layouts.\n"
         "Returns:\n"
         "  `AsyncCompileResult`: A handle whose `get()` blocks for the "
         "    executable.\n"

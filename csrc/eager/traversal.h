@@ -90,6 +90,28 @@ namespace torch_tpu {
 
 using RefToOpMap = absl::flat_hash_map<DeviceBufferRef, mlir::MlirOp>;
 
+// How `Traversal::BuildMlirModule` lays out the outputs whose buffers have no
+// layout of their own.
+enum class OutputLayoutPolicy {
+  // The default layout of the device, which tiles each array with as little
+  // padding as possible and so can order its dimensions differently from the
+  // layout that the program computes the array in. XLA then converts such an
+  // output at the end of the program, when the output and its source are both
+  // alive. Eager traversals use it.
+  kDeviceDefault,
+  // The layout that XLA chooses (`mhlo.layout_mode = "auto"`), i.e. the
+  // layout that the program computes the output in, e.g. vocabulary-minor
+  // logits [B, S, 51866] or head-dimension-minor attention caches
+  // [B, H, S, 64]. Outputs with the element type and dimensions of an argument
+  // keep the default layout. Compiled inference graphs use it.
+  kComputeFriendly,
+};
+
+// Returns the policy that compiled inference graphs lay out their outputs
+// with: `kComputeFriendly`, unless
+// TORCH_TPU_INTERNAL_DISABLE_COMPUTE_FRIENDLY_OUTPUT_LAYOUTS is set.
+OutputLayoutPolicy GetCompiledGraphOutputLayoutPolicy();
+
 // Annotates an existing GraphKey with argument layouts without rebuilding the
 // graph. It returns the input graph key as is when argument_layouts is empty.
 GraphKey AnnotateGraphKeyWithArgumentLayouts(
@@ -145,7 +167,9 @@ class Traversal {
   CompilationCacheKey GetCacheKey(
       CompileOptionsKey compile_options_key,
       absl::Span<const CustomLayout> argument_layouts,
-      absl::Span<const int64_t> donated_inputs) const;
+      absl::Span<const int64_t> donated_inputs,
+      OutputLayoutPolicy output_layout_policy =
+          OutputLayoutPolicy::kDeviceDefault) const;
 
   // Validates that the provided arguments are a valid reordering of the
   // Traversal's arguments, and if they are, overwrites the previous arguments_
@@ -195,11 +219,15 @@ class Traversal {
   // Builds the MLIR module for the Traversal, annotating output layouts.
   // If non-empty, `argument_layouts` must match `arguments().size()`, and
   // non-empty entries annotate `mhlo.layout_mode` on `@main` arguments.
+  // Outputs whose buffers have a non-default layout are annotated with it, and
+  // the others are laid out according to `output_layout_policy`.
   absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> BuildMlirModule(
       mlir::MLIRContext& mlir_context, bool use_stablehlo_bounds = false,
       absl::Span<const int64_t> donated_inputs = {},
       std::optional<std::string_view> module_name = std::nullopt,
-      absl::Span<const CustomLayout> argument_layouts = {}) const;
+      absl::Span<const CustomLayout> argument_layouts = {},
+      OutputLayoutPolicy output_layout_policy =
+          OutputLayoutPolicy::kDeviceDefault) const;
 
   // Builds the MLIR module for the Traversal, annotates argument and output
   // layouts, and returns its textual representation.
@@ -231,8 +259,9 @@ class Traversal {
       absl::Span<const CustomLayout> argument_layouts = {},
       absl::Span<const int64_t> donated_inputs = {},
       std::optional<std::string_view> module_name = std::nullopt,
-      std::optional<CompilationCacheKey>* absl_nullable out_cache_key =
-          nullptr) const;
+      std::optional<CompilationCacheKey>* absl_nullable out_cache_key = nullptr,
+      OutputLayoutPolicy output_layout_policy =
+          OutputLayoutPolicy::kDeviceDefault) const;
 
   // Resolves the target device assignment across all deferred operations in
   // `execution_order_`.

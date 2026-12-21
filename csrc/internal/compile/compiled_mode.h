@@ -164,6 +164,12 @@ struct TraverseAndCompileOptions {
   Indices donated_inputs;
   // Optional custom module name.
   std::optional<std::string> module_name = std::nullopt;
+  // If true, return the outputs in compute-friendly layouts
+  // (`OutputLayoutPolicy::kComputeFriendly`) instead of the device's default
+  // layouts, unless TORCH_TPU_INTERNAL_DISABLE_COMPUTE_FRIENDLY_OUTPUT_LAYOUTS
+  // is set. Inference graphs set it: unlike training graphs, they pass few of
+  // their outputs back to programs compiled for other layouts.
+  bool compute_friendly_output_layouts = false;
 };
 
 // Traverses the graph from `result_tensors` back to `argument_tensors`,

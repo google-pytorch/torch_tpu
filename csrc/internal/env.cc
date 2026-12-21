@@ -46,6 +46,10 @@ std::optional<bool> PyGetBooleanEnvOnce(std::string_view name,
     value = GetBooleanEnvOnce<kTorchTpuAllowLegacyDeviceApisEnvVar>();
   } else if (name == kTorchTpuEnableDebugChecksEnvVar) {
     value = GetBooleanEnvOnce<kTorchTpuEnableDebugChecksEnvVar>();
+  } else if (name ==
+             kTorchTpuInternalDisableComputeFriendlyOutputLayoutsEnvVar) {
+    value = GetBooleanEnvOnce<
+        kTorchTpuInternalDisableComputeFriendlyOutputLayoutsEnvVar>();
   } else if (name == kTorchTpuInternalEnableReassociateNormWeightsEnvVar) {
     value = GetBooleanEnvOnce<
         kTorchTpuInternalEnableReassociateNormWeightsEnvVar>();
