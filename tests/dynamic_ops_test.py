@@ -831,8 +831,6 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
       for return_inverse in (False, True)
       for return_counts in (False, True)
   )
-  # TODO(suzukiryo): Re-enable after unique migrates to op-name registry.
-  @absltest.skip("Unbounded dynamic unique kernel not yet migrated.")
   def test_unique_served(
       self, x: torch.Tensor, return_inverse: bool, return_counts: bool
   ):
@@ -890,8 +888,6 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
   @parameterized.named_parameters(
       ("float32", torch.float32, 1e-40), ("bfloat16", torch.bfloat16, 1e-39)
   )
-  # TODO(suzukiryo): Re-enable after unique migrates to op-name registry.
-  @absltest.skip("Unbounded dynamic unique kernel not yet migrated.")
   def test_unique_served_flushes_subnormals(
       self, dtype: torch.dtype, subnormal: float
   ):
@@ -918,8 +914,6 @@ class DynamicOpsTest(UnboundedDynamicKernelTestBase):
       dtype=(torch.float32, torch.bfloat16, torch.float16),
       return_counts=(False, True),
   )
-  # TODO(suzukiryo): Re-enable after unique migrates to op-name registry.
-  @absltest.skip("Unbounded dynamic unique kernel not yet migrated.")
   def test_unique_served_adjacent_nans(
       self, dtype: torch.dtype, return_counts: bool
   ):

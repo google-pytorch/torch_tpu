@@ -71,10 +71,6 @@ _UNBOUNDED_DYNAMIC_KERNELS_ENV_VAR = (
     "TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS"
 )
 
-# TODO(suzukiryo): Remove once unique migrates to the op-name dynamic kernel
-# registry.
-_UNMIGRATED_UNBOUNDED_DYNAMIC_OPS = frozenset({"test_unique"})
-
 
 def _unbounded_dynamic_kernels_disabled() -> bool:
   """Returns whether the env var disables unbounded dynamic kernels.
@@ -122,11 +118,7 @@ def also_run_static(func):
           f" {_UNBOUNDED_DYNAMIC_KERNELS_ENV_VAR} disables them.",
       )
     # The served samples may be filtered out by the dtypes or the sample limit.
-    elif (
-        self._subtests_run
-        and op_testing.runs_all_samples()
-        and self._testMethodName not in _UNMIGRATED_UNBOUNDED_DYNAMIC_OPS
-    ):
+    elif self._subtests_run and op_testing.runs_all_samples():
       self.assertGreater(
           hits,
           0,
