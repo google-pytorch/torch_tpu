@@ -30,7 +30,7 @@ collectives into graphs differently.
 """
 
 import collections
-from collections.abc import Collection, Hashable, Mapping, Sequence
+from collections.abc import Collection, Hashable, Iterator, Mapping, Sequence
 import dataclasses
 from typing import NamedTuple, TypeVar
 
@@ -493,12 +493,11 @@ class _RejectedClusterPart:
     for process_group_claim in process_group_claims:
       claim = process_group_claim.claim
       self.add_claim(process_group_claim.state, claim.start, claim.end)
-    self._previous_parts = list(previous_parts)
-
-  @property
-  def previous_parts(self) -> Sequence["_RejectedClusterPart"]:
-    """The previous parts of this one."""
-    return tuple(self._previous_parts)
+    # Previous parts of this part. Entries may be stale because forgotten parts
+    # are not eagerly removed from other parts' sets.
+    self._maybe_stale_previous_parts: set[_RejectedClusterPart] = set(
+        previous_parts
+    )
 
   def add_claim(self, state: _ProcessGroupState, start: int, end: int) -> None:
     """Adds the collectives `[start, end)` of the process group of `state`.
@@ -544,26 +543,49 @@ class _RejectedClusterPart:
     for state, intervals in other._process_group_claim_intervals.items():
       for start, end in intervals:
         self.add_claim(state, start, end)
-    self._previous_parts.extend(other.previous_parts)
+    self._maybe_stale_previous_parts |= other._maybe_stale_previous_parts
 
   def replace_previous_part(
       self, old: "_RejectedClusterPart", new: "_RejectedClusterPart"
   ) -> None:
     """Makes `new` a previous part wherever `old` is one."""
-    self._previous_parts = [
-        new if previous_part is old else previous_part
-        for previous_part in self._previous_parts
-    ]
+    if old in self._maybe_stale_previous_parts:
+      self._maybe_stale_previous_parts.remove(old)
+      self._maybe_stale_previous_parts.add(new)
 
-  def keep_previous_parts(
-      self, kept: Collection["_RejectedClusterPart"]
+  def clear_previous_parts(self) -> None:
+    """Clears all references to previous parts."""
+    self._maybe_stale_previous_parts.clear()
+
+  def _update_previous_parts(
+      self, active_parts: Collection["_RejectedClusterPart"]
   ) -> None:
-    """Removes the previous parts that are not in `kept`."""
-    self._previous_parts = [
+    """Updates `_maybe_stale_previous_parts` to active, non-self parts."""
+    if not self._maybe_stale_previous_parts:
+      return
+    stale = [
         previous_part
-        for previous_part in self._previous_parts
-        if previous_part in kept
+        for previous_part in self._maybe_stale_previous_parts
+        if previous_part not in active_parts or previous_part is self
     ]
+    if stale:
+      self._maybe_stale_previous_parts.difference_update(stale)
+
+  def rejected_parts_chain(
+      self, active_parts: Collection["_RejectedClusterPart"]
+  ) -> Iterator["_RejectedClusterPart"]:
+    """Yields this rejected cluster part and its active previous parts."""
+    visited: set[_RejectedClusterPart] = set()
+    stack: list[_RejectedClusterPart] = [self]
+    while stack:
+      member = stack.pop()
+      if member in visited:
+        continue
+      visited.add(member)
+      yield member
+      # A forgotten part and its chain are closed for good, so they are dropped.
+      member._update_previous_parts(active_parts)
+      stack.extend(member._maybe_stale_previous_parts)
 
 
 class _RejectionHistory:
@@ -581,30 +603,25 @@ class _RejectionHistory:
   def __init__(self) -> None:
     """Initializes the instance."""
     # The rejected cluster parts that may keep a rank from being settled.
-    self._rejected_parts: list[_RejectedClusterPart] = []
-    # The rejected cluster part of the last rejected request of each rank.
-    # Without an entry, the rank is settled.
-    self._last_rejected_part_per_rank: dict[int, _RejectedClusterPart] = {}
+    self._rejected_parts: set[_RejectedClusterPart] = set()
+    # Last rejected cluster part of each rank; entries may be stale after
+    # parts are forgotten. A rank without an entry is settled.
+    self._maybe_stale_last_rejected_part_per_rank: dict[
+        int, _RejectedClusterPart
+    ] = {}
 
   def record_rejection(self, request: _RequestWithProcessGroupClaims) -> None:
     """Records that `request` was rejected.
 
-    The claims of the request become a new rejected cluster part. If the rank of
-    the request is not settled, the last rejected cluster part of the rank
-    becomes a previous part of the new one. The rejected cluster parts that the
-    request overlaps are merged into the new one.
-
-    This has to be called before `advance_rank` of `request`, so that whether
-    the rank is settled is decided without the response to `request`. The
-    order only changes responses for requests that break the contract of
-    `CollectiveHandshakeConsensus.submit`.
+    Must be called before `advance_rank` of `request`, so that whether the
+    rank is settled is decided without the response to `request`.
     """
     rank = request.rank
-    previous_parts = (
-        []
-        if self.is_settled(rank)
-        else [self._last_rejected_part_per_rank[rank]]
-    )
+    last_part = self._last_rejected_part(rank)
+    # Keep the rank's prior rejected part as a predecessor if still unsettled.
+    previous_parts = []
+    if last_part is not None and not self.is_settled(rank):
+      previous_parts.append(last_part)
     rejected_part = _RejectedClusterPart(
         request.process_group_claims, previous_parts
     )
@@ -613,8 +630,8 @@ class _RejectionHistory:
         for other in self._rejected_parts
         if other.overlaps(request.process_group_claims)
     ]
-    self._rejected_parts.append(rejected_part)
-    self._last_rejected_part_per_rank[rank] = rejected_part
+    self._rejected_parts.add(rejected_part)
+    self._maybe_stale_last_rejected_part_per_rank[rank] = rejected_part
     for other in overlapped:
       self._merge(rejected_part, other)
 
@@ -630,11 +647,18 @@ class _RejectionHistory:
 
   def maybe_unsettled_ranks(self) -> Collection[int]:
     """Returns ranks that may still have lagging ranks."""
-    return self._last_rejected_part_per_rank.keys()
+    stale = [
+        rank
+        for rank in self._maybe_stale_last_rejected_part_per_rank
+        if self._last_rejected_part(rank) is None
+    ]
+    for rank in stale:
+      del self._maybe_stale_last_rejected_part_per_rank[rank]
+    return self._maybe_stale_last_rejected_part_per_rank.keys()
 
   def lagging_ranks(self, rank: int) -> Collection[int]:
     """Returns the ranks that keep `rank` from being settled."""
-    rejected_part = self._last_rejected_part_per_rank.get(rank)
+    rejected_part = self._last_rejected_part(rank)
     if rejected_part is None:
       return set()
     return self._lagging_ranks_of_rejected_part(rejected_part)
@@ -648,21 +672,25 @@ class _RejectionHistory:
     """
     if not self._rejected_parts:
       return
-    # TODO: b/553328238 - This is suboptimal. The cost is quadratic in the
-    # number of rejected cluster parts that are kept. Follow-up changes will
-    # look into reducing it.
-    self._rejected_parts = [
-        rejected_part
-        for rejected_part in self._rejected_parts
-        if self._lagging_ranks_of_rejected_part(rejected_part)
-    ]
+    # TODO: b/553328238 - This is still quadratic in the number of kept rejected
+    # cluster parts when a long chain of closed parts sits behind one open part.
+    kept: set[_RejectedClusterPart] = set()
     for rejected_part in self._rejected_parts:
-      rejected_part.keep_previous_parts(self._rejected_parts)
-    self._last_rejected_part_per_rank = {
-        rank: rejected_part
-        for rank, rejected_part in self._last_rejected_part_per_rank.items()
-        if rejected_part in self._rejected_parts
-    }
+      if self._lagging_ranks_of_rejected_part(rejected_part):
+        kept.add(rejected_part)
+      else:
+        rejected_part.clear_previous_parts()
+    self._rejected_parts = kept
+    # Stale entries are bounded by the number of ranks. They are cleared once
+    # all rejected parts close, or pruned lazily on the next
+    # `maybe_unsettled_ranks` call.
+    if not self._rejected_parts:
+      self._maybe_stale_last_rejected_part_per_rank.clear()
+
+  def _last_rejected_part(self, rank: int) -> _RejectedClusterPart | None:
+    """Returns `rank`'s last part if in `_rejected_parts`, else `None`."""
+    entry = self._maybe_stale_last_rejected_part_per_rank.get(rank)
+    return entry if entry in self._rejected_parts else None
 
   def _merge(
       self, rejected_part: _RejectedClusterPart, other: _RejectedClusterPart
@@ -672,9 +700,12 @@ class _RejectionHistory:
     self._rejected_parts.remove(other)
     for member in self._rejected_parts:
       member.replace_previous_part(other, rejected_part)
-    for rank, last_part in self._last_rejected_part_per_rank.items():
+    for (
+        rank,
+        last_part,
+    ) in self._maybe_stale_last_rejected_part_per_rank.items():
       if last_part is other:
-        self._last_rejected_part_per_rank[rank] = rejected_part
+        self._maybe_stale_last_rejected_part_per_rank[rank] = rejected_part
 
   def _lagging_ranks_of_rejected_part(
       self, rejected_part: _RejectedClusterPart
@@ -686,14 +717,7 @@ class _RejectionHistory:
         parts.
     """
     lagging_ranks: set[int] = set()
-    visited: set[_RejectedClusterPart] = set()
-    stack = [rejected_part]
-    while stack:
-      member = stack.pop()
-      if member in visited:
-        continue
-      visited.add(member)
-      stack.extend(member.previous_parts)
+    for member in rejected_part.rejected_parts_chain(self._rejected_parts):
       lagging_ranks.update(member.ranks_without_response())
     return lagging_ranks
 
