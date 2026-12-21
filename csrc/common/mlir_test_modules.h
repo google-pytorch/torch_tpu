@@ -27,6 +27,12 @@ namespace torch_tpu {
 [[nodiscard]] xla::MaybeOwningMlirModule MakeSumOfArgumentsModule(
     int num_arguments, int donated_argument = 0);
 
+// Returns a StableHLO module with `num_layers` sequential
+// bf16[dim,dim] dot_general + tanh layers (each taking a distinct weight
+// argument so XLA compiles each layer into real TPU kernels).
+[[nodiscard]] xla::MaybeOwningMlirModule MakeDotChainModule(int num_layers,
+                                                            int dim);
+
 }  // namespace torch_tpu
 
 #endif  // TORCH_TPU_CSRC_COMMON_MLIR_TEST_MODULES_H_
