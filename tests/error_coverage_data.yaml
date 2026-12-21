@@ -275,7 +275,7 @@ csrc/ops/masked_select/masked_select_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/median/median_aten_kernels.cc: {total: 6, infeasible: 0}
 csrc/ops/min_max/min_max_aten_kernels.cc: {total: 9, infeasible: 0}
 csrc/ops/mm/mm_aten_kernels.cc: {total: 10, infeasible: 4}
-csrc/ops/mse_loss/mse_loss_aten_kernels.cc: {total: 8, infeasible: 0}
+csrc/ops/mse_loss/mse_loss_aten_kernels.cc: {total: 7, infeasible: 0}
 csrc/ops/multinomial/multinomial_aten_kernels.cc: {total: 5, infeasible: 0}
 csrc/ops/native_batch_norm/native_batch_norm.cc: {total: 1, infeasible: 0}
 csrc/ops/native_batch_norm/native_batch_norm_aten_kernels.cc: {total: 7, infeasible: 0}

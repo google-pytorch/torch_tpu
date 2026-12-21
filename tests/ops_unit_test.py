@@ -41998,6 +41998,50 @@ class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
         )
         utils.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-5)
 
+  def test_mse_loss_mixed_dtype(self):
+    f32 = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+    bf16 = torch.tensor([[0.5, 1.5], [2.5, 3.5]], dtype=torch.bfloat16)
+    f16 = torch.tensor([[0.5, 1.5], [2.5, 3.5]], dtype=torch.float16)
+
+    for reduction in (0, 1, 2):
+      for lhs, rhs, out_dtype in (
+          (bf16, f32, torch.float32),
+          (bf16, f32, torch.bfloat16),
+          (f16, f32, torch.float32),
+          (bf16, f16, torch.float32),
+      ):
+        with self.subTest(
+            reduction=reduction,
+            lhs=lhs.dtype,
+            rhs=rhs.dtype,
+            out_dtype=out_dtype,
+        ):
+          out_cpu = torch.empty(0, dtype=out_dtype)
+          torch.ops.aten.mse_loss.out(lhs, rhs, reduction, out=out_cpu)
+          out_tpu = torch.empty(0, dtype=out_dtype, device="tpu")
+          res = torch.ops.aten.mse_loss.out(
+              lhs.to("tpu"), rhs.to("tpu"), reduction, out=out_tpu
+          )
+          self.assertIs(res, out_tpu)
+          self.assertEqual(out_tpu.dtype, out_dtype)
+          tol = 1e-2 if out_dtype == torch.bfloat16 else 1e-4
+          utils.assert_close(out_tpu.cpu(), out_cpu, rtol=tol, atol=tol)
+
+    go_f32 = torch.tensor([[1.0, 0.5], [0.25, 2.0]], dtype=torch.float32)
+    go_bf16 = go_f32.to(torch.bfloat16)
+    for go, x, t in (
+        (go_bf16, f32, bf16),
+        (go_f32, bf16, f32),
+    ):
+      with self.subTest(go=go.dtype, x=x.dtype, t=t.dtype):
+        expected = torch.ops.aten.mse_loss_backward(go, x, t, 0)
+        actual = torch.ops.aten.mse_loss_backward(
+            go.to("tpu"), x.to("tpu"), t.to("tpu"), 0
+        )
+        self.assertEqual(actual.dtype, x.dtype)
+        tol = 1e-2 if x.dtype == torch.bfloat16 else 1e-4
+        utils.assert_close(actual.cpu(), expected, rtol=tol, atol=tol)
+
   def test_masked_select_out(self):
     x_cpu = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
     mask_cpu = torch.tensor([[True, False], [False, True]])
