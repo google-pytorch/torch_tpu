@@ -31,8 +31,84 @@ package(
 # The wheel packaging rules ship this header under torch_tpu/include/ for
 # tpu_sync's torch extension.
 exports_files(
-    ["tensor_buffer.h"],
+    [
+        "tensor_buffer.h",
+    ],
     visibility = ["//:__subpackages__"],
+)
+
+torch_tpu_cc_library(
+    name = "runtime",
+    srcs = ["runtime.cc"],
+    hdrs = ["runtime.h"],
+    visibility = [
+        "//:__subpackages__",
+    ] + TT_FRIENDS,
+    deps = [
+        "//csrc/common:compilation_cache",
+        "//csrc/common:device_type",
+        "//csrc/common:error_utils",
+        "//csrc/common:libtpu_version",
+        "//csrc/eager:materialize",
+        "//csrc/eager:tensor_to_buffer",
+        "//csrc/eager:tpu_aten_kernels",  # buildcleaner: keep
+        "//csrc/eager:tpu_hooks",
+        "//csrc/pjrt:pjrt_state",
+        "//shims/torch",
+        "//shims/torch:aten_headers",
+        "//shims/torch/c10",
+        "//shims/torch/c10/core:base_headers",
+        "//shims/torch/c10/util:base_headers",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/synchronization",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "runtime_test",
+    srcs = ["runtime_test.cc"],
+    exec_properties = {
+        "cpp_link.mem": "16g",
+    },
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":runtime",
+        "//csrc/common:error_utils",
+        "//csrc/common:oss_test_main",
+        "//shims/torch",
+        "//shims/torch:aten_headers",
+        "//shims/torch/c10",
+        "//shims/torch/c10/core:base_headers",
+        "//shims/torch/torch/headeronly:torch_headeronly",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "runtime_external_hooks_test",
+    srcs = ["runtime_external_hooks_test.cc"],
+    exec_properties = {
+        "cpp_link.mem": "16g",
+    },
+    # Global PJRT plugin dynamic registration still requires libtpu on OSS CPU
+    # runners even though this test does not allocate TPU devices or tensors.
+    requires_libtpu = True,
+    deps = [
+        ":runtime",
+        "//csrc/common:compilation_cache",
+        "//csrc/common:libtpu_version",
+        "//csrc/common:oss_test_main",
+        "//csrc/eager:tpu_hooks",
+        "//csrc/pjrt:pjrt_state",
+        "//shims/torch/c10",
+        "//shims/torch/c10/core:base_headers",
+        "@com_google_absl//absl/status",
+    ],
 )
 
 torch_tpu_cc_library(
