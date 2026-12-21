@@ -1083,7 +1083,9 @@ torch_tpu_cc_library(
         ":dimension_types",
         "//shims/torch:aten_headers",
         "//shims/torch:torch_headers",
+        "//shims/torch/c10/core:base_headers",
         "//shims/torch/c10/util:base_headers",
+        "//shims/torch/torch/headeronly:torch_headeronly",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/strings",
@@ -1099,6 +1101,7 @@ torch_tpu_cc_test(
         ":dimension_types",
         ":utils",
         "//csrc/common:oss_test_main",
+        "//shims/torch/torch/headeronly:torch_headeronly",
     ],
 )
 

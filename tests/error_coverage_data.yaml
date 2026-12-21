@@ -130,7 +130,7 @@ csrc/internal/compile/compiled_mode.cc: {total: 17, infeasible: 1}
 csrc/internal/compile/dispatch_invoke_subgraph.cc: {total: 17, infeasible: 17}
 csrc/internal/compile/dispatch_scan.cc: {total: 19, infeasible: 19}
 csrc/internal/compile/dispatch_while_loop.cc: {total: 30, infeasible: 28}
-csrc/internal/compile/tpu_torch_compile.cc: {total: 24, infeasible: 3}
+csrc/internal/compile/tpu_torch_compile.cc: {total: 22, infeasible: 3}
 csrc/internal/device/device_rt.cc: {total: 8, infeasible: 6}
 csrc/internal/dynamism/dynamism.cc: {total: 2, infeasible: 0}
 csrc/internal/dynamism/dynamism_ops.cc: {total: 10, infeasible: 8}
@@ -363,6 +363,7 @@ csrc/ops/upsample/upsample_bilinear2d_aa_aten_kernels.cc: {total: 6, infeasible:
 csrc/ops/upsample/upsample_linear1d_aten_kernels.cc: {total: 11, infeasible: 0}
 csrc/ops/view/view_aten_kernels.cc: {total: 14, infeasible: 0}
 csrc/ops/view_decomposition/contiguous_to_view.cc: {total: 2, infeasible: 1}
+csrc/ops/view_decomposition/force_strides.cc: {total: 4, infeasible: 0}
 csrc/ops/view_decomposition/reshape_primitive.cc: {total: 7, infeasible: 7}
 csrc/ops/view_decomposition/slice_primitive.cc: {total: 1, infeasible: 0}
 csrc/ops/view_decomposition/view_sequence.cc: {total: 1, infeasible: 1}
