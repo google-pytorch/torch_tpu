@@ -618,8 +618,15 @@ build:kokoro_wheel_rbe_base --host_action_env=DOCKER_HOST_CACHEBUSTER=0
 build:kokoro_wheel_nightly_rbe --config=kokoro_wheel_rbe_base
 build:kokoro_wheel_nightly_rbe --extra_execution_platforms="//bazel/platforms:rbe_kokoro_wheel_nightly_platform"
 
+# Disallow remote action cache reads for release wheel builds so every release
+# action executes fresh on RBE rather than reusing entries from the shared
+# ml-oss-rbe-general cache. Clearing --disk_cache is also required so Bazel's
+# RemoteSpawnRunner resolves the read cache policy to NO_CACHE and sends
+# skip_cache_lookup=true on remote execution requests.
 build:kokoro_wheel_release_rbe --config=kokoro_wheel_rbe_base
 build:kokoro_wheel_release_rbe --extra_execution_platforms="//bazel/platforms:rbe_kokoro_wheel_release_platform"
+build:kokoro_wheel_release_rbe --noremote_accept_cached
+build:kokoro_wheel_release_rbe --disk_cache=
 
 # Build against a locally provided PyTorch instead of the pip hubs. This is
 # the only supported spelling of local-torch mode; typical use:
