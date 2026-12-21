@@ -338,6 +338,36 @@ class ScanOpTest(seed_test_utils.RepeatableTest):
     utils.assert_close(out_c.cpu(), expected_c)
     utils.assert_close(out_ys.cpu(), expected_ys)
 
+  def test_scan_under_autocast(self):
+    weight = torch.randn(4, 4, device="tpu")
+
+    def step(carry, x):
+      proj = carry @ weight
+      return proj.float() + x, proj
+
+    init = torch.zeros(2, 4, device="tpu")
+    xs = torch.randn(3, 2, 4, device="tpu")
+
+    with torch.autocast("tpu", dtype=torch.bfloat16):
+      out_carry, out_ys = _compile_and_run(scan, step, init, xs)
+
+    expected_carry = init
+    expected_ys = []
+    with torch.autocast("tpu", dtype=torch.bfloat16):
+      for i in range(xs.shape[0]):
+        expected_carry, y = step(expected_carry, xs[i])
+        expected_ys.append(y)
+    expected_ys_tensor = torch.stack(expected_ys, dim=0)
+
+    self.assertEqual(out_carry.dtype, torch.float32)
+    self.assertEqual(out_ys.dtype, torch.bfloat16)
+    utils.assert_close(
+        out_carry.cpu(), expected_carry.cpu(), rtol=2e-2, atol=2e-2
+    )
+    utils.assert_close(
+        out_ys.cpu(), expected_ys_tensor.cpu(), rtol=2e-2, atol=2e-2
+    )
+
 
 class ScanDeferredOperandsTest(seed_test_utils.RepeatableTest):
   """Scan whose carry and captured tensor are computed inside the graph."""
@@ -999,6 +1029,86 @@ class AssociativeScanOpTest(seed_test_utils.RepeatableTest):
     self.assertIn("chlo.scan", hlo)
     self.assertNotIn("stablehlo.while", hlo)
     self.assertNotIn("stablehlo.transpose", hlo)
+
+  def test_associative_scan_under_autocast(self):
+    x_tpu = torch.randn(4, 8, device="tpu", dtype=torch.float32)
+
+    def run_fn(t):
+      return associative_scan(torch.add, t, dim=0)
+
+    with torch.autocast("tpu", dtype=torch.bfloat16):
+      actual = _compile_and_run(run_fn, x_tpu)
+    expected = run_fn(x_tpu.cpu())
+    utils.assert_close(actual.cpu(), expected, rtol=1e-4, atol=1e-4)
+
+  def test_associative_scan_under_autocast_eager_cache_validation(self):
+    # Warming the eager body cache outside autocast must not skip output dtype
+    # validation when the same combine_fn runs under TPU autocast.
+    x_matmul = torch.randn(2, 2, 2, device="tpu", dtype=torch.float32)
+
+    def matmul_combine(a, b):
+      return a @ b
+
+    out_fp32 = associative_scan(
+        matmul_combine, x_matmul, dim=0, combine_mode="generic"
+    )
+    self.assertEqual(out_fp32.dtype, torch.float32)
+    with torch.autocast("tpu", dtype=torch.bfloat16):
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=upstream torch validation
+          RuntimeError, "metadata of the combine_fn output is expected to match"
+      ):
+        associative_scan(
+            matmul_combine, x_matmul, dim=0, combine_mode="generic"
+        )
+
+  def test_associative_scan_under_autocast_eager_cache_precision(self):
+    # Toggling autocast on/off and across bfloat16/float16 must not reuse an
+    # eager body traced under a different autocast mode.
+    old_precision = torch.get_float32_matmul_precision()
+    self.addCleanup(torch.set_float32_matmul_precision, old_precision)
+    torch.set_float32_matmul_precision("highest")
+
+    # (0, 0) squares 300.0 (overflows fp16, finite in bf16/fp32);
+    # (1, 1) multiplies 1 + 2**-10 by 1.0 (rounds to 1.0 in bf16, exact in
+    # fp16/fp32).
+    x_prec = torch.tensor(
+        [
+            [[300.0, 0.0], [0.0, 1.0 + 2**-10]],
+            [[300.0, 0.0], [0.0, 1.0]],
+        ],
+        device="tpu",
+        dtype=torch.float32,
+    )
+
+    def cast_back_combine(a, b):
+      return (a @ b).to(a.dtype)
+
+    with torch.autocast("tpu", dtype=torch.bfloat16):
+      out_bf16 = associative_scan(
+          cast_back_combine, x_prec, dim=0, combine_mode="generic"
+      ).cpu()
+    out_off = associative_scan(
+        cast_back_combine, x_prec, dim=0, combine_mode="generic"
+    ).cpu()
+    with torch.autocast("tpu", dtype=torch.float16):
+      out_fp16 = associative_scan(
+          cast_back_combine, x_prec, dim=0, combine_mode="generic"
+      ).cpu()
+    with torch.autocast("tpu", dtype=torch.bfloat16):
+      out_bf16_again = associative_scan(
+          cast_back_combine, x_prec, dim=0, combine_mode="generic"
+      ).cpu()
+
+    self.assertTrue(torch.isfinite(out_bf16[1, 0, 0]))
+    self.assertEqual(out_bf16[1, 1, 1].item(), 1.0)
+
+    self.assertEqual(out_off[1, 0, 0].item(), 90000.0)
+    self.assertEqual(out_off[1, 1, 1].item(), 1.0 + 2**-10)
+
+    self.assertTrue(torch.isinf(out_fp16[1, 0, 0]))
+    self.assertEqual(out_fp16[1, 1, 1].item(), 1.0 + 2**-10)
+
+    utils.assert_close(out_bf16_again, out_bf16)
 
 
 if __name__ == "__main__":
