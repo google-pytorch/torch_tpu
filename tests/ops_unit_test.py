@@ -35237,38 +35237,108 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
           self.assertIn(expected_op, ops)
           self.assertNotIn(unexpected_op, ops)
 
-      # Case 6: training (requires_grad=True) within <= 256 still falls back to
-      # CUDNN_ATTENTION when total score bytes exceed VMEM.
-      q6 = torch.randn(
-          1632,
-          8,
-          256,
-          64,
-          dtype=torch.bfloat16,
-          device="tpu",
-          requires_grad=True,
+      # Case 6: training (requires_grad=True) within a single split tile (<= 256)
+      # prefers OVERRIDEABLE when head dim requires 128-lane padding and one GQA
+      # group's three live fp32 backward score tiles fit in VMEM; aligned head
+      # dims, multi-block sequences (> 256), and extreme GQA groups exceeding
+      # VMEM remain on CUDNN_ATTENTION.
+      train_kw = dict(dtype=torch.bfloat16, device="tpu", requires_grad=True)
+      for q_shape, kv_shape, expected_op in (
+          ((64, 6, 256, 64), None, fused_overrideable),
+          ((64, 6, 256, 80), None, fused_overrideable),
+          ((1632, 8, 256, 128), None, cudnn_attention),
+          ((16, 8, 512, 64), None, cudnn_attention),
+          ((4, 128, 256, 64), (4, 1, 256, 64), cudnn_attention),
+      ):
+        kv = kv_shape or q_shape
+        unexpected_op = (
+            cudnn_attention
+            if expected_op is fused_overrideable
+            else fused_overrideable
+        )
+        with self.subTest(case="training", q_shape=q_shape, kv_shape=kv):
+          q6 = torch.randn(*q_shape, **train_kw)
+          k6 = torch.randn(*kv, **train_kw)
+          v6 = torch.randn(*kv, **train_kw)
+          ops6 = dispatched_ops(q6, k6, v6, enable_gqa=kv != q_shape)
+          self.assertIn(expected_op, ops6)
+          self.assertNotIn(unexpected_op, ops6)
+
+  def test_sdpa_short_sequence_training_compiled_backend(self):
+    """Verifies compiled short-sequence training SDPA backend and saved layout."""
+    b, h, t, d = 64, 6, 256, 64
+
+    def _attn(x_in, ws, *, use_manual=False):
+      x = x_in
+      for w in ws:
+        q, k, v = (
+            chunk.view(b, t, h, d).transpose(1, 2)
+            for chunk in torch.nn.functional.linear(x, w).chunk(3, -1)
+        )
+        if use_manual:
+          s = (q @ k.transpose(-1, -2)) * (d**-0.5)
+          mask = ~torch.ones(t, t, dtype=torch.bool, device=s.device).tril()
+          a = s.masked_fill(mask, float("-inf")).softmax(-1) @ v
+        else:
+          a = torch.nn.functional.scaled_dot_product_attention(
+              q, k, v, is_causal=True
+          )
+        x = x + a.transpose(1, 2).reshape(b, t, h * d)
+      return x.float().square().mean()
+
+    x = torch.randn(b, t, h * d, dtype=torch.bfloat16, device="tpu")
+    scale = (h * d) ** -0.5
+    init_ws = [
+        torch.randn(3 * h * d, h * d, dtype=torch.bfloat16, device="tpu")
+        * scale
+        for _ in range(2)
+    ]
+    ws_comp = [w.clone().requires_grad_() for w in init_ws]
+    ws_ref = [w.clone().requires_grad_() for w in init_ws]
+
+    torch._dynamo.reset()
+    debugs = []
+    compiled = torch.compile(
+        _attn,
+        backend="tpu",
+        options={"debug_callback": debugs.append, "serializable": False},
+    )
+    # Warm up before installing hooks so AOTAutograd traces the default graph.
+    compiled(x, ws_comp).backward()
+    for w in ws_comp:
+      w.grad = None
+
+    saved_layouts = []
+    input_ptrs = {w.data_ptr() for w in ws_comp} | {x.data_ptr()}
+
+    def _pack(tensor):
+      if tensor.data_ptr() not in input_ptrs:
+        saved_layouts.append((tensor.is_contiguous(), tensor.storage_offset()))
+      return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(_pack, lambda t_: t_):
+      loss_comp = compiled(x, ws_comp)
+    loss_comp.backward()
+
+    loss_ref = _attn(x, ws_ref, use_manual=True)
+    loss_ref.backward()
+
+    shlo_fwd = "\n".join(debugs[0].stablehlo_forward_text)
+    shlo_bwd = "\n".join(debugs[0].stablehlo_backward_text)
+    self.assertNotIn("tpu_custom_call", shlo_fwd)
+    self.assertNotIn("tpu_custom_call", shlo_bwd)
+    self.assertNotEmpty(saved_layouts)
+    self.assertTrue(
+        all(is_contig and offset == 0 for is_contig, offset in saved_layouts),
+        f"Expected contiguous zero-offset saved activations: {saved_layouts}",
+    )
+    utils.assert_close(
+        loss_comp.detach().cpu(), loss_ref.detach().cpu(), rtol=1e-2, atol=1e-2
+    )
+    for w_c, w_r in zip(ws_comp, ws_ref):
+      utils.assert_close(
+          w_c.grad.detach().cpu(), w_r.grad.detach().cpu(), rtol=5e-2, atol=5e-2
       )
-      k6 = torch.randn(
-          1632,
-          8,
-          256,
-          64,
-          dtype=torch.bfloat16,
-          device="tpu",
-          requires_grad=True,
-      )
-      v6 = torch.randn(
-          1632,
-          8,
-          256,
-          64,
-          dtype=torch.bfloat16,
-          device="tpu",
-          requires_grad=True,
-      )
-      ops6 = dispatched_ops(q6, k6, v6)
-      self.assertIn(cudnn_attention, ops6)
-      self.assertNotIn(fused_overrideable, ops6)
 
   @parameterized.product(
       use_compile=[False, True],
