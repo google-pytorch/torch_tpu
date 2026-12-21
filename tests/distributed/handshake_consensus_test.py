@@ -1203,10 +1203,9 @@ class RejectionHistoryTest(seed_test_utils.RepeatableTest):
     history.forget_rejected_parts_without_lagging_ranks()
     self.assertLen(history._rejected_parts, 1)
     self.assertCountEqual(history.lagging_ranks(0), [2])
-    self.assertEmpty(
-        history._maybe_stale_last_rejected_part_per_rank[
-            0
-        ]._maybe_stale_previous_parts
+    self.assertNotIn(
+        history._maybe_stale_last_rejected_part_per_rank[0],
+        history._maybe_stale_previous_parts,
     )
     self.assertIn(0, history.maybe_unsettled_ranks())
 
@@ -1215,6 +1214,7 @@ class RejectionHistoryTest(seed_test_utils.RepeatableTest):
     history.forget_rejected_parts_without_lagging_ranks()
     self.assertTrue(history.all_ranks_are_settled())
     self.assertEmpty(history.maybe_unsettled_ranks())
+    self.assertEmpty(history._maybe_stale_previous_parts)
 
   def test_closed_chain_for_one_rank_is_pruned_lazily_while_another_stays_open(
       self,
@@ -1238,7 +1238,7 @@ class RejectionHistoryTest(seed_test_utils.RepeatableTest):
     history.forget_rejected_parts_without_lagging_ranks()
 
     self.assertLen(history._rejected_parts, 1)
-    self.assertEmpty(rank2_dropped_part._maybe_stale_previous_parts)
+    self.assertNotIn(rank2_dropped_part, history._maybe_stale_previous_parts)
     # `forget` does not eagerly scan rank entries while open parts remain.
     self.assertIn(2, history._maybe_stale_last_rejected_part_per_rank)
     self.assertIn(5, history._maybe_stale_last_rejected_part_per_rank)
@@ -1246,10 +1246,9 @@ class RejectionHistoryTest(seed_test_utils.RepeatableTest):
     # A later rejection of rank 5 (with a stale entry) adds no previous part.
     reopened_5 = _ProcessGroupState(ProcessGroupId([5, 7]))
     self.reject(history, reopened_5, rank=5, start=0, end=1)
-    self.assertEmpty(
-        history._maybe_stale_last_rejected_part_per_rank[
-            5
-        ]._maybe_stale_previous_parts
+    self.assertNotIn(
+        history._maybe_stale_last_rejected_part_per_rank[5],
+        history._maybe_stale_previous_parts,
     )
 
     # `maybe_unsettled_ranks` lazily prunes stale rank 2 while keeping 0 and 5.
@@ -1259,10 +1258,9 @@ class RejectionHistoryTest(seed_test_utils.RepeatableTest):
     # A later rejection of rank 2 after pruning also adds no previous part.
     reopened_2 = _ProcessGroupState(ProcessGroupId([2, 7]))
     self.reject(history, reopened_2, rank=2, start=0, end=1)
-    self.assertEmpty(
-        history._maybe_stale_last_rejected_part_per_rank[
-            2
-        ]._maybe_stale_previous_parts
+    self.assertNotIn(
+        history._maybe_stale_last_rejected_part_per_rank[2],
+        history._maybe_stale_previous_parts,
     )
 
     # Closing `reopened_5` marks stale entries again and prunes rank 5 while
@@ -1271,6 +1269,26 @@ class RejectionHistoryTest(seed_test_utils.RepeatableTest):
     history.forget_rejected_parts_without_lagging_ranks()
     self.assertCountEqual(history.maybe_unsettled_ranks(), [0, 2])
     self.assertNotIn(5, history._maybe_stale_last_rejected_part_per_rank)
+
+  def test_merge_combines_previous_parts_of_both_and_pops_merged_entry(
+      self,
+  ) -> None:
+    history = _RejectionHistory()
+    first_0 = _ProcessGroupState(ProcessGroupId([0, 1]))
+    first_2 = _ProcessGroupState(ProcessGroupId([2, 3]))
+    shared = _ProcessGroupState(ProcessGroupId([0, 2]))
+
+    # Both ranks have their own open previous part before merging on `shared`.
+    self.reject(history, first_0, rank=0, start=0, end=1)
+    self.reject(history, shared, rank=0, start=0, end=1)
+    merged_away = history._maybe_stale_last_rejected_part_per_rank[0]
+
+    self.reject(history, first_2, rank=2, start=0, end=1)
+    self.reject(history, shared, rank=2, start=0, end=1)
+
+    self.assertCountEqual(history.lagging_ranks(0), [1, 3])
+    self.assertCountEqual(history.lagging_ranks(2), [1, 3])
+    self.assertNotIn(merged_away, history._maybe_stale_previous_parts)
 
   # pylint: enable=protected-access
 
