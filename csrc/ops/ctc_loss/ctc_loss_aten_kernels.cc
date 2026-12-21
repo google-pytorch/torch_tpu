@@ -76,6 +76,29 @@ void ValidateLogProbsDtype(const at::Tensor& log_probs) {
       << "not implemented for " << ToString(dtype);
 }
 
+enum class CtcLogProbsRank { k2dOr3d, k3dOnly };
+
+absl::Status ValidateCtcLossLogProbsAndBlank(
+    const at::Tensor& log_probs, const int64_t blank,
+    const CtcLogProbsRank rank_mode = CtcLogProbsRank::k2dOr3d) {
+  if (rank_mode == CtcLogProbsRank::k3dOnly) {
+    TT_RET_CHECK(log_probs.dim() == 3, error::kInvalidArgument)
+        << "expected log_probs to be 3D, got " << log_probs.dim() << "D";
+  } else {
+    TT_RET_CHECK(log_probs.dim() == 2 || log_probs.dim() == 3,
+                 error::kInvalidArgument)
+        << "expected log_probs to be 2D or 3D, got " << log_probs.dim() << "D";
+  }
+  TT_RET_CHECK(log_probs.numel() > 0, error::kInvalidArgument)
+      << "expected log_probs to be non-empty, got shape "
+      << ToString(log_probs.sizes());
+  const int64_t num_labels = log_probs.size(log_probs.dim() - 1);
+  TT_RET_CHECK(blank >= 0 && blank < num_labels, error::kInvalidArgument)
+      << "expected blank to be in range [0, " << num_labels << "), got "
+      << blank;
+  return absl::OkStatus();
+}
+
 // Whether to zero infinite losses and gradients. If kYes, infinite
 // losses/gradients are zeroed out.
 enum class ZeroInfinity { kNo, kYes };
@@ -531,13 +554,14 @@ absl::StatusOr<mlir::MlirOp> ComputeFinalLoss(
     mlir::MlirBuilder& builder, mlir::MlirOp final_log_alpha_acc,
     mlir::MlirOp input_lengths, mlir::MlirOp target_lengths,
     mlir::MlirOp batch_seq, mlir::MlirOp neg_inf_const, int64_t N, int64_t L,
-    mlir::Type log_probs_element_type, ZeroInfinity zero_infinity) {
+    mlir::Type log_probs_element_type) {
   auto* ctx = &builder.getContext();
   auto one_n_i32 = MakeConstantLike(input_lengths, 1);
+  mlir::MlirOp zero_n_i32 = MakeConstantLike(input_lengths, 0);
+  mlir::MlirOp last_t_raw = mlir::stablehlo::Subtract(input_lengths, one_n_i32);
+  mlir::MlirOp last_t_safe = mlir::stablehlo::Max(last_t_raw, zero_n_i32);
 
-  TT_ASSIGN_OR_RETURN(
-      auto last_t_unsqueezed,
-      Unsqueeze(mlir::stablehlo::Subtract(input_lengths, one_n_i32), 1));
+  TT_ASSIGN_OR_RETURN(auto last_t_unsqueezed, Unsqueeze(last_t_safe, 1));
 
   auto gather_indices_loss =
       mlir::stablehlo::Concatenate(builder, {batch_seq, last_t_unsqueezed}, 1);
@@ -576,7 +600,6 @@ absl::StatusOr<mlir::MlirOp> ComputeFinalLoss(
   auto neginf_n = mlir::stablehlo::BroadcastInDim(type_n, neg_inf_const, {});
   auto zero_n = MakeConstantLike(alpha_s1, 0.0);
   auto one_n = MakeConstantLike(alpha_s1, 1.0);
-  auto zero_n_i32 = MakeConstantLike(target_lengths, 0);
 
   auto lengths_gt_zero = mlir::stablehlo::Compare(
       target_lengths, zero_n_i32, mlir::stablehlo::ComparisonDirection::GT);
@@ -586,11 +609,13 @@ absl::StatusOr<mlir::MlirOp> ComputeFinalLoss(
 
   auto loss = mlir::stablehlo::Neg(final_lse);
 
-  if (zero_infinity == ZeroInfinity::kYes) {
-    auto is_neg_inf = mlir::stablehlo::Compare(
-        final_lse, neginf_n, mlir::stablehlo::ComparisonDirection::EQ);
-    loss = mlir::stablehlo::Select(is_neg_inf, zero_n, loss);
-  }
+  mlir::MlirOp input_len_is_zero = mlir::stablehlo::Compare(
+      input_lengths, zero_n_i32, mlir::stablehlo::ComparisonDirection::EQ);
+  mlir::MlirOp pos_inf_n =
+      MakeConstantLike(alpha_s1, std::numeric_limits<double>::infinity());
+  mlir::MlirOp zero_input_loss =
+      mlir::stablehlo::Select(lengths_gt_zero, pos_inf_n, zero_n);
+  loss = mlir::stablehlo::Select(input_len_is_zero, zero_input_loss, loss);
 
   return loss;
 }
@@ -604,8 +629,7 @@ absl::StatusOr<mlir::MlirOp> ComputeFinalLoss(
 // 3. Extracting the negative log-likelihood from the accumulated alpha tensor.
 absl::StatusOr<std::vector<mlir::MlirOp>> BuildCtcLossShlo(
     mlir::MlirOp log_probs, mlir::MlirOp targets, mlir::MlirOp input_lengths,
-    mlir::MlirOp target_lengths, int64_t blank, ZeroInfinity zero_infinity,
-    mlir::MlirBuilder& builder,
+    mlir::MlirOp target_lengths, int64_t blank, mlir::MlirBuilder& builder,
     std::optional<int64_t> max_target_length = std::nullopt) {
   TT_ASSIGN_OR_RETURN(targets,
                       ConvertIfInteger(targets, mlir::ElementType::I32));
@@ -695,7 +719,7 @@ absl::StatusOr<std::vector<mlir::MlirOp>> BuildCtcLossShlo(
       auto loss,
       ComputeFinalLoss(builder, whl[2], input_lengths, target_lengths,
                        init_result.batch_seq, neg_inf_const, N, L,
-                       log_probs_type.getElementType(), zero_infinity));
+                       log_probs_type.getElementType()));
 
   return std::vector<mlir::MlirOp>{loss, whl[2]};
 }
@@ -1051,9 +1075,20 @@ absl::StatusOr<std::vector<mlir::MlirOp>> BuildCtcLossPublicShlo(
   TT_ASSIGN_OR_RETURN(
       auto results,
       BuildCtcLossShlo(log_probs, targets, input_lengths, target_lengths, blank,
-                       zero_infinity, builder, max_target_length));
+                       builder, max_target_length));
   auto loss_unreduced = results[0];  // shape {N}
   auto log_alpha = results[1];       // shape {N, T, L}
+
+  mlir::MlirOp loss_for_reduction = loss_unreduced;
+  if (zero_infinity == ZeroInfinity::kYes) {
+    mlir::MlirOp pos_inf_n = MakeConstantLike(
+        loss_unreduced, std::numeric_limits<double>::infinity());
+    mlir::MlirOp zero_n = MakeConstantLike(loss_unreduced, 0.0);
+    mlir::MlirOp is_pos_inf = mlir::stablehlo::Compare(
+        loss_unreduced, pos_inf_n, mlir::stablehlo::ComparisonDirection::EQ);
+    loss_for_reduction =
+        mlir::stablehlo::Select(is_pos_inf, zero_n, loss_unreduced);
+  }
 
   mlir::MlirOp loss_reduced;
   auto float_type = GetTensorTypeOrDie(log_probs).getElementType();
@@ -1071,9 +1106,9 @@ absl::StatusOr<std::vector<mlir::MlirOp>> BuildCtcLossPublicShlo(
     auto target_lengths_float =
         mlir::stablehlo::Convert(float_tensor_type, target_lengths_clamped);
 
-    // loss_divided = loss_unreduced / target_lengths_float
+    // loss_divided = loss_for_reduction / target_lengths_float
     TT_ASSIGN_OR_RETURN(auto loss_divided,
-                        BuildDivShlo(loss_unreduced, target_lengths_float));
+                        BuildDivShlo(loss_for_reduction, target_lengths_float));
 
     // loss_sum = Sum(loss_divided) over batch dim 0 (dropping dim)
     TT_ASSIGN_OR_RETURN(auto loss_sum, BuildSumShlo(loss_divided, {0},
@@ -1083,10 +1118,10 @@ absl::StatusOr<std::vector<mlir::MlirOp>> BuildCtcLossPublicShlo(
     auto n_const = MakeScalarConstant(builder, N, float_type);
     TT_ASSIGN_OR_RETURN(loss_reduced, BuildDivShlo(loss_sum, n_const));
   } else if (reduction == at::Reduction::Sum) {
-    TT_ASSIGN_OR_RETURN(loss_reduced, BuildSumShlo(loss_unreduced, {0},
+    TT_ASSIGN_OR_RETURN(loss_reduced, BuildSumShlo(loss_for_reduction, {0},
                                                    ReductionMode::kDropDims));
   } else {
-    loss_reduced = loss_unreduced;
+    loss_reduced = loss_for_reduction;
   }
 
   return std::vector<mlir::MlirOp>{loss_reduced, log_alpha, loss_unreduced};
@@ -1156,6 +1191,7 @@ CtcLossForwardInternal(
     int64_t blank, int64_t reduction, bool zero_infinity,
     OpParamCacheKeys param_keys,
     std::optional<int64_t> max_target_length = std::nullopt) {
+  TT_RETURN_IF_ERROR(ValidateCtcLossLogProbsAndBlank(log_probs, blank));
   bool is_batched = log_probs.dim() == 3;
   const int64_t batch_size = is_batched ? log_probs.size(1) : 1;
   const int64_t t = log_probs.size(0);
@@ -1303,6 +1339,7 @@ absl::StatusOr<at::Tensor> CtcLossPublicInternal(
     int64_t blank, int64_t reduction, bool zero_infinity,
     OpParamCacheKeys param_keys,
     std::optional<int64_t> max_target_length = std::nullopt) {
+  TT_RETURN_IF_ERROR(ValidateCtcLossLogProbsAndBlank(log_probs, blank));
   bool is_batched = log_probs.dim() == 3;
   const int64_t batch_size = is_batched ? log_probs.size(1) : 1;
 
@@ -1311,6 +1348,9 @@ absl::StatusOr<at::Tensor> CtcLossPublicInternal(
     s = *max_target_length;
   } else {
     TT_ASSIGN_OR_RETURN(s, GetMaxTargetLength(targets, target_lengths));
+  }
+  if (targets.dim() == 1) {
+    TT_RETURN_IF_ERROR(param_keys.SetParam("max_target_length", s));
   }
 
   TT_ASSIGN_OR_RETURN(mlir::ElementType output_dtype,
@@ -1378,6 +1418,8 @@ std::tuple<at::Tensor, at::Tensor> AtenCtcLoss(const at::Tensor& log_probs,
              IgnoreInCacheKey(zero_infinity, "delegates to AtenCtcLossTensor")),
             {
               ValidateLogProbsDtype(log_probs);
+              TT_THROW_IF_ERROR(ValidateCtcLossLogProbsAndBlank(
+                  log_probs, blank, CtcLogProbsRank::k3dOnly));
               at::Tensor input_lengths_tensor =
                   at::tensor(input_lengths, at::kLong).to(log_probs.device());
               at::Tensor target_lengths_tensor =
@@ -1394,11 +1436,14 @@ std::tuple<at::Tensor, at::Tensor> AtenCtcLossTensor(
     int64_t blank, bool zero_infinity) {
   TT_KERNEL(
       OpName::kCtcLossTensor, param_keys,
-      (log_probs, targets, input_lengths, target_lengths, blank, zero_infinity),
+      (log_probs, targets, input_lengths, target_lengths, blank,
+       IgnoreInCacheKey(zero_infinity,
+                        "unused in raw _ctc_loss forward; handled by public "
+                        "ctc_loss and backward")),
       {
         ValidateLogProbsDtype(log_probs);
-        TT_CHECK_THROW(log_probs.dim() == 3, error::kInvalidArgument)
-            << "expected log_probs to be 3D, got " << log_probs.dim() << "D";
+        TT_THROW_IF_ERROR(ValidateCtcLossLogProbsAndBlank(
+            log_probs, blank, CtcLogProbsRank::k3dOnly));
         TT_CHECK_THROW(targets.dim() == 1 || targets.dim() == 2,
                        error::kInvalidArgument)
             << "expected targets to be 1D or 2D, got " << targets.dim() << "D";
@@ -1440,18 +1485,15 @@ std::tuple<at::Tensor, at::Tensor> AtenCtcLossTensor(
             .op_param_cache_keys = std::move(param_keys),
         };
 
-        auto op_builder = [blank, zero_infinity,
-                           s](FixedSizeSpan<mlir::MlirOp, 4> inputs)
+        auto op_builder = [blank, s](FixedSizeSpan<mlir::MlirOp, 4> inputs)
             -> absl::StatusOr<MlirOpResults<2>> {
           auto& [log_probs_op, targets_op, input_lengths_op,
                  target_lengths_op] = inputs;
           auto& builder = log_probs_op.getBuilder();
           TT_ASSIGN_OR_RETURN(
               auto results,
-              BuildCtcLossShlo(
-                  log_probs_op, targets_op, input_lengths_op, target_lengths_op,
-                  blank, zero_infinity ? ZeroInfinity::kYes : ZeroInfinity::kNo,
-                  builder, s));
+              BuildCtcLossShlo(log_probs_op, targets_op, input_lengths_op,
+                               target_lengths_op, blank, builder, s));
           return MlirOpResults<2>{results[0], results[1]};
         };
 
@@ -1704,6 +1746,8 @@ at::Tensor AtenCtcLossBackward(
                               "delegates to AtenCtcLossBackwardTensor")),
             {
               ValidateLogProbsDtype(log_probs);
+              TT_THROW_IF_ERROR(ValidateCtcLossLogProbsAndBlank(
+                  log_probs, blank, CtcLogProbsRank::k3dOnly));
               at::Tensor input_lengths_tensor =
                   at::tensor(input_lengths, at::kLong).to(log_probs.device());
               at::Tensor target_lengths_tensor =
@@ -1726,10 +1770,10 @@ at::Tensor AtenCtcLossBackwardTensor(
        neg_log_likelihood, log_alpha, blank, zero_infinity),
       {
         ValidateLogProbsDtype(log_probs);
+        TT_THROW_IF_ERROR(ValidateCtcLossLogProbsAndBlank(
+            log_probs, blank, CtcLogProbsRank::k3dOnly));
         const int64_t n = log_probs.size(1);
 
-        TT_CHECK_THROW(log_probs.dim() == 3, error::kInvalidArgument)
-            << "expected log_probs to be 3D, got " << log_probs.dim() << "D";
         TT_CHECK_THROW(targets.dim() == 1 || targets.dim() == 2,
                        error::kInvalidArgument)
             << "expected targets to be 1D or 2D, got " << targets.dim() << "D";

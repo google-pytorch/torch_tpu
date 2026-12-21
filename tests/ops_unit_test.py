@@ -4785,6 +4785,346 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(compute, rtol=1e-3, atol=1e-4)
 
+  @parameterized.named_parameters(
+      ("1d_none", "none", True),
+      ("1d_sum", "sum", True),
+      ("1d_mean", "mean", True),
+      ("2d_none", "none", False),
+  )
+  def test_ctc_loss_zero_infinity_impossible_alignment(
+      self, reduction, is_1d_targets
+  ):
+    logits = torch.randn(2, 4, 5)
+    log_probs = torch.nn.functional.log_softmax(
+        logits, dim=-1, dtype=torch.float32
+    ).transpose(0, 1)
+    tgt_lens = [6, 2]
+    input_lengths = torch.tensor([3, 4], dtype=torch.long)
+    target_lengths = torch.tensor(tgt_lens, dtype=torch.long)
+    if is_1d_targets:
+      targets = torch.randint(1, 5, (sum(tgt_lens),), dtype=torch.long)
+    else:
+      targets = torch.randint(1, 5, (2, 6), dtype=torch.long)
+
+    def compute(device):
+      lp = log_probs.to(device).detach().requires_grad_(True)
+      loss = torch.nn.functional.ctc_loss(
+          lp,
+          targets.to(device),
+          input_lengths.to(device),
+          target_lengths.to(device),
+          blank=0,
+          reduction=reduction,
+          zero_infinity=True,
+      )
+      if reduction == "none":
+        loss.sum().backward()
+      else:
+        loss.backward()
+      return loss, lp.grad
+
+    self.assert_close_tpu_vs_cpu(compute, rtol=1e-3, atol=1e-4)
+
+    # _ctc_loss keeps +inf in raw neg_log_likelihood even with zero_infinity=True
+    if not is_1d_targets:
+      self.assert_close_tpu_vs_cpu(
+          lambda device: torch.ops.aten._ctc_loss.Tensor(
+              log_probs.to(device),
+              targets.to(device),
+              input_lengths.to(device),
+              target_lengths.to(device),
+              0,
+              True,
+          )[0],
+          rtol=1e-3,
+          atol=1e-4,
+      )
+
+  @parameterized.named_parameters(
+      ("zero_infinity_false", False),
+      ("zero_infinity_true", True),
+  )
+  def test_ctc_loss_zero_input_lengths(self, zero_infinity):
+    logits = torch.randn(3, 5, 4)
+    log_probs = torch.nn.functional.log_softmax(
+        logits, dim=-1, dtype=torch.float32
+    ).transpose(0, 1)
+    targets = torch.tensor([[1, 2], [2, 3], [1, 2]], dtype=torch.int32)
+    input_lengths = torch.tensor([0, 0, 5], dtype=torch.int32)
+    target_lengths = torch.tensor([0, 2, 2], dtype=torch.int32)
+
+    def compute(device):
+      lp = log_probs.to(device).detach().requires_grad_(True)
+      loss = torch.nn.functional.ctc_loss(
+          lp,
+          targets.to(device),
+          input_lengths.to(device),
+          target_lengths.to(device),
+          blank=0,
+          reduction="none",
+          zero_infinity=zero_infinity,
+      )
+      loss.sum().backward()
+      return loss, lp.grad
+
+    self.assert_close_tpu_vs_cpu(compute, rtol=1e-3, atol=1e-4)
+
+  def _run_ctc_with_list_lengths(self, log_probs, targets, device):
+    targets_dev = targets.to(device)
+    nll, alpha = torch.ops.aten._ctc_loss.default(
+        log_probs.to(device), targets_dev, [4, 4], [2, 2], 0, True
+    )
+    loss = torch.nn.functional.ctc_loss(
+        log_probs.to(device),
+        targets_dev,
+        [4, 4],
+        [2, 2],
+        blank=0,
+        reduction="sum",
+        zero_infinity=True,
+    )
+    grad_out = torch.ones_like(nll)
+    grad_list = torch.ops.aten._ctc_loss_backward.default(
+        grad_out,
+        log_probs.to(device),
+        targets_dev,
+        [4, 4],
+        [2, 2],
+        nll,
+        alpha,
+        0,
+        True,
+    )
+    in_t = torch.tensor([4, 4], dtype=torch.long, device=device)
+    tgt_t = torch.tensor([2, 2], dtype=torch.long, device=device)
+    grad_tensor = torch.ops.aten._ctc_loss_backward.Tensor(
+        grad_out,
+        log_probs.to(device),
+        targets_dev,
+        in_t,
+        tgt_t,
+        nll,
+        alpha,
+        0,
+        True,
+    )
+    return nll.cpu(), loss.cpu(), grad_list.cpu(), grad_tensor.cpu()
+
+  def test_ctc_loss_zero_infinity_false_impossible_alignment(self):
+    """Covers +inf loss and NaN/0 gradients under impossible alignment."""
+    logits = torch.randn(4, 2, 5)
+    log_probs = torch.nn.functional.log_softmax(
+        logits, dim=-1, dtype=torch.float32
+    )
+    targets_imp = torch.tensor(
+        [[1, 2, 3, 4, 1, 2], [1, 2, 1, 2, 1, 2]], dtype=torch.long
+    )
+    in_lens_imp = torch.tensor([3, 4], dtype=torch.long)
+    tgt_lens_imp = torch.tensor([6, 2], dtype=torch.long)
+
+    def run_imp(device):
+      lp = log_probs.to(device).detach().requires_grad_(True)
+      loss = torch.nn.functional.ctc_loss(
+          lp,
+          targets_imp.to(device),
+          in_lens_imp.to(device),
+          tgt_lens_imp.to(device),
+          blank=0,
+          reduction="none",
+          zero_infinity=False,
+      )
+      loss.sum().backward()
+      return loss.cpu(), lp.grad.cpu()
+
+    loss_cpu, grad_cpu = run_imp("cpu")
+    loss_tpu, grad_tpu = run_imp("tpu")
+    self.assertTrue(torch.isposinf(loss_tpu[0]).item())
+    self.assertTrue(torch.isnan(grad_tpu[:3, 0]).all().item())
+    self.assertTrue((grad_tpu[3:, 0] == 0).all().item())
+    self.assert_close(
+        golden_result=loss_cpu, torch_tpu_result=loss_tpu, rtol=1e-3, atol=1e-4
+    )
+    self.assert_close(
+        golden_result=grad_cpu, torch_tpu_result=grad_tpu, rtol=1e-3, atol=1e-4
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="list_lengths", use_tpu_tensor_lengths=False),
+      dict(testcase_name="tpu_tensor_lengths", use_tpu_tensor_lengths=True),
+  )
+  def test_ctc_loss_zero_infinity_true_preserves_neginf_and_nan(
+      self, use_tpu_tensor_lengths
+  ):
+    """Covers -inf/NaN preservation across list and TPU tensor lengths."""
+    log_probs = torch.nn.functional.log_softmax(
+        torch.randn(4, 2, 5), dim=-1, dtype=torch.float32
+    )
+    log_probs[0, 0, 0] = float("inf")
+    log_probs[0, 1, 1] = float("nan")
+    targets_sp = torch.tensor([[1, 2], [1, 2]], dtype=torch.long)
+    loss_sp_cpu = torch.nn.functional.ctc_loss(
+        log_probs,
+        targets_sp,
+        [1, 4],
+        [0, 2],
+        blank=0,
+        reduction="none",
+        zero_infinity=True,
+    )
+    in_lens = (
+        torch.tensor([1, 4], dtype=torch.long, device="tpu")
+        if use_tpu_tensor_lengths
+        else [1, 4]
+    )
+    tgt_lens = (
+        torch.tensor([0, 2], dtype=torch.long, device="tpu")
+        if use_tpu_tensor_lengths
+        else [0, 2]
+    )
+    loss_sp_tpu = torch.nn.functional.ctc_loss(
+        log_probs.to("tpu"),
+        targets_sp.to("tpu"),
+        in_lens,
+        tgt_lens,
+        blank=0,
+        reduction="none",
+        zero_infinity=True,
+    ).cpu()
+    self.assertTrue(torch.isneginf(loss_sp_tpu[0]).item())
+    self.assertTrue(torch.isnan(loss_sp_tpu[1]).item())
+    self.assert_close(
+        golden_result=loss_sp_cpu,
+        torch_tpu_result=loss_sp_tpu,
+        rtol=1e-3,
+        atol=1e-4,
+    )
+
+  def test_ctc_loss_intlist_lengths_and_raw_ops(self):
+    """Covers IntList lengths and raw _ctc_loss / _ctc_loss_backward."""
+    log_probs = torch.nn.functional.log_softmax(
+        torch.randn(4, 2, 5), dim=-1, dtype=torch.float32
+    )
+    targets_sp = torch.tensor([[1, 2], [1, 2]], dtype=torch.long)
+    c_out = self._run_ctc_with_list_lengths(log_probs, targets_sp, "cpu")
+    t_out = self._run_ctc_with_list_lengths(log_probs, targets_sp, "tpu")
+    for got, ref in zip(t_out, c_out, strict=True):
+      self.assert_close(
+          golden_result=ref, torch_tpu_result=got, rtol=1e-3, atol=1e-4
+      )
+
+  def test_ctc_loss_1d_inference_cache_key(self):
+    """Verifies 1D inference cache key differentiates max_target_length."""
+    # Both target_lengths ([3, 3] and [6, 0]) must run sequentially with the
+    # same 1D targets tensor ([6]) to catch stale cache hits; [6, 0] also has
+    # target_len=6 > T=5 to pin +inf zeroing in inference mode.
+    targets_1d_cpu = torch.tensor([1, 2, 3, 1, 2, 3], dtype=torch.long)
+    targets_1d_tpu = targets_1d_cpu.to("tpu")
+    lp_1d_cpu = torch.nn.functional.log_softmax(torch.randn(5, 2, 5), dim=-1)
+    lp_1d_tpu = lp_1d_cpu.to("tpu")
+    with torch.inference_mode():
+      for tgt_lens in ([3, 3], [6, 0]):
+        in_l = torch.tensor([5, 5], dtype=torch.long)
+        t_l = torch.tensor(tgt_lens, dtype=torch.long)
+        ref = torch.nn.functional.ctc_loss(
+            lp_1d_cpu,
+            targets_1d_cpu,
+            in_l,
+            t_l,
+            blank=0,
+            reduction="none",
+            zero_infinity=True,
+        )
+        got = torch.nn.functional.ctc_loss(
+            lp_1d_tpu,
+            targets_1d_tpu,
+            in_l.to("tpu"),
+            t_l.to("tpu"),
+            blank=0,
+            reduction="none",
+            zero_infinity=True,
+        ).cpu()
+        if tgt_lens == [6, 0]:
+          self.assertEqual(got[0].item(), 0.0)
+        self.assert_close(
+            golden_result=ref, torch_tpu_result=got, rtol=1e-3, atol=1e-4
+        )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="list_lengths", use_tpu_tensor_lengths=False),
+      dict(testcase_name="tpu_tensor_lengths", use_tpu_tensor_lengths=True),
+  )
+  def test_ctc_loss_2d_unbatched(self, use_tpu_tensor_lengths):
+    """Covers 2D unbatched log_probs across list and TPU tensor lengths."""
+    lp_2d_cpu = torch.nn.functional.log_softmax(torch.randn(4, 5), dim=-1)
+    t_2d_cpu = torch.tensor([1, 2], dtype=torch.long)
+    loss_2d_ref = torch.nn.functional.ctc_loss(
+        lp_2d_cpu,
+        t_2d_cpu,
+        [4],
+        [2],
+        blank=0,
+        reduction="mean",
+        zero_infinity=True,
+    )
+    in_lens = (
+        torch.tensor([4], dtype=torch.long, device="tpu")
+        if use_tpu_tensor_lengths
+        else [4]
+    )
+    tgt_lens = (
+        torch.tensor([2], dtype=torch.long, device="tpu")
+        if use_tpu_tensor_lengths
+        else [2]
+    )
+    loss_2d_tpu = torch.nn.functional.ctc_loss(
+        lp_2d_cpu.to("tpu"),
+        t_2d_cpu.to("tpu"),
+        in_lens,
+        tgt_lens,
+        blank=0,
+        reduction="mean",
+        zero_infinity=True,
+    ).cpu()
+    self.assert_close(
+        golden_result=loss_2d_ref,
+        torch_tpu_result=loss_2d_tpu,
+        rtol=1e-3,
+        atol=1e-4,
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name="mean", reduction="mean"),
+      dict(testcase_name="sum", reduction="sum"),
+  )
+  def test_ctc_loss_t1_zero_input_lengths_nan_suppressed(self, reduction):
+    """Covers T=1, input_lengths=0, empty 1D targets, and NaN suppression."""
+    lp_t1 = torch.nn.functional.log_softmax(torch.randn(1, 2, 4), dim=-1)
+    lp_t1[0, 0, :] = float("nan")
+    loss_t1_c = torch.nn.functional.ctc_loss(
+        lp_t1,
+        torch.empty((0,), dtype=torch.long),
+        torch.tensor([0, 0], dtype=torch.long),
+        torch.tensor([0, 0], dtype=torch.long),
+        blank=0,
+        reduction=reduction,
+        zero_infinity=True,
+    )
+    loss_t1_t = torch.nn.functional.ctc_loss(
+        lp_t1.to("tpu"),
+        torch.empty((0,), dtype=torch.long, device="tpu"),
+        torch.tensor([0, 0], dtype=torch.long, device="tpu"),
+        torch.tensor([0, 0], dtype=torch.long, device="tpu"),
+        blank=0,
+        reduction=reduction,
+        zero_infinity=True,
+    ).cpu()
+    self.assert_close(
+        golden_result=loss_t1_c,
+        torch_tpu_result=loss_t1_t,
+        rtol=1e-3,
+        atol=1e-4,
+    )
+
   def test_ctc_loss_functional_1d_targets_int32_and_cpu_lengths(self):
     logits = torch.randn(2, 8, 5)
     log_probs = torch.nn.functional.log_softmax(
@@ -37826,6 +38166,7 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         (torch.float64, torch.float32),
     ):
       with self.subTest(in_dtype=in_dtype, out_dtype=out_dtype):
+
         def test_fn(device, in_dtype=in_dtype, out_dtype=out_dtype):
           x = to(torch.tensor([1.5, 2.5], dtype=in_dtype), device=device)
           out = to(torch.zeros(2, dtype=out_dtype), device=device)

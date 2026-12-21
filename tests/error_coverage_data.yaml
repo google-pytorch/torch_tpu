@@ -180,7 +180,7 @@ csrc/ops/copy_from/cpu_to_tpu.cc: {total: 1, infeasible: 0}
 csrc/ops/copy_from/tpu_to_cpu.cc: {total: 5, infeasible: 3}
 csrc/ops/copy_from/tpu_to_tpu.cc: {total: 2, infeasible: 1}
 csrc/ops/cross_entropy_loss/cross_entropy_loss_aten_kernels.cc: {total: 17, infeasible: 4}
-csrc/ops/ctc_loss/ctc_loss_aten_kernels.cc: {total: 12, infeasible: 2}
+csrc/ops/ctc_loss/ctc_loss_aten_kernels.cc: {total: 14, infeasible: 2}
 csrc/ops/cummax/cummax_aten_kernels.cc: {total: 2, infeasible: 1}
 csrc/ops/cummin/cummin_aten_kernels.cc: {total: 2, infeasible: 0}
 csrc/ops/cumprod/cumprod_aten_kernels.cc: {total: 2, infeasible: 0}

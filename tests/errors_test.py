@@ -1298,6 +1298,48 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
           log_probs, targets, input_lengths, target_lengths, 0, False
       )
 
+  def test_ctc_loss_invalid_empty_log_probs(self):
+    log_probs = torch.empty((0, 2, 3), device=et.device())
+    targets = torch.randint(1, 3, (2, 1), dtype=torch.int32, device=et.device())
+    input_lengths = torch.tensor([0, 0], dtype=torch.int32, device=et.device())
+    target_lengths = torch.tensor([1, 1], dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu="""log_probs tensor must not be empty""",
+        tpu="""_ctc_loss(): expected log_probs to be non-empty, got shape [0, 2, 3]""",
+    ):
+      torch.ops.aten._ctc_loss.Tensor(
+          log_probs, targets, input_lengths, target_lengths, 0, False
+      )
+
+  def test_ctc_loss_invalid_blank_out_of_range(self):
+    log_probs = torch.randn(5, 2, 3, device=et.device())
+    targets = torch.randint(0, 3, (2, 2), dtype=torch.int32, device=et.device())
+    input_lengths = torch.tensor([5, 5], dtype=torch.int32, device=et.device())
+    target_lengths = torch.tensor([2, 2], dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu="""blank must be in label range""",
+        tpu="""_ctc_loss(): expected blank to be in range [0, 3), got 3""",
+    ):
+      torch.ops.aten._ctc_loss.Tensor(
+          log_probs, targets, input_lengths, target_lengths, 3, False
+      )
+
+  def test_ctc_loss_public_log_probs_2d_or_3d(self):
+    log_probs = torch.randn(5, device=et.device())
+    targets = torch.randint(1, 3, (1, 2), dtype=torch.int32, device=et.device())
+    input_lengths = torch.tensor([5], dtype=torch.int32, device=et.device())
+    target_lengths = torch.tensor([2], dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu="""Expected 3-dimensional tensor, but got 2-dimensional tensor for argument #1 'log_probs' (while checking arguments for ctc_loss_gpu)""",
+        tpu="""ctc_loss(): expected log_probs to be 2D or 3D, got 1D""",
+    ):
+      torch.ops.aten.ctc_loss.Tensor(
+          log_probs, targets, input_lengths, target_lengths, 0, 0, False
+      )
+
   def test_ctc_loss_backward_log_probs_3d(self):
     grad_out = torch.randn(2, device=et.device())
     log_probs = torch.randn(2, 3, device=et.device())
