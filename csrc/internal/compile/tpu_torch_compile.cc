@@ -2489,7 +2489,13 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
                     << "failed to get executable unique identifier: ");
             return unique_identifier;
           },
-          "The unique identifier of the executable.");
+          "The unique identifier of the executable.")
+      .def_property_readonly(
+          "has_argument_indices",
+          [](const LoadedExecutableWithMetadata& executable) -> bool {
+            return !executable.argument_indices().empty();
+          },
+          "Whether execution remaps duplicate or aliased caller arguments.");
 
   PyBindClass<xla::PjRtLoadedExecutable,  // NOLINT(bugprone-unused-raii)
               std::shared_ptr<xla::PjRtLoadedExecutable>>(
@@ -2712,7 +2718,8 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("push_context_state_snapshot", &PushContextStateSnapshot,
         py::arg("snapshot"));
   m.def("pop_context_state_snapshot", &PopContextStateSnapshot);
-  m.def("serialize_executable", PySerializeExecutable, py::arg("executable"),
+  m.def("serialize_executable", PySerializeExecutable,
+        py::arg("executable").none(false),
         "Serializes a PjRtLoadedExecutable to bytes for caching.");
   m.def("load_serialized_executable", PyLoadSerializedExecutable,
         py::arg("serialized_bytes"), py::arg("subslice_origin") = py::none(),

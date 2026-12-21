@@ -19,6 +19,7 @@ import atexit
 from collections.abc import Callable, Sequence
 import concurrent.futures
 import operator
+import pickle
 import threading
 from typing import Any, TypeAlias
 import weakref
@@ -27,6 +28,7 @@ from absl import logging
 import torch
 from torch._inductor.output_code import OutputCode
 from torch._inductor.utils import InputType
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal.compile import tpu_torch_compile
 
 _UNSET_GRAPH_HELPER_STR = (
@@ -624,6 +626,19 @@ class TorchTpuCompiledExecutable(CompiledArtifact):
       A tuple (callable, args_tuple) used by the pickle module to
       serialize the object.
     """  # fmt: skip
+    if self._executable is None:
+      raise tt_errors.tt_error(
+          pickle.PicklingError,
+          "cannot pickle a released TorchTpuCompiledExecutable",
+      )
+    # `LoadSerializedExecutableImpl` resets `argument_indices` to empty, so
+    # executables with deduplicated or aliased input buffers cannot round-trip.
+    if self._executable.has_argument_indices:
+      raise tt_errors.tt_error(
+          pickle.PicklingError,
+          "cannot pickle a compiled executable with duplicate or aliased input "
+          "buffers",
+      )
     serialized = tpu_torch_compile.serialize_executable(self._executable)
     subslice_origin = self._executable.subslice_origin()
     return (

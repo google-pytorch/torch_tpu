@@ -41,6 +41,7 @@ from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import inspect
 import os
+import pickle
 import re
 import tempfile
 import threading
@@ -70,6 +71,7 @@ from torch_tpu._internal import pallas
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import flex_attention as tpu_flex_attention
 from torch_tpu._internal.compile import split_compiler
+from torch_tpu._internal.compile import torch_tpu_compiled_executable
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.compiler import StaticCompiler
 from torch_tpu._internal.device import _device_ops_backend
@@ -11205,6 +11207,35 @@ class LinearCrossEntropyTpuErrorsTest(et.TpuOnlyErrorTestBase):
     )
     with et.assert_raises_message(RuntimeError, tpu=expected_tpu):
       torch.nn.functional.linear_cross_entropy(x, w, t, options=options)
+
+
+class TorchTpuCompiledExecutableErrorsTest(et.TpuOnlyErrorTestBase):
+
+  @et.why_tpu_only(
+      "TorchTpuCompiledExecutable is a TPU-specific compiled executable."
+  )
+  def test_reduce_errors(self):
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      ph = tpu_torch_compile.placeholder([2, 2], torch.float32)
+      dup_compile_result = tpu_torch_compile.traverse_and_compile(
+          result_tensors=[ph + ph], argument_tensors=[ph, ph]
+      )
+    dup_exe = torch_tpu_compiled_executable.TorchTpuCompiledExecutable(
+        executable=dup_compile_result.executable,
+        reconstruct_fx_outputs_fn=None,
+        updates_default_generator_state=False,
+    )
+    with et.assert_raises_message(
+        pickle.PicklingError,
+        tpu="""TorchTpuCompiledExecutable.__reduce__(): cannot pickle a compiled executable with duplicate or aliased input buffers""",
+    ):
+      pickle.dumps(dup_exe)
+    dup_exe.release()
+    with et.assert_raises_message(
+        pickle.PicklingError,
+        tpu="""TorchTpuCompiledExecutable.__reduce__(): cannot pickle a released TorchTpuCompiledExecutable""",
+    ):
+      pickle.dumps(dup_exe)
 
 
 if __name__ == "__main__":
