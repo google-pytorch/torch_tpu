@@ -34,6 +34,7 @@ from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import debug as tpu_debug
 from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile import tpu_torch_compile
+from torch_tpu._internal.compile.fx_passes import mark_embedded_constants
 from torch_tpu._internal.distributed import collective_ops
 from torch_tpu._internal.distributed import handshake
 from torch_tpu._internal.distributed import spmd_util
@@ -457,6 +458,90 @@ class SplitCompileTest(seed_test_utils.RepeatableTest):
     moved = getattr(gm, const_name)
     self.assertEqual(moved.device.type, "cpu")
     self.assertNotIsInstance(moved, torch._subclasses.fake_tensor.FakeTensor)
+
+  @parameterized.named_parameters(
+      ("nested_cpu_root_tpu", False),
+      ("nested_tpu_root_tpu", True),
+  )
+  def test_restore_non_embedded_constants_skips_nested_name_collision(
+      self, nested_on_tpu: bool
+  ):
+    sub_graph = torch.fx.Graph()
+    sub_x = sub_graph.placeholder("x")
+    sub_const = sub_graph.get_attr("_tensor_constant0")
+    sub_graph.output(
+        sub_graph.call_function(torch.ops.aten.add.Tensor, (sub_x, sub_const))
+    )
+    sub_root = torch.nn.Module()
+    sub_device = "tpu" if nested_on_tpu else "cpu"
+    sub_root._tensor_constant0 = torch.tensor([3.0, 4.0], device=sub_device)
+    sub_gm = torch.fx.GraphModule(sub_root, sub_graph)
+
+    root_graph = torch.fx.Graph()
+    root_pred = root_graph.placeholder("pred")
+    root_x = root_graph.placeholder("x")
+    root_const = root_graph.get_attr("_tensor_constant0")
+    true_fn = root_graph.get_attr("cond_branch")
+    false_fn = root_graph.get_attr("cond_false")
+    cond_out = root_graph.call_function(
+        torch.ops.higher_order.cond,
+        (root_pred, true_fn, false_fn, (root_x,)),
+    )
+    cond_val = root_graph.call_function(operator.getitem, (cond_out, 0))
+    root_graph.output((root_const, cond_val))
+    root_mod = torch.nn.Module()
+    root_const_tensor = torch.tensor([1.0, 2.0], device="tpu")
+    root_mod._tensor_constant0 = root_const_tensor
+    root_mod.cond_branch = sub_gm
+    false_graph = torch.fx.Graph()
+    fx_in = false_graph.placeholder("x")
+    false_graph.output(fx_in)
+    root_mod.cond_false = torch.fx.GraphModule(torch.nn.Module(), false_graph)
+    root_gm = torch.fx.GraphModule(root_mod, root_graph)
+
+    moved = split_compiler._move_constants_to_cpu(root_gm)
+    moved_map = dict(moved)
+    expected_moved = {"_tensor_constant0": str(root_const_tensor.device)}
+    if nested_on_tpu:
+      expected_moved["cond_branch._tensor_constant0"] = str(
+          root_const_tensor.device
+      )
+    self.assertEqual(moved_map, expected_moved)
+    self.assertEqual(root_gm._tensor_constant0.device.type, "cpu")
+    self.assertEqual(root_gm.cond_branch._tensor_constant0.device.type, "cpu")
+
+    split_compiler._restore_non_embedded_constants_to_device(
+        root_gm,
+        skip_targets={"_tensor_constant0"},
+        restore_attr_devices=moved_map,
+    )
+    self.assertEqual(root_gm._tensor_constant0.device, root_const_tensor.device)
+    self.assertEqual(root_gm.cond_branch._tensor_constant0.device.type, "cpu")
+
+    mark_embedded_constants.apply(root_gm, skip_targets={"_tensor_constant0"})
+    marked_nested = root_gm.cond_branch._tensor_constant0
+    self.assertFalse(
+        tpu_torch_compile.is_constant_tensor(root_gm._tensor_constant0)
+    )
+    self.assertTrue(tpu_torch_compile.is_constant_tensor(marked_nested))
+
+    # Calling restore after mark_embedded_constants must also keep nested
+    # ConstantTensor wrappers intact instead of colliding on bare attr names.
+    split_compiler._restore_non_embedded_constants_to_device(
+        root_gm,
+        skip_targets={"_tensor_constant0"},
+        restore_attr_devices=moved_map,
+    )
+    self.assertEqual(root_gm._tensor_constant0.device, root_const_tensor.device)
+    self.assertFalse(
+        tpu_torch_compile.is_constant_tensor(root_gm._tensor_constant0)
+    )
+    self.assertIs(root_gm.cond_branch._tensor_constant0, marked_nested)
+    self.assertTrue(
+        tpu_torch_compile.is_constant_tensor(
+            root_gm.cond_branch._tensor_constant0
+        )
+    )
 
   @parameterized.named_parameters(
       ("generator", "generator", "generator"),
