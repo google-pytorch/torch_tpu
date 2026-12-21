@@ -2553,6 +2553,38 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "rng_chunked_fill_test",
+    srcs = ["rng_chunked_fill_test.py"],
+    main = "rng_chunked_fill_test.py",
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":seed_test_utils",
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+    ],
+)
+
+# Checks that TORCH_TPU_INTERNAL_DISABLE_CHUNKED_RNG_FILL restores generating
+# all random bits of large fills at once. The runtime reads it once per process,
+# so this needs its own target.
+torch_tpu_py_test(
+    name = "rng_chunked_fill_disabled_test",
+    srcs = ["rng_chunked_fill_test.py"],
+    env = {"TORCH_TPU_INTERNAL_DISABLE_CHUNKED_RNG_FILL": "1"},
+    main = "rng_chunked_fill_test.py",
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":seed_test_utils",
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+    ],
+)
+
+torch_tpu_py_test(
     name = "rng_cuda_ref_test",
     srcs = ["rng_cuda_ref_test.py"],
     args = ["--backend=tpu"],

@@ -16,6 +16,7 @@
 
 #include "csrc/ops/uniform/uniform_aten_kernels.h"
 
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <utility>
@@ -40,6 +41,7 @@
 #include "csrc/ops/rng_utils.h"
 #include "csrc/ops/uniform/uniform.h"
 #include "csrc/ops/view/view_aten_kernels.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "torch/headeronly/core/ScalarType.h"
@@ -53,7 +55,19 @@ namespace {
 NAryMlirOpBuilder<1, 1> GetUniformFunctional(Dimensions dims,
                                              mlir::ElementType output_dtype,
                                              double from, double to) {
-  return [dims, output_dtype, from, to](mlir::MlirOp rng_input_state) {
+  return [dims, output_dtype, from,
+          to](mlir::MlirOp rng_input_state) -> absl::StatusOr<mlir::MlirOp> {
+    if (const std::optional<RngFillChunking> chunking =
+            GetRngFillChunking(dims, output_dtype)) {
+      return BuildChunkedRngFillShlo(
+          rng_input_state, dims, output_dtype, *chunking,
+          [&](mlir::MlirOp chunk_state,  // REF_CAPTURE_OK=called synchronously
+              llvm::ArrayRef<int64_t> chunk_dims)
+              -> absl::StatusOr<mlir::MlirOp> {
+            return BuildUniformShlo(chunk_state, from, to, chunk_dims,
+                                    output_dtype);
+          });
+    }
     return BuildUniformShlo(rng_input_state, from, to, dims, output_dtype);
   };
 }
