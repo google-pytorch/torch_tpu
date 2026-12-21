@@ -437,6 +437,7 @@ class _DeviceModule(abc.ABC, metaclass=_DeviceModuleMeta):
   Stream = streams.TpuStream  # pylint: disable=invalid-name
   device = _DeviceContext  # pylint: disable=invalid-name
   device_of = _DeviceOfContext  # pylint: disable=invalid-name
+  get_default_layout = _layout_module.get_default_layout
   get_device_layout_if_materialized = (
       _layout_module.get_device_layout_if_materialized
   )
