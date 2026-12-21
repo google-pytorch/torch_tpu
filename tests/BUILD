@@ -2972,11 +2972,13 @@ torch_tpu_py_test(
     deps = [
         ":seed_test_utils",
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/precision",
         "//src/torch_tpu/_internal/precision:precision_impl",  # buildcleaner: keep
         "//src/torch_tpu/_internal/utils",
+        "//src/torch_tpu/_internal/utils:test_utils",
     ],
 )
 

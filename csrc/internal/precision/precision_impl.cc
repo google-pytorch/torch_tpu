@@ -46,6 +46,9 @@ TT_PYBIND11_MODULE(precision_impl, m) {
 
   m.def("_get_precision", &PyUnsafeGetPrecision,
         "Internal get for context manager");
+  m.def(
+      "_get_precision_guard_key", &PyGetPrecisionGuardKey,
+      "Internal guard key encoding precision and whether a context is active");
   m.def("_push_precision", &PyPushPrecision,
         "Internal push for context manager");
   m.def("_pop_precision", &PyPopPrecision, "Internal pop for context manager");
