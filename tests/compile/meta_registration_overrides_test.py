@@ -15,6 +15,7 @@
 """CPU unit tests for TPU Meta kernel overrides."""
 
 from collections.abc import Callable
+import importlib
 from typing import Any
 
 from absl.testing import absltest
@@ -118,6 +119,83 @@ class MetaOverridesTest(parameterized.TestCase):  # ABSLTEST_OK=No RNG used.
       self.assertEqual(tpu_out.shape, x.shape)
       self.assertEqual(tpu_out.dtype, x.dtype)
       self.assertTrue(tpu_out.is_contiguous())
+
+  @parameterized.named_parameters(
+      ("single", False, 2, {"precalculated_scale": None}),
+      (
+          "dual",
+          True,
+          4,
+          {"precalculated_scale": None, "precalculated_scale_reverse": None},
+      ),
+  )
+  def test_quantize_tensor_meta_accepts_none_precalculated_scale(
+      self,
+      dual: bool,
+      expected_len: int,
+      scale_kwargs: dict[str, Any],
+  ) -> None:
+    if not hasattr(torch.nn.functional, "quantize_tensor"):
+      self.skipTest("quantize_tensor requires PyTorch 2.16+")
+    nn_functional = torch.nn.functional
+    qval = importlib.import_module("torch.utils._quantize_tensor_validation")
+    with fake_tensor.FakeTensorMode():
+      x = torch.empty((32, 32), dtype=torch.bfloat16, device="tpu")
+      out = meta_registration_overrides._tpu_quantize_meta(  # pylint: disable=protected-access
+          x,
+          [-2, -1],
+          nn_functional.ScalingType.BlockWise1x32.value,
+          torch.float8_e4m3fn,
+          nn_functional.ScalingAlgorithm.MXFP_E8M0_RU.value,
+          nn_functional.SwizzleType.SWIZZLE_32_4_4.value,
+          False,
+          qval=qval,
+          dual=dual,
+          **scale_kwargs,
+      )
+      self.assertLen(out, expected_len)
+
+  @parameterized.named_parameters(
+      ("single_nonempty", False, {"precalculated_scale": [None]}),
+      ("single_empty", False, {"precalculated_scale": []}),
+      ("dual_first", True, {"precalculated_scale": []}),
+      ("dual_reverse", True, {"precalculated_scale_reverse": []}),
+  )
+  def test_quantize_tensor_meta_rejects_precalculated_scale(
+      self,
+      dual: bool,
+      scale_kwargs: dict[str, Any],
+  ) -> None:
+    if not hasattr(torch.nn.functional, "quantize_tensor"):
+      self.skipTest("quantize_tensor requires PyTorch 2.16+")
+    nn_functional = torch.nn.functional
+    qval = importlib.import_module("torch.utils._quantize_tensor_validation")
+    with fake_tensor.FakeTensorMode():
+      x = torch.empty((32, 32), dtype=torch.bfloat16, device="tpu")
+      resolved_kwargs = {
+          k: (
+              [torch.empty((1,), dtype=torch.float32, device="tpu")]
+              if v == [None]
+              else v
+          )
+          for k, v in scale_kwargs.items()
+      }
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=TPU Meta precalculated_scale check.
+          ValueError,
+          "does not support precalculated_scale",
+      ):
+        meta_registration_overrides._tpu_quantize_meta(  # pylint: disable=protected-access
+            x,
+            [-2, -1],
+            nn_functional.ScalingType.BlockWise1x32.value,
+            torch.float8_e4m3fn,
+            nn_functional.ScalingAlgorithm.MXFP_E8M0_RU.value,
+            nn_functional.SwizzleType.SWIZZLE_32_4_4.value,
+            False,
+            qval=qval,
+            dual=dual,
+            **resolved_kwargs,
+        )
 
 
 if __name__ == "__main__":

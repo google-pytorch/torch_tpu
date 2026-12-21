@@ -639,8 +639,13 @@ absl::StatusOr<std::vector<at::Tensor>> QuantizeTensorImpl(
     const at::Tensor& input, const at::IntArrayRef dim,
     const int64_t scaling_type, const at::ScalarType qdata_dtype,
     const int64_t scaling_algorithm, const int64_t swizzle_type,
-    const bool scaling_type_use_square_block_size, const QuantizeMode mode,
+    const bool scaling_type_use_square_block_size,
+    const bool has_precalculated_scale, const QuantizeMode mode,
     OpParamCacheKeys param_keys) {
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Reachable only on PyTorch
+                 // >= 2.17.0.dev20261219.
+      !has_precalculated_scale, error::kInvalidArgument)
+      << "precalculated_scale is not supported";
   TT_ASSIGN_OR_RETURN(
       const QuantizePlan plan,
       ValidateAndPlanQuantize(input, dim, scaling_type, qdata_dtype,
@@ -733,6 +738,58 @@ absl::StatusOr<std::vector<at::Tensor>> QuantizeTensorImpl(
   return results;
 }
 
+std::vector<at::Tensor> AtenQuantizeTensorImpl(
+    const at::Tensor& input, const at::IntArrayRef dim,
+    const int64_t scaling_type, const at::ScalarType qdata_dtype,
+    const int64_t scaling_algorithm, const int64_t swizzle_type,
+    const bool scaling_type_use_square_block_size,
+    const bool has_precalculated_scale) {
+  TT_KERNEL(
+      OpName::kQuantizeTensor, param_keys,
+      (input,
+       IgnoreInCacheKey(dim, "Canonicalized into x_perm before DispatchOp"),
+       scaling_type, qdata_dtype, scaling_algorithm, swizzle_type,
+       scaling_type_use_square_block_size,
+       IgnoreInCacheKey(has_precalculated_scale,
+                        "Rejected when true before DispatchOp")),
+      {
+        TT_ASSIGN_OR_THROW(
+            std::vector<at::Tensor> results,
+            QuantizeTensorImpl(input, dim, scaling_type, qdata_dtype,
+                               scaling_algorithm, swizzle_type,
+                               scaling_type_use_square_block_size,
+                               has_precalculated_scale, QuantizeMode::kSingle,
+                               std::move(param_keys)));
+        return results;
+      });
+}
+
+std::vector<at::Tensor> AtenQuantizeTensorDualImpl(
+    const at::Tensor& input, const at::IntArrayRef dim,
+    const int64_t scaling_type, const at::ScalarType qdata_dtype,
+    const int64_t scaling_algorithm, const int64_t swizzle_type,
+    const bool scaling_type_use_square_block_size,
+    const bool has_precalculated_scale) {
+  TT_KERNEL(
+      OpName::kQuantizeTensorDual, param_keys,
+      (input,
+       IgnoreInCacheKey(dim, "Canonicalized into x_perm before DispatchOp"),
+       scaling_type, qdata_dtype, scaling_algorithm, swizzle_type,
+       scaling_type_use_square_block_size,
+       IgnoreInCacheKey(has_precalculated_scale,
+                        "Rejected when true before DispatchOp")),
+      {
+        TT_ASSIGN_OR_THROW(
+            std::vector<at::Tensor> results,
+            QuantizeTensorImpl(input, dim, scaling_type, qdata_dtype,
+                               scaling_algorithm, swizzle_type,
+                               scaling_type_use_square_block_size,
+                               has_precalculated_scale, QuantizeMode::kDual,
+                               std::move(param_keys)));
+        return results;
+      });
+}
+
 }  // namespace
 
 std::vector<at::Tensor> AtenQuantizeTensor(
@@ -740,21 +797,21 @@ std::vector<at::Tensor> AtenQuantizeTensor(
     const int64_t scaling_type, const at::ScalarType qdata_dtype,
     const int64_t scaling_algorithm, const int64_t swizzle_type,
     const bool scaling_type_use_square_block_size) {
-  TT_KERNEL(
-      OpName::kQuantizeTensor, param_keys,
-      (input,
-       IgnoreInCacheKey(dim, "Canonicalized into x_perm before DispatchOp"),
-       scaling_type, qdata_dtype, scaling_algorithm, swizzle_type,
-       scaling_type_use_square_block_size),
-      {
-        TT_ASSIGN_OR_THROW(
-            std::vector<at::Tensor> results,
-            QuantizeTensorImpl(input, dim, scaling_type, qdata_dtype,
-                               scaling_algorithm, swizzle_type,
-                               scaling_type_use_square_block_size,
-                               QuantizeMode::kSingle, std::move(param_keys)));
-        return results;
-      });
+  return AtenQuantizeTensorImpl(input, dim, scaling_type, qdata_dtype,
+                                scaling_algorithm, swizzle_type,
+                                scaling_type_use_square_block_size,
+                                /*has_precalculated_scale=*/false);
+}
+
+std::vector<at::Tensor> AtenQuantizeTensorWithPrecalculatedScale(
+    const at::Tensor& input, const at::IntArrayRef dim,
+    const int64_t scaling_type, const at::ScalarType qdata_dtype,
+    const int64_t scaling_algorithm, const int64_t swizzle_type,
+    const bool scaling_type_use_square_block_size,
+    const std::optional<at::TensorList> precalculated_scale) {
+  return AtenQuantizeTensorImpl(
+      input, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type,
+      scaling_type_use_square_block_size, precalculated_scale.has_value());
 }
 
 std::vector<at::Tensor> AtenQuantizeTensorDual(
@@ -762,21 +819,24 @@ std::vector<at::Tensor> AtenQuantizeTensorDual(
     const int64_t scaling_type, const at::ScalarType qdata_dtype,
     const int64_t scaling_algorithm, const int64_t swizzle_type,
     const bool scaling_type_use_square_block_size) {
-  TT_KERNEL(
-      OpName::kQuantizeTensorDual, param_keys,
-      (input,
-       IgnoreInCacheKey(dim, "Canonicalized into x_perm before DispatchOp"),
-       scaling_type, qdata_dtype, scaling_algorithm, swizzle_type,
-       scaling_type_use_square_block_size),
-      {
-        TT_ASSIGN_OR_THROW(
-            std::vector<at::Tensor> results,
-            QuantizeTensorImpl(input, dim, scaling_type, qdata_dtype,
-                               scaling_algorithm, swizzle_type,
-                               scaling_type_use_square_block_size,
-                               QuantizeMode::kDual, std::move(param_keys)));
-        return results;
-      });
+  return AtenQuantizeTensorDualImpl(input, dim, scaling_type, qdata_dtype,
+                                    scaling_algorithm, swizzle_type,
+                                    scaling_type_use_square_block_size,
+                                    /*has_precalculated_scale=*/false);
+}
+
+std::vector<at::Tensor> AtenQuantizeTensorDualWithPrecalculatedScale(
+    const at::Tensor& input, const at::IntArrayRef dim,
+    const int64_t scaling_type, const at::ScalarType qdata_dtype,
+    const int64_t scaling_algorithm, const int64_t swizzle_type,
+    const bool scaling_type_use_square_block_size,
+    const std::optional<at::TensorList> precalculated_scale,
+    const std::optional<at::TensorList> precalculated_scale_reverse) {
+  return AtenQuantizeTensorDualImpl(
+      input, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type,
+      scaling_type_use_square_block_size,
+      precalculated_scale.has_value() ||
+          precalculated_scale_reverse.has_value());
 }
 
 }  // namespace torch_tpu

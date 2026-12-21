@@ -30,6 +30,7 @@
 #include "ATen/core/TensorBody.h"
 #include "ATen/core/dispatch/Dispatcher.h"
 #include "ATen/core/enum_tag.h"
+#include "ATen/core/function_schema.h"
 #include "ATen/core/stack.h"
 #include "ATen/native/CPUFallback.h"
 #include "ATen/native/DispatchStub.h"
@@ -1212,12 +1213,33 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #endif  // TT_TORCH_VERSION_GE(2, 14)
 #if TT_TORCH_VERSION_GE(2, 16)
   // go/keep-sorted start
-  ImplStable<OpName::kQuantizeTensor>(m, AtenQuantizeTensor);
-  ImplStable<OpName::kQuantizeTensorDual>(m, AtenQuantizeTensorDual);
   ImplStable<OpName::kScaledAddmm>(m, AtenScaledAddmm);
   ImplStable<OpName::kScaledAddmmOut>(m, AtenScaledAddmmOut);
   ImplStable<OpName::kScaledAddmm_>(m, AtenScaledAddmm_);
   // go/keep-sorted end
+
+  // pytorch/pytorch#208182 (2.17.0.dev20261219) appended optional
+  // `precalculated_scale` (and `precalculated_scale_reverse` for dual).
+  // Match live schema arity because TT_TORCH_VERSION_GE(2, 17) also covers
+  // older 2.17 snapshots with 7-arg schemas. Drop the 7-arg branches once all
+  // pinned 2.17 builds include that change.
+  const auto has_schema_arity = [](const char* const name, const size_t arity) {
+    const std::optional<c10::OperatorHandle> op =
+        c10::Dispatcher::singleton().findSchema({name, ""});
+    return op.has_value() && op->schema().arguments().size() == arity;
+  };
+  if (has_schema_arity("aten::_quantize_tensor", 8)) {
+    ImplStable<OpName::kQuantizeTensor>(
+        m, AtenQuantizeTensorWithPrecalculatedScale);
+  } else {
+    ImplStable<OpName::kQuantizeTensor>(m, AtenQuantizeTensor);
+  }
+  if (has_schema_arity("aten::_quantize_tensor_dual", 9)) {
+    ImplStable<OpName::kQuantizeTensorDual>(
+        m, AtenQuantizeTensorDualWithPrecalculatedScale);
+  } else {
+    ImplStable<OpName::kQuantizeTensorDual>(m, AtenQuantizeTensorDual);
+  }
 #endif  // TT_TORCH_VERSION_GE(2, 16)
 }
 

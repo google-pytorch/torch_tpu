@@ -18,12 +18,13 @@
 #define TORCH_TPU_CSRC_OPS_QUANTIZE_QUANTIZE_ATEN_KERNELS_H_
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
-#include "c10/core/ScalarType.h"
 #include "csrc/common/macro_utils.h"
+#include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
 
@@ -33,10 +34,23 @@ std::vector<at::Tensor> AtenQuantizeTensor(
     at::ScalarType qdata_dtype, int64_t scaling_algorithm, int64_t swizzle_type,
     bool scaling_type_use_square_block_size);
 
+std::vector<at::Tensor> AtenQuantizeTensorWithPrecalculatedScale(
+    const at::Tensor& input, at::IntArrayRef dim, int64_t scaling_type,
+    at::ScalarType qdata_dtype, int64_t scaling_algorithm, int64_t swizzle_type,
+    bool scaling_type_use_square_block_size,
+    std::optional<at::TensorList> precalculated_scale);
+
 std::vector<at::Tensor> AtenQuantizeTensorDual(
     const at::Tensor& input, at::IntArrayRef dim, int64_t scaling_type,
     at::ScalarType qdata_dtype, int64_t scaling_algorithm, int64_t swizzle_type,
     bool scaling_type_use_square_block_size);
+
+std::vector<at::Tensor> AtenQuantizeTensorDualWithPrecalculatedScale(
+    const at::Tensor& input, at::IntArrayRef dim, int64_t scaling_type,
+    at::ScalarType qdata_dtype, int64_t scaling_algorithm, int64_t swizzle_type,
+    bool scaling_type_use_square_block_size,
+    std::optional<at::TensorList> precalculated_scale,
+    std::optional<at::TensorList> precalculated_scale_reverse);
 #endif
 
 }  // namespace torch_tpu

@@ -802,6 +802,8 @@ def _tpu_quantize_meta(
     scaling_algorithm: int,
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: Sequence[torch.Tensor] | None = None,
+    precalculated_scale_reverse: Sequence[torch.Tensor] | None = None,
     *,
     qval: Any,
     dual: bool,
@@ -812,6 +814,10 @@ def _tpu_quantize_meta(
       swizzle_type == torch.nn.functional.SwizzleType.SWIZZLE_32_4_4.value
   )
   op_label = "quantize_tensor_dual" if dual else "quantize_tensor"
+  torch._check_value(
+      precalculated_scale is None and precalculated_scale_reverse is None,
+      lambda: f"{op_label} does not support precalculated_scale",
+  )
   torch._check_value(
       input_tensor.dtype in (torch.float16, torch.bfloat16, torch.float32),
       lambda: f"{op_label} supports only fp16, bf16, and fp32 input",
