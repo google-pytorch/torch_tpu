@@ -17,14 +17,12 @@
 #ifndef TORCH_TPU_CSRC_EXPERIMENTAL_PRECOMPILED_KERNELS_MATMUL_H_
 #define TORCH_TPU_CSRC_EXPERIMENTAL_PRECOMPILED_KERNELS_MATMUL_H_
 
-#include <vector>
-
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
 
 namespace torch_tpu {
 
-// Returns the Mosaic matmul kernels, for registration with
-// `LegacyUnboundedDynamicKernelRegistry`. They are opt-in, so they only run
+// Returns the registration of the Mosaic matmul kernels with
+// `UnboundedDynamicKernelRegistry`. They are opt-in, so they only run
 // when TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS is "all".
 //
 // They serve `torch.mm(a, b)` of F32 or BF16 matrices at every matmul
@@ -35,8 +33,7 @@ namespace torch_tpu {
 // allocates and donates, all have the row-major layout {1,0:T(8,128)}
 // ({1,0:T(8,128)(2,1)} for BF16), with M, K, N >= 1. XLA defaults to another
 // layout if that pads less, e.g. to a column-major one for F32[1000,48].
-std::vector<LegacyUnboundedDynamicKernelRegistration>
-GetMatmulUnboundedDynamicKernels();
+KernelBuilderRegistration GetMatmulUnboundedDynamicKernel();
 
 }  // namespace torch_tpu
 

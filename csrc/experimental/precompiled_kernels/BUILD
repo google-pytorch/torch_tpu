@@ -113,13 +113,15 @@ torch_tpu_cc_library(
         "//csrc/common:cache_key",
         "//csrc/common:compilation",
         "//csrc/common:compilation_spec",
-        "//csrc/common:dimension_types",
         "//csrc/common:error_utils",
+        "//csrc/common:fingerprint_utils",
         "//csrc/common:shape",
         "//csrc/common:unbounded_dynamic_kernel_registry",
         "//csrc/internal/mosaic:kiln_utils",
         "//csrc/internal/mosaic/kiln",
         "//csrc/ops:op_names",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
@@ -236,6 +238,29 @@ torch_tpu_cc_test(
         "@xla//xla:shape_util",
         "@xla//xla:xla_data_proto_cc",
         "@xla//xla/hlo/ir:hlo",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "matmul_test",
+    srcs = ["matmul_test.cc"],
+    exec_properties = {
+        "cpp_link.mem": "16g",  # Needed for asan.
+    },
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":kernel_utils",
+        ":matmul",
+        "//csrc/common:cache_key",
+        "//csrc/common:fingerprint_utils",
+        "//csrc/common:oss_test_main",
+        "//csrc/common:shape",
+        "//csrc/common:unbounded_dynamic_kernel_registry",
+        "//csrc/ops:op_names",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status:statusor",
+        "@stablehlo//:stablehlo_ops",
+        "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
     ],
 )
 
