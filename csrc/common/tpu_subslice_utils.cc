@@ -25,9 +25,13 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/log/absl_log.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/to_string.h"
 #include "csrc/common/tpu_hardware.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
@@ -171,6 +175,48 @@ CompileAndLoadMaybeSubslice(xla::PjRtClient& client,
   TT_ASSIGN_OR_RETURN(const std::string serialized,
                       executable->SerializeExecutable());
   return LoadSerializedExecutableAtOrigin(client, serialized, subslice->origin);
+}
+
+absl::Status ValidateSubsliceOrigin(
+    const xla::PjRtClient& client,
+    const absl::Span<const int32_t> subslice_origin) {
+  TT_RET_CHECK(subslice_origin.size() == 3, error::kInvalidArgument)
+      << "expected subslice_origin to have 3 coordinates [x, y, z], got "
+      << subslice_origin.size();
+  TT_RET_CHECK(absl::c_all_of(subslice_origin,
+                              [](const int32_t coord) { return coord >= 0; }),
+               error::kInvalidArgument)
+      << "expected subslice_origin coordinates to be >= 0, got "
+      << ToString(subslice_origin);
+  // Only TPU PJRT clients expose TPU chip topologies and apply
+  // `computation_origin` subslice translation; non-TPU backends (e.g., CPU or
+  // GPU clients) have no TPU chip bounds to check against.
+  if (client.platform_id() != xla::TpuId()) {
+    return absl::OkStatus();
+  }
+  TT_ASSIGN_OR_RETURN(
+      const xla::PjRtTopologyDescription* const topology,
+      WrapXlaError(client.GetTopologyDescription(),
+                   /*context=*/"failed to get TPU topology description"));
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=TPU PJRT clients return a non-null
+                 // topology on OK status.
+      topology != nullptr, error::kInternal)
+      << "failed to get TPU topology description";
+  TT_ASSIGN_OR_RETURN(
+      const xla::PjRtDeviceDimensions chip_bounds,
+      WrapXlaError(topology->ChipBounds(),
+                   /*context=*/"failed to get TPU chip bounds"));
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=TPU topologies always have at least 3
+                 // chip bound dimensions.
+      chip_bounds.size() >= 3, error::kInternal)
+      << "expected TPU chip bounds to have at least 3 dimensions, got "
+      << chip_bounds.size();
+  for (int i = 0; i < 3; ++i) {
+    TT_RET_CHECK(subslice_origin[i] < chip_bounds[i], error::kInvalidArgument)
+        << "expected subslice_origin coordinate " << i << " to be < "
+        << chip_bounds[i] << ", got " << subslice_origin[i];
+  }
+  return absl::OkStatus();
 }
 
 absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>

@@ -11467,6 +11467,42 @@ class TorchTpuCompiledExecutableErrorsTest(et.TpuOnlyErrorTestBase):
     ):
       pickle.dumps(dup_exe)
 
+  @et.why_tpu_only("TPU subslice origins are a TPU-specific PJRT feature.")
+  def test_load_serialized_executable_invalid_subslice_origin(self):
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      ph = tpu_torch_compile.placeholder([2, 2], torch.float32)
+      compile_result = tpu_torch_compile.traverse_and_compile(
+          result_tensors=[ph + 1.0], argument_tensors=[ph]
+      )
+    serialized = tpu_torch_compile.serialize_executable(
+        compile_result.executable
+    )
+    for bad_origin in ([], [0, 0], [0, 0, 0, 0]):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=f"""load_serialized_executable(): failed to load executable: expected subslice_origin to have 3 coordinates [x, y, z], got {len(bad_origin)}""",
+      ):
+        tpu_torch_compile.load_serialized_executable(
+            serialized, subslice_origin=bad_origin
+        )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""load_serialized_executable(): failed to load executable: expected subslice_origin coordinates to be >= 0, got [-1, 0, 0]""",
+    ):
+      tpu_torch_compile.load_serialized_executable(
+          serialized, subslice_origin=[-1, 0, 0]
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r"load_serialized_executable\(\): failed to load executable:"
+            r" expected subslice_origin coordinate 0 to be < \d+, got 1000"
+        ),
+    ):
+      tpu_torch_compile.load_serialized_executable(
+          serialized, subslice_origin=[1000, 0, 0]
+      )
+
 
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)

@@ -1443,6 +1443,7 @@ absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutableImpl(
   // LoadedExecutableWithMetadata::subslice_origin).
   std::optional<xla::PjRtDeviceDimensions> origin;
   if (subslice_origin.has_value()) {
+    TT_RETURN_IF_ERROR(ValidateSubsliceOrigin(*client, *subslice_origin));
     origin.emplace(absl::MakeConstSpan(*subslice_origin));
   }
   TT_ASSIGN_OR_RETURN(

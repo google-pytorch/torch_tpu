@@ -534,9 +534,13 @@ torch_tpu_cc_library(
     hdrs = ["tpu_subslice_utils.h"],
     deps = [
         ":error_utils",
+        ":to_string",
         ":tpu_hardware",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
         "@xla//xla/client:executable_build_options",
         "@xla//xla/pjrt:maybe_owning_mlir_module",
         "@xla//xla/pjrt:pjrt_client",

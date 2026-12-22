@@ -46,8 +46,11 @@
 namespace torch_tpu {
 namespace {
 
+using absl_testing::IsOk;
 using absl_testing::IsOkAndHolds;
+using absl_testing::StatusIs;
 using testing::Eq;
+using testing::HasSubstr;
 using testing::Optional;
 
 // Fake single-slice 2x2x1 TPU topology (4 chips, 1 core per chip = 4 devices)
@@ -86,6 +89,10 @@ class FakeTpuTopologyDescription : public xla::PjRtTopologyDescription {
 
   absl::StatusOr<int> LogicalDeviceCountOfDefaultTypePerChip() const override {
     return cores_per_chip_;
+  }
+
+  absl::StatusOr<xla::PjRtDeviceDimensions> ChipBounds() const override {
+    return chip_bounds_;
   }
 
   absl::StatusOr<std::pair<xla::PjRtDeviceDimensions, int32_t>>
@@ -207,6 +214,60 @@ TEST(TpuSubsliceUtilsTest,
               IsOkAndHolds(Eq(std::nullopt)));
   EXPECT_THAT(GetSubsliceOrigin(client, MakeCompileOptions({100000, 100001})),
               IsOkAndHolds(Eq(std::nullopt)));
+}
+
+TEST(TpuSubsliceUtilsTest, ValidateSubsliceOriginChecksLengthAndBounds) {
+  FakeTpuClient client({2, 2, 1});
+  EXPECT_THAT(ValidateSubsliceOrigin(client, {0, 0, 0}), IsOk());
+  EXPECT_THAT(ValidateSubsliceOrigin(client, {1, 1, 0}), IsOk());
+  EXPECT_THAT(ValidateSubsliceOrigin(client, {0, 0}),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("expected subslice_origin to have 3 "
+                                 "coordinates [x, y, z], got 2")));
+  EXPECT_THAT(ValidateSubsliceOrigin(client, {-1, 0, 0}),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("expected subslice_origin coordinates to be "
+                                 ">= 0, got [-1, 0, 0]")));
+  EXPECT_THAT(ValidateSubsliceOrigin(client, {2, 0, 0}),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("expected subslice_origin coordinate 0 to be "
+                                 "< 2, got 2")));
+  EXPECT_THAT(ValidateSubsliceOrigin(client, {0, 0, 1}),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("expected subslice_origin coordinate 2 to be "
+                                 "< 1, got 1")));
+}
+
+TEST(TpuSubsliceUtilsTest, ValidateSubsliceOriginFailsClosedOnMissingBounds) {
+  class NullTopologyTpuClient : public FakeTpuClient {
+   public:
+    absl::StatusOr<const xla::PjRtTopologyDescription*> GetTopologyDescription()
+        const override {
+      return nullptr;
+    }
+  };
+  class UnimplementedTopologyTpuClient : public FakeTpuClient {
+   public:
+    absl::StatusOr<const xla::PjRtTopologyDescription*> GetTopologyDescription()
+        const override {
+      return TT_ERROR(error::kPythonNotImplementedError) << "no topology";
+    }
+  };
+  NullTopologyTpuClient null_topology_client;
+  EXPECT_THAT(ValidateSubsliceOrigin(null_topology_client, {0, 0, 0}),
+              StatusIs(error::kInternal,
+                       HasSubstr("failed to get TPU topology description")));
+
+  UnimplementedTopologyTpuClient unimplemented_topology_client;
+  EXPECT_THAT(ValidateSubsliceOrigin(unimplemented_topology_client, {0, 0, 0}),
+              StatusIs(error::kPythonNotImplementedError,
+                       HasSubstr("failed to get TPU topology description")));
+
+  FakeTpuClient short_bounds_client({2, 2});
+  EXPECT_THAT(ValidateSubsliceOrigin(short_bounds_client, {0, 0, 0}),
+              StatusIs(error::kInternal,
+                       HasSubstr("expected TPU chip bounds to have at least 3 "
+                                 "dimensions, got 2")));
 }
 
 }  // namespace

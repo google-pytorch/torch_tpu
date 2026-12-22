@@ -17,11 +17,14 @@
 #ifndef TORCH_TPU_CSRC_COMMON_TPU_SUBSLICE_UTILS_H_
 #define TORCH_TPU_CSRC_COMMON_TPU_SUBSLICE_UTILS_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string_view>
 
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
@@ -44,6 +47,18 @@ absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>>
 CompileAndLoadMaybeSubslice(xla::PjRtClient& client,
                             xla::MaybeOwningMlirModule module,
                             xla::CompileOptions options);
+
+// Validates that `subslice_origin` has 3 chip coordinates [x, y, z] that are
+// >= 0 and, for TPU clients, within `client`'s topology chip bounds (failing
+// closed if topology metadata cannot be queried).
+//
+// Call before `LoadSerializedExecutableAtOrigin` for untrusted/user-supplied
+// origins: `TpuPjRtClient` CHECK-aborts on negative or out-of-bounds chip
+// coordinates and accepts 4-element vectors without rejecting them. Shifted
+// device coordinates (`subslice_coord + subslice_origin`) for multi-chip
+// executables cannot be inspected before PJRT deserializes the executable.
+absl::Status ValidateSubsliceOrigin(const xla::PjRtClient& client,
+                                    absl::Span<const int32_t> subslice_origin);
 
 // Loads a serialized executable at `subslice_origin` (see GetSubsliceOrigin),
 // or for the full slice if nullopt.
