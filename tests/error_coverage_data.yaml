@@ -26,6 +26,7 @@ _internal/compile/dynamic/view_decomposition.py: {not_covered: 7, total: 7, infe
 _internal/compile/dynamic/view_ops_passes.py: {not_covered: 4, total: 4, infeasible: 0}
 _internal/compile/dynamic/wide_plane_bounds.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/compile/flex_attention.py: {total: 2, infeasible: 0}
+_internal/compile/fx_passes/inline_flex_gemm.py: {total: 1, infeasible: 0}
 _internal/compile/fx_passes/mark_activation_checkpoints.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/compile/fx_passes/sink_get_attr_constants.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/compile/meta_registration_overrides.py: {not_covered: 1, total: 2, infeasible: 1}
