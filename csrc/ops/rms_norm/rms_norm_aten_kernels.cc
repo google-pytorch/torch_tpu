@@ -32,7 +32,6 @@
 #include "ATen/ops/_fused_rms_norm.h"
 #include "ATen/ops/pow.h"
 #include "ATen/ops/rsqrt.h"
-#include "ATen/ops/zeros.h"
 #include "absl/algorithm/container.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -62,10 +61,8 @@
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/rms_norm/rms_norm.h"
-#include "csrc/ops/to_copy/to_copy_aten_kernels.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
-#include "torch/headeronly/core/DeviceType.h"
 #include "torch/headeronly/core/MemoryFormat.h"
 #include "torch/headeronly/core/ScalarType.h"
 
@@ -522,13 +519,10 @@ std::tuple<at::Tensor, at::Tensor> AtenFusedRmsNormBackward(
         const at::ScalarType w_dtype =
             has_weight ? weight.value().scalar_type() : input.scalar_type();
 
-        // For zero-element inputs (e.g. empty batch dimension), grad_input is
-        // an empty tensor with 0 elements. However, weight is a non-empty
-        // parameter vector (normalized_shape), and its gradient is
-        // mathematically defined as the sum over batch dimensions. The sum over
-        // zero elements evaluates to zeros. We populate grad_w with zeros on
-        // CPU and transfer it to TPU via DMA to fulfill PyTorch autograd
-        // semantics without triggering XLA compilation for degenerate shapes.
+        // For zero-element inputs, grad_input is empty, and grad_weight is a
+        // sum over zero elements, i.e. zeros of the weight's shape. Create the
+        // zeros on device: graph capture rejects copies from unpinned CPU
+        // memory.
         if (input.numel() == 0) {
           at::Tensor grad_in;  // UNINITIALIZED_TENSOR_OK
           if (output_mask[0]) {
@@ -538,19 +532,26 @@ std::tuple<at::Tensor, at::Tensor> AtenFusedRmsNormBackward(
           }
           at::Tensor grad_w;  // UNINITIALIZED_TENSOR_OK
           if (output_mask[1]) {
-            // Allocate the zeros on CPU and DMA transfer to TPU rather than
-            // calling at::zeros(..., device=kXLA) or grad_w.zero_(), which
-            // would build and execute an XLA constant kernel on TPU. For small
-            // 1D parameter shapes, host allocation and DMA take
-            // sub-microseconds.
-            at::Tensor cpu_zeros =
-                at::zeros(weight_dims,
-                          at::TensorOptions().dtype(w_dtype).device(at::kCPU));
+            TT_ASSIGN_OR_THROW(const mlir::ElementType weight_dtype,
+                               ConvertTo<mlir::ElementType>(w_dtype));
+            TT_CHECK_THROW(!IsPackedSubByteType(weight_dtype),
+                           error::kPythonNotImplementedError)
+                << "not implemented for " << ToString(w_dtype);
+            auto op_builder = [weight_dims,
+                               weight_dtype](mlir::MlirBuilder& builder)
+                -> absl::StatusOr<mlir::MlirOp> {
+              return MakeConstant(
+                  builder, 0.0,
+                  mlir::makeTensorType(builder.getContext(), weight_dims,
+                                       weight_dtype));
+            };
             TT_ASSIGN_OR_THROW(
-                grad_w, CopyToTpuTensor(cpu_zeros, /*dtype=*/std::nullopt,
-                                        /*non_blocking=*/false,
-                                        /*memory_format=*/
-                                        c10::MemoryFormat::Contiguous));
+                DeviceBufferRef grad_w_buf,
+                DispatchOp<0>(std::move(op_builder), /*inputs=*/{},
+                              {.out_dtype = weight_dtype,
+                               .out_dims = weight_dims,
+                               .op_param_cache_keys = std::move(param_keys)}));
+            grad_w = MakeTensor(std::move(grad_w_buf));
           }
           return std::make_tuple(std::move(grad_in), std::move(grad_w));
         }

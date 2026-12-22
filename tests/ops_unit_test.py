@@ -32344,6 +32344,20 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(fn)
 
+  @parameterized.parameters(torch.float8_e4m3fn, torch.float8_e5m2)
+  def test_rms_norm_zero_elements_fp8_backward(self, dtype):
+    """Tests empty-batch _fused_rms_norm_backward with FP8 weights."""
+    x = torch.empty((0, 4), dtype=dtype, device="tpu")
+    w = torch.zeros((4,), dtype=torch.float32, device="tpu").to(dtype)
+    grad_out = torch.empty((0, 4), dtype=dtype, device="tpu")
+    _, rstd = torch.ops.aten._fused_rms_norm(x, (4,), w, 1e-5)
+    grad_in, grad_w = torch.ops.aten._fused_rms_norm_backward(
+        grad_out, x, (4,), rstd, w, [True, True]
+    )
+    self.assertEqual(grad_in.shape, (0, 4))
+    self.assertEqual(grad_w.dtype, dtype)
+    utils.assert_close(grad_w.cpu().float(), torch.zeros((4,)))
+
   def test_rms_norm_empty_normalized_dim_float(self):
     """Tests rms_norm and _fused_rms_norm_backward with M > 0, N == 0."""
     x = torch.zeros(2, 0, dtype=torch.float32, device="tpu").requires_grad_()
@@ -32353,7 +32367,8 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
     self.assertEqual(out.dtype, torch.float32)
     out.backward(torch.zeros_like(out))
     self.assertEqual(x.grad.shape, (2, 0))
-    self.assertEqual(w.grad.shape, (0,))
+    # Read the gradient back so that the op producing it is compiled and run.
+    self.assertEqual(w.grad.cpu().shape, (0,))
 
   def test_rms_norm_non_contiguous(self):
     """Tests nn.functional.rms_norm with non-contiguous strided inputs."""
