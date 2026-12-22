@@ -147,29 +147,44 @@ void EnsureLibtpuBoolFlag(std::string_view flag_prefix,
   }
 }
 
-// Appends `item` to the comma-separated list in `undefok_flag` (which starts
-// with `--undefok=` or `-undefok=`) if `item` is not already present.
-void AppendUndefokItem(std::string_view item, std::string& undefok_flag) {
-  const size_t eq_pos = undefok_flag.find('=');
-  const std::string_view existing =
-      std::string_view(undefok_flag).substr(eq_pos + 1);
+// Appends `item` to the comma-separated list `existing` if it is not already
+// present and returns the joined list.
+[[nodiscard]] std::string AppendUndefokValue(std::string_view item,
+                                             std::string_view existing) {
   std::vector<std::string_view> items =
       absl::StrSplit(existing, ',', absl::SkipEmpty());
   if (absl::c_find(items, item) == items.end()) {
     items.push_back(item);
   }
-  undefok_flag = absl::StrCat("--undefok=", absl::StrJoin(items, ","));
+  return absl::StrJoin(items, ",");
 }
 
-// Ensures `flag_name` is listed in `--undefok` within `flags`, either by
-// appending it to an existing `--undefok=`/`-undefok=` flag or by adding a new
-// `--undefok=<flag_name>` entry.
+// Ensures `flag_name` is listed in the effective (last) `--undefok` entry in
+// `flags`, matching `absl::ParseCommandLine` where the final occurrence of a
+// vector flag wins. Handles both `--undefok=v` / `-undefok=v` and two-token
+// `--undefok v` / `-undefok v` spellings; appends a new `--undefok=<flag_name>`
+// entry only when none is present.
 void EnsureUndefokFlag(std::string_view flag_name,
                        std::vector<std::string>& flags) {
-  for (std::string& flag : flags) {
-    if (absl::StartsWith(flag, "--undefok=") ||
-        absl::StartsWith(flag, "-undefok=")) {
-      AppendUndefokItem(flag_name, flag);
+  for (size_t i = flags.size(); i-- > 0;) {
+    if (absl::StartsWith(flags[i], "--undefok=") ||
+        absl::StartsWith(flags[i], "-undefok=")) {
+      const size_t eq_pos = flags[i].find('=');
+      const std::string_view existing =
+          std::string_view(flags[i]).substr(eq_pos + 1);
+      flags[i] =
+          absl::StrCat("--undefok=", AppendUndefokValue(flag_name, existing));
+      return;
+    }
+    if (flags[i] == "--undefok" || flags[i] == "-undefok") {
+      if (i + 1 < flags.size() && !absl::StartsWith(flags[i + 1], "-")) {
+        flags[i + 1] = AppendUndefokValue(flag_name, flags[i + 1]);
+      } else {
+        // Supply the missing value token for a dangling `--undefok` (either at
+        // the end of `flags` or followed by a flag such as one appended by
+        // `ConfigureLibtpuInitArgs`).
+        flags.insert(flags.begin() + i + 1, std::string(flag_name));
+      }
       return;
     }
   }

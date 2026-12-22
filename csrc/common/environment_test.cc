@@ -226,6 +226,53 @@ TEST(EnvironmentDeathTest,
 }
 
 TEST(EnvironmentDeathTest,
+     InitializeDistributedEnvironment_UndefokSpaceSeparatedAndRepeated) {
+  EXPECT_EXIT(InitAndPrintLibtpuInitArgs("--my_flag=1 --undefok my_flag"),
+              ExitedWithCode(0),
+              "libtpu_init_args=--my_flag=1 "
+              "--undefok my_flag,slicebuilder_use_insecure_grpc "
+              "--xla_tpu_use_enhanced_launch_barrier=false "
+              "--slicebuilder_use_insecure_grpc=true\n");
+  EXPECT_EXIT(
+      InitAndPrintLibtpuInitArgs("-undefok my_flag"), ExitedWithCode(0),
+      "libtpu_init_args=-undefok my_flag,slicebuilder_use_insecure_grpc "
+      "--xla_tpu_use_enhanced_launch_barrier=false "
+      "--slicebuilder_use_insecure_grpc=true\n");
+  EXPECT_EXIT(InitAndPrintLibtpuInitArgs("--undefok=a --undefok=b"),
+              ExitedWithCode(0),
+              "libtpu_init_args=--undefok=a "
+              "--undefok=b,slicebuilder_use_insecure_grpc "
+              "--xla_tpu_use_enhanced_launch_barrier=false "
+              "--slicebuilder_use_insecure_grpc=true\n");
+  EXPECT_EXIT(InitAndPrintLibtpuInitArgs("--undefok=a --undefok b"),
+              ExitedWithCode(0),
+              "libtpu_init_args=--undefok=a "
+              "--undefok b,slicebuilder_use_insecure_grpc "
+              "--xla_tpu_use_enhanced_launch_barrier=false "
+              "--slicebuilder_use_insecure_grpc=true\n");
+  EXPECT_EXIT(
+      InitAndPrintLibtpuInitArgs("--undefok slicebuilder_use_insecure_grpc"),
+      ExitedWithCode(0),
+      "libtpu_init_args=--undefok slicebuilder_use_insecure_grpc "
+      "--xla_tpu_use_enhanced_launch_barrier=false "
+      "--slicebuilder_use_insecure_grpc=true\n");
+  EXPECT_EXIT(InitAndPrintLibtpuInitArgs("--foo=1 --undefok"),
+              ExitedWithCode(0),
+              "libtpu_init_args=--foo=1 --undefok "
+              "slicebuilder_use_insecure_grpc "
+              "--xla_tpu_use_enhanced_launch_barrier=false "
+              "--slicebuilder_use_insecure_grpc=true\n");
+  EXPECT_EXIT(
+      InitAndPrintLibtpuInitArgs("--xla_tpu_use_enhanced_launch_barrier=false "
+                                 "--slicebuilder_use_insecure_grpc=true "
+                                 "--undefok"),
+      ExitedWithCode(0),
+      "libtpu_init_args=--xla_tpu_use_enhanced_launch_barrier=false "
+      "--slicebuilder_use_insecure_grpc=true "
+      "--undefok slicebuilder_use_insecure_grpc\n");
+}
+
+TEST(EnvironmentDeathTest,
      InitializeDistributedEnvironment_SetsAllowMultipleLibtpuLoad) {
   EXPECT_EXIT(
       {
