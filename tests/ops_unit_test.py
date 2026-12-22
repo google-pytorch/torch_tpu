@@ -8733,13 +8733,20 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(fn, check_value=CheckValueMode.STRICT)
 
-  def test_foreach_copy_tiled_2d_views(self):
+  @parameterized.parameters(
+      (torch.float32, torch.float32),
+      # Casts that copy_ allows but type promotion doesn't.
+      (torch.float32, torch.int32),
+      (torch.complex64, torch.float32),
+  )
+  def test_foreach_copy_tiled_2d_views(self, src_dtype, dst_dtype):
     """2-D sources into 2-D contiguous views that tile a flat buffer."""
     shapes = [(8, 128), (3, 5), (16, 256)]
-    srcs = [torch.randn(shape) for shape in shapes]
+    srcs = [torch.randn(shape, dtype=src_dtype) * 10 for shape in shapes]
 
     def fn(device):
-      flat = torch.zeros(sum(math.prod(s) for s in shapes), device=device)
+      numel = sum(math.prod(s) for s in shapes)
+      flat = torch.zeros(numel, dtype=dst_dtype, device=device)
       dsts, offset = [], 0
       for shape in shapes:
         dsts.append(flat.narrow(0, offset, math.prod(shape)).view(shape))

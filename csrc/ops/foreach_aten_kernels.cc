@@ -53,6 +53,7 @@
 #include "csrc/ops/binary.h"
 #include "csrc/ops/binary_aten_kernels.h"
 #include "csrc/ops/clamp/clamp_aten_kernels.h"
+#include "csrc/ops/copy_from/copy_common.h"
 #include "csrc/ops/copy_from/copy_from_aten_kernels.h"
 #include "csrc/ops/linalg/vector_norm/pnorm.h"
 #include "csrc/ops/macros/kernel.h"
@@ -3324,6 +3325,17 @@ void AtenForeachClampMin_ScalarList(at::TensorList self,
 
 namespace {
 
+// Returns whether `tensor` is a TPU tensor with concrete sizes whose storage's
+// buffer (or any deferred op producing it) has a static on-device shape.
+bool IsStaticTpuTensor(const at::Tensor& tensor) {
+  if (!IsPrivateUse1Device(tensor) || !tensor.has_storage() ||
+      tensor.unsafeGetTensorImpl()->has_symbolic_sizes_strides()) {
+    return false;
+  }
+  const absl::StatusOr<DeviceBufferRef> base = PeekBaseBuffer(tensor);
+  return base.ok() && !base->may_have_dynamic_on_device_shape();
+}
+
 // If `self` are contiguous views that tile one contiguous range of a single
 // TPU storage, in order, and each `src[i]` is a TPU tensor of the same shape
 // that doesn't alias that storage, returns a 1-D view of the range. Otherwise
@@ -3333,22 +3345,30 @@ namespace {
 // way (its all-gather copy-in and mixed-precision cast). Copied one at a time,
 // each partial write to the flat buffer is a separate program that rebuilds
 // the whole buffer.
+//
+// Tensors that may have bounded-dynamic shapes, and shell dtypes, take the
+// per-tensor path. That path handles FP4's packing (its buffer has twice its
+// PyTorch numel) and rejects casts with no defined conversion.
 std::optional<at::Tensor> TiledDestinationRange(at::TensorList self,
                                                 at::TensorList src) {
   if (self.size() < 2) {
     return std::nullopt;
   }
   const at::Tensor& first = self[0];
-  if (first.scalar_type() == at::ScalarType::Bool) {
+  const at::ScalarType dtype = first.scalar_type();
+  if (dtype == at::ScalarType::Bool || IsShellDtype(dtype) ||
+      !IsStaticTpuTensor(first)) {
     return std::nullopt;
   }
   int64_t offset = first.storage_offset();
   for (size_t i = 0; i < self.size(); ++i) {
     const at::Tensor& dst = self[i];
     const at::Tensor& s = src[i];
-    if (!IsPrivateUse1Device(dst) || !IsPrivateUse1Device(s) ||
+    if (!IsStaticTpuTensor(dst) || !IsStaticTpuTensor(s) ||
+        IsShellDtype(s.scalar_type()) ||
+        !ValidateShellDtypeCast(s.scalar_type(), dtype).ok() ||
         !dst.is_contiguous() || dst.is_conj() || dst.is_neg() || s.is_conj() ||
-        s.is_neg() || dst.scalar_type() != first.scalar_type() ||
+        s.is_neg() || dst.scalar_type() != dtype ||
         !dst.storage().is_alias_of(first.storage()) ||
         dst.storage_offset() != offset || dst.sizes() != s.sizes() ||
         s.is_alias_of(first)) {
@@ -3373,14 +3393,20 @@ auto MakeConcatSourcesOpBuilder(mlir::ElementType out_dtype, bool skip_first) {
     std::vector<mlir::MlirOp> pieces;
     pieces.reserve(inputs.size());
     for (size_t i = skip_first ? 1 : 0; i < inputs.size(); ++i) {
-      const int64_t numel = GetTensorTypeOrDie(inputs[i]).getNumElements();
+      const mlir::RankedTensorType type = GetTensorTypeOrDie(inputs[i]);
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=dynamic inputs aren't tiled
+          type.hasStaticShape(), error::kInternal)
+          << "expected static input shapes, got " << ToString(mlir::Type(type));
+      const int64_t numel = type.getNumElements();
       if (numel == 0) {
         continue;
       }
+      // Like copy_, allow casts that type promotion wouldn't (e.g. float to
+      // int, or complex to real).
       TT_ASSIGN_OR_RETURN(
           mlir::MlirOp piece,
-          CastIfNeeded(mlir::stablehlo::Reshape(inputs[i], {numel}),
-                       out_dtype));
+          ComplexSafeConvertElementType(
+              mlir::stablehlo::Reshape(inputs[i], {numel}), out_dtype));
       pieces.push_back(piece);
     }
     return mlir::stablehlo::Concatenate(builder, pieces, 0);
