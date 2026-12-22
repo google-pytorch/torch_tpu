@@ -542,6 +542,7 @@ torch_tpu_py_library(
     name = "quantize_utils",
     testonly = True,
     srcs = ["quantize_utils.py"],
+    visibility = ["//tests:__subpackages__"],
     deps = [
         "//shims/torch:pytorch",
     ],
