@@ -267,5 +267,27 @@ TEST_F(RuntimeShapeMetadataPoolTest,
   }  // Waits for all threads.
 }
 
+TEST_F(RuntimeShapeMetadataPoolTest, BackendDestroysPoolOnShutdown) {
+  // Drop the fixture's local pool before shutting down the backend.
+  pool_.reset();
+
+  PjrtBackend& backend = PjrtBackend::GetInstance();
+  TT_ASSERT_OK_AND_ASSIGN(RuntimeShapeMetadataPool* const backend_pool,
+                          backend.GetRuntimeShapeMetadataPool());
+
+  const std::weak_ptr<RuntimeShapeMetadataPool> weak_pool =
+      backend_pool->weak_from_this();
+  TT_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::PjRtBuffer> buffer,
+                          backend_pool->Acquire({3, 5}, MakeMetadataLayout()));
+  // Return the buffer, so that the pool holds an idle buffer at shutdown.
+  buffer.reset();
+
+  // The backend holds the only reference, so `Shutdown()` destroys the pool and
+  // its idle buffer before the client.
+  backend.Shutdown();
+
+  EXPECT_TRUE(weak_pool.expired());
+}
+
 }  // namespace
 }  // namespace torch_tpu

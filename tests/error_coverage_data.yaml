@@ -371,6 +371,6 @@ csrc/ops/where/where_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/ops/xlogy/xlogy_aten_kernels.cc: {total: 3, infeasible: 0}
 csrc/pjrt/pjrt_client.cc: {total: 1, infeasible: 1}
 csrc/pjrt/pjrt_execute.cc: {total: 6, infeasible: 5}
-csrc/pjrt/pjrt_state.cc: {total: 11, infeasible: 11}
+csrc/pjrt/pjrt_state.cc: {total: 12, infeasible: 12}
 csrc/pjrt/pjrt_transfer.cc: {total: 8, infeasible: 7}
 csrc/pjrt/pjrt_utils.cc: {total: 1, infeasible: 1}

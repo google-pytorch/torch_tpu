@@ -36,6 +36,7 @@
 #include "absl/types/span.h"
 #include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
+#include "csrc/pjrt/runtime_shape_metadata_pool.h"
 #include "xla/future.h"
 #include "xla/layout.h"
 #include "xla/pjrt/host_memory_allocator.h"
@@ -222,6 +223,12 @@ class PjrtBackend {
                                                absl::Span<const int64_t> dims)
       ABSL_LOCKS_EXCLUDED(mutex_);
 
+  // Returns a non-owning pointer to the runtime shape metadata pool. Triggers
+  // lazy initialization if needed, and returns the initialization error on
+  // failure. The pointer is valid until `Shutdown()`.
+  absl::StatusOr<RuntimeShapeMetadataPool* absl_nonnull>
+  GetRuntimeShapeMetadataPool() ABSL_LOCKS_EXCLUDED(mutex_);
+
   // Retains `ephemeral_buffers` until `future` becomes ready, and tracks the
   // pending callback so `Shutdown()` waits for those buffers to be destroyed
   // before destroying the PjRt client. Callers must stop calling
@@ -234,8 +241,8 @@ class PjrtBackend {
       ABSL_LOCKS_EXCLUDED(ephemeral_callbacks_mu_);
 
   // Shuts down the PjRt runtime and resets the global state. Waits for pending
-  // `RetainUntilReady()` callbacks without holding `mutex_`, and then destroys
-  // the PjRt client.
+  // `RetainUntilReady()` callbacks without holding `mutex_`, then destroys the
+  // runtime shape metadata pool and the PjRt client.
   void Shutdown() ABSL_LOCKS_EXCLUDED(mutex_, ephemeral_callbacks_mu_);
 
  private:
@@ -266,6 +273,10 @@ class PjrtBackend {
   bool tpu_reachable_ ABSL_GUARDED_BY(mutex_) = true;
   // Default layouts of `client_`, cleared on Shutdown.
   DefaultLayoutCache default_layout_cache_;
+  // Runtime shape metadata buffers of `client_`, destroyed on Shutdown before
+  // `client_`.
+  std::shared_ptr<RuntimeShapeMetadataPool> absl_nullable
+  runtime_shape_metadata_pool_ ABSL_GUARDED_BY(mutex_);
   absl::Mutex ephemeral_callbacks_mu_;
   // Number of `RetainUntilReady()` callbacks that still hold buffers.
   // `Shutdown()` waits until it is zero.
