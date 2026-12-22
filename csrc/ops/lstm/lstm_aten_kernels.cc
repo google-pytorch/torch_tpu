@@ -77,7 +77,8 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
-#include "torch/csrc/autograd/custom_function.h"  // IWYU pragma: keep for torch::autograd::variable_list
+#include "torch/csrc/autograd/custom_function.h"
+#include "torch/csrc/autograd/function_hook.h"
 #include "torch/csrc/autograd/functions/utils.h"
 #include "torch/headeronly/core/ScalarType.h"
 
@@ -882,7 +883,7 @@ LstmLayerOutputs BuildLstmLayerForward(
 
   // --- Phase 3: Loop State Inits & Destination-Passing Output Buffer ---
   // To avoid allocating new memory buffers on every while-loop iteration,
-  // we pre-allocate the output buffer y_chunked initialized to zeros.
+  // we pre-allocate an uninitialized output buffer y_chunked.
   // StableHLO's DynamicUpdateSlice updates slices of y_chunked in-place,
   // enabling XLA buffer assignment to reuse the same device HBM buffer.
   const mlir::Type out_elem_type =
@@ -893,9 +894,7 @@ LstmLayerOutputs BuildLstmLayerForward(
   const mlir::RankedTensorType y_type =
       mlir::RankedTensorType::get(y_chunk_shape, out_elem_type);
 
-  mlir::MlirOp zero_scalar = MakeScalarConstant(builder, 0.0f, out_elem_type);
-  mlir::MlirOp y_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
+  mlir::MlirOp y_init = MakeUninitializedBuffer(builder, y_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -1168,9 +1167,7 @@ LstmLayerOutputs BuildLstmPipelinedWavefrontForward(
   const mlir::RankedTensorType y_type =
       mlir::RankedTensorType::get(y_chunk_shape, out_elem_type);
 
-  mlir::MlirOp zero_scalar = MakeScalarConstant(builder, 0.0f, out_elem_type);
-  mlir::MlirOp y_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
+  mlir::MlirOp y_init = MakeUninitializedBuffer(builder, y_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -1592,11 +1589,8 @@ LstmBidirLayerOutputs BuildLstmBidirChunkedForward(
   const mlir::RankedTensorType y_type =
       mlir::RankedTensorType::get(y_chunk_shape, out_elem_type);
 
-  mlir::MlirOp zero_scalar = MakeScalarConstant(builder, 0.0f, out_elem_type);
-  mlir::MlirOp y_fwd_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
-  mlir::MlirOp y_rev_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
+  mlir::MlirOp y_fwd_init = MakeUninitializedBuffer(builder, y_type);
+  mlir::MlirOp y_rev_init = MakeUninitializedBuffer(builder, y_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -2017,7 +2011,8 @@ struct LstmBidirLayerBackwardOutputs {
 // Recomputes forward activations for layer l during backpropagation.
 // Uses chunked stablehlo.while loop execution with kLstmUnrollFactor for
 // seq_len >= kLstmUnrollFactor to prevent O(T) graph bloat and reduce
-// compilation overhead.
+// compilation overhead. When `need_output_seq` is false, omits `y_init` and
+// returns a null `mlir::MlirOp` for `layer_output_seq`.
 LayerRecomputeResult RecomputeLayerForward(
     mlir::MlirBuilder& builder, mlir::MlirOp layer_input_comp,
     mlir::MlirOp h_0_l, mlir::MlirOp c_0_l, mlir::MlirOp w_ih,
@@ -2027,7 +2022,8 @@ LayerRecomputeResult RecomputeLayerForward(
     const int64_t seq_len, const int64_t batch, const int64_t hidden,
     const int64_t out_h, std::optional<mlir::MlirOp> w_hr,
     std::optional<mlir::stablehlo::DotDimensionNumbersAttr> hr_dot_dims,
-    const bool batch_first, mlir::stablehlo::Precision precision) {
+    const bool batch_first, mlir::stablehlo::Precision precision,
+    const bool need_output_seq = true) {
   const int64_t in_dim = GetTensorTypeOrDie(w_ih).getDimSize(1);
   mlir::MlirOp w_ih_clumped = ClumpWeight3H(builder, w_ih, hidden, in_dim);
   mlir::MlirOp w_hh_clumped = ClumpWeight3H(builder, w_hh, hidden, out_h);
@@ -2082,7 +2078,9 @@ LayerRecomputeResult RecomputeLayerForward(
       state.c_curr_list.push_back(step.c_next);
       state.tanh_c_list.push_back(step.tanh_c);
 
-      step_outputs.push_back(ExpandStep3D(h_curr, batch, out_h, batch_first));
+      if (need_output_seq) {
+        step_outputs.push_back(ExpandStep3D(h_curr, batch, out_h, batch_first));
+      }
     }
 
     std::vector<mlir::MlirOp> h_prev_reshaped(seq_len);
@@ -2110,8 +2108,10 @@ LayerRecomputeResult RecomputeLayerForward(
     state.cellgate_seq = ConcatDim(builder, cellgate_reshaped, concat_dim);
     state.tanh_c_seq = ConcatDim(builder, tanh_c_reshaped, concat_dim);
 
-    return {std::move(state), ConcatDim(builder, step_outputs, concat_dim),
-            h_curr, c_curr};
+    mlir::MlirOp layer_out = need_output_seq
+                                 ? ConcatDim(builder, step_outputs, concat_dim)
+                                 : mlir::MlirOp();
+    return {std::move(state), layer_out, h_curr, c_curr};
   }
 
   // Chunked execution with partial unrolling factor kLstmUnrollFactor using
@@ -2149,31 +2149,30 @@ LayerRecomputeResult RecomputeLayerForward(
                   : mlir::RankedTensorType::get({chunked_steps, batch, out_h},
                                                 acc_elem_type);
 
-  mlir::MlirOp zero_scalar = MakeScalarConstant(builder, 0.0f, acc_elem_type);
-  mlir::MlirOp y_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
-  mlir::MlirOp ifo_init =
-      mlir::stablehlo::BroadcastInDim(ifo_type, zero_scalar, {});
-  mlir::MlirOp cellgate_init =
-      mlir::stablehlo::BroadcastInDim(h_buf_type, zero_scalar, {});
-  mlir::MlirOp tanh_c_init =
-      mlir::stablehlo::BroadcastInDim(h_buf_type, zero_scalar, {});
-  mlir::MlirOp c_prev_init =
-      mlir::stablehlo::BroadcastInDim(h_buf_type, zero_scalar, {});
-  mlir::MlirOp h_prev_init =
-      mlir::stablehlo::BroadcastInDim(h_prev_buf_type, zero_scalar, {});
+  mlir::MlirOp y_init;
+  if (need_output_seq) {
+    y_init = MakeUninitializedBuffer(builder, y_type);
+  }
+  mlir::MlirOp ifo_init = MakeUninitializedBuffer(builder, ifo_type);
+  mlir::MlirOp cellgate_init = MakeUninitializedBuffer(builder, h_buf_type);
+  mlir::MlirOp tanh_c_init = MakeUninitializedBuffer(builder, h_buf_type);
+  mlir::MlirOp c_prev_init = MakeUninitializedBuffer(builder, h_buf_type);
+  mlir::MlirOp h_prev_init = MakeUninitializedBuffer(builder, h_prev_buf_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
-  const llvm::SmallVector<mlir::Type> loop_types = {
-      i64_scalar_type, h_0_l.getType(), c_0_l.getType(), ifo_type, h_buf_type,
-      h_buf_type,      h_buf_type,      h_prev_buf_type, y_type};
-  const llvm::SmallVector<mlir::Value> loop_inits = {
+  llvm::SmallVector<mlir::Type> loop_types = {
+      i64_scalar_type, h_0_l.getType(), c_0_l.getType(), ifo_type,
+      h_buf_type,      h_buf_type,      h_buf_type,      h_prev_buf_type};
+  llvm::SmallVector<mlir::Value> loop_inits = {
       step_idx_init.getValue(), h_0_l.getValue(),
       c_0_l.getValue(),         ifo_init.getValue(),
       cellgate_init.getValue(), tanh_c_init.getValue(),
-      c_prev_init.getValue(),   h_prev_init.getValue(),
-      y_init.getValue()};
+      c_prev_init.getValue(),   h_prev_init.getValue()};
+  if (need_output_seq) {
+    loop_types.push_back(y_type);
+    loop_inits.push_back(y_init.getValue());
+  }
 
   auto while_op =
       mlir::stablehlo::WhileOp::create(op_builder, loc, loop_types, loop_inits);
@@ -2206,7 +2205,10 @@ LayerRecomputeResult RecomputeLayerForward(
   mlir::MlirOp body_tanh_c(builder, body_block->getArgument(5));
   mlir::MlirOp body_c_prev(builder, body_block->getArgument(6));
   mlir::MlirOp body_h_prev(builder, body_block->getArgument(7));
-  mlir::MlirOp body_y(builder, body_block->getArgument(8));
+  mlir::MlirOp body_y;
+  if (need_output_seq) {
+    body_y = mlir::MlirOp(builder, body_block->getArgument(8));
+  }
 
   mlir::MlirOp zero_i64 = MakeScalarConstant(builder, 0, i64);
   const llvm::SmallVector<mlir::MlirOp, 3> x_start_indices =
@@ -2247,7 +2249,9 @@ LayerRecomputeResult RecomputeLayerForward(
     chunk_ifo[k] = ExpandStep3D(step.ifo_act, batch, 3 * hidden, batch_first);
     chunk_cellgate[k] = ExpandStep3D(step.cellgate, batch, hidden, batch_first);
     chunk_tanh_c[k] = ExpandStep3D(step.tanh_c, batch, hidden, batch_first);
-    chunk_y[k] = ExpandStep3D(curr_h, batch, out_h, batch_first);
+    if (need_output_seq) {
+      chunk_y[k] = ExpandStep3D(curr_h, batch, out_h, batch_first);
+    }
   }
 
   mlir::MlirOp chunk_ifo_out = ConcatDim(builder, chunk_ifo, concat_dim);
@@ -2256,7 +2260,6 @@ LayerRecomputeResult RecomputeLayerForward(
   mlir::MlirOp chunk_tanh_c_out = ConcatDim(builder, chunk_tanh_c, concat_dim);
   mlir::MlirOp chunk_c_prev_out = ConcatDim(builder, chunk_c_prev, concat_dim);
   mlir::MlirOp chunk_h_prev_out = ConcatDim(builder, chunk_h_prev, concat_dim);
-  mlir::MlirOp chunk_y_out = ConcatDim(builder, chunk_y, concat_dim);
 
   const llvm::SmallVector<mlir::MlirOp, 3> update_start_indices =
       batch_first ? llvm::SmallVector<mlir::MlirOp, 3>{zero_i64, body_step_idx,
@@ -2273,19 +2276,22 @@ LayerRecomputeResult RecomputeLayerForward(
       body_c_prev, chunk_c_prev_out, update_start_indices);
   mlir::MlirOp next_h_prev = mlir::stablehlo::DynamicUpdateSlice(
       body_h_prev, chunk_h_prev_out, update_start_indices);
-  mlir::MlirOp next_y = mlir::stablehlo::DynamicUpdateSlice(
-      body_y, chunk_y_out, update_start_indices);
 
   mlir::MlirOp k_factor_op =
       MakeScalarConstant(builder, kLstmUnrollFactor, i64);
   mlir::MlirOp next_step_idx = mlir::stablehlo::Add(body_step_idx, k_factor_op);
 
-  const llvm::SmallVector<mlir::Value> next_state = {
+  llvm::SmallVector<mlir::Value> next_state = {
       next_step_idx.getValue(), curr_h.getValue(),
       curr_c.getValue(),        next_ifo.getValue(),
       next_cellgate.getValue(), next_tanh_c.getValue(),
-      next_c_prev.getValue(),   next_h_prev.getValue(),
-      next_y.getValue()};
+      next_c_prev.getValue(),   next_h_prev.getValue()};
+  if (need_output_seq) {
+    mlir::MlirOp chunk_y_out = ConcatDim(builder, chunk_y, concat_dim);
+    mlir::MlirOp next_y = mlir::stablehlo::DynamicUpdateSlice(
+        body_y, chunk_y_out, update_start_indices);
+    next_state.push_back(next_y.getValue());
+  }
   mlir::stablehlo::ReturnOp::create(op_builder, loc, next_state);
 
   op_builder.setInsertionPointAfter(while_op);
@@ -2297,7 +2303,10 @@ LayerRecomputeResult RecomputeLayerForward(
   mlir::MlirOp tanh_c_chunked(builder, while_op.getResult(5));
   mlir::MlirOp c_prev_chunked(builder, while_op.getResult(6));
   mlir::MlirOp h_prev_chunked(builder, while_op.getResult(7));
-  mlir::MlirOp y_chunked(builder, while_op.getResult(8));
+  mlir::MlirOp y_chunked;
+  if (need_output_seq) {
+    y_chunked = mlir::MlirOp(builder, while_op.getResult(8));
+  }
 
   if (rem_steps == 0) {
     state.ifo_seq = ifo_chunked;
@@ -2351,7 +2360,9 @@ LayerRecomputeResult RecomputeLayerForward(
     rem_cellgate[rem_idx] =
         ExpandStep3D(step.cellgate, batch, hidden, batch_first);
     rem_tanh_c[rem_idx] = ExpandStep3D(step.tanh_c, batch, hidden, batch_first);
-    rem_y[rem_idx] = ExpandStep3D(rem_h, batch, out_h, batch_first);
+    if (need_output_seq) {
+      rem_y[rem_idx] = ExpandStep3D(rem_h, batch, out_h, batch_first);
+    }
   }
 
   mlir::MlirOp rem_ifo_seq = ConcatDim(builder, rem_ifo, concat_dim);
@@ -2359,7 +2370,6 @@ LayerRecomputeResult RecomputeLayerForward(
   mlir::MlirOp rem_tanh_c_seq = ConcatDim(builder, rem_tanh_c, concat_dim);
   mlir::MlirOp rem_c_prev_seq = ConcatDim(builder, rem_c_prev, concat_dim);
   mlir::MlirOp rem_h_prev_seq = ConcatDim(builder, rem_h_prev, concat_dim);
-  mlir::MlirOp rem_y_seq = ConcatDim(builder, rem_y, concat_dim);
 
   state.ifo_seq = ConcatDim(builder, {ifo_chunked, rem_ifo_seq}, concat_dim);
   state.cellgate_seq =
@@ -2370,7 +2380,11 @@ LayerRecomputeResult RecomputeLayerForward(
       ConcatDim(builder, {c_prev_chunked, rem_c_prev_seq}, concat_dim);
   state.h_prev_seq =
       ConcatDim(builder, {h_prev_chunked, rem_h_prev_seq}, concat_dim);
-  mlir::MlirOp final_y = ConcatDim(builder, {y_chunked, rem_y_seq}, concat_dim);
+  mlir::MlirOp final_y;
+  if (need_output_seq) {
+    mlir::MlirOp rem_y_seq = ConcatDim(builder, rem_y, concat_dim);
+    final_y = ConcatDim(builder, {y_chunked, rem_y_seq}, concat_dim);
+  }
 
   return {std::move(state), final_y, rem_h, rem_c};
 }
@@ -2739,7 +2753,7 @@ LayerBackwardOutputs ComputeLayerBackwardChunked(
                   : mlir::RankedTensorType::get({chunked_steps, batch, in_dim},
                                                 acc_elem_type);
   mlir::MlirOp grad_x_chunked_init =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -3324,7 +3338,7 @@ MultiLayerBackwardOutputs BuildLstmPipelinedWavefrontBackward(
                   : mlir::RankedTensorType::get(
                         {chunked_steps, batch, input_size}, acc_elem_type);
   mlir::MlirOp grad_x_chunked_init =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -4270,9 +4284,9 @@ LstmBidirLayerBackwardOutputs ComputeBidirLayerBackwardChunked(
                       : llvm::ArrayRef<int64_t>{chunked_steps, batch, in_dim},
           acc_elem_type);
   mlir::MlirOp grad_x_chunked_init_fwd =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
   mlir::MlirOp grad_x_chunked_init_rev =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -5476,11 +5490,12 @@ absl::StatusOr<std::vector<DeviceBufferRef>> LstmInputBackwardImpl(
           b_total_fwd = mlir::stablehlo::Add(b_ih, b_hh);
         }
 
+        const bool need_output_seq = (l + 1 < num_layers);
         LayerRecomputeResult recompute_fwd = RecomputeLayerForward(
             builder, current_input, to_acc(h_0_fwd), to_acc(c_0_fwd), w_ih_fwd,
             w_hh_fwd, b_total_fwd, ih_fwd_dot_dims, hh_fwd_dot_dims, seq_len,
             batch, hidden, out_h, w_hr_fwd, hr_dot_dims, batch_first,
-            current_precision);
+            current_precision, need_output_seq);
         layer_states_fwd[l] = std::move(recompute_fwd.state);
         mlir::MlirOp layer_out_fwd = recompute_fwd.layer_output_seq;
 
@@ -5514,16 +5529,17 @@ absl::StatusOr<std::vector<DeviceBufferRef>> LstmInputBackwardImpl(
               builder, current_input_rev, to_acc(h_0_rev), to_acc(c_0_rev),
               w_ih_rev, w_hh_rev, b_total_rev, ih_fwd_dot_dims, hh_fwd_dot_dims,
               seq_len, batch, hidden, out_h, w_hr_rev, hr_dot_dims, batch_first,
-              current_precision);
+              current_precision, need_output_seq);
           layer_states_rev[l] = std::move(recompute_rev.state);
 
-          mlir::MlirOp layer_out_rev =
-              mlir::stablehlo::Reverse(recompute_rev.layer_output_seq,
-                                       {/*dimensions=*/batch_first ? 1 : 0});
-
-          current_input =
-              ConcatDim(builder, {layer_out_fwd, layer_out_rev}, /*dim=*/2);
-        } else {
+          if (need_output_seq) {
+            mlir::MlirOp layer_out_rev =
+                mlir::stablehlo::Reverse(recompute_rev.layer_output_seq,
+                                         {/*dimensions=*/batch_first ? 1 : 0});
+            current_input =
+                ConcatDim(builder, {layer_out_fwd, layer_out_rev}, /*dim=*/2);
+          }
+        } else if (need_output_seq) {
           current_input = layer_out_fwd;
         }
       }

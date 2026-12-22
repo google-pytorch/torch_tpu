@@ -1031,6 +1031,33 @@ mlir::MlirOp BuildFillUninitialized(mlir::MlirBuilder& builder,
                                     mlir::ElementType tensor_element_type,
                                     absl::Span<const int64_t> shape = {});
 
+// Allocates an uninitialized tensor buffer via StableHLO's `AllocateBuffer`
+// custom call, omitting explicit element initialization when a loop buffer
+// will be completely overwritten, and returns an empty constant for
+// zero-element static shapes (avoiding an unnecessary custom call and allowing
+// MLIR to fold empty loops).
+//
+// Reserve this for non-linear loop write patterns that XLA:TPU's
+// `WhileInitializerRemoval` pass does not optimize automatically (reverse
+// scans, chunked RNN/LCE loops, and forward/backward CTC recurrences); keep
+// simple `0..N-1` step-1 forward loops zero-initialized so XLA manages buffer
+// lifetimes cleanly.
+//
+// Caller invariant and trade-offs: reading any element not yet written in the
+// loop is undefined behavior, and `AllocateBuffer` is marked
+// non-rematerializable in `HloRematerialization`, so large multi-layer
+// compiled loops should verify peak HBM impact.
+//
+// Requires `tensor_type` to be non-null, statically shaped, and have no
+// encoding (`tensor_type.getEncoding() == nullptr`). Unlike
+// `BuildFillUninitialized` (which materializes deterministic fill values for
+// `torch.empty()`), reading uninitialized elements from this buffer is
+// undefined behavior. `has_side_effect` is false so unused buffers can be
+// DCE'd; `GuardZeroOperandCustomCallsPass` prevents MLIR CSE from merging
+// distinct allocations.
+[[nodiscard]] mlir::MlirOp MakeUninitializedBuffer(
+    mlir::MlirBuilder& builder, mlir::RankedTensorType tensor_type);
+
 // Slice if left_pad or right_pad is negative to truncate the tensor in the
 // dimension specified, otherwise return op.
 //

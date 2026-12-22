@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -31,6 +32,7 @@
 #include "absl/algorithm/container.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "c10/util/ArrayRef.h"
 #include "csrc/common/cache_key.h"
@@ -40,6 +42,8 @@
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fingerprint_utils.h"
 #include "csrc/common/shape.h"
+#include "csrc/common/static_shape_check.h"
+#include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
@@ -60,6 +64,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/OpDefinition.h"
@@ -78,6 +83,16 @@
 namespace torch_tpu {
 
 namespace {
+
+[[nodiscard]] std::string FormatMlirTypeForError(const mlir::Type type) {
+  if (const auto ranked_type = llvm::dyn_cast<mlir::RankedTensorType>(type)) {
+    return absl::StrCat(
+        "tensor of shape ", MlirShapeToString(ranked_type.getShape()),
+        " and dtype ", FormatElementTypeForError(ranked_type.getElementType()),
+        ranked_type.getEncoding() != nullptr ? " (encoded)" : "");
+  }
+  return "non-ranked-tensor type";
+}
 
 std::vector<DeviceBufferRef> GetInputBuffers(
     const std::vector<at::Tensor>& inits,
@@ -120,25 +135,50 @@ std::vector<Shape> GetOutputShapes(
   return output_shapes;
 }
 
-llvm::SmallVector<mlir::MlirOp> InitZeroOutputAccumulators(
+absl::StatusOr<llvm::SmallVector<mlir::MlirOp>> InitOutputAccumulators(
     mlir::MlirBuilder& builder, mlir::func::FuncOp main_func,
-    const int64_t num_carries, const int64_t seq_len) {
+    const int64_t num_carries, const int64_t seq_len,
+    const ScanDirection scan_direction) {
   const mlir::TypeRange output_types =
       main_func.getResultTypes().drop_front(num_carries);
+  if (output_types.empty()) {
+    return llvm::SmallVector<mlir::MlirOp>{};
+  }
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=_internal/compile/scan.py rejects
+                 // dynamic inputs before create_scan_op.
+      !mlir::ShapedType::isDynamic(seq_len), error::kInvalidArgument)
+      << "expected scan sequence dimension to be static, got dynamic";
+
   llvm::SmallVector<mlir::MlirOp> output_inits;
   output_inits.reserve(output_types.size());
 
-  auto create_init = [&builder, seq_len](const mlir::Type t) -> mlir::MlirOp {
+  for (const mlir::Type t : output_types) {
     const mlir::RankedTensorType output_type =
-        llvm::cast<mlir::RankedTensorType>(t);
+        llvm::dyn_cast<mlir::RankedTensorType>(t);
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+        output_type != nullptr && output_type.hasStaticShape(),
+        error::kInvalidArgument)
+        << "expected statically shaped step function output type, got "
+        << FormatMlirTypeForError(t);
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+        output_type.getEncoding() == nullptr, error::kInvalidArgument)
+        << "expected unencoded step function output type, got "
+        << FormatMlirTypeForError(output_type);
     llvm::SmallVector<int64_t> outputs_shape = {seq_len};
     llvm::append_range(outputs_shape, output_type.getShape());
-    return MakeConstant(builder, 0, output_type.getElementType(),
-                        outputs_shape);
-  };
-
-  absl::c_transform(output_types, std::back_inserter(output_inits),
-                    create_init);
+    // XLA:TPU's `WhileInitializerRemoval` already removes pre-loop zero
+    // broadcasts on linear `0..N-1` forward scan loops, while missing reverse
+    // scans indexed by `N - 1 - iter`. Keep forward scans zero-initialized and
+    // reserve `AllocateBuffer` for reverse scans.
+    if (scan_direction == ScanDirection::kReverse) {
+      const mlir::RankedTensorType accum_type = mlir::RankedTensorType::get(
+          outputs_shape, output_type.getElementType());
+      output_inits.push_back(MakeUninitializedBuffer(builder, accum_type));
+    } else {
+      output_inits.push_back(MakeConstant(
+          builder, 0, output_type.getElementType(), outputs_shape));
+    }
+  }
   return output_inits;
 }
 
@@ -199,17 +239,59 @@ absl::StatusOr<ScanBodyResults> BuildLoopBody(mlir::OpBuilder& op_builder,
                                               const int64_t total_inputs,
                                               mlir::ValueRange slices,
                                               mlir::ValueRange carries) {
+  const mlir::Block::BlockArgListType func_args = main_func.getArguments();
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+      func_args.size() == static_cast<size_t>(num_carries + total_inputs),
+      error::kInvalidArgument)
+      << "expected step function to take " << (num_carries + total_inputs)
+      << " arguments, got " << func_args.size();
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+      carries.size() == static_cast<size_t>(num_carries),
+      error::kInvalidArgument)
+      << "expected " << num_carries << " carries, got " << carries.size();
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+      slices.size() == static_cast<size_t>(total_inputs),
+      error::kInvalidArgument)
+      << "expected " << total_inputs << " scan input slices, got "
+      << slices.size();
+
   mlir::IRMapping mapper;
   auto map_args = [&mapper](const mlir::ValueRange args,
-                            const mlir::ValueRange values) {
-    for (const auto [arg, val] : llvm::zip(args, values)) {
-      mapper.map(arg, val);
+                            const mlir::ValueRange values,
+                            const size_t arg_offset) -> absl::Status {
+    for (size_t i = 0; i < args.size(); ++i) {
+      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Validated upstream by
+                     // `_internal/compile/scan.py`, `PyCreateScanOp`'s
+                     // `op_builder` non-scan-dim check, and
+                     // `BuildAssociativeScan`'s `ValidateStaticShape`.
+          values[i].getType() == args[i].getType(), error::kInvalidArgument)
+          << "expected step function argument " << (arg_offset + i)
+          << " to have type " << FormatMlirTypeForError(args[i].getType())
+          << ", got " << FormatMlirTypeForError(values[i].getType());
+      mapper.map(args[i], values[i]);
     }
+    return absl::OkStatus();
   };
 
-  const mlir::Block::BlockArgListType func_args = main_func.getArguments();
-  map_args(func_args.take_front(num_carries), carries);
-  map_args(func_args.slice(num_carries, total_inputs), slices);
+  TT_RETURN_IF_ERROR(
+      map_args(func_args.take_front(num_carries), carries, /*arg_offset=*/0));
+  TT_RETURN_IF_ERROR(map_args(func_args.slice(num_carries, total_inputs),
+                              slices, /*arg_offset=*/num_carries));
+
+  const mlir::TypeRange expected_result_types = main_func.getResultTypes();
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+      expected_result_types.size() >= static_cast<size_t>(num_carries),
+      error::kInvalidArgument)
+      << "expected step function to declare at least " << num_carries
+      << " results, got " << expected_result_types.size();
+  for (int64_t i = 0; i < num_carries; ++i) {
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+        expected_result_types[i] == carries[i].getType(),
+        error::kInvalidArgument)
+        << "expected step function carry result " << i << " to have type "
+        << FormatMlirTypeForError(carries[i].getType()) << ", got "
+        << FormatMlirTypeForError(expected_result_types[i]);
+  }
 
   // Clone all operations except the terminator. We must skip the function's
   // return terminator because loop body regions in StableHLO require a loop-
@@ -233,8 +315,23 @@ absl::StatusOr<ScanBodyResults> BuildLoopBody(mlir::OpBuilder& op_builder,
 
   mlir::Operation* const terminator = body_block.getTerminator();
   const mlir::OperandRange operands = terminator->getOperands();
-  return ScanBodyResults{lookup_values(operands.take_front(num_carries)),
-                         lookup_values(operands.drop_front(num_carries))};
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+      operands.size() == expected_result_types.size(), error::kInvalidArgument)
+      << "expected step function terminator to return "
+      << expected_result_types.size() << " values, got " << operands.size();
+  const llvm::SmallVector<mlir::Value> mapped_results = lookup_values(operands);
+  for (size_t i = 0; i < mapped_results.size(); ++i) {
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+        mapped_results[i].getType() == expected_result_types[i],
+        error::kInvalidArgument)
+        << "expected step function result " << i << " to have type "
+        << FormatMlirTypeForError(expected_result_types[i]) << ", got "
+        << FormatMlirTypeForError(mapped_results[i].getType());
+  }
+  const llvm::ArrayRef<mlir::Value> mapped_ref(mapped_results);
+  return ScanBodyResults{
+      llvm::SmallVector<mlir::Value>(mapped_ref.take_front(num_carries)),
+      llvm::SmallVector<mlir::Value>(mapped_ref.drop_front(num_carries))};
 }
 
 // Populates the associative scan body. The combine function maps
@@ -912,7 +1009,16 @@ absl::StatusOr<DynamicMlirOpResults> EmitSliceInitScan(
     init_slices.push_back(init_slice);
     carry_inits.push_back(carry_init);
     rest_scan_inputs.push_back(rest_input);
-    output_inits.push_back(MakeConstantLike(rest_input, 0));
+    if (options.is_associative) {
+      // `BuildAssociativeScanChlo` only inspects `output_inits`'s types; reuse
+      // `rest_input` to avoid emitting a dead `AllocateBuffer`.
+      output_inits.push_back(rest_input);
+    } else if (!forward) {
+      output_inits.push_back(
+          MakeUninitializedBuffer(builder, GetTensorTypeOrDie(rest_input)));
+    } else {
+      output_inits.push_back(MakeConstantLike(rest_input, 0));
+    }
   }
   llvm::append_range(rest_scan_inputs, scan_inputs.drop_front(num_scan_inputs));
 
@@ -957,6 +1063,17 @@ absl::StatusOr<DynamicMlirOpResults> BuildAssociativeScan(
 
   const llvm::ArrayRef<mlir::MlirOp> scan_inputs(op_inputs.data(),
                                                  op_inputs.size());
+  for (int64_t i = 0; i < total_inputs; ++i) {
+    const std::string_view input_kind =
+        i < num_scan_inputs ? "scan_input" : "additional_input";
+    const mlir::RankedTensorType input_type =
+        GetTensorTypeOrDie(scan_inputs[i]);
+    TT_RETURN_IF_ERROR(ValidateStaticShape(input_type, input_kind));
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+        input_type.getEncoding() == nullptr, error::kInvalidArgument)
+        << "expected unencoded " << input_kind << " type, got "
+        << FormatMlirTypeForError(input_type);
+  }
   const mlir::RankedTensorType scan_inputs0_type =
       GetTensorTypeOrDie(scan_inputs[0]);
   TT_ASSIGN_OR_RETURN(const int64_t scan_dim,
@@ -1085,11 +1202,24 @@ std::vector<at::Tensor> PyCreateScanOp(
     const auto carry_inits = inputs_ref.take_front(num_carries);
     const auto scanned_inputs = inputs_ref.drop_front(num_carries);
 
+    for (int64_t i = 0; i < num_scan_inputs; ++i) {
+      const mlir::RankedTensorType input_type =
+          GetTensorTypeOrDie(scanned_inputs[i]);
+      for (int64_t d = 1; d < input_type.getRank(); ++d) {
+        TT_RET_CHECK(!mlir::ShapedType::isDynamic(input_type.getDimSize(d)),
+                     error::kPythonNotImplementedError)
+            << "dynamic shapes are only supported along the scan dimension for "
+               "xs leaf "
+            << i;
+      }
+    }
+
     const mlir::RankedTensorType scan_inputs0_type =
         GetTensorTypeOrDie(scanned_inputs[0]);
     const int64_t seq_len = scan_inputs0_type.getDimSize(0);
-    const llvm::SmallVector<mlir::MlirOp> output_inits =
-        InitZeroOutputAccumulators(builder, main_func, num_carries, seq_len);
+    TT_ASSIGN_OR_RETURN(const llvm::SmallVector<mlir::MlirOp> output_inits,
+                        InitOutputAccumulators(builder, main_func, num_carries,
+                                               seq_len, scan_direction));
 
     // Build the while-loop body.
     auto body_builder =

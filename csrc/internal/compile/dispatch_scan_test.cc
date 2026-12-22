@@ -26,6 +26,7 @@
 #include "ATen/core/TensorBody.h"
 #include "ATen/ops/zeros.h"
 #include "absl/log/absl_check.h"
+#include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -47,6 +48,7 @@
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/eager/traversal.h"
 #include "csrc/internal/compile/compiled_mode.h"
+#include "csrc/ops/mlir_test_helper.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/python_context.h"
@@ -56,6 +58,8 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Func/IR/FuncDialect.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -237,14 +241,7 @@ static constexpr std::string_view kAddStep2DMlir = R"mlir(
 
 class DispatchScanTest : public testing::Test {
  protected:
-  DispatchScanTest() {
-    prev_mode_ = GetEagerMode();
-    // Use `kInternalCompileFxGraph` to allow us to lower to MLIR and verify the
-    // correctness of the lowering phase.
-    SetEagerMode(EagerMode::kInternalCompileFxGraph);
-  }
-
-  ~DispatchScanTest() override { SetEagerMode(prev_mode_); }
+  const ScopedEagerMode eager_mode_{EagerMode::kInternalCompileFxGraph};
 
   std::shared_ptr<ContextedModule> CreateBodyModule(std::string_view mlir_src) {
     auto context = std::make_unique<mlir::MLIRContext>();
@@ -372,9 +369,6 @@ class DispatchScanTest : public testing::Test {
       lowered.module.get().print(os, flags);
     }
   }
-
- private:
-  EagerMode prev_mode_;
 };
 
 TEST_F(DispatchScanTest, With1D) {
@@ -395,7 +389,81 @@ TEST_F(DispatchScanTest, With1D) {
   EXPECT_THAT(outputs_buf.shape().dimensions(), ElementsAre(4, 1));
 
   SCOPED_TRACE("With1D");
-  LowerAndVerify(results, {carry_init, input}, /*expected_results_size=*/2);
+  TT_ASSERT_OK_AND_ASSIGN(
+      ContextedModule ctx_mod,
+      ExtractMlirFromGraph({carry_init, input}, {results[0], results[1]},
+                           /*use_stablehlo_bounds=*/false));
+  EXPECT_EQ(CountAllocateBuffers(ctx_mod.get()), 0);
+  TT_ASSERT_OK_AND_ASSIGN(mlir::stablehlo::WhileOp while_op,
+                          GetSingleWhileOp(ctx_mod.get()));
+  EXPECT_TRUE(VerifyWhileSlotIsZeroInitialized(while_op, /*slot=*/2, {4, 1}));
+}
+
+TEST_F(DispatchScanTest, WithZeroLengthAndSingleElementAccumulatorAllocation) {
+  const std::shared_ptr<ContextedModule> body_module =
+      CreateBodyModule(kAddStepMlir);
+  const at::Tensor carry_init = MakePlaceholderI32({1});
+
+  {
+    const at::Tensor zero_input = MakePlaceholderI32({0, 1});
+    const at::Tensor zero_dummy_output = MakePlaceholderI32({0, 1});
+    for (const ScanDirection direction :
+         {ScanDirection::kForward, ScanDirection::kReverse}) {
+      const std::vector<at::Tensor> results =
+          PyCreateScanOp({carry_init}, {zero_input}, body_module, direction,
+                         {zero_dummy_output}, /*num_scan_inputs=*/1);
+      ASSERT_EQ(results.size(), 2);
+
+      TT_ASSERT_OK_AND_ASSIGN(
+          ContextedModule ctx_mod,
+          ExtractMlirFromGraph({carry_init, zero_input},
+                               {results[0], results[1]},
+                               /*use_stablehlo_bounds=*/false));
+      EXPECT_EQ(CountAllocateBuffers(ctx_mod.get()), 0);
+      int while_count = 0;
+      ctx_mod.get().walk([&](mlir::stablehlo::WhileOp) { ++while_count; });
+      EXPECT_EQ(while_count, 0);
+
+      auto main_func = ctx_mod.get().lookupSymbol<mlir::func::FuncOp>("main");
+      ASSERT_TRUE(main_func);
+      mlir::Operation* const ret_op = main_func.front().getTerminator();
+      ASSERT_EQ(ret_op->getNumOperands(), 2U);
+      auto cst = mlir::dyn_cast_or_null<mlir::stablehlo::ConstantOp>(
+          ret_op->getOperand(1).getDefiningOp());
+      ASSERT_TRUE(cst);
+      EXPECT_THAT(mlir::cast<mlir::RankedTensorType>(cst.getType()).getShape(),
+                  ElementsAre(0, 1));
+    }
+  }
+
+  {
+    const at::Tensor single_input = MakePlaceholderI32({1, 1});
+    const at::Tensor single_dummy_output = MakePlaceholderI32({1, 1});
+    for (const ScanDirection direction :
+         {ScanDirection::kForward, ScanDirection::kReverse}) {
+      const std::vector<at::Tensor> results =
+          PyCreateScanOp({carry_init}, {single_input}, body_module, direction,
+                         {single_dummy_output}, /*num_scan_inputs=*/1);
+      ASSERT_EQ(results.size(), 2);
+
+      TT_ASSERT_OK_AND_ASSIGN(
+          ContextedModule ctx_mod,
+          ExtractMlirFromGraph({carry_init, single_input},
+                               {results[0], results[1]},
+                               /*use_stablehlo_bounds=*/false));
+      TT_ASSERT_OK_AND_ASSIGN(mlir::stablehlo::WhileOp while_op,
+                              GetSingleWhileOp(ctx_mod.get()));
+      if (direction == ScanDirection::kReverse) {
+        EXPECT_GE(CountAllocateBuffers(ctx_mod.get()), 1);
+        EXPECT_TRUE(
+            VerifyWhileSlotUsesAllocateBuffer(while_op, /*slot=*/2, {1, 1}));
+      } else {
+        EXPECT_EQ(CountAllocateBuffers(ctx_mod.get()), 0);
+        EXPECT_TRUE(
+            VerifyWhileSlotIsZeroInitialized(while_op, /*slot=*/2, {1, 1}));
+      }
+    }
+  }
 }
 
 TEST_F(DispatchScanTest, StepFunctionCalleeIsImported) {
@@ -848,18 +916,13 @@ TEST_F(DispatchScanTest, DtypeMismatchError) {
 
   const LoweringResults lowered =
       LowerToMlir(deferred_op.get(), {carry_init_f32, input});
-  ASSERT_TRUE(lowered.results_or.ok());
-
-  mlir::BaseScopedDiagnosticHandler handler(lowered.context.get());
-  EXPECT_TRUE(mlir::failed(mlir::verify(*lowered.module)));
-  EXPECT_THAT(
-      handler.ConsumeStatus(),
-      StatusIs(
-          error::kPythonRuntimeError,
-          HasSubstr("expect operands to be compatible with body block return "
-                    "types but got 'tensor<i32>', 'tensor<1xf32>', "
-                    "'tensor<4x1xi32>' vs 'tensor<i32>', 'tensor<1xi32>', "
-                    "'tensor<4x1xi32>'")));
+  EXPECT_THAT(lowered.results_or,
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("expected step function argument 0 to have "
+                                 "type tensor of shape [1] and dtype int32, "
+                                 "got tensor of shape [1] and dtype float32")));
+  MaybeCheckErrorMessageFormatOrDie(lowered.results_or.status().message(),
+                                    __FILE__, __LINE__, __func__);
 }
 
 struct NumScanInputsParam {
@@ -1173,12 +1236,27 @@ TEST_F(DispatchScanTest, AssociativeScanTier2SliceInitFallback) {
                                   /*num_scan_inputs=*/1);
     ASSERT_EQ(results.size(), 1);
 
-    std::string lowered_mlir;
-    LowerAndVerify(results, {input}, /*expected_results_size=*/1,
-                   /*output_buffer_index=*/0, &lowered_mlir);
-    EXPECT_THAT(lowered_mlir, HasSubstr("chlo.scan"));
-    EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.slice"));
-    EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.concatenate"));
+    TT_ASSERT_OK_AND_ASSIGN(
+        ContextedModule ctx_mod,
+        ExtractMlirFromGraph({input}, results, /*use_stablehlo_bounds=*/false));
+    int chlo_scan_count = 0;
+    int slice_count = 0;
+    int concat_count = 0;
+    ctx_mod.get().walk([&](mlir::Operation* op) {
+      if (mlir::isa<mlir::chlo::ScanOp>(op)) {
+        ++chlo_scan_count;
+      } else if (mlir::isa<mlir::stablehlo::SliceOp>(op)) {
+        ++slice_count;
+      } else if (mlir::isa<mlir::stablehlo::ConcatenateOp>(op)) {
+        ++concat_count;
+      }
+    });
+    EXPECT_EQ(chlo_scan_count, 1);
+    EXPECT_GE(slice_count, 1);
+    EXPECT_EQ(concat_count, 1);
+    // `chlo.scan` only inspects output types and must not emit
+    // `AllocateBuffer`.
+    EXPECT_EQ(CountAllocateBuffers(ctx_mod.get()), 0);
   }
 }
 
@@ -1187,17 +1265,37 @@ TEST_F(DispatchScanTest, AssociativeScanTier2WhileFallbackWithConstants) {
   const std::shared_ptr<ContextedModule> body_module =
       CreateBodyModule(kAssociativeAffineAddCombineMlir);
 
-  const std::vector<at::Tensor> results = PyCreateAssociativeScanOp(
-      {input}, body_module, ScanDirection::kForward, /*dim=*/0,
-      /*num_scan_inputs=*/1);
-  ASSERT_EQ(results.size(), 1);
+  {
+    const std::vector<at::Tensor> results = PyCreateAssociativeScanOp(
+        {input}, body_module, ScanDirection::kForward, /*dim=*/0,
+        /*num_scan_inputs=*/1);
+    ASSERT_EQ(results.size(), 1);
 
-  std::string lowered_mlir;
-  LowerAndVerify(results, {input}, /*expected_results_size=*/1,
-                 /*output_buffer_index=*/0, &lowered_mlir);
-  EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.while"));
-  EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.slice"));
-  EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.concatenate"));
+    TT_ASSERT_OK_AND_ASSIGN(
+        ContextedModule ctx_mod,
+        ExtractMlirFromGraph({input}, results, /*use_stablehlo_bounds=*/false));
+    EXPECT_EQ(CountAllocateBuffers(ctx_mod.get()), 0);
+    TT_ASSERT_OK_AND_ASSIGN(mlir::stablehlo::WhileOp while_op,
+                            GetSingleWhileOp(ctx_mod.get()));
+    EXPECT_TRUE(VerifyWhileSlotIsZeroInitialized(while_op, /*slot=*/2, {3, 3}));
+  }
+
+  {
+    const std::vector<at::Tensor> rev_results = PyCreateAssociativeScanOp(
+        {input}, body_module, ScanDirection::kReverse, /*dim=*/0,
+        /*num_scan_inputs=*/1);
+    ASSERT_EQ(rev_results.size(), 1);
+
+    TT_ASSERT_OK_AND_ASSIGN(
+        ContextedModule rev_mod,
+        ExtractMlirFromGraph({input}, rev_results,
+                             /*use_stablehlo_bounds=*/false));
+    EXPECT_GE(CountAllocateBuffers(rev_mod.get()), 1);
+    TT_ASSERT_OK_AND_ASSIGN(mlir::stablehlo::WhileOp rev_while,
+                            GetSingleWhileOp(rev_mod.get()));
+    EXPECT_TRUE(
+        VerifyWhileSlotUsesAllocateBuffer(rev_while, /*slot=*/2, {3, 3}));
+  }
 }
 
 TEST_F(DispatchScanTest, AssociativeScanWithStaticInputsUsesWhile) {
@@ -1211,12 +1309,116 @@ TEST_F(DispatchScanTest, AssociativeScanWithStaticInputsUsesWhile) {
       /*num_scan_inputs=*/1);
   ASSERT_EQ(results.size(), 1);
 
-  std::string lowered_mlir;
-  LowerAndVerify(results, {input, static_input}, /*expected_results_size=*/1,
-                 /*output_buffer_index=*/0, &lowered_mlir);
-  EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.while"));
-  EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.slice"));
-  EXPECT_THAT(lowered_mlir, HasSubstr("stablehlo.concatenate"));
+  TT_ASSERT_OK_AND_ASSIGN(ContextedModule ctx_mod,
+                          ExtractMlirFromGraph({input, static_input}, results,
+                                               /*use_stablehlo_bounds=*/false));
+  EXPECT_EQ(CountAllocateBuffers(ctx_mod.get()), 0);
+  TT_ASSERT_OK_AND_ASSIGN(mlir::stablehlo::WhileOp while_op,
+                          GetSingleWhileOp(ctx_mod.get()));
+  EXPECT_TRUE(VerifyWhileSlotIsZeroInitialized(while_op, /*slot=*/2, {3, 3}));
+}
+
+TEST_F(DispatchScanTest,
+       AssociativeScanTier2ZeroAndSingleElementRestAllocation) {
+  {
+    constexpr std::string_view kZeroElemAssocWithStaticCombineMlir = R"mlir(
+      module {
+        func.func @main(%lhs: tensor<0xi32>, %rhs: tensor<0xi32>, %static: tensor<0xi32>) -> tensor<0xi32> {
+          %0 = stablehlo.add %lhs, %rhs : tensor<0xi32>
+          %1 = stablehlo.add %0, %static : tensor<0xi32>
+          return %1 : tensor<0xi32>
+        }
+      }
+    )mlir";
+    const at::Tensor input = MakePlaceholderI32({4, 0});
+    const at::Tensor static_input = MakePlaceholderI32({0});
+    const std::shared_ptr<ContextedModule> body_module =
+        CreateBodyModule(kZeroElemAssocWithStaticCombineMlir);
+
+    for (const ScanDirection direction :
+         {ScanDirection::kForward, ScanDirection::kReverse}) {
+      const std::vector<at::Tensor> results = PyCreateAssociativeScanOp(
+          {input, static_input}, body_module, direction, /*dim=*/0,
+          /*num_scan_inputs=*/1);
+      ASSERT_EQ(results.size(), 1);
+
+      TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef out_buf,
+                              GetBuffer(results[0]));
+      ASSERT_TRUE(out_buf.deferred_op() != nullptr);
+      const LoweringResults lowered =
+          LowerToMlir(out_buf.deferred_op().get(), {input, static_input});
+      ASSERT_TRUE(lowered.results_or.ok());
+      EXPECT_TRUE(mlir::succeeded(mlir::verify(*lowered.module)));
+      EXPECT_EQ(CountAllocateBuffers(*lowered.module), 0);
+      TT_ASSERT_OK_AND_ASSIGN(mlir::stablehlo::WhileOp while_op,
+                              GetSingleWhileOp(*lowered.module));
+      auto init_cst = mlir::dyn_cast_or_null<mlir::stablehlo::ConstantOp>(
+          while_op->getOperand(2).getDefiningOp());
+      ASSERT_TRUE(init_cst);
+      EXPECT_THAT(
+          mlir::cast<mlir::RankedTensorType>(init_cst.getType()).getShape(),
+          ElementsAre(3, 0));
+
+      TT_ASSERT_OK_AND_ASSIGN(
+          ContextedModule ctx_mod,
+          ExtractMlirFromGraph({input, static_input}, results,
+                               /*use_stablehlo_bounds=*/false));
+      EXPECT_EQ(CountAllocateBuffers(ctx_mod.get()), 0);
+      int opt_while_count = 0;
+      ctx_mod.get().walk([&](mlir::stablehlo::WhileOp) { ++opt_while_count; });
+      EXPECT_EQ(opt_while_count, 0);
+      auto main_func = ctx_mod.get().lookupSymbol<mlir::func::FuncOp>("main");
+      ASSERT_TRUE(main_func);
+      mlir::Operation* const ret_op = main_func.front().getTerminator();
+      ASSERT_EQ(ret_op->getNumOperands(), 1U);
+      auto folded_cst = mlir::dyn_cast_or_null<mlir::stablehlo::ConstantOp>(
+          ret_op->getOperand(0).getDefiningOp());
+      ASSERT_TRUE(folded_cst);
+      EXPECT_THAT(
+          mlir::cast<mlir::RankedTensorType>(folded_cst.getType()).getShape(),
+          ElementsAre(4, 0));
+    }
+  }
+
+  {
+    constexpr std::string_view kSingleElemAssocWithStaticCombineMlir = R"mlir(
+      module {
+        func.func @main(%lhs: tensor<1xi32>, %rhs: tensor<1xi32>, %static: tensor<1xi32>) -> tensor<1xi32> {
+          %0 = stablehlo.add %lhs, %rhs : tensor<1xi32>
+          %1 = stablehlo.add %0, %static : tensor<1xi32>
+          return %1 : tensor<1xi32>
+        }
+      }
+    )mlir";
+    const at::Tensor input = MakePlaceholderI32({2, 1});
+    const at::Tensor static_input = MakePlaceholderI32({1});
+    const std::shared_ptr<ContextedModule> body_module =
+        CreateBodyModule(kSingleElemAssocWithStaticCombineMlir);
+
+    for (const ScanDirection direction :
+         {ScanDirection::kForward, ScanDirection::kReverse}) {
+      const std::vector<at::Tensor> results = PyCreateAssociativeScanOp(
+          {input, static_input}, body_module, direction, /*dim=*/0,
+          /*num_scan_inputs=*/1);
+      ASSERT_EQ(results.size(), 1);
+
+      TT_ASSERT_OK_AND_ASSIGN(
+          ContextedModule ctx_mod,
+          ExtractMlirFromGraph({input, static_input}, results,
+                               /*use_stablehlo_bounds=*/false));
+      TT_ASSERT_OK_AND_ASSIGN(mlir::stablehlo::WhileOp while_op,
+                              GetSingleWhileOp(ctx_mod.get()));
+      if (direction == ScanDirection::kReverse) {
+        EXPECT_GE(CountAllocateBuffers(ctx_mod.get()), 1);
+        EXPECT_TRUE(
+            VerifyWhileSlotUsesAllocateBuffer(while_op, /*slot=*/2, {1, 1}));
+      } else {
+        EXPECT_EQ(CountAllocateBuffers(ctx_mod.get()), 0);
+        EXPECT_TRUE(
+            VerifyWhileSlotIsZeroInitialized(while_op, /*slot=*/2, {1, 1}));
+      }
+    }
+  }
 }
 
 TEST_F(DispatchScanTest, AssociativeScanUnwrapsMovedimView) {
@@ -1679,6 +1881,365 @@ TEST_F(DispatchScanTest, RepeatedDispatchReusesCachedModuleBytecode) {
       const std::shared_ptr<const std::string> assoc_bc_after,
       combine_module->GetSerializedBytecode());
   EXPECT_EQ(assoc_bc_before.get(), assoc_bc_after.get());
+}
+
+TEST_F(DispatchScanTest, PassthroughStepOutputShapeMismatchReturnsError) {
+  constexpr std::string_view kPassthroughStepMlir = R"mlir(
+    module {
+      func.func @main(%carry: tensor<1xi32>, %x: tensor<4xi32>)
+          -> (tensor<1xi32>, tensor<4xi32>) {
+        return %carry, %x : tensor<1xi32>, tensor<4xi32>
+      }
+    }
+  )mlir";
+  const std::shared_ptr<ContextedModule> body_module =
+      CreateBodyModule(kPassthroughStepMlir);
+  const at::Tensor carry_init = MakePlaceholderI32({1});
+  const at::Tensor narrow_input = MakePlaceholderI32({3, 2});
+  const at::Tensor dummy_output = MakePlaceholderI32({3, 4});
+
+  const std::vector<at::Tensor> results = PyCreateScanOp(
+      {carry_init}, {narrow_input}, body_module, ScanDirection::kForward,
+      {dummy_output}, /*num_scan_inputs=*/1);
+  ASSERT_EQ(results.size(), 2);
+
+  const absl::Status passthrough_mismatch_status =
+      ExtractMlirFromGraph({carry_init, narrow_input}, {results[0], results[1]},
+                           /*use_stablehlo_bounds=*/false)
+          .status();
+  EXPECT_THAT(
+      passthrough_mismatch_status,
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected step function argument 1 to have type")));
+  MaybeCheckErrorMessageFormatOrDie(passthrough_mismatch_status.message(),
+                                    __FILE__, __LINE__, __func__);
+
+  // Verify 0-D scalar / complex type mismatches avoid raw StableHLO type
+  // tokens (e.g. f32/i32) and satisfy ErrorFormatChecker.
+  constexpr std::string_view kScalarMismatchStepMlir = R"mlir(
+    module {
+      func.func @main(%carry: tensor<f32>, %x: tensor<complex<f32>>)
+          -> (tensor<f32>, tensor<complex<f32>>) {
+        return %carry, %x : tensor<f32>, tensor<complex<f32>>
+      }
+    }
+  )mlir";
+  const std::shared_ptr<ContextedModule> scalar_body =
+      CreateBodyModule(kScalarMismatchStepMlir);
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor scalar_carry,
+                          MakePlaceholder(Shape({}, mlir::ElementType::F32),
+                                          /*requires_grad=*/false));
+  const at::Tensor scalar_input = MakePlaceholderI32({2});
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor scalar_dummy_out,
+      MakePlaceholder(Shape({2}, mlir::ElementType::COMPLEXF32),
+                      /*requires_grad=*/false));
+  const std::vector<at::Tensor> scalar_results = PyCreateScanOp(
+      {scalar_carry}, {scalar_input}, scalar_body, ScanDirection::kForward,
+      {scalar_dummy_out}, /*num_scan_inputs=*/1);
+  ASSERT_EQ(scalar_results.size(), 2);
+  const absl::Status scalar_mismatch_status =
+      ExtractMlirFromGraph({scalar_carry, scalar_input},
+                           {scalar_results[0], scalar_results[1]},
+                           /*use_stablehlo_bounds=*/false)
+          .status();
+  EXPECT_THAT(scalar_mismatch_status,
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("expected step function argument 1 to have "
+                                 "type tensor of shape [] and dtype complex64, "
+                                 "got tensor of shape [] and dtype int32")));
+  MaybeCheckErrorMessageFormatOrDie(scalar_mismatch_status.message(), __FILE__,
+                                    __LINE__, __func__);
+
+  // Mismatched non-passthrough step function input argument must still be
+  // caught pre-clone rather than slipping past post-clone output type checks.
+  constexpr std::string_view kNonPassthroughMismatchStepMlir = R"mlir(
+    module {
+      func.func @main(%carry: tensor<1xi32>, %x: tensor<4xi32>)
+          -> (tensor<1xi32>, tensor<1xi32>) {
+        %c = stablehlo.constant dense<0> : tensor<1xi32>
+        return %c, %c : tensor<1xi32>, tensor<1xi32>
+      }
+    }
+  )mlir";
+  const std::shared_ptr<ContextedModule> non_passthrough_body =
+      CreateBodyModule(kNonPassthroughMismatchStepMlir);
+  const std::vector<at::Tensor> non_passthrough_results =
+      PyCreateScanOp({carry_init}, {narrow_input}, non_passthrough_body,
+                     ScanDirection::kForward, {MakePlaceholderI32({3, 1})},
+                     /*num_scan_inputs=*/1);
+  ASSERT_EQ(non_passthrough_results.size(), 2);
+  const absl::Status non_passthrough_mismatch_status =
+      ExtractMlirFromGraph(
+          {carry_init, narrow_input},
+          {non_passthrough_results[0], non_passthrough_results[1]},
+          /*use_stablehlo_bounds=*/false)
+          .status();
+  EXPECT_THAT(non_passthrough_mismatch_status,
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("expected step function argument 1 to have "
+                                 "type tensor of shape [4] and dtype int32, "
+                                 "got tensor of shape [2] and dtype int32")));
+  MaybeCheckErrorMessageFormatOrDie(non_passthrough_mismatch_status.message(),
+                                    __FILE__, __LINE__, __func__);
+}
+
+TEST_F(DispatchScanTest, DynamicScanShapesReturnInvalidArgument) {
+  const std::shared_ptr<ContextedModule> body_module =
+      CreateBodyModule(kAddStepMlir);
+  const at::Tensor carry_init = MakePlaceholderI32({1});
+
+  // 0. Carry-only scan (num_outputs == 0) over a bounded-dynamic sequence
+  // dimension lowers cleanly without tripping output-accumulator checks.
+  {
+    constexpr std::string_view kCarryOnlyStepMlir = R"mlir(
+      module {
+        func.func @main(%carry: tensor<1xi32>, %x: tensor<1xi32>)
+            -> tensor<1xi32> {
+          %sum = stablehlo.add %carry, %x : tensor<1xi32>
+          return %sum : tensor<1xi32>
+        }
+      }
+    )mlir";
+    const std::shared_ptr<ContextedModule> carry_only_body =
+        CreateBodyModule(kCarryOnlyStepMlir);
+    TT_ASSERT_OK_AND_ASSIGN(
+        const at::Tensor dyn_input,
+        MakePlaceholder(Shape({4, 1}, mlir::ElementType::I32, {{0, 2, 4}}),
+                        /*requires_grad=*/false));
+    const std::vector<at::Tensor> carry_only_results =
+        PyCreateScanOp({carry_init}, {dyn_input}, carry_only_body,
+                       ScanDirection::kForward, {}, /*num_scan_inputs=*/1);
+    ASSERT_EQ(carry_only_results.size(), 1);
+    EXPECT_THAT(
+        ExtractMlirFromGraph({carry_init, dyn_input}, {carry_only_results[0]},
+                             /*use_stablehlo_bounds=*/true)
+            .status(),
+        absl_testing::IsOk());
+  }
+
+  // 1. Bounded-dynamic sequence length in ordinary scan with outputs.
+  {
+    TT_ASSERT_OK_AND_ASSIGN(
+        const at::Tensor dyn_input,
+        MakePlaceholder(Shape({4, 1}, mlir::ElementType::I32, {{0, 2, 4}}),
+                        /*requires_grad=*/false));
+    const at::Tensor dummy_output = MakePlaceholderI32({4, 1});
+    const std::vector<at::Tensor> results = PyCreateScanOp(
+        {carry_init}, {dyn_input}, body_module, ScanDirection::kForward,
+        {dummy_output}, /*num_scan_inputs=*/1);
+    ASSERT_EQ(results.size(), 2);
+    const absl::Status status =
+        ExtractMlirFromGraph({carry_init, dyn_input}, {results[0], results[1]},
+                             /*use_stablehlo_bounds=*/true)
+            .status();
+    EXPECT_THAT(
+        status,
+        StatusIs(error::kInvalidArgument,
+                 HasSubstr("expected scan sequence dimension to be static, "
+                           "got dynamic")));
+    MaybeCheckErrorMessageFormatOrDie(status.message(), __FILE__, __LINE__,
+                                      __func__);
+  }
+
+  // 2. Dynamic step function result type in ordinary scan.
+  {
+    constexpr std::string_view kDynamicResultStepMlir = R"mlir(
+      module {
+        func.func @main(%carry: tensor<1xi32>, %x: tensor<1xi32>)
+            -> (tensor<1xi32>, tensor<?xi32>) {
+          %c = stablehlo.constant dense<1> : tensor<i32>
+          %dyn = stablehlo.set_dimension_size %x, %c, dim = 0
+              : (tensor<1xi32>, tensor<i32>) -> tensor<?xi32>
+          return %carry, %dyn : tensor<1xi32>, tensor<?xi32>
+        }
+      }
+    )mlir";
+    const auto [input, unused_carry, dummy_output, dyn_body_module] =
+        GetStandard1DInputs(kDynamicResultStepMlir);
+    (void)unused_carry;
+    const std::vector<at::Tensor> results = PyCreateScanOp(
+        {carry_init}, {input}, dyn_body_module, ScanDirection::kForward,
+        {dummy_output}, /*num_scan_inputs=*/1);
+    ASSERT_EQ(results.size(), 2);
+    const absl::Status status =
+        ExtractMlirFromGraph({carry_init, input}, {results[0], results[1]},
+                             /*use_stablehlo_bounds=*/false)
+            .status();
+    EXPECT_THAT(status,
+                StatusIs(error::kInvalidArgument,
+                         HasSubstr("expected statically shaped step function "
+                                   "output type, got tensor of shape [dyn] and "
+                                   "dtype int32")));
+    MaybeCheckErrorMessageFormatOrDie(status.message(), __FILE__, __LINE__,
+                                      __func__);
+  }
+
+  // 3. Bounded-dynamic sequence length in associative scan.
+  {
+    TT_ASSERT_OK_AND_ASSIGN(
+        const at::Tensor dyn_assoc_input,
+        MakePlaceholder(Shape({4, 3}, mlir::ElementType::I32, {{0, 2, 4}}),
+                        /*requires_grad=*/false));
+    const std::shared_ptr<ContextedModule> combine_module =
+        CreateBodyModule(kAssociativeAddCombineMlir);
+    const std::vector<at::Tensor> results = PyCreateAssociativeScanOp(
+        {dyn_assoc_input}, combine_module, ScanDirection::kForward, /*dim=*/0,
+        /*num_scan_inputs=*/1);
+    ASSERT_EQ(results.size(), 1);
+    const absl::Status status =
+        ExtractMlirFromGraph({dyn_assoc_input}, results,
+                             /*use_stablehlo_bounds=*/true)
+            .status();
+    EXPECT_THAT(
+        status,
+        StatusIs(error::kInvalidArgument,
+                 HasSubstr("expected all dimensions of the scan_input tensor "
+                           "to be static, got")));
+    MaybeCheckErrorMessageFormatOrDie(status.message(), __FILE__, __LINE__,
+                                      __func__);
+  }
+
+  // 4. Encoded static step function output type (0-D tensor ensures
+  // FormatMlirTypeForError satisfies ValidateNoStableHloTypeName).
+  {
+    constexpr std::string_view kEncodedResultStepMlir = R"mlir(
+      module {
+        func.func @main(%carry: tensor<1xi32>, %x: tensor<1xi32>)
+            -> (tensor<1xi32>, tensor<f32, #stablehlo.type_extensions<bounds = []>>) {
+          %c = stablehlo.constant dense<0.0> : tensor<f32>
+          %e = builtin.unrealized_conversion_cast %c
+              : tensor<f32> to tensor<f32, #stablehlo.type_extensions<bounds = []>>
+          return %carry, %e : tensor<1xi32>, tensor<f32, #stablehlo.type_extensions<bounds = []>>
+        }
+      }
+    )mlir";
+    const auto [input, unused_carry, dummy_output, encoded_body_module] =
+        GetStandard1DInputs(kEncodedResultStepMlir);
+    (void)unused_carry;
+    const std::vector<at::Tensor> results = PyCreateScanOp(
+        {carry_init}, {input}, encoded_body_module, ScanDirection::kForward,
+        {dummy_output}, /*num_scan_inputs=*/1);
+    ASSERT_EQ(results.size(), 2);
+    const absl::Status status =
+        ExtractMlirFromGraph({carry_init, input}, {results[0], results[1]},
+                             /*use_stablehlo_bounds=*/false)
+            .status();
+    EXPECT_THAT(status,
+                StatusIs(error::kInvalidArgument,
+                         HasSubstr("expected unencoded step function output "
+                                   "type, got tensor of shape [] and dtype "
+                                   "float32 (encoded)")));
+    MaybeCheckErrorMessageFormatOrDie(status.message(), __FILE__, __LINE__,
+                                      __func__);
+  }
+
+  // 5. Bounded-dynamic additional_input in associative scan.
+  {
+    const at::Tensor static_assoc_input = MakePlaceholderI32({4, 3});
+    TT_ASSERT_OK_AND_ASSIGN(
+        const at::Tensor dyn_additional_input,
+        MakePlaceholder(Shape({3}, mlir::ElementType::I32, {{0, 2, 3}}),
+                        /*requires_grad=*/false));
+    const std::shared_ptr<ContextedModule> extra_combine_module =
+        CreateBodyModule(kAssociativeAddWithStaticInputCombineMlir);
+    const std::vector<at::Tensor> results = PyCreateAssociativeScanOp(
+        {static_assoc_input, dyn_additional_input}, extra_combine_module,
+        ScanDirection::kForward, /*dim=*/0, /*num_scan_inputs=*/1);
+    ASSERT_EQ(results.size(), 1);
+    const absl::Status status =
+        ExtractMlirFromGraph({static_assoc_input, dyn_additional_input},
+                             results, /*use_stablehlo_bounds=*/true)
+            .status();
+    EXPECT_THAT(
+        status,
+        StatusIs(error::kInvalidArgument,
+                 HasSubstr("expected all dimensions of the additional_input "
+                           "tensor to be static, got")));
+    MaybeCheckErrorMessageFormatOrDie(status.message(), __FILE__, __LINE__,
+                                      __func__);
+  }
+}
+
+TEST_F(DispatchScanTest,
+       OrdinaryScanReverseAndEmptyInnerDimHandleAllocateBuffer) {
+  const std::shared_ptr<ContextedModule> body_module =
+      CreateBodyModule(kAddStepMlir);
+  const at::Tensor carry_init = MakePlaceholderI32({1});
+  const at::Tensor input = MakePlaceholderI32({4, 1});
+  const at::Tensor dummy_output = MakePlaceholderI32({4, 1});
+
+  const std::vector<at::Tensor> rev_results = PyCreateScanOp(
+      {carry_init}, {input}, body_module, ScanDirection::kReverse,
+      {dummy_output}, /*num_scan_inputs=*/1);
+  ASSERT_EQ(rev_results.size(), 2);
+  TT_ASSERT_OK_AND_ASSIGN(ContextedModule rev_mod,
+                          ExtractMlirFromGraph({carry_init, input},
+                                               {rev_results[0], rev_results[1]},
+                                               /*use_stablehlo_bounds=*/false));
+  EXPECT_GE(CountAllocateBuffers(rev_mod.get()), 1);
+  TT_ASSERT_OK_AND_ASSIGN(mlir::stablehlo::WhileOp rev_while,
+                          GetSingleWhileOp(rev_mod.get()));
+  EXPECT_TRUE(VerifyWhileSlotUsesAllocateBuffer(rev_while, /*slot=*/2, {4, 1}));
+
+  constexpr std::string_view kEmptyInnerStepMlir = R"mlir(
+    module {
+      func.func @main(%carry: tensor<0xi32>, %x: tensor<0xi32>)
+          -> (tensor<0xi32>, tensor<0xi32>) {
+        return %carry, %x : tensor<0xi32>, tensor<0xi32>
+      }
+    }
+  )mlir";
+  const std::shared_ptr<ContextedModule> empty_body_module =
+      CreateBodyModule(kEmptyInnerStepMlir);
+  const at::Tensor empty_carry = MakePlaceholderI32({0});
+  const at::Tensor empty_input = MakePlaceholderI32({4, 0});
+  const at::Tensor empty_dummy_output = MakePlaceholderI32({4, 0});
+  for (const ScanDirection direction :
+       {ScanDirection::kForward, ScanDirection::kReverse}) {
+    const std::vector<at::Tensor> empty_results =
+        PyCreateScanOp({empty_carry}, {empty_input}, empty_body_module,
+                       direction, {empty_dummy_output}, /*num_scan_inputs=*/1);
+    ASSERT_EQ(empty_results.size(), 2);
+    TT_ASSERT_OK_AND_ASSIGN(
+        ContextedModule empty_mod,
+        ExtractMlirFromGraph({empty_carry, empty_input},
+                             {empty_results[0], empty_results[1]},
+                             /*use_stablehlo_bounds=*/false));
+    EXPECT_EQ(CountAllocateBuffers(empty_mod.get()), 0);
+  }
+}
+
+TEST_F(DispatchScanTest, ReverseAssociativeScanRejectsNarrowCarryResult) {
+  constexpr std::string_view kNarrowCarryCombineMlir = R"mlir(
+    module {
+      func.func @main(%lhs: tensor<4xi32>, %rhs: tensor<4xi32>)
+          -> tensor<2xi32> {
+        %c = stablehlo.constant dense<0> : tensor<2xi32>
+        %s = stablehlo.slice %lhs [0:2] : (tensor<4xi32>) -> tensor<2xi32>
+        %sum = stablehlo.add %s, %c : tensor<2xi32>
+        return %sum : tensor<2xi32>
+      }
+    }
+  )mlir";
+  const std::shared_ptr<ContextedModule> body_module =
+      CreateBodyModule(kNarrowCarryCombineMlir);
+  const at::Tensor input = MakePlaceholderI32({4, 4});
+  const std::vector<at::Tensor> results = PyCreateAssociativeScanOp(
+      {input}, body_module, ScanDirection::kReverse, /*dim=*/0,
+      /*num_scan_inputs=*/1);
+  ASSERT_EQ(results.size(), 1);
+  const absl::Status status =
+      ExtractMlirFromGraph({input}, results, /*use_stablehlo_bounds=*/false)
+          .status();
+  EXPECT_THAT(status,
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("expected step function carry result 0 to "
+                                 "have type tensor of shape [4] and dtype "
+                                 "int32, got tensor of shape [2] and dtype "
+                                 "int32")));
+  MaybeCheckErrorMessageFormatOrDie(status.message(), __FILE__, __LINE__,
+                                    __func__);
 }
 
 }  // namespace

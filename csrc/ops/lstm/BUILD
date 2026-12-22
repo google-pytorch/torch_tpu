@@ -95,6 +95,7 @@ torch_tpu_cc_test(
         "//csrc/common:utils",
         "//csrc/eager:eager_mode",
         "//csrc/internal/compile:compiled_mode",
+        "//csrc/ops:mlir_test_helper",
         "//shims/torch:aten_headers",
         "//shims/torch/c10/util:base_headers",
         "@com_google_absl//absl/log:absl_check",

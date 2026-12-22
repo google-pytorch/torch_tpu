@@ -3317,6 +3317,163 @@ Please use clone() or contiguous() to copy the tensor before writing""",
         carry, _ = torch.ops.higher_order.scan(gm, [init], [xs], [])
         carry.cpu()
 
+  @et.why_tpu_only("TPU scan has limited support for bounded dynamic shapes.")
+  def test_scan_dynamic_inputs_unsupported(self):
+    """Tests unsupported dynamic scan inputs are rejected."""
+
+    class Step(torch.nn.Module):
+
+      def forward(self, carry: torch.Tensor, x: torch.Tensor):
+        return carry + x, carry + x
+
+    device = et.device()
+
+    with self.subTest("compiled_dynamic_scan_dim"):
+      gm = torch.fx.symbolic_trace(Step())
+
+      def compiled_fn(init_t, xs_t):
+        return torch.ops.higher_order.scan(gm, [init_t], [xs_t], [])
+
+      init = torch.zeros((2,), dtype=torch.float32, device=device)
+      xs = torch.ones((4, 2), dtype=torch.float32, device=device)
+      torch._dynamo.reset()
+      torch._dynamo.mark_dynamic(xs, 0, min=2, max=8)
+      compiled = torch.compile(compiled_fn, backend="tpu", fullgraph=True)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu=re.compile(
+              r"torch\.ops\.higher_order\.scan\(\): dynamic shapes are not"
+              r" supported for xs leaf 0.*",
+              re.DOTALL,
+          ),
+      ):
+        compiled(init, xs)
+
+    with self.subTest("deferred_dynamic_scan_dim"):
+      gm = torch.fx.symbolic_trace(Step())
+      init = torch.zeros((2,), dtype=torch.float32, device=device)
+      xs = dynamism.mark_dynamic(
+          torch.ones((4, 2), dtype=torch.float32, device=device), 0, 2, 8
+      )
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""torch.ops.higher_order.scan(): dynamic shapes are not supported for xs leaf 0""",
+      ):
+        with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+          torch.ops.higher_order.scan(gm, [init], [xs], [])
+
+    with self.subTest("dynamic_carry_dim"):
+      gm = torch.fx.symbolic_trace(Step())
+      init = dynamism.mark_dynamic(
+          torch.zeros((2,), dtype=torch.float32, device=device), 0, 2, 4
+      )
+      xs = torch.ones((4, 2), dtype=torch.float32, device=device)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""torch.ops.higher_order.scan(): dynamic shapes are not supported for init leaf 0""",
+      ):
+        with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+          torch.ops.higher_order.scan(gm, [init], [xs], [])
+
+    with self.subTest("dynamic_additional_input_dim"):
+
+      class ExtraStep(torch.nn.Module):
+
+        def forward(
+            self, carry: torch.Tensor, x: torch.Tensor, scale: torch.Tensor
+        ):
+          return carry + x * scale, carry + x
+
+      gm = torch.fx.symbolic_trace(ExtraStep())
+      init = torch.zeros((2,), dtype=torch.float32, device=device)
+      xs = torch.ones((4, 2), dtype=torch.float32, device=device)
+      scale = dynamism.mark_dynamic(
+          torch.ones((2,), dtype=torch.float32, device=device), 0, 2, 4
+      )
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""torch.ops.higher_order.scan(): dynamic shapes are not supported for additional_inputs leaf 0""",
+      ):
+        with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+          torch.ops.higher_order.scan(gm, [init], [xs], [scale])
+
+    with self.subTest("carry_only_dynamic_non_scan_dim"):
+
+      class CarryOnlyStep(torch.nn.Module):
+
+        def forward(self, carry: torch.Tensor, x: torch.Tensor):
+          return carry + x
+
+      carry_gm = torch.fx.symbolic_trace(CarryOnlyStep())
+      init = torch.zeros((2,), dtype=torch.float32, device=device)
+      xs = dynamism.mark_dynamic(
+          torch.ones((4, 2), dtype=torch.float32, device=device), 1, 2, 4
+      )
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""create_scan_op(): dynamic shapes are only supported along the scan dimension for xs leaf 0""",
+      ):
+        with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+          (final_carry,) = torch.ops.higher_order.scan(
+              carry_gm, [init], [xs], []
+          )
+          _ = final_carry.cpu()
+
+    with self.subTest("associative_scan_dynamic_input"):
+      dyn_x = dynamism.mark_dynamic(
+          torch.ones((4, 2), dtype=torch.float32, device=device), 0, 2, 8
+      )
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""torch.ops.higher_order.associative_scan(): dynamic shapes are not supported for xs leaf 0""",
+      ):
+        torch._higher_order_ops.associative_scan(lambda a, b: a + b, dyn_x, 0)
+
+    with self.subTest("compiled_associative_scan_dynamic_input"):
+
+      def compiled_assoc_fn(xs_t):
+        return torch._higher_order_ops.associative_scan(
+            lambda a, b: a + b, xs_t, 0
+        )
+
+      xs = torch.ones((4, 2), dtype=torch.float32, device=device)
+      torch._dynamo.reset()
+      torch._dynamo.mark_dynamic(xs, 0, min=2, max=8)
+      compiled = torch.compile(compiled_assoc_fn, backend="tpu", fullgraph=True)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu=re.compile(
+              r"torch\.ops\.higher_order\.associative_scan\(\): dynamic shapes"
+              r" are not supported for xs leaf 0.*",
+              re.DOTALL,
+          ),
+      ):
+        compiled(xs)
+
+    with self.subTest("associative_scan_dynamic_additional_input"):
+
+      class AssocCombine(torch.nn.Module):
+
+        def forward(
+            self,
+            a: torch.Tensor,
+            b: torch.Tensor,
+            scale_t: torch.Tensor,
+        ):
+          return [a + b + scale_t.sum()]
+
+      combine_gm = torch.fx.symbolic_trace(AssocCombine())
+      xs = torch.ones((4, 2), dtype=torch.float32, device=device)
+      scale = dynamism.mark_dynamic(
+          torch.ones((2,), dtype=torch.float32, device=device), 0, 2, 4
+      )
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""torch.ops.higher_order.associative_scan(): dynamic shapes are not supported for additional_inputs leaf 0""",
+      ):
+        with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+          torch.ops.higher_order.associative_scan(combine_gm, [xs], [scale])
+
   @et.why_tpu_only("TPU while_loop v1 does not support RNG inside cond_fn.")
   def test_while_loop_rng_in_cond_fn(self):
     step = torch.tensor(0, dtype=torch.int32, device=et.device())
@@ -4614,6 +4771,23 @@ module {
             0,
             False,
         )
+
+  @et.why_tpu_only(
+      "Zero-stride (1 << 31) log_probs expansion exercises TPU ctc_loss"
+      " signed i32 sequence-length limit without allocating."
+  )
+  def test_ctc_loss_input_sequence_length_exceeds_int32_max(self):
+    log_probs = torch.zeros(1, 1, 2, device=et.device()).expand(1 << 31, 1, 2)
+    targets = torch.zeros((1, 1), dtype=torch.int32, device=et.device())
+    input_lengths = torch.tensor([1], dtype=torch.int32, device=et.device())
+    target_lengths = torch.tensor([1], dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""ctc_loss(): expected input sequence length to be <= 2147483647, got 2147483648""",
+    ):
+      torch.ops.aten.ctc_loss.Tensor(
+          log_probs, targets, input_lengths, target_lengths, 0, 0, False
+      )
 
   @et.why_tpu_only("TODO: investigate why this is TPU-only.")
   def test_rng_validate_device_index_error(self):

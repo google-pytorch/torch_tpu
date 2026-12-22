@@ -75,6 +75,7 @@
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 #include "torch/csrc/autograd/custom_function.h"
+#include "torch/csrc/autograd/function_hook.h"
 #include "torch/csrc/autograd/functions/utils.h"
 #include "torch/headeronly/core/ScalarType.h"
 
@@ -1199,9 +1200,9 @@ GruLayerOutputs BuildGruForwardRemainder(
 //   2. Initializes while loop carry state:
 //      - step_idx (i64 scalar initialized to 0)
 //      - curr_h (initialized to h_init [B, H])
-//      - y_chunked (initialized to zero tensor [chunked_steps, B, H])
-//      - optional act_chunked (initialized to zero tensor [chunked_steps, B,
-//      4*H])
+//      - y_chunked (uninitialized buffer [chunked_steps, B, H])
+//      - optional act_chunked (uninitialized buffer [chunked_steps, B, 4*H],
+//        when cache_activations is true)
 //   3. Builds WhileOp condition block: step_idx < chunked_steps.
 //   4. Builds WhileOp body block:
 //      - Dynamically slices a chunk of k=8 timesteps from x_proj using
@@ -1272,39 +1273,31 @@ GruLayerOutputs BuildGruLayerForward(
   const mlir::RankedTensorType y_type =
       mlir::RankedTensorType::get(y_chunk_shape, out_elem_type);
 
-  mlir::MlirOp zero_scalar = MakeScalarConstant(builder, 0.0f, out_elem_type);
-  mlir::MlirOp y_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
+  mlir::MlirOp y_init = MakeUninitializedBuffer(builder, y_type);
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
-  // Step 3: Initialize activation cache buffer [chunked_steps, batch, 4*hidden]
-  // if training
-  const mlir::Type acc_elem_type = GetTensorTypeOrDie(h_init).getElementType();
-  const llvm::SmallVector<int64_t, 3> act_chunk_shape =
-      batch_first
-          ? llvm::SmallVector<int64_t, 3>{batch, chunked_steps, 4 * hidden}
-          : llvm::SmallVector<int64_t, 3>{chunked_steps, batch, 4 * hidden};
-  const mlir::RankedTensorType act_type =
-      mlir::RankedTensorType::get(act_chunk_shape, acc_elem_type);
-  mlir::MlirOp zero_acc_scalar =
-      MakeScalarConstant(builder, 0.0f, acc_elem_type);
-  mlir::MlirOp act_init =
-      mlir::stablehlo::BroadcastInDim(act_type, zero_acc_scalar, {});
-
-  // Step 4: Assemble while loop carried types and initial operand values
-  llvm::SmallVector<mlir::Type> loop_types;
-  llvm::SmallVector<mlir::Value> loop_inits;
+  // Step 3: Assemble while loop carried types and initial operand values (and
+  // allocate activation cache buffer [chunked_steps, batch, 4*hidden] only if
+  // caching activations).
+  llvm::SmallVector<mlir::Type> loop_types = {i64_scalar_type, h_init.getType(),
+                                              y_type};
+  llvm::SmallVector<mlir::Value> loop_inits = {
+      step_idx_init.getValue(), h_init.getValue(), y_init.getValue()};
   if (cache_activations) {
-    loop_types = {i64_scalar_type, h_init.getType(), y_type, act_type};
-    loop_inits = {step_idx_init.getValue(), h_init.getValue(),
-                  y_init.getValue(), act_init.getValue()};
-  } else {
-    loop_types = {i64_scalar_type, h_init.getType(), y_type};
-    loop_inits = {step_idx_init.getValue(), h_init.getValue(),
-                  y_init.getValue()};
+    const mlir::Type acc_elem_type =
+        GetTensorTypeOrDie(h_init).getElementType();
+    const llvm::SmallVector<int64_t, 3> act_chunk_shape =
+        batch_first
+            ? llvm::SmallVector<int64_t, 3>{batch, chunked_steps, 4 * hidden}
+            : llvm::SmallVector<int64_t, 3>{chunked_steps, batch, 4 * hidden};
+    const mlir::RankedTensorType act_type =
+        mlir::RankedTensorType::get(act_chunk_shape, acc_elem_type);
+    mlir::MlirOp act_init = MakeUninitializedBuffer(builder, act_type);
+    loop_types.push_back(act_type);
+    loop_inits.push_back(act_init.getValue());
   }
 
-  // Step 5: Construct stablehlo::WhileOp for chunked forward recurrence
+  // Step 4: Construct stablehlo::WhileOp for chunked forward recurrence
   auto while_op =
       mlir::stablehlo::WhileOp::create(op_builder, loc, loop_types, loop_inits);
 
@@ -1891,9 +1884,7 @@ GruLayerOutputs BuildGruPipelinedWavefrontForward(
   const mlir::RankedTensorType y_type =
       mlir::RankedTensorType::get(y_chunk_shape, out_elem_type);
 
-  mlir::MlirOp zero_scalar = MakeScalarConstant(builder, 0.0f, out_elem_type);
-  mlir::MlirOp y_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
+  mlir::MlirOp y_init = MakeUninitializedBuffer(builder, y_type);
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
   // Assemble loop carry types: step_idx, h[0]..h[L-1], y_chunked
@@ -2648,50 +2639,34 @@ GruBidirLayerOutputs BuildGruBidirChunkedForward(
   const mlir::RankedTensorType y_type =
       mlir::RankedTensorType::get(y_chunk_shape, out_elem_type);
 
-  mlir::MlirOp zero_scalar = MakeScalarConstant(builder, 0.0f, out_elem_type);
-  mlir::MlirOp y_fwd_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
-  mlir::MlirOp y_rev_init =
-      mlir::stablehlo::BroadcastInDim(y_type, zero_scalar, {});
+  mlir::MlirOp y_fwd_init = MakeUninitializedBuffer(builder, y_type);
+  mlir::MlirOp y_rev_init = MakeUninitializedBuffer(builder, y_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
-  // Initialize activation buffers [chunked_steps, batch, 4*hidden] if training
-  const mlir::Type acc_elem_type =
-      GetTensorTypeOrDie(h_init_fwd).getElementType();
-  const llvm::SmallVector<int64_t, 3> act_chunk_shape =
-      batch_first
-          ? llvm::SmallVector<int64_t, 3>{batch, chunked_steps, 4 * hidden}
-          : llvm::SmallVector<int64_t, 3>{chunked_steps, batch, 4 * hidden};
-  const mlir::RankedTensorType act_type =
-      mlir::RankedTensorType::get(act_chunk_shape, acc_elem_type);
-  mlir::MlirOp zero_acc_scalar =
-      MakeScalarConstant(builder, 0.0f, acc_elem_type);
-  mlir::MlirOp act_fwd_init =
-      mlir::stablehlo::BroadcastInDim(act_type, zero_acc_scalar, {});
-  mlir::MlirOp act_rev_init =
-      mlir::stablehlo::BroadcastInDim(act_type, zero_acc_scalar, {});
-
-  llvm::SmallVector<mlir::Type> loop_types;
-  llvm::SmallVector<mlir::Value> loop_inits;
+  // Assemble while loop carried types and initial operand values (allocating
+  // activation buffers [chunked_steps, batch, 4*hidden] only if caching).
+  llvm::SmallVector<mlir::Type> loop_types = {
+      i64_scalar_type, h_init_fwd.getType(), h_init_rev.getType(), y_type,
+      y_type};
+  llvm::SmallVector<mlir::Value> loop_inits = {
+      step_idx_init.getValue(), h_init_fwd.getValue(), h_init_rev.getValue(),
+      y_fwd_init.getValue(), y_rev_init.getValue()};
   if (cache_activations) {
-    loop_types = {i64_scalar_type,
-                  h_init_fwd.getType(),
-                  h_init_rev.getType(),
-                  y_type,
-                  y_type,
-                  act_type,
-                  act_type};
-    loop_inits = {step_idx_init.getValue(), h_init_fwd.getValue(),
-                  h_init_rev.getValue(),    y_fwd_init.getValue(),
-                  y_rev_init.getValue(),    act_fwd_init.getValue(),
-                  act_rev_init.getValue()};
-  } else {
-    loop_types = {i64_scalar_type, h_init_fwd.getType(), h_init_rev.getType(),
-                  y_type, y_type};
-    loop_inits = {step_idx_init.getValue(), h_init_fwd.getValue(),
-                  h_init_rev.getValue(), y_fwd_init.getValue(),
-                  y_rev_init.getValue()};
+    const mlir::Type acc_elem_type =
+        GetTensorTypeOrDie(h_init_fwd).getElementType();
+    const llvm::SmallVector<int64_t, 3> act_chunk_shape =
+        batch_first
+            ? llvm::SmallVector<int64_t, 3>{batch, chunked_steps, 4 * hidden}
+            : llvm::SmallVector<int64_t, 3>{chunked_steps, batch, 4 * hidden};
+    const mlir::RankedTensorType act_type =
+        mlir::RankedTensorType::get(act_chunk_shape, acc_elem_type);
+    mlir::MlirOp act_fwd_init = MakeUninitializedBuffer(builder, act_type);
+    mlir::MlirOp act_rev_init = MakeUninitializedBuffer(builder, act_type);
+    loop_types.push_back(act_type);
+    loop_types.push_back(act_type);
+    loop_inits.push_back(act_fwd_init.getValue());
+    loop_inits.push_back(act_rev_init.getValue());
   }
 
   // Construct stablehlo::WhileOp for chunked bidirectional forward
@@ -3587,7 +3562,7 @@ GruLayerBackwardOutputs ComputeLayerBackwardChunked(
                   : mlir::RankedTensorType::get({chunked_steps, batch, in_dim},
                                                 acc_dtype);
   mlir::MlirOp grad_x_chunked_init =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -4765,9 +4740,9 @@ GruBidirLayerBackwardOutputs ComputeBidirLayerBackwardChunked(
                   : mlir::RankedTensorType::get({chunked_steps, batch, in_dim},
                                                 acc_dtype);
   mlir::MlirOp grad_x_fwd_chunked_init =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
   mlir::MlirOp grad_x_rev_chunked_init =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -5629,7 +5604,7 @@ GruMultiLayerBackwardOutputs BuildGruPipelinedWavefrontBackward(
                   : mlir::RankedTensorType::get(
                         {chunked_steps, batch, input_size}, acc_elem_type);
   mlir::MlirOp grad_x_chunked_init =
-      mlir::stablehlo::BroadcastInDim(grad_x_chunked_type, zero_scalar, {});
+      MakeUninitializedBuffer(builder, grad_x_chunked_type);
 
   mlir::MlirOp step_idx_init = MakeScalarConstant(builder, 0, i64);
 
@@ -6287,7 +6262,8 @@ GruReconstructedForwardData ReconstructGruForwardPass(
     const mlir::stablehlo::DotDimensionNumbersAttr ih_dot_dims,
     const mlir::stablehlo::DotDimensionNumbersAttr hh_dot_dims,
     const mlir::ElementType acc_dtype, ToOutFn to_out, ToAccFn to_acc,
-    const mlir::stablehlo::Precision current_precision) {
+    const mlir::stablehlo::Precision current_precision,
+    const bool has_cached_acts) {
   GruReconstructedForwardData fwd_data;
   fwd_data.layer_inputs.resize(num_layers);
   fwd_data.layer_outputs.resize(num_layers);
@@ -6303,25 +6279,25 @@ GruReconstructedForwardData ReconstructGruForwardPass(
           builder, curr_fwd_in, builder_inputs, params_offset, params_per_layer,
           l, ih_dot_dims, hh_dot_dims, acc_dtype, current_precision, has_biases,
           hx_val, batch, hidden, seq_len, batch_first, to_out, to_acc,
-          /*cache_activations=*/true);
+          /*cache_activations=*/!has_cached_acts);
 
       fwd_data.layer_outputs[l] = l_out.layer_output_seq;
-      if (cached_acts_offset + l < builder_inputs.size()) {
+      if (has_cached_acts) {
         fwd_data.fwd_cached_acts[l] = builder_inputs[cached_acts_offset + l];
       } else if (l_out.cached_acts.has_value()) {
         fwd_data.fwd_cached_acts[l] = *l_out.cached_acts;
       }
       curr_fwd_in = l_out.layer_output_seq;
     } else {
+      const size_t act_idx = 2 * l;
       GruBidirLayerOutputs bidir_out = EvaluateGruBidirLayerForward(
           builder, curr_fwd_in, builder_inputs, params_offset, params_per_layer,
           params_per_direction, l, ih_dot_dims, hh_dot_dims, acc_dtype,
           current_precision, has_biases, hx_val, batch, hidden, seq_len,
-          batch_first, to_out, to_acc, /*cache_activations=*/true);
+          batch_first, to_out, to_acc, /*cache_activations=*/!has_cached_acts);
 
       fwd_data.layer_outputs[l] = bidir_out.layer_output_seq;
-      const size_t act_idx = 2 * l;
-      if (cached_acts_offset + act_idx + 1 < builder_inputs.size()) {
+      if (has_cached_acts) {
         fwd_data.fwd_cached_acts[act_idx] =
             builder_inputs[cached_acts_offset + act_idx];
         fwd_data.fwd_cached_acts[act_idx + 1] =
@@ -6612,6 +6588,25 @@ absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildGruBackwardShloGraph(
   const size_t params_offset = 4;
   const size_t cached_acts_offset =
       params_offset + (num_layers * params_per_layer);
+  const size_t expected_cached_acts =
+      static_cast<size_t>(num_layers * num_directions);
+  const size_t trailing_count = has_dropout ? 1 : 0;
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+      builder_inputs.size() >= cached_acts_offset + trailing_count,
+      error::kInvalidArgument)
+      << "expected at least " << (cached_acts_offset + trailing_count)
+      << " inputs, got " << builder_inputs.size();
+  const size_t cached_acts_count =
+      builder_inputs.size() - cached_acts_offset - trailing_count;
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+      cached_acts_count == expected_cached_acts ||
+          (!has_dropout && cached_acts_count == 0),
+      error::kInvalidArgument)
+      << "expected "
+      << (has_dropout ? absl::StrCat(expected_cached_acts)
+                      : absl::StrCat("0 or ", expected_cached_acts))
+      << " cached activation inputs, got " << cached_acts_count;
+  const bool has_cached_acts = (cached_acts_count == expected_cached_acts);
 
   mlir::MLIRContext& ctx = builder.getContext();
   mlir::MlirOp zero_const = MakeScalarConstant(builder, 0.0f, acc_dtype);
@@ -6642,7 +6637,7 @@ absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildGruBackwardShloGraph(
       cached_acts_offset, params_per_layer, params_per_direction, num_layers,
       num_directions, batch, seq_len, hidden, batch_first, bidirectional,
       has_biases, has_dropout, dropout, ih_dot_dims, hh_dot_dims, acc_dtype,
-      to_out, to_acc, current_precision);
+      to_out, to_acc, current_precision, has_cached_acts);
 
   if (num_layers > 1 && !bidirectional && seq_len >= kGruUnrollFactor) {
     return DispatchGruWavefrontBackwardPath(

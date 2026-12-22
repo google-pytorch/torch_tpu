@@ -42,6 +42,7 @@
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fixed_size_span.h"
+#include "csrc/common/static_shape_check.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/warnings.h"
 #include "csrc/eager/graph_capture_state.h"
@@ -107,6 +108,10 @@ absl::Status ValidateCtcLossLogProbsAndBlank(
   TT_RET_CHECK(blank >= 0 && blank < num_labels, error::kInvalidArgument)
       << "expected blank to be in range [0, " << num_labels << "), got "
       << blank;
+  TT_RET_CHECK(log_probs.size(0) <= std::numeric_limits<int32_t>::max(),
+               error::kPythonNotImplementedError)
+      << "expected input sequence length to be <= "
+      << std::numeric_limits<int32_t>::max() << ", got " << log_probs.size(0);
   return absl::OkStatus();
 }
 
@@ -759,6 +764,26 @@ absl::StatusOr<mlir::MlirOp> ComputeFinalLoss(
   return loss;
 }
 
+absl::Status ValidateCtcStaticShapes(
+    const mlir::RankedTensorType log_probs_type,
+    const mlir::RankedTensorType targets_type,
+    const mlir::RankedTensorType input_lengths_type,
+    const mlir::RankedTensorType target_lengths_type) {
+  TT_RETURN_IF_ERROR(ValidateStaticShape(log_probs_type, "log_probs"));
+  TT_RETURN_IF_ERROR(ValidateStaticShape(targets_type, "targets"));
+  TT_RETURN_IF_ERROR(ValidateStaticShape(input_lengths_type, "input_lengths"));
+  TT_RETURN_IF_ERROR(
+      ValidateStaticShape(target_lengths_type, "target_lengths"));
+  const int64_t t = log_probs_type.getDimSize(0);
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Validated eagerly in
+                 // ValidateCtcLossLogProbsAndBlank.
+      t <= std::numeric_limits<int32_t>::max(),
+      error::kPythonNotImplementedError)
+      << "expected input sequence length to be <= "
+      << std::numeric_limits<int32_t>::max() << ", got " << t;
+  return absl::OkStatus();
+}
+
 // Top-level entry point to construct the StableHLO operations for CTC Loss.
 //
 // The process consists of:
@@ -777,22 +802,24 @@ absl::StatusOr<std::vector<mlir::MlirOp>> BuildCtcLossShlo(
                       ConvertIfInteger(target_lengths, mlir::ElementType::I32));
 
   const mlir::RankedTensorType log_probs_type = GetTensorTypeOrDie(log_probs);
-
+  const mlir::RankedTensorType targets_type = GetTensorTypeOrDie(targets);
   const mlir::RankedTensorType input_lengths_type =
       GetTensorTypeOrDie(input_lengths);
+  const mlir::RankedTensorType target_lengths_type =
+      GetTensorTypeOrDie(target_lengths);
+  TT_RETURN_IF_ERROR(ValidateCtcStaticShapes(
+      log_probs_type, targets_type, input_lengths_type, target_lengths_type));
+
   if (input_lengths_type.getRank() != 1) {
     input_lengths = mlir::stablehlo::Reshape(
         input_lengths, {input_lengths_type.getNumElements()});
   }
 
-  const mlir::RankedTensorType target_lengths_type =
-      GetTensorTypeOrDie(target_lengths);
   if (target_lengths_type.getRank() != 1) {
     target_lengths = mlir::stablehlo::Reshape(
         target_lengths, {target_lengths_type.getNumElements()});
   }
 
-  const mlir::RankedTensorType targets_type = GetTensorTypeOrDie(targets);
   if (targets_type.getRank() == 1) {
     TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Always provided by callers
         max_target_length.has_value(), error::kInvalidArgument)
@@ -814,16 +841,15 @@ absl::StatusOr<std::vector<mlir::MlirOp>> BuildCtcLossShlo(
 
   TT_ASSIGN_OR_RETURN(auto alpha_0_unsqueezed, Unsqueeze(alpha_0, 1));
 
-  auto log_alpha_acc_init = mlir::stablehlo::Concatenate(
-      builder,
-      {alpha_0_unsqueezed,
-       mlir::stablehlo::BroadcastInDim(
-           mlir::RankedTensorType::get({N, T - 1, L},
-                                       log_probs_type.getElementType()),
-           neg_inf_const, {})},
-      1);
+  const mlir::Type i32_type = builder.getOpBuilder().getI32Type();
+  mlir::MlirOp zero_i32 = MakeScalarConstant(builder, 0, i32_type);
+  const mlir::RankedTensorType log_alpha_acc_type =
+      mlir::RankedTensorType::get({N, T, L}, log_probs_type.getElementType());
+  mlir::MlirOp log_alpha_acc_buf =
+      MakeUninitializedBuffer(builder, log_alpha_acc_type);
+  mlir::MlirOp log_alpha_acc_init = mlir::stablehlo::DynamicUpdateSlice(
+      log_alpha_acc_buf, alpha_0_unsqueezed, {zero_i32, zero_i32, zero_i32});
 
-  const auto i32_type = builder.getOpBuilder().getI32Type();
   auto whl = mlir::stablehlo::While(
       builder,
       {MakeScalarConstant(builder, 1, i32_type), alpha_0, log_alpha_acc_init},
@@ -1029,24 +1055,33 @@ absl::StatusOr<mlir::MlirOp> BuildCtcLossBackwardShlo(
                       ConvertIfInteger(target_lengths, mlir::ElementType::I32));
 
   const mlir::RankedTensorType log_probs_type = GetTensorTypeOrDie(log_probs);
+  const mlir::RankedTensorType targets_type = GetTensorTypeOrDie(targets);
+  const mlir::RankedTensorType input_lengths_type =
+      GetTensorTypeOrDie(input_lengths);
+  const mlir::RankedTensorType target_lengths_type =
+      GetTensorTypeOrDie(target_lengths);
+  TT_RETURN_IF_ERROR(ValidateCtcStaticShapes(
+      log_probs_type, targets_type, input_lengths_type, target_lengths_type));
+  TT_RETURN_IF_ERROR(
+      ValidateStaticShape(GetTensorTypeOrDie(grad_out), "grad_out"));
+  TT_RETURN_IF_ERROR(ValidateStaticShape(GetTensorTypeOrDie(neg_log_likelihood),
+                                         "neg_log_likelihood"));
+  TT_RETURN_IF_ERROR(
+      ValidateStaticShape(GetTensorTypeOrDie(log_alpha), "log_alpha"));
+
   auto element_type = log_probs_type.getElementType();
   const auto i32_type = builder.getOpBuilder().getI32Type();
 
-  const mlir::RankedTensorType input_lengths_type =
-      GetTensorTypeOrDie(input_lengths);
   if (input_lengths_type.getRank() != 1) {
     input_lengths = mlir::stablehlo::Reshape(
         input_lengths, {input_lengths_type.getNumElements()});
   }
 
-  const mlir::RankedTensorType target_lengths_type =
-      GetTensorTypeOrDie(target_lengths);
   if (target_lengths_type.getRank() != 1) {
     target_lengths = mlir::stablehlo::Reshape(
         target_lengths, {target_lengths_type.getNumElements()});
   }
 
-  const mlir::RankedTensorType targets_type = GetTensorTypeOrDie(targets);
   if (targets_type.getRank() == 1) {
     const mlir::RankedTensorType log_alpha_type = GetTensorTypeOrDie(log_alpha);
     const int64_t L = log_alpha_type.getDimSize(2);
@@ -1068,8 +1103,8 @@ absl::StatusOr<mlir::MlirOp> BuildCtcLossBackwardShlo(
   auto neginf_nl = mlir::stablehlo::BroadcastInDim(init_result.type_nl_probs,
                                                    neg_inf_const, {});
   auto beta_0 = neginf_nl;
-  auto log_beta_acc_init = mlir::stablehlo::BroadcastInDim(
-      mlir::RankedTensorType::get({n, t, l}, element_type), neg_inf_const, {});
+  mlir::MlirOp log_beta_acc_init = MakeUninitializedBuffer(
+      builder, mlir::RankedTensorType::get({n, t, l}, element_type));
 
   auto t_start = MakeScalarConstant(builder, t - 1, i32_type);
 
@@ -1292,6 +1327,9 @@ absl::StatusOr<mlir::MlirOp> BuildCtcLossPublicBackwardShlo(
     ZeroInfinity zero_infinity, int64_t reduction, mlir::MlirBuilder& builder) {
   TT_ASSIGN_OR_RETURN(
       targets, ComplexSafeConvertElementType(targets, mlir::ElementType::I32));
+  TT_RETURN_IF_ERROR(ValidateCtcStaticShapes(
+      GetTensorTypeOrDie(log_probs), GetTensorTypeOrDie(targets),
+      GetTensorTypeOrDie(input_lengths), GetTensorTypeOrDie(target_lengths)));
 
   auto float_type = GetTensorTypeOrDie(log_probs).getElementType();
   int64_t N = GetTensorTypeOrDie(log_probs).getDimSize(1);

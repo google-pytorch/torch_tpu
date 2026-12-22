@@ -18,20 +18,25 @@
 
 #include "csrc/ops/ctc_loss/ctc_loss_aten_kernels.h"
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/Reduction.h"
 #include "ATen/core/TensorBody.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/log/absl_check.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "c10/util/Exception.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/dimension_types.h"
+#include "csrc/common/error_utils.h"
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/common/to_string.h"
@@ -40,6 +45,7 @@
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/graph_capture_state.h"
 #include "csrc/internal/compile/compiled_mode.h"
+#include "csrc/ops/mlir_test_helper.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -58,6 +64,8 @@
 namespace torch_tpu {
 namespace {
 
+using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
 
@@ -68,12 +76,6 @@ constexpr int64_t kTargetLen = 2;
 
 class CtcLossAtenKernelsTest : public testing::Test {
  protected:
-  CtcLossAtenKernelsTest() : prev_mode_(GetEagerMode()) {
-    SetEagerMode(EagerMode::kInternalCompileFxGraph);
-  }
-
-  ~CtcLossAtenKernelsTest() override { SetEagerMode(prev_mode_); }
-
   static at::Tensor MakePlaceholderTensor(Dimensions dimensions,
                                           const mlir::ElementType dtype) {
     absl::StatusOr<at::Tensor> tensor = MakePlaceholder(
@@ -170,7 +172,7 @@ class CtcLossAtenKernelsTest : public testing::Test {
   }
 
  private:
-  const EagerMode prev_mode_;
+  const ScopedEagerMode eager_mode_{EagerMode::kInternalCompileFxGraph};
 };
 
 TEST_F(CtcLossAtenKernelsTest, RawCtcLossIgnoresZeroInfinityInForward) {
@@ -711,6 +713,352 @@ TEST_F(CtcLossAtenKernelsTest, NonSyncModesSkipLengthD2H) {
   EXPECT_EQ(defer_nll.sizes(), at::IntArrayRef({kBatch}));
   EXPECT_EQ(defer_log_alpha.sizes(),
             at::IntArrayRef({kBatch, kTime, 2 * kTargetLen + 1}));
+}
+
+TEST_F(CtcLossAtenKernelsTest, ForwardUsesUninitializedAlphaBuffer) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor log_probs,
+      MakePlaceholder(Shape({8, 2, 5}, mlir::ElementType::F32),
+                      /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor targets,
+                          MakePlaceholder(Shape({2, 3}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor input_lengths,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor target_lengths,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+
+  const auto [neg_log_likelihood, log_alpha] =
+      AtenCtcLossTensor(log_probs, targets, input_lengths, target_lengths,
+                        /*blank=*/0, /*zero_infinity=*/false);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      ContextedModule ctx_mod,
+      ExtractMlirFromGraph({log_probs, targets, input_lengths, target_lengths},
+                           {neg_log_likelihood, log_alpha},
+                           /*use_stablehlo_bounds=*/false));
+
+  EXPECT_GE(CountAllocateBuffers(ctx_mod.get()), 1);
+  TT_ASSERT_OK_AND_ASSIGN(mlir::stablehlo::WhileOp while_op,
+                          GetSingleWhileOp(ctx_mod.get()));
+  ASSERT_GT(while_op->getNumOperands(), 2U);
+
+  // Slot 2 seeds t=0 of `AllocateBuffer` before entering the recurrence loop.
+  auto seed_dus = mlir::dyn_cast_or_null<mlir::stablehlo::DynamicUpdateSliceOp>(
+      while_op->getOperand(2).getDefiningOp());
+  ASSERT_TRUE(seed_dus);
+  EXPECT_TRUE(VerifyAllocateBufferOp(
+      mlir::dyn_cast_or_null<mlir::stablehlo::CustomCallOp>(
+          seed_dus.getOperand().getDefiningOp()),
+      {.shape = std::array<int64_t, 3>{2, 8, 7},
+       .expect_f32 = true,
+       .require_single_use = true}));
+  for (mlir::Value idx : seed_dus.getStartIndices()) {
+    auto cst = mlir::dyn_cast_or_null<mlir::stablehlo::ConstantOp>(
+        idx.getDefiningOp());
+    ASSERT_TRUE(cst);
+    const auto dense = mlir::cast<mlir::DenseElementsAttr>(cst.getValue());
+    EXPECT_EQ(dense.getSplatValue<int32_t>(), 0);
+  }
+  EXPECT_TRUE(VerifyWhileLoopDusSlot(while_op, /*slot=*/2));
+}
+
+TEST_F(CtcLossAtenKernelsTest, BackwardUsesUninitializedBetaBuffer) {
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor grad_out,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::F32),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor log_probs,
+      MakePlaceholder(Shape({8, 2, 5}, mlir::ElementType::F32),
+                      /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor targets,
+                          MakePlaceholder(Shape({2, 3}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor input_lengths,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor target_lengths,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor neg_log_likelihood,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::F32),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor log_alpha,
+      MakePlaceholder(Shape({2, 8, 7}, mlir::ElementType::F32),
+                      /*requires_grad=*/false));
+
+  const at::Tensor grad_log_probs = AtenCtcLossBackwardTensor(
+      grad_out, log_probs, targets, input_lengths, target_lengths,
+      neg_log_likelihood, log_alpha, /*blank=*/0, /*zero_infinity=*/false);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      ContextedModule ctx_mod,
+      ExtractMlirFromGraph({grad_out, log_probs, targets, input_lengths,
+                            target_lengths, neg_log_likelihood, log_alpha},
+                           {grad_log_probs}, /*use_stablehlo_bounds=*/false));
+
+  EXPECT_GE(CountAllocateBuffers(ctx_mod.get()), 1);
+  TT_ASSERT_OK_AND_ASSIGN(mlir::stablehlo::WhileOp while_op,
+                          GetSingleWhileOp(ctx_mod.get()));
+  ASSERT_GT(while_op->getNumOperands(), 2U);
+  EXPECT_TRUE(VerifyAllocateBufferOp(
+      mlir::dyn_cast_or_null<mlir::stablehlo::CustomCallOp>(
+          while_op->getOperand(2).getDefiningOp()),
+      {.shape = std::array<int64_t, 3>{2, 8, 7},
+       .expect_f32 = true,
+       .require_single_use = true}));
+  EXPECT_TRUE(VerifyWhileLoopDusSlot(while_op, /*slot=*/2));
+}
+
+TEST_F(CtcLossAtenKernelsTest,
+       SingleTimestepAndBlankOnlyTargetsUseUninitializedBuffers) {
+  for (const auto& [T, S, L] :
+       {std::tuple<int64_t, int64_t, int64_t>{1, 1, 3},
+        std::tuple<int64_t, int64_t, int64_t>{8, 0, 1}}) {
+    SCOPED_TRACE(testing::Message() << "T=" << T << ", S=" << S << ", L=" << L);
+    TT_ASSERT_OK_AND_ASSIGN(
+        const at::Tensor log_probs,
+        MakePlaceholder(Shape({T, 2, 5}, mlir::ElementType::F32),
+                        /*requires_grad=*/false));
+    TT_ASSERT_OK_AND_ASSIGN(
+        const at::Tensor targets,
+        MakePlaceholder(Shape({2, S}, mlir::ElementType::I64),
+                        /*requires_grad=*/false));
+    TT_ASSERT_OK_AND_ASSIGN(const at::Tensor input_lengths,
+                            MakePlaceholder(Shape({2}, mlir::ElementType::I64),
+                                            /*requires_grad=*/false));
+    TT_ASSERT_OK_AND_ASSIGN(const at::Tensor target_lengths,
+                            MakePlaceholder(Shape({2}, mlir::ElementType::I64),
+                                            /*requires_grad=*/false));
+    TT_ASSERT_OK_AND_ASSIGN(const at::Tensor grad_out,
+                            MakePlaceholder(Shape({2}, mlir::ElementType::F32),
+                                            /*requires_grad=*/false));
+    TT_ASSERT_OK_AND_ASSIGN(const at::Tensor neg_log_likelihood,
+                            MakePlaceholder(Shape({2}, mlir::ElementType::F32),
+                                            /*requires_grad=*/false));
+    TT_ASSERT_OK_AND_ASSIGN(
+        const at::Tensor log_alpha,
+        MakePlaceholder(Shape({2, T, L}, mlir::ElementType::F32),
+                        /*requires_grad=*/false));
+
+    const auto [fwd_loss, fwd_alpha] =
+        AtenCtcLossTensor(log_probs, targets, input_lengths, target_lengths,
+                          /*blank=*/0, /*zero_infinity=*/false);
+    TT_ASSERT_OK_AND_ASSIGN(
+        ContextedModule fwd_mod,
+        ExtractMlirFromGraph(
+            {log_probs, targets, input_lengths, target_lengths},
+            {fwd_loss, fwd_alpha},
+            /*use_stablehlo_bounds=*/false));
+    if (T == 1) {
+      // At T=1, Canonicalizer folds the full-tensor `{2, 1, 3}`
+      // DynamicUpdateSlice directly to `alpha_0_unsqueezed` and DCEs
+      // `AllocateBuffer` while keeping the `WhileOp`.
+      EXPECT_EQ(CountAllocateBuffers(fwd_mod.get()), 0);
+      EXPECT_THAT(GetSingleWhileOp(fwd_mod.get()), IsOk());
+    } else {
+      EXPECT_EQ(CountAllocateBuffers(fwd_mod.get()), 1);
+      TT_ASSERT_OK_AND_ASSIGN(mlir::stablehlo::WhileOp fwd_while,
+                              GetSingleWhileOp(fwd_mod.get()));
+      auto fwd_seed =
+          mlir::dyn_cast_or_null<mlir::stablehlo::DynamicUpdateSliceOp>(
+              fwd_while->getOperand(2).getDefiningOp());
+      ASSERT_TRUE(fwd_seed);
+      EXPECT_TRUE(VerifyAllocateBufferOp(
+          mlir::dyn_cast_or_null<mlir::stablehlo::CustomCallOp>(
+              fwd_seed.getOperand().getDefiningOp()),
+          {.shape = std::array<int64_t, 3>{2, T, L},
+           .expect_f32 = true,
+           .require_single_use = true}));
+      EXPECT_TRUE(VerifyWhileLoopDusSlot(fwd_while, /*slot=*/2));
+    }
+
+    const at::Tensor grad_log_probs = AtenCtcLossBackwardTensor(
+        grad_out, log_probs, targets, input_lengths, target_lengths,
+        neg_log_likelihood, log_alpha, /*blank=*/0, /*zero_infinity=*/false);
+    TT_ASSERT_OK_AND_ASSIGN(
+        ContextedModule bwd_mod,
+        ExtractMlirFromGraph({grad_out, log_probs, targets, input_lengths,
+                              target_lengths, neg_log_likelihood, log_alpha},
+                             {grad_log_probs},
+                             /*use_stablehlo_bounds=*/false));
+    EXPECT_TRUE(VerifyLiveAllocateBuffers(bwd_mod.get(), {}));
+    TT_ASSERT_OK_AND_ASSIGN(mlir::stablehlo::WhileOp bwd_while,
+                            GetSingleWhileOp(bwd_mod.get()));
+    EXPECT_TRUE(VerifyAllocateBufferOp(
+        mlir::dyn_cast_or_null<mlir::stablehlo::CustomCallOp>(
+            bwd_while->getOperand(2).getDefiningOp()),
+        {.shape = std::array<int64_t, 3>{2, T, L},
+         .expect_f32 = true,
+         .require_single_use = true}));
+    EXPECT_TRUE(VerifyWhileLoopDusSlot(bwd_while, /*slot=*/2));
+  }
+}
+
+TEST_F(CtcLossAtenKernelsTest, RejectsTimeExceedingInt32Max) {
+  const int64_t oversized_t =
+      static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1;
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor log_probs,
+      MakePlaceholder(Shape({oversized_t, 2, 5}, mlir::ElementType::F32),
+                      /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor targets,
+                          MakePlaceholder(Shape({2, 3}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor input_lengths,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor target_lengths,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor grad_out,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::F32),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor neg_log_likelihood,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::F32),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor log_alpha,
+      MakePlaceholder(Shape({2, oversized_t, 7}, mlir::ElementType::F32),
+                      /*requires_grad=*/false));
+
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLossTensor(log_probs, targets, input_lengths,
+                                target_lengths, /*blank=*/0,
+                                /*zero_infinity=*/false);
+      },
+      ThrowsMessage<c10::Error>(
+          HasSubstr("expected input sequence length to be <=")));
+
+  EXPECT_THAT(
+      [&] {
+        (void)AtenCtcLossBackwardTensor(grad_out, log_probs, targets,
+                                        input_lengths, target_lengths,
+                                        neg_log_likelihood, log_alpha,
+                                        /*blank=*/0, /*zero_infinity=*/false);
+      },
+      ThrowsMessage<c10::Error>(
+          HasSubstr("expected input sequence length to be <=")));
+}
+
+TEST_F(CtcLossAtenKernelsTest, RejectsDynamicShapesRecoverably) {
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor dyn_log_probs,
+      MakePlaceholder(Shape({8, 2, 5}, mlir::ElementType::F32, {{0, 2, 8}}),
+                      /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor static_log_probs,
+      MakePlaceholder(Shape({8, 2, 5}, mlir::ElementType::F32),
+                      /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor targets,
+                          MakePlaceholder(Shape({2, 3}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor input_lengths,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor target_lengths,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor grad_out,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::F32),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor neg_log_likelihood,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::F32),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor dyn_log_alpha,
+      MakePlaceholder(Shape({2, 8, 7}, mlir::ElementType::F32, {{1, 2, 8}}),
+                      /*requires_grad=*/false));
+
+  const auto [fwd_loss, fwd_alpha] =
+      AtenCtcLossTensor(dyn_log_probs, targets, input_lengths, target_lengths,
+                        /*blank=*/0, /*zero_infinity=*/false);
+  EXPECT_THAT(
+      ExtractMlirFromGraph(
+          {dyn_log_probs, targets, input_lengths, target_lengths},
+          {fwd_loss, fwd_alpha}, /*use_stablehlo_bounds=*/true)
+          .status(),
+      StatusIs(
+          error::kInvalidArgument,
+          HasSubstr(
+              "expected all dimensions of the log_probs tensor to be static, "
+              "got")));
+
+  const at::Tensor grad_log_probs = AtenCtcLossBackwardTensor(
+      grad_out, static_log_probs, targets, input_lengths, target_lengths,
+      neg_log_likelihood, dyn_log_alpha, /*blank=*/0, /*zero_infinity=*/false);
+  EXPECT_THAT(
+      ExtractMlirFromGraph({grad_out, static_log_probs, targets, input_lengths,
+                            target_lengths, neg_log_likelihood, dyn_log_alpha},
+                           {grad_log_probs}, /*use_stablehlo_bounds=*/true)
+          .status(),
+      StatusIs(
+          error::kInvalidArgument,
+          HasSubstr(
+              "expected all dimensions of the log_alpha tensor to be static, "
+              "got")));
+}
+
+TEST_F(CtcLossAtenKernelsTest, AcceptsMaxInt32Timestep) {
+  const int64_t max_t = std::numeric_limits<int32_t>::max();
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor log_probs,
+      MakePlaceholder(Shape({max_t, 2, 5}, mlir::ElementType::F32),
+                      /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor targets,
+                          MakePlaceholder(Shape({2, 3}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor input_lengths,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor target_lengths,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::I64),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor grad_out,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::F32),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(const at::Tensor neg_log_likelihood,
+                          MakePlaceholder(Shape({2}, mlir::ElementType::F32),
+                                          /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor log_alpha,
+      MakePlaceholder(Shape({2, max_t, 7}, mlir::ElementType::F32),
+                      /*requires_grad=*/false));
+  const auto [fwd_loss, fwd_alpha] =
+      AtenCtcLossTensor(log_probs, targets, input_lengths, target_lengths,
+                        /*blank=*/0, /*zero_infinity=*/false);
+  TT_ASSERT_OK_AND_ASSIGN(
+      ContextedModule fwd_mod,
+      ExtractMlirFromGraph({log_probs, targets, input_lengths, target_lengths},
+                           {fwd_loss, fwd_alpha},
+                           /*use_stablehlo_bounds=*/false));
+  EXPECT_EQ(CountAllocateBuffers(fwd_mod.get()), 1);
+  TT_ASSERT_OK_AND_ASSIGN(mlir::stablehlo::WhileOp fwd_while,
+                          GetSingleWhileOp(fwd_mod.get()));
+  auto fwd_seed = mlir::dyn_cast_or_null<mlir::stablehlo::DynamicUpdateSliceOp>(
+      fwd_while->getOperand(2).getDefiningOp());
+  ASSERT_TRUE(fwd_seed);
+  EXPECT_TRUE(VerifyAllocateBufferOp(
+      mlir::dyn_cast_or_null<mlir::stablehlo::CustomCallOp>(
+          fwd_seed.getOperand().getDefiningOp()),
+      {.shape = std::array<int64_t, 3>{2, max_t, 7},
+       .expect_f32 = true,
+       .require_single_use = true}));
+  EXPECT_TRUE(VerifyWhileLoopDusSlot(fwd_while, /*slot=*/2));
+
+  const at::Tensor grad_log_probs = AtenCtcLossBackwardTensor(
+      grad_out, log_probs, targets, input_lengths, target_lengths,
+      neg_log_likelihood, log_alpha, /*blank=*/0, /*zero_infinity=*/false);
+  TT_ASSERT_OK_AND_ASSIGN(
+      ContextedModule bwd_mod,
+      ExtractMlirFromGraph({grad_out, log_probs, targets, input_lengths,
+                            target_lengths, neg_log_likelihood, log_alpha},
+                           {grad_log_probs}, /*use_stablehlo_bounds=*/false));
+  EXPECT_TRUE(VerifyLiveAllocateBuffers(bwd_mod.get(), {}));
 }
 
 }  // namespace

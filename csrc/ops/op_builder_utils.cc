@@ -2009,6 +2009,25 @@ mlir::MlirOp BuildFillUninitialized(mlir::MlirBuilder& builder,
   }
 }
 
+mlir::MlirOp MakeUninitializedBuffer(mlir::MlirBuilder& builder,
+                                     const mlir::RankedTensorType tensor_type) {
+  ABSL_CHECK(tensor_type != nullptr)  // CRASH_OK=Internal invariant.
+      << "Expected non-null tensor_type. This is a TorchTPU bug.";
+  ABSL_CHECK(tensor_type.hasStaticShape())  // CRASH_OK=Internal invariant.
+      << "Expected statically shaped tensor_type for AllocateBuffer. This is a "
+         "TorchTPU bug.";
+  ABSL_CHECK(tensor_type.getEncoding() ==  // CRASH_OK=Internal invariant.
+             nullptr)
+      << "Expected unencoded tensor_type for AllocateBuffer. This is a "
+         "TorchTPU bug.";
+  if (absl::c_linear_search(tensor_type.getShape(), 0)) {
+    return mlir::stablehlo::Constant(
+        builder, mlir::makeConstant(mlir::ArrayRef<int64_t>{}, tensor_type));
+  }
+  return mlir::stablehlo::CustomCall(builder, mlir::TypeRange{tensor_type},
+                                     /*inputs=*/{}, "AllocateBuffer")[0];
+}
+
 mlir::MlirOp ClampLike(mlir::MlirOp min, mlir::MlirOp operand,
                        mlir::MlirOp max) {
   if (GetTensorTypeOrDie(operand).hasStaticShape()) {

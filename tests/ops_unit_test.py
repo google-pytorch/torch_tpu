@@ -45,6 +45,8 @@ from torch._dynamo import testing as dynamo_testing
 from torch._dynamo.backends import common as dynamo_common
 from torch._functorch import aot_autograd as functorch_aot
 from torch._functorch import config as functorch_config
+from torch._higher_order_ops import associative_scan as _higher_order_associative_scan
+from torch._higher_order_ops import scan as _higher_order_scan
 from torch._subclasses import fake_tensor
 from torch.fx.experimental import symbolic_shapes
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -57,6 +59,7 @@ from torch_tpu._internal import execution_mode
 from torch_tpu._internal import sync
 from torch_tpu._internal.compile import compiler as compile_compiler
 from torch_tpu._internal.compile import flex_attention_redirect
+from torch_tpu._internal.compile import scan as tpu_scan
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.utils import test_utils as utils
 from tests import op_testing
@@ -5402,6 +5405,375 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       return loss, lp.grad
 
     self.assert_close_tpu_vs_cpu(compute, rtol=1e-3, atol=1e-4)
+
+  @oss_utils.skip_in_oss(
+      "Installed libtpu in OSS lacks XLA buffer-sanitizer aliasing fix."
+  )
+  def test_uninitialized_loop_buffers_under_buffer_sanitizer(self):
+    torch.manual_seed(0)
+    with torch.tpu.compiler.custom_compiler_options({
+        "xla_tpu_buffer_sanitizer": "uninitialized",
+    }):
+      with self.subTest("reverse_scan"):
+
+        def tpu_step(carry, x):
+          with torch.fx.traceback.annotate(
+              {tpu_scan.SCAN_REVERSE_ANNOTATION: True}
+          ):
+            new_carry = carry * 0.5 + x
+            return new_carry, new_carry.clone()
+
+        def cpu_step(carry, x):
+          new_carry = carry * 0.5 + x
+          return new_carry, new_carry.clone()
+
+        def run_tpu_scan(init_t, xs_t):
+          return _higher_order_scan(tpu_step, init_t, xs_t)
+
+        compiled_scan = torch.compile(
+            run_tpu_scan, backend="tpu", dynamic=False
+        )
+
+        def compute_scan(dev):
+          init = torch.tensor([1.0, -0.5], device=dev, requires_grad=True)
+          xs = torch.tensor(
+              [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]],
+              device=dev,
+              requires_grad=True,
+          )
+          if str(dev).startswith("tpu"):
+            carry, ys = compiled_scan(init, xs)
+          else:
+            carry, ys = _higher_order_scan(cpu_step, init, xs, reverse=True)
+          (carry.sum() + ys.sum()).backward()
+          return carry, ys, init.grad, xs.grad
+
+        self.assert_close_tpu_vs_cpu(compute_scan, rtol=1e-4, atol=1e-4)
+
+      with self.subTest("chunked_lstm"):
+        lstm_cpu = torch.nn.LSTM(4, 5, num_layers=2, bidirectional=True)
+        x_lstm_cpu = torch.randn(18, 2, 4)
+
+        def compute_lstm(dev):
+          mod = torch.nn.LSTM(4, 5, num_layers=2, bidirectional=True).to(dev)
+          mod.load_state_dict(
+              {k: v.to(dev) for k, v in lstm_cpu.state_dict().items()}
+          )
+          x = x_lstm_cpu.to(dev).detach().requires_grad_(True)
+          out, (hn, cn) = mod(x)
+          (out.sum() + hn.sum() + cn.sum()).backward()
+          return (
+              out,
+              hn,
+              cn,
+              x.grad,
+              *[p.grad for _, p in sorted(mod.named_parameters())],
+          )
+
+        self.assert_close_tpu_vs_cpu(compute_lstm, rtol=5e-2, atol=5e-2)
+
+      with self.subTest("chunked_gru"):
+        gru_cpu = torch.nn.GRU(4, 5, num_layers=2, bidirectional=True)
+        x_gru_cpu = torch.randn(18, 2, 4)
+
+        def compute_gru(dev):
+          mod = torch.nn.GRU(4, 5, num_layers=2, bidirectional=True).to(dev)
+          mod.load_state_dict(
+              {k: v.to(dev) for k, v in gru_cpu.state_dict().items()}
+          )
+          x = x_gru_cpu.to(dev).detach().requires_grad_(True)
+          out, hn = mod(x)
+          (out.sum() + hn.sum()).backward()
+          return (
+              out,
+              hn,
+              x.grad,
+              *[p.grad for _, p in sorted(mod.named_parameters())],
+          )
+
+        self.assert_close_tpu_vs_cpu(compute_gru, rtol=5e-2, atol=5e-2)
+
+      with self.subTest("ctc_loss"):
+        lp_cpu = torch.nn.functional.log_softmax(
+            torch.randn(2, 8, 5), dim=-1, dtype=torch.float32
+        ).transpose(0, 1)
+        targets_cpu = torch.tensor([[1, 2], [2, 3]], dtype=torch.long)
+        in_lens_cpu = torch.tensor([8, 5], dtype=torch.long)
+        tgt_lens_cpu = torch.tensor([2, 1], dtype=torch.long)
+
+        def compute_ctc(dev):
+          lp = lp_cpu.to(dev).detach().requires_grad_(True)
+          loss = torch.nn.functional.ctc_loss(
+              lp,
+              targets_cpu.to(dev),
+              in_lens_cpu.to(dev),
+              tgt_lens_cpu.to(dev),
+              blank=0,
+          )
+          loss.backward()
+          return loss, lp.grad
+
+        self.assert_close_tpu_vs_cpu(compute_ctc, rtol=1e-3, atol=1e-4)
+
+      if utils.get_torch_version() >= (2, 14) and hasattr(
+          torch.nn, "LinearCrossEntropyOptions"
+      ):
+        with self.subTest("chunked_linear_cross_entropy"):
+          x_lce_cpu = torch.randn(10, 8)
+          w_lce_cpu = torch.randn(15, 8)
+          b_lce_cpu = torch.randn(15)
+          t_lce_cpu = torch.randint(0, 15, (10,), dtype=torch.long)
+          lce_opts = torch.nn.LinearCrossEntropyOptions(
+              batch_chunk_size=4, allow_retain_graph=True
+          )
+
+          def lce_fn(x, w, t, b, reduction="none"):
+            return torch.nn.functional.linear_cross_entropy(
+                x, w, t, linear_bias=b, reduction=reduction, options=lce_opts
+            )
+
+          compiled_lce = torch.compile(lce_fn, backend="tpu", fullgraph=True)
+
+          for reduction in ("none", "mean"):
+            with self.subTest(reduction=reduction):
+
+              def compute_lce(dev, red=reduction):
+                x = x_lce_cpu.to(dev).detach().requires_grad_(True)
+                w = w_lce_cpu.to(dev).detach().requires_grad_(True)
+                b = b_lce_cpu.to(dev).detach().requires_grad_(True)
+                t = t_lce_cpu.to(dev)
+                fn = compiled_lce if str(dev).startswith("tpu") else lce_fn
+                loss = fn(x, w, t, b, red)
+                (loss.sum() if red == "none" else loss).backward()
+                return loss, x.grad, w.grad, b.grad
+
+              self.assert_close_tpu_vs_cpu(compute_lce, rtol=1e-2, atol=1e-2)
+
+      with self.subTest("unidir_1layer_lstm"):
+        lstm_1l_cpu = torch.nn.LSTM(4, 5, num_layers=1, bidirectional=False)
+        x_1l_cpu = torch.randn(18, 2, 4)
+
+        def compute_unidir_1l_lstm(dev):
+          mod = torch.nn.LSTM(4, 5, num_layers=1, bidirectional=False).to(dev)
+          mod.load_state_dict(
+              {k: v.to(dev) for k, v in lstm_1l_cpu.state_dict().items()}
+          )
+          x = x_1l_cpu.to(dev).detach().requires_grad_(True)
+          out, (hn, cn) = mod(x)
+          (out.sum() + hn.sum() + cn.sum()).backward()
+          return (
+              out,
+              hn,
+              cn,
+              x.grad,
+              *[p.grad for _, p in sorted(mod.named_parameters())],
+          )
+
+        self.assert_close_tpu_vs_cpu(
+            compute_unidir_1l_lstm, rtol=5e-2, atol=5e-2
+        )
+
+      with self.subTest("unidir_1layer_no_grad_lstm_bias_false"):
+        lstm_1l_ng_cpu = torch.nn.LSTM(
+            4, 5, num_layers=1, bias=False, bidirectional=False
+        )
+        x_1l_ng_cpu = torch.randn(17, 2, 4)
+
+        def compute_unidir_1l_no_grad_lstm(dev):
+          mod = torch.nn.LSTM(
+              4, 5, num_layers=1, bias=False, bidirectional=False
+          ).to(dev)
+          mod.load_state_dict(
+              {k: v.to(dev) for k, v in lstm_1l_ng_cpu.state_dict().items()}
+          )
+          x = x_1l_ng_cpu.to(dev)
+          with torch.no_grad():
+            out, (hn, cn) = mod(x)
+          return out, hn, cn
+
+        self.assert_close_tpu_vs_cpu(
+            compute_unidir_1l_no_grad_lstm, rtol=5e-2, atol=5e-2
+        )
+
+      with self.subTest("bidir_no_grad_lstm"):
+        lstm_bidir_cpu = torch.nn.LSTM(4, 5, num_layers=1, bidirectional=True)
+        x_bidir_cpu = torch.randn(18, 2, 4)
+
+        def compute_bidir_no_grad_lstm(dev):
+          mod = torch.nn.LSTM(4, 5, num_layers=1, bidirectional=True).to(dev)
+          mod.load_state_dict(
+              {k: v.to(dev) for k, v in lstm_bidir_cpu.state_dict().items()}
+          )
+          x = x_bidir_cpu.to(dev)
+          with torch.no_grad():
+            out, (hn, cn) = mod(x)
+          return out, hn, cn
+
+        self.assert_close_tpu_vs_cpu(
+            compute_bidir_no_grad_lstm, rtol=5e-2, atol=5e-2
+        )
+
+      with self.subTest("projected_lstm"):
+        lstm_proj_cpu = torch.nn.LSTM(
+            4, 5, num_layers=1, proj_size=3, bidirectional=False
+        )
+        x_proj_cpu = torch.randn(18, 2, 4)
+
+        def compute_projected_lstm(dev):
+          mod = torch.nn.LSTM(
+              4, 5, num_layers=1, proj_size=3, bidirectional=False
+          ).to(dev)
+          mod.load_state_dict(
+              {k: v.to(dev) for k, v in lstm_proj_cpu.state_dict().items()}
+          )
+          x = x_proj_cpu.to(dev).detach().requires_grad_(True)
+          out, (hn, cn) = mod(x)
+          (out.sum() + hn.sum() + cn.sum()).backward()
+          return (
+              out,
+              hn,
+              cn,
+              x.grad,
+              *[p.grad for _, p in sorted(mod.named_parameters())],
+          )
+
+        self.assert_close_tpu_vs_cpu(
+            compute_projected_lstm, rtol=5e-2, atol=5e-2
+        )
+
+      with self.subTest("unidir_1layer_gru"):
+        gru_1l_cpu = torch.nn.GRU(4, 5, num_layers=1, bidirectional=False)
+        x_gru_1l_cpu = torch.randn(18, 2, 4)
+
+        def compute_unidir_1l_gru(dev):
+          mod = torch.nn.GRU(4, 5, num_layers=1, bidirectional=False).to(dev)
+          mod.load_state_dict(
+              {k: v.to(dev) for k, v in gru_1l_cpu.state_dict().items()}
+          )
+          x = x_gru_1l_cpu.to(dev).detach().requires_grad_(True)
+          out, hn = mod(x)
+          (out.sum() + hn.sum()).backward()
+          return (
+              out,
+              hn,
+              x.grad,
+              *[p.grad for _, p in sorted(mod.named_parameters())],
+          )
+
+        self.assert_close_tpu_vs_cpu(
+            compute_unidir_1l_gru, rtol=5e-2, atol=5e-2
+        )
+
+      with self.subTest("wavefront_unidir_lstm"):
+        lstm_cpu = torch.nn.LSTM(
+            4, 5, num_layers=2, bidirectional=False, batch_first=True
+        )
+        x_lstm_cpu = torch.randn(2, 18, 4)
+
+        def run_unidir_lstm(dev, train=False):
+          cloned = torch.nn.LSTM(
+              4, 5, num_layers=2, bidirectional=False, batch_first=True
+          ).to(dev)
+          cloned.load_state_dict(lstm_cpu.state_dict())
+          x = x_lstm_cpu.to(dev).detach().requires_grad_(train)
+          ctx = torch.enable_grad() if train else torch.no_grad()
+          with ctx:
+            out, (hn, cn) = cloned(x)
+          if not train:
+            return out, hn, cn
+          (out.sum() + hn.sum() + cn.sum()).backward()
+          return (
+              out,
+              hn,
+              cn,
+              x.grad,
+              *(p.grad for p in cloned.parameters()),
+          )
+
+        self.assert_close_tpu_vs_cpu(
+            lambda dev: run_unidir_lstm(dev, train=False), rtol=5e-2, atol=5e-2
+        )
+        self.assert_close_tpu_vs_cpu(
+            lambda dev: run_unidir_lstm(dev, train=True), rtol=5e-2, atol=5e-2
+        )
+
+      with self.subTest("wavefront_unidir_gru"):
+        gru_cpu = torch.nn.GRU(
+            4, 5, num_layers=2, bidirectional=False, batch_first=True
+        )
+        x_gru_cpu = torch.randn(2, 18, 4)
+
+        def run_unidir_gru(dev, train=False):
+          cloned = torch.nn.GRU(
+              4, 5, num_layers=2, bidirectional=False, batch_first=True
+          ).to(dev)
+          cloned.load_state_dict(gru_cpu.state_dict())
+          x = x_gru_cpu.to(dev).detach().requires_grad_(train)
+          ctx = torch.enable_grad() if train else torch.no_grad()
+          with ctx:
+            out, hn = cloned(x)
+          if not train:
+            return out, hn
+          (out.sum() + hn.sum()).backward()
+          return (
+              out,
+              hn,
+              x.grad,
+              *(p.grad for p in cloned.parameters()),
+          )
+
+        self.assert_close_tpu_vs_cpu(
+            lambda dev: run_unidir_gru(dev, train=False), rtol=5e-2, atol=5e-2
+        )
+        self.assert_close_tpu_vs_cpu(
+            lambda dev: run_unidir_gru(dev, train=True), rtol=5e-2, atol=5e-2
+        )
+
+      with self.subTest("reverse_associative_scan"):
+        tokens_cpu = torch.randn(2, 8, 16, dtype=torch.float32)
+
+        def assoc_fn(u):
+          return _higher_order_associative_scan(
+              lambda a, b: a + b + 1.0,
+              u,
+              dim=1,
+              reverse=True,
+              combine_mode="generic",
+          )
+
+        # Verify eager reverse associative_scan with constant capture actually
+        # lowers through Tier 2 AllocateBuffer rather than chlo.scan.
+        u_mlir = tokens_cpu.to("tpu")
+        torch.accelerator.synchronize()
+        with execution_mode.set_eager_mode(
+            execution_mode.EagerMode.DEFER_AND_FUSE
+        ):
+          out_mlir = assoc_fn(u_mlir)
+        mlir_text = tpu_torch_compile.serialize_mlir_text(
+            tpu_torch_compile.build_mlir([out_mlir], [u_mlir])
+        )
+        self.assertIn("AllocateBuffer", mlir_text)
+
+        self.assert_close_tpu_vs_cpu(
+            lambda dev: assoc_fn(tokens_cpu.to(dev)), rtol=1e-4, atol=1e-4
+        )
+
+  def test_scan_carry_only_bounded_dynamic_under_defer(self):
+    class CarryOnlyStep(torch.nn.Module):
+
+      def forward(self, carry: torch.Tensor, x: torch.Tensor):
+        return carry + x
+
+    gm = torch.fx.symbolic_trace(CarryOnlyStep())
+    init_cpu = torch.zeros((2,), dtype=torch.float32)
+    xs_cpu = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    expected = xs_cpu.sum(dim=0)
+
+    init = init_cpu.to("tpu")
+    xs = dynamism.mark_dynamic(xs_cpu.to("tpu"), 0, 2, 8)
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      (final_carry,) = torch.ops.higher_order.scan(gm, [init], [xs], [])
+    utils.assert_close(final_carry.cpu(), expected, rtol=1e-5, atol=1e-5)
 
   @parameterized.named_parameters(
       ("small", 5, 2, 3, 3, [5, 4], [3, 2], torch.int32, False),

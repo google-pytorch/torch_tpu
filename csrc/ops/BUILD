@@ -239,6 +239,30 @@ torch_tpu_cc_library(
     deps = [":python_context"],
 )
 
+torch_tpu_cc_library(
+    name = "mlir_test_helper",
+    testonly = True,
+    srcs = ["mlir_test_helper.cc"],
+    hdrs = ["mlir_test_helper.h"],
+    deps = [
+        "//csrc/common:to_string",
+        "//csrc/eager:eager_mode",
+        "//shims/torch:aten_headers",
+        "//shims/torch/c10/util:base_headers",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+        "@stablehlo//:stablehlo_ops",
+    ],
+)
+
 torch_tpu_cc_test(
     name = "python_context_test",
     srcs = ["python_context_test.cc"],

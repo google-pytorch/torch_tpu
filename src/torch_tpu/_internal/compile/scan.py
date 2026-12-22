@@ -25,6 +25,7 @@ from torch._higher_order_ops import utils as _hop_utils
 from torch._inductor import utils as _inductor_utils
 import torch.export
 import torch.utils._pytree as pytree
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal.compile import _backend
 from torch_tpu._internal.compile import compiler
@@ -122,6 +123,36 @@ def _body_asks_for_reverse(combine_fn) -> bool:
   )
 
 
+def _check_no_dynamic_shape(
+    item: object,
+    group_name: str,
+    index: int,
+    *,
+    api_name: str,
+    check_deferred: bool = True,
+) -> None:
+  """Raises `NotImplementedError` if `item` has symbolic or deferred dynamism.
+
+  Note: `has_dynamic_shape` inspects deferred graph ancestry, so static values
+  derived from a dynamic ancestor under `DEFER_AND_FUSE` are also conservatively
+  rejected unless materialized first.
+  """
+  if isinstance(item, torch.Tensor) and (
+      any(isinstance(dim, torch.SymInt) for dim in item.shape)
+      or (
+          check_deferred
+          and not isinstance(item, torch._subclasses.fake_tensor.FakeTensor)
+          and item.device.type == "tpu"
+          and tpu_torch_compile.has_dynamic_shape(item)
+      )
+  ):
+    raise tt_errors.tt_error(
+        NotImplementedError,
+        f"dynamic shapes are not supported for {group_name} leaf {index}",
+        api_name=api_name,
+    )
+
+
 def _handle_scan_impl(combine_fn, init, xs, additional_inputs, reverse=False):
   """TPU implementation for scan higher-order op.
 
@@ -143,6 +174,30 @@ def _handle_scan_impl(combine_fn, init, xs, additional_inputs, reverse=False):
   init_list, _ = pytree.tree_flatten(init)
   xs_list, _ = pytree.tree_flatten(xs)
   extra_list, _ = pytree.tree_flatten(additional_inputs)
+
+  for i, item in enumerate(init_list):
+    _check_no_dynamic_shape(
+        item, "init", i, api_name="torch.ops.higher_order.scan"
+    )
+  for i, item in enumerate(xs_list):
+    # Defer `has_dynamic_shape` on `xs_list` until after the meta-run so
+    # eager `DEFER_AND_FUSE` carry-only scans (no stacked outputs) stay
+    # supported along the scan dim, matching `dispatch_scan.cc`. Compiled
+    # `SymInt` scans remain rejected upfront by policy.
+    _check_no_dynamic_shape(
+        item,
+        "xs",
+        i,
+        api_name="torch.ops.higher_order.scan",
+        check_deferred=False,
+    )
+  for i, item in enumerate(extra_list):
+    _check_no_dynamic_shape(
+        item,
+        "additional_inputs",
+        i,
+        api_name="torch.ops.higher_order.scan",
+    )
 
   # `fx_to_mlir`'s args become the body module's block arguments, which have to
   # be graph leaves, so every body operand has to be a placeholder.
@@ -182,6 +237,12 @@ def _handle_scan_impl(combine_fn, init, xs, additional_inputs, reverse=False):
     for y in fake_result_flat[num_carries:]:
       ys_shape = [seq_len] + list(y.shape)
       dummy_ys.append(torch.zeros(ys_shape, dtype=y.dtype, device="meta"))
+
+  if dummy_ys:
+    for i, item in enumerate(xs_list):
+      _check_no_dynamic_shape(
+          item, "xs", i, api_name="torch.ops.higher_order.scan"
+      )
 
   # Compile the body sub-graph to MLIR.
   body_args = init_args + x_list + extra_args
@@ -278,6 +339,18 @@ def _handle_associative_scan_impl(combine_fn, xs, additional_inputs):
   """
   xs_list = pytree.tree_leaves(xs)
   extra_list = pytree.tree_leaves(additional_inputs)
+
+  for i, item in enumerate(xs_list):
+    _check_no_dynamic_shape(
+        item, "xs", i, api_name="torch.ops.higher_order.associative_scan"
+    )
+  for i, item in enumerate(extra_list):
+    _check_no_dynamic_shape(
+        item,
+        "additional_inputs",
+        i,
+        api_name="torch.ops.higher_order.associative_scan",
+    )
 
   actual_combine_fn = combine_fn
   if isinstance(combine_fn, torch.export.ExportedProgram):
@@ -423,6 +496,10 @@ def _eager_tpu_associative_scan(
   Returns:
     PyTree of scanned TPU tensors matching `spec_xs`.
   """
+  for i, item in enumerate(leaves_xs):
+    _check_no_dynamic_shape(
+        item, "xs", i, api_name="torch.ops.higher_order.associative_scan"
+    )
   if leaves_xs[0].shape[dim] == 0:
     return pytree.tree_unflatten([t.clone() for t in leaves_xs], spec_xs)
 
