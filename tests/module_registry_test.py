@@ -3981,6 +3981,44 @@ class ModuleRegistryTest(seed_test_utils.RepeatableTest):
     self.assertEqual(orig(torch.tensor(3.0)).item(), 6.0)
     self.assertEqual(cloned(torch.tensor(3.0)).item(), 15.0)
 
+  def test_transformers_config_mapping_fallback(self):
+    with tempfile.TemporaryDirectory() as temp_dir:
+      (pathlib.Path(temp_dir) / "transformers").mkdir()
+      provider = module_registry.TransformersProvider(base_path=temp_dir)
+      with mock.patch.object(
+          provider, "fetch_gcs_file", autospec=True, return_value=None
+      ):
+        module_cache.clear_config_cache()
+        spec = provider.get_module_spec("bert", load_weights=False)
+        self.assertEqual(spec.config.model_type, "bert")
+        self.assertIsNone(spec.preprocessor_factory())
+        _, kwargs = spec.sample_inputs_factory(device="meta")
+        self.assertIn("input_ids", kwargs)
+        with torch.device("meta"):
+          model = spec.module_factory()
+        self.assertIsInstance(model, transformers.PreTrainedModel)
+
+        module_cache.clear_config_cache()
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=testing a test library
+            ValueError, "load_weights cannot be set to True"
+        ):
+          provider.get_module_spec("bert", load_weights=True)
+
+        module_cache.clear_config_cache()
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=testing a test library
+            ValueError, "is missing in local resources"
+        ):
+          provider.get_module_spec("nonexistent_arch_xyz", load_weights=False)
+
+        bert_dir = pathlib.Path(temp_dir) / "transformers" / "bert"
+        bert_dir.mkdir()
+        (bert_dir / "config.json").write_text("{}")
+        module_cache.clear_config_cache()
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=testing a test library
+            ValueError, "Missing or invalid model_type"
+        ):
+          provider.get_module_spec("bert", load_weights=False)
+
 
 if __name__ == "__main__":
   absltest.main()

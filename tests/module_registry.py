@@ -88,9 +88,11 @@ except ImportError:
 
 try:
   import transformers
+  from transformers.models.auto import configuration_auto
 
   _HAS_TRANSFORMERS = True
 except ImportError:
+  configuration_auto = None
   _HAS_TRANSFORMERS = False
 
 if "torchaudio" not in sys.modules and (
@@ -764,7 +766,7 @@ def is_supported_transformers_model_type(
     return True
   if config is not None:
     cfg = _wrap_config(config)
-    archs = cfg.get("architectures", [])
+    archs = cfg.get("architectures") or []
     for arch in archs:
       arch_lower = arch.lower()
       if (
@@ -1561,8 +1563,8 @@ def _determine_modality(config: Any) -> Modality:
     cfg = _wrap_config(config)
     class_name = cfg.get("_class_name", "").lower()
     model_name = cfg.get("_name_or_path", "").lower()
-    model_type = cfg.get("model_type", "").lower()
-    archs = cfg.get("architectures", [])
+    model_type = (cfg.get("model_type") or "").lower()
+    archs = cfg.get("architectures") or []
     is_enc_dec = cfg.get("is_encoder_decoder", False)
     has_text_cfg = cfg.get("text_config") is not None
     has_vision_cfg = cfg.get("vision_config") is not None
@@ -2677,6 +2679,39 @@ def _load_and_sanitize_transformers_config(
   return _sanitize_config(_wrap_config(config_dict))
 
 
+def _instantiate_default_transformers_config(model_type: str) -> Any | None:
+  """Instantiates a sanitized default `PretrainedConfig` from `CONFIG_MAPPING`.
+
+  Used as a fallback when `load_weights=False` and no cached `config.json`
+  exists for a bare `model_type` registered in `CONFIG_MAPPING`.
+
+  Args:
+    model_type: Candidate Transformers `model_type` key (e.g. `"bert"`).
+
+  Returns:
+    A sanitized `_ConfigWrapper` wrapping the default `PretrainedConfig`, or
+    `None` if `transformers` is unavailable, `model_type` is not registered in
+    `CONFIG_MAPPING`, or its entry does not resolve to a config class.
+  """
+  if not _HAS_TRANSFORMERS or configuration_auto is None:
+    return None
+  config_mapping = getattr(configuration_auto, "CONFIG_MAPPING", None)
+  if (
+      not isinstance(config_mapping, Mapping)
+      or model_type not in config_mapping
+  ):
+    return None
+  cfg_cls = config_mapping[model_type]
+  if isinstance(cfg_cls, str):
+    cfg_cls = getattr(transformers, cfg_cls, None)
+  if not isinstance(cfg_cls, type):
+    return None
+  inst = _instantiate_transformers_config_class(
+      cfg_cls, {"model_type": model_type}, load_weights=False
+  )
+  return _sanitize_config(_wrap_config(inst))
+
+
 def _resolve_architecture_class(
     arch_name: str | None, model_type: str = ""
 ) -> type[Any] | None:
@@ -3244,35 +3279,48 @@ class TransformersProvider(BaseProvider):
     base_path = self._base_path if self.has_cache_dir else None
 
     def _loader() -> module_cache.ConfigCacheEntry:
-      with self._resolve_transformers_config_path(
-          name, load_weights=load_weights
-      ) as (cfg_path, model_dir_or_repo_id):
-        try:
-          config = _load_and_sanitize_transformers_config(
-              cfg_path, load_weights=load_weights
+      resolved_path = False
+      try:
+        with self._resolve_transformers_config_path(
+            name, load_weights=load_weights
+        ) as (cfg_path, model_dir_or_repo_id):
+          resolved_path = True
+          try:
+            config = _load_and_sanitize_transformers_config(
+                cfg_path, load_weights=load_weights
+            )
+          except _CACHE_IO_ERRORS as exc:
+            is_cache_cfg = (
+                self._base_path is not None
+                and cfg_path == self._base_path / name / "config.json"
+            )
+            if load_weights or not is_cache_cfg:
+              raise
+            logging.warning(
+                "Failed to read config %s (%s); falling back to GCS.",
+                cfg_path,
+                exc,
+            )
+            dest_config = self.fetch_gcs_file(f"{name}/config.json")
+            if dest_config is None or not dest_config.exists():
+              raise
+            model_dir_or_repo_id = epath.Path(dest_config.parent)
+            config = _load_and_sanitize_transformers_config(
+                epath.Path(dest_config), load_weights=load_weights
+            )
+          return module_cache.ConfigCacheEntry(
+              config=config,
+              path=model_dir_or_repo_id,
           )
-        except _CACHE_IO_ERRORS as exc:
-          is_cache_cfg = (
-              self._base_path is not None
-              and cfg_path == self._base_path / name / "config.json"
-          )
-          if load_weights or not is_cache_cfg:
-            raise
-          logging.warning(
-              "Failed to read config %s (%s); falling back to GCS.",
-              cfg_path,
-              exc,
-          )
-          dest_config = self.fetch_gcs_file(f"{name}/config.json")
-          if dest_config is None or not dest_config.exists():
-            raise
-          model_dir_or_repo_id = epath.Path(dest_config.parent)
-          config = _load_and_sanitize_transformers_config(
-              epath.Path(dest_config), load_weights=load_weights
-          )
+      except ValueError:
+        if load_weights or resolved_path:
+          raise
+        default_config = _instantiate_default_transformers_config(name)
+        if default_config is None:
+          raise
         return module_cache.ConfigCacheEntry(
-            config=config,
-            path=model_dir_or_repo_id,
+            config=default_config,
+            path=None,
         )
 
     entry = module_cache.CONFIG_CACHE.get(
