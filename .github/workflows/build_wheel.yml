@@ -63,9 +63,10 @@ jobs:
       # bazel/supported_python_versions.bzl.
       cpu_versions: ${{ steps.set.outputs.cpu_versions }}
       tpu_versions: ${{ steps.set.outputs.tpu_versions }}
-      default_python_version: "3.14"
+      cpu_test_include: ${{ steps.set.outputs.cpu_test_include }}
+      default_python_version: ${{ steps.set.outputs.default_python_version }}
       should_build: ${{ steps.check_diff.outputs.should_build }}
-      is_release_branch: ${{ startsWith(github.base_ref, 'release/') || startsWith(github.ref_name, 'release/') }}
+      is_release_branch: ${{ steps.set.outputs.is_release_branch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -78,6 +79,7 @@ jobs:
       - id: set
         env:
           EVENT_NAME: ${{ github.event_name }}
+          IS_RELEASE_BRANCH: ${{ startsWith(github.base_ref, 'release/') || startsWith(github.ref_name, 'release/') }}
           HAS_TPU_NIGHTLY_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'tpu-nightly') }}
           HAS_RUN_ALL_VERSIONS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:run_all_versions') }}
           HAS_POSTSUBMIT_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:postsubmit') }}
@@ -93,8 +95,35 @@ jobs:
             CPU_VERS='["3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t"]'
             TPU_VERS='["3.11", "3.12", "3.13", "3.14", "3.15", "3.14t", "3.15t"]'
           fi
-          echo "cpu_versions=${CPU_VERS}" >> "$GITHUB_OUTPUT"
-          echo "tpu_versions=${TPU_VERS}" >> "$GITHUB_OUTPUT"
+          # Build `test_wheels_cpu`'s `matrix.include` in shell because GitHub
+          # Actions does not support `if:` on individual `include` entries, and
+          # an inline `cond && '' || X` ternary falls through since `''` is falsy.
+          # On non-release branches, presubmit installs the pinned nightly
+          # snapshot (`requirements/requirements_torch_nightly.txt`) so the check
+          # gates deterministically, while postsubmit installs the latest nightly
+          # as a drift detector.
+          NIGHTLY_SMOKE="cpu-nightly"
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            NIGHTLY_SMOKE="cpu-nightly-pinned"
+          fi
+          CPU_TEST_INCLUDE=$(jq -cn \
+            --arg ver "${DEFAULT_VER}" \
+            --arg is_release "${IS_RELEASE_BRANCH}" \
+            --arg smoke "${NIGHTLY_SMOKE}" '
+            [
+              {"wheel_version": "standard", "nox_smoke_test": "cpu-cpu"},
+              {"python_version": $ver, "wheel_version": "cuda", "custom_name": "CPU (CUDA wheel)", "nox_smoke_test": "cpu-cuda"}
+            ] + (if $is_release != "true" then [
+              {"python_version": $ver, "wheel_version": "nightly", "custom_name": "CPU (PyTorch Nightly)", "nox_smoke_test": $smoke}
+            ] else [] end)
+          ')
+          {
+            echo "cpu_versions=${CPU_VERS}"
+            echo "tpu_versions=${TPU_VERS}"
+            echo "cpu_test_include=${CPU_TEST_INCLUDE}"
+            echo "default_python_version=${DEFAULT_VER}"
+            echo "is_release_branch=${IS_RELEASE_BRANCH}"
+          } >> "$GITHUB_OUTPUT"
 
   # TODO(pganssle): Migrate to cibuildwheel
   build_wheels:
@@ -147,25 +176,7 @@ jobs:
       matrix:
         python_version: ${{ fromJSON(needs.setup.outputs.cpu_versions) }}
         wheel_version: ["standard"]
-        include:
-          - wheel_version: "standard"
-            nox_smoke_test: "cpu-cpu"
-          - python_version: ${{ needs.setup.outputs.default_python_version }}
-            wheel_version: "cuda"
-            custom_name: "CPU (CUDA wheel)"
-            nox_smoke_test: "cpu-cuda"
-          - python_version: ${{ needs.setup.outputs.default_python_version }}
-            # On release branches, collapse into the existing standard entry so
-            # no separate PyTorch Nightly job is scheduled.
-            wheel_version: ${{ needs.setup.outputs.is_release_branch == 'true' && 'standard' || 'nightly' }}
-            custom_name: ${{ needs.setup.outputs.is_release_branch == 'true' && '' || 'CPU (PyTorch Nightly)' }}
-            # Presubmit installs the exact nightly snapshot the wheel's
-            # nightly glue was built against (requirements/
-            # requirements_torch_nightly.txt), so the check is deterministic
-            # and gates hard. Postsubmit installs the *latest* nightly, which
-            # can drift ABI-incompatibly from that snapshot -- a failure
-            # there is the signal to refresh the lock.
-            nox_smoke_test: ${{ needs.setup.outputs.is_release_branch == 'true' && '' || (github.event_name == 'pull_request' && 'cpu-nightly-pinned' || 'cpu-nightly') }}
+        include: ${{ fromJSON(needs.setup.outputs.cpu_test_include) }}
     runs-on: linux-x86-n4-16
     container:
       image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449  # Tag infrastructure-public-image-ba4c011a794e (built 2026-11-30)
