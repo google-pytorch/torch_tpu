@@ -468,22 +468,16 @@ class _RejectedClusterPart:
   A rejected cluster part is *closed* if it is not open.
   """
 
-  def __init__(
-      self,
-      process_group_claims: Collection[_ProcessGroupClaim],
-  ) -> None:
-    """Initializes the instance.
-
-    Args:
-      process_group_claims: The claims of a rejected request.
-    """
+  def __init__(self) -> None:
     # Disjoint list of `[start, end)` intervals per process group.
     self._process_group_claim_intervals: dict[
         _ProcessGroupState, list[tuple[int, int]]
     ] = {}
-    for process_group_claim in process_group_claims:
-      claim = process_group_claim.claim
-      self.add_claim(process_group_claim.state, claim.start, claim.end)
+
+  @property
+  def num_claimed_process_groups(self) -> int:
+    """The number of process groups claimed by this part."""
+    return len(self._process_group_claim_intervals)
 
   def add_claim(self, state: _ProcessGroupState, start: int, end: int) -> None:
     """Adds the collectives `[start, end)` of the process group of `state`.
@@ -525,10 +519,13 @@ class _RejectedClusterPart:
     return ranks
 
   def absorb(self, other: "_RejectedClusterPart") -> None:
-    """Adds the claims of `other` to this part."""
+    """Moves the claims of `other` into this part."""
+    if other is self:
+      return
     for state, intervals in other._process_group_claim_intervals.items():
       for start, end in intervals:
         self.add_claim(state, start, end)
+    other._process_group_claim_intervals.clear()
 
 
 class _RejectionHistory:
@@ -552,15 +549,20 @@ class _RejectionHistory:
 
   def __init__(self) -> None:
     """Initializes the instance."""
-    # The rejected cluster parts that may keep a rank from being settled.
+    # The active (unabsorbed, unforgotten) rejected cluster parts.
     self._rejected_parts: set[_RejectedClusterPart] = set()
-    # Last rejected cluster part of each rank; entries may be stale after
-    # parts are forgotten. A rank without an entry is settled.
+    # Union-find parent map (`absorbed -> absorbing`) used to resolve stale
+    # references lazily instead of scanning all ranks and previous parts on
+    # every absorption. Keys here are no longer in `_rejected_parts`. Following
+    # these links finds the part that now owns an absorbed part's claims.
+    self._absorbed_into: dict[_RejectedClusterPart, _RejectedClusterPart] = {}
+    # Last rejected cluster part per rank. Updated lazily to avoid O(W) scans on
+    # every absorption or forget.
     self._maybe_stale_last_rejected_part_per_rank: dict[
         int, _RejectedClusterPart
     ] = {}
-    # Previous parts of each active rejected cluster part. Entries in the
-    # value sets may be stale because forgotten parts are not eagerly removed.
+    # Previous parts of each active rejected cluster part. Updated lazily to
+    # avoid scanning all parts on every absorption or forget.
     self._maybe_stale_previous_parts: dict[
         _RejectedClusterPart, set[_RejectedClusterPart]
     ] = {}
@@ -577,18 +579,44 @@ class _RejectionHistory:
     previous_part = None
     if last_part is not None and not self.is_settled(rank):
       previous_part = last_part
-    rejected_part = _RejectedClusterPart(request.process_group_claims)
     overlapped = [
         other
         for other in self._rejected_parts
         if other.overlaps(request.process_group_claims)
     ]
-    self._rejected_parts.add(rejected_part)
+    if overlapped:
+      rejected_part = self._absorb_overlapped(overlapped)
+    else:
+      rejected_part = _RejectedClusterPart()
+      self._rejected_parts.add(rejected_part)
+    for process_group_claim in request.process_group_claims:
+      claim = process_group_claim.claim
+      rejected_part.add_claim(process_group_claim.state, claim.start, claim.end)
     if previous_part is not None:
-      self._maybe_stale_previous_parts[rejected_part] = {previous_part}
+      self._maybe_stale_previous_parts.setdefault(rejected_part, set()).add(
+          previous_part
+      )
     self._maybe_stale_last_rejected_part_per_rank[rank] = rejected_part
+
+  def _absorb_overlapped(
+      self, overlapped: Sequence[_RejectedClusterPart]
+  ) -> _RejectedClusterPart:
+    """Absorbs `overlapped` parts into one part and returns it."""
+    if len(overlapped) == 1:
+      return overlapped[0]
+    # Absorb smaller parts into the one with the most process groups to minimize
+    # interval copying.
+    target = max(overlapped, key=lambda part: part.num_claimed_process_groups)
     for other in overlapped:
-      self._merge(rejected_part, other)
+      if other is not target:
+        target.absorb(other)
+        if other_prev := self._maybe_stale_previous_parts.pop(other, None):
+          self._maybe_stale_previous_parts.setdefault(target, set()).update(
+              other_prev
+          )
+        self._absorbed_into[other] = target
+        self._rejected_parts.remove(other)
+    return target
 
   def is_settled(self, rank: int) -> bool:
     """Returns whether `rank` is settled."""
@@ -636,52 +664,47 @@ class _RejectionHistory:
       else:
         self._maybe_stale_previous_parts.pop(rejected_part, None)
     self._rejected_parts = kept
-    # Stale entries are bounded by the number of ranks. They are cleared once
-    # all rejected parts close, or pruned lazily on the next
-    # `maybe_unsettled_ranks` call.
+    # Stale rank and union-find entries are cleared once all rejected parts
+    # close. Stale rank entries are also pruned lazily on
+    # `maybe_unsettled_ranks`.
     if not self._rejected_parts:
       self._maybe_stale_last_rejected_part_per_rank.clear()
+      self._absorbed_into.clear()
+
+  def _find_active_part(
+      self, part: _RejectedClusterPart
+  ) -> _RejectedClusterPart | None:
+    """Returns the active root owning `part`'s claims, or `None` if forgotten."""
+    while (parent := self._absorbed_into.get(part)) is not None:
+      part = parent
+    return part if part in self._rejected_parts else None
 
   def _last_rejected_part(self, rank: int) -> _RejectedClusterPart | None:
-    """Returns `rank`'s last part if in `_rejected_parts`, else `None`."""
+    """Returns `rank`'s resolved part if in `_rejected_parts`, else `None`."""
     entry = self._maybe_stale_last_rejected_part_per_rank.get(rank)
-    return entry if entry in self._rejected_parts else None
-
-  def _merge(
-      self, rejected_part: _RejectedClusterPart, other: _RejectedClusterPart
-  ) -> None:
-    """Moves the content of `other` into `rejected_part`, which replaces it."""
-    rejected_part.absorb(other)
-    if other_prev := self._maybe_stale_previous_parts.pop(other, None):
-      self._maybe_stale_previous_parts.setdefault(rejected_part, set()).update(
-          other_prev
-      )
-    self._rejected_parts.remove(other)
-    for previous_parts in self._maybe_stale_previous_parts.values():
-      if other in previous_parts:
-        previous_parts.remove(other)
-        previous_parts.add(rejected_part)
-    for (
-        rank,
-        last_part,
-    ) in self._maybe_stale_last_rejected_part_per_rank.items():
-      if last_part is other:
-        self._maybe_stale_last_rejected_part_per_rank[rank] = rejected_part
+    return None if entry is None else self._find_active_part(entry)
 
   def _update_previous_parts(
       self, part: _RejectedClusterPart
   ) -> Collection[_RejectedClusterPart]:
-    """Updates `part`'s previous parts to active, non-self parts."""
+    """Updates `part`'s previous parts to active, unabsorbed parts."""
     previous_parts = self._maybe_stale_previous_parts.get(part)
     if not previous_parts:
       return ()
-    stale = [
-        previous_part
-        for previous_part in previous_parts
-        if previous_part not in self._rejected_parts or previous_part is part
-    ]
+    stale: list[_RejectedClusterPart] = []
+    replacements: list[_RejectedClusterPart] = []
+    for previous_part in previous_parts:
+      active = self._find_active_part(previous_part)
+      if active is previous_part and active is not part:
+        continue
+      stale.append(previous_part)
+      # Drop forgotten parts (`active is None`) and self-references created
+      # when `part` absorbs one of its own previous parts.
+      if active is not None and active is not part:
+        replacements.append(active)
     if stale:
       previous_parts.difference_update(stale)
+      previous_parts.update(replacements)
       if not previous_parts:
         del self._maybe_stale_previous_parts[part]
     return previous_parts
