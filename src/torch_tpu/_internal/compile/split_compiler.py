@@ -54,6 +54,7 @@ from torch_tpu._internal.compile import torch_tpu_compiled_executable
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.fx_passes import clone_mutated_returned_placeholders
 from torch_tpu._internal.compile.fx_passes import force_collectives_output
+from torch_tpu._internal.compile.fx_passes import inline_flex_gemm
 from torch_tpu._internal.compile.fx_passes import mark_embedded_constants
 from torch_tpu._internal.compile.fx_passes import propagate_symints
 from torch_tpu._internal.compile.fx_passes import reorder_symints
@@ -2305,6 +2306,9 @@ class SplitCompiler(compiler.Compiler):
       module_name: str | None = None,
   ) -> _SplitCompiledExecutable:
     """Splits the graph on collectives and compiles the submodules."""
+    graph_transform_observer.GraphTransformObserver(
+        graph_module, "inline_flex_gemm"
+    ).apply_gm_pass(inline_flex_gemm.apply)
 
     handshake_stage = tpu_torch_compile.get_handshake_stage_env_var_once()
     materialize_collectives = env.get_bool_env_once(

@@ -184,30 +184,54 @@ def _addmm_dtype_meta(
   return out + beta * self.to(out_dtype).expand_as(out)
 
 
-# Expose the replacement decomposition on `torch._decomp.decompositions` so
-# `FakeTensorMode` (`torch_decomp_decompositions`) recognizes it on both
+@decompositions.out_wrapper(exact_dtype=True)
+def _baddbmm_dtype_meta(
+    self: torch.Tensor,
+    batch1: torch.Tensor,
+    batch2: torch.Tensor,
+    out_dtype: torch.dtype,
+    beta: Any = 1,
+    alpha: Any = 1,
+):
+  if not self.is_floating_point() and not self.is_complex():
+    beta = int(beta)
+    alpha = int(alpha)
+  out = alpha * torch.bmm(batch1, batch2, out_dtype=out_dtype)
+  if beta == 0:
+    return out
+  return out + beta * self.to(out_dtype).expand_as(out)
+
+
+# Expose the replacement decompositions on `torch._decomp.decompositions` so
+# `FakeTensorMode` (`torch_decomp_decompositions`) recognizes them on both
 # static and symbolic shape paths.
 _addmm_dtype_meta.__module__ = decompositions.__name__
 setattr(decompositions, _addmm_dtype_meta.__name__, _addmm_dtype_meta)
+_baddbmm_dtype_meta.__module__ = decompositions.__name__
+setattr(decompositions, _baddbmm_dtype_meta.__name__, _baddbmm_dtype_meta)
 
 
-# TODO: Remove once minimum supported PyTorch includes
-# https://github.com/pytorch/pytorch/pull/179634 and
-# https://github.com/pytorch/pytorch/pull/195594 (PyTorch 2.12+).
-def _patch_addmm_dtype_meta(meta_lib: torch.library.Library) -> None:
-  """Patches `aten.addmm.dtype` and `aten.addmm.dtype_out` Meta/decompositions."""
+def _patch_out_dtype_decomp(
+    meta_lib: torch.library.Library,
+    packet: Any,
+    fn: Callable[..., Any],
+) -> None:
+  """Patches `<packet>.dtype` and `<packet>.dtype_out` Meta/decompositions."""
   # pylint: disable=protected-access
   meta_key = torch._C.DispatchKey.Meta
-  op_to_fn: tuple[tuple[Any, Callable[..., Any]], ...] = (
-      (torch.ops.aten.addmm.dtype, _addmm_dtype_meta),
-      (torch.ops.aten.addmm.dtype_out, _addmm_dtype_meta),
-  )
   patched = False
-  for op, fn in op_to_fn:
+  for overload in ("dtype", "dtype_out"):
+    op = getattr(packet, overload, None)
+    if op is None or op in _decomp.meta_table:
+      continue
     existing = _decomp.decomposition_table.get(op)
     if (
         existing is not None
         and "out_dtype" in inspect.signature(existing).parameters
+    ) or (
+        existing is None
+        and op.py_kernels.get(meta_key) is None
+        and torch._C._dispatch_has_kernel_for_dispatch_key(op.name(), meta_key)
     ):
       continue
     _decomp.decomposition_table[op] = fn
@@ -228,13 +252,34 @@ def _bmm_dtype_meta(
     mat2: torch.Tensor,
     out_dtype: torch.dtype,
 ):
-  return _meta_registrations.common_meta_baddbmm_bmm(
-      self, mat2, True, out_dtype=out_dtype
-  )
+  """Meta kernel for `aten.bmm.dtype` avoiding `.to(out_dtype)` on SymInts."""
+  # Validate via `common_meta_baddbmm_bmm` without `out_dtype`, then allocate
+  # directly with `dtype=out_dtype`. Passing `out_dtype` delegates to
+  # `batch2.new_empty(output_size).to(out_dtype)`, whose `.to(...)` invokes
+  # `is_non_overlapping_and_dense()` on a symbolic Meta tensor inside
+  # `in_kernel_invocation_manager` (`is_mode_active=0`) and triggers an internal
+  # `dispatch_on_subclass` assertion on PyTorch < 2.15.
+  out = _meta_registrations.common_meta_baddbmm_bmm(self, mat2, True)
+  if out_dtype is not None:
+    if _meta_registrations.device_hint(self) in ("cuda", "xpu"):
+      supported_out_dtype = (
+          self.dtype in (torch.float16, torch.bfloat16)
+          and out_dtype == torch.float32
+      )
+      torch._check(  # pylint: disable=protected-access
+          out_dtype == self.dtype or supported_out_dtype,
+          lambda: (
+              "out_dtype only supported for torch.float32 output with"
+              " float16/bfloat16 inputs or same as input dtypes"
+          ),
+      )
+    return mat2.new_empty(out.shape, dtype=out_dtype)
+  return out
 
 
 # TODO: b/576283069 - Remove once minimum supported PyTorch includes
-# https://github.com/pytorch/pytorch/pull/175619 (PyTorch 2.12+).
+# https://github.com/pytorch/pytorch/pull/175619 (PyTorch 2.12+) and
+# https://github.com/pytorch/pytorch/pull/194271 (PyTorch 2.15+).
 def _patch_bmm_dtype_meta() -> None:
   """Patches `aten.bmm.dtype` and `aten.bmm.dtype_out` Meta kernels."""
   # pylint: disable=protected-access
@@ -245,8 +290,6 @@ def _patch_bmm_dtype_meta() -> None:
       continue
     existing = op.py_kernels.get(meta_key)
     if (
-        existing is not None and "out" in inspect.signature(existing).parameters
-    ) or (
         existing is None
         and torch._C._dispatch_has_kernel_for_dispatch_key(op.name(), meta_key)
     ):
@@ -967,8 +1010,14 @@ def register() -> None:
   _registered = True
   meta_lib = _get_meta_lib("aten")
   _patch_sdpa_meta(meta_lib)
-  _patch_addmm_dtype_meta(meta_lib)
+  # TODO: Remove once minimum supported PyTorch includes
+  # https://github.com/pytorch/pytorch/pull/179634 and
+  # https://github.com/pytorch/pytorch/pull/195594 (PyTorch 2.12+).
+  _patch_out_dtype_decomp(meta_lib, torch.ops.aten.addmm, _addmm_dtype_meta)
   _patch_bmm_dtype_meta()
+  # TODO: b/593496488 - Remove once upstream PyTorch registers an
+  # `out_dtype`-aware Meta/decomposition for `aten.baddbmm.dtype[_out]`.
+  _patch_out_dtype_decomp(meta_lib, torch.ops.aten.baddbmm, _baddbmm_dtype_meta)
   _patch_fused_dropout_meta()
   _patch_lu_unpack_meta()
   _patch_linalg_qr_meta()

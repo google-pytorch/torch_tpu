@@ -11615,5 +11615,38 @@ class ExportedMlirErrorsTest(et.TpuOnlyErrorTestBase):
       exported_noop.serialize_portable_artifact()
 
 
+@utils.skip_if_torch_lt((2, 17), require_attr="nn.functional.flex_mm")
+class FlexGemmTpuErrorsTest(et.TpuOnlyErrorTestBase):
+  """TPU-only error tests for FlexGEMM epilogues."""
+
+  @et.why_tpu_only(
+      "inline_asm_elementwise emits CUDA PTX and is only rejected on TPU."
+  )
+  def test_flex_gemm_inline_asm_elementwise_rejected(self):
+    # pylint: disable=g-import-not-at-top,import-outside-toplevel
+    from torch._higher_order_ops.flex_gemm import nvfp4_pack
+
+    a = torch.randn(16, 32, dtype=torch.bfloat16, device=et.device())
+    b = torch.randn(32, 16, dtype=torch.bfloat16, device=et.device())
+    compiled = torch.compile(
+        lambda x, y: torch.nn.functional.flex_mm(
+            x,
+            y,
+            epilogue_fn=lambda acc: nvfp4_pack(acc.float().view(16, 8, 2)),
+        ),
+        backend="tpu",
+        fullgraph=True,
+    )
+    with et.assert_raises_message(
+        torch._dynamo.exc.BackendCompilerFailed,  # pylint: disable=protected-access
+        tpu=re.compile(
+            r".*NotImplementedError: flex_gemm\(\): inline_asm_elementwise"
+            r" inside flex_gemm epilogue is not supported on TPU.*",
+            re.DOTALL,
+        ),
+    ):
+      compiled(a, b)
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)
