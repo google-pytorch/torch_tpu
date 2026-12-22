@@ -22586,6 +22586,117 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         atol=1e-2,
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="bfloat16_return",
+          dtype=torch.bfloat16,
+          mlir_dtype="bf16",
+          use_out=False,
+          tol=None,
+      ),
+      dict(
+          testcase_name="bfloat16_out",
+          dtype=torch.bfloat16,
+          mlir_dtype="bf16",
+          use_out=True,
+          tol=None,
+      ),
+      dict(
+          testcase_name="float16_return",
+          dtype=torch.float16,
+          mlir_dtype="f16",
+          use_out=False,
+          # Under HIGH precision on TPU MXU, native f16 dot drops the low*low
+          # bf16-decomposition term (~1e-4 diff vs exact f32 CPU reference).
+          tol=1e-3,
+      ),
+      dict(
+          testcase_name="float16_out",
+          dtype=torch.float16,
+          mlir_dtype="f16",
+          use_out=True,
+          tol=1e-3,
+      ),
+  )
+  def test_mm_out_dtype_f32_native_dot_general(
+      self, dtype, mlir_dtype, use_out, tol
+  ):
+    """Verifies bf16/fp16 -> f32 mm lowers without pre-dot operand upcasts."""
+    lhs_cpu = torch.randn(16, 32, dtype=dtype)
+    rhs_cpu = torch.randn(32, 16, dtype=dtype)
+    expected = torch.mm(lhs_cpu.float(), rhs_cpu.float())
+
+    lhs = lhs_cpu.to("tpu")
+    rhs = rhs_cpu.to("tpu")
+    out_buf = (
+        torch.empty(16, 16, dtype=torch.float32, device="tpu")
+        if use_out
+        else None
+    )
+    torch.accelerator.synchronize()
+
+    with torch.tpu.precision(torch.tpu.Precision.HIGH):
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode.DEFER_AND_FUSE
+      ):
+        if use_out:
+          out = torch.mm(lhs, rhs, out_dtype=torch.float32, out=out_buf)
+          self.assertIs(out, out_buf)
+        else:
+          out = torch.mm(lhs, rhs, out_dtype=torch.float32)
+      mlir_text = tpu_torch_compile.serialize_mlir_text(
+          tpu_torch_compile.build_mlir([out], [lhs, rhs])
+      )
+      actual = out.cpu()
+
+    self.assertIn("stablehlo.dot_general", mlir_text)
+    self.assertNotIn("stablehlo.convert", mlir_text)
+    self.assertIn(
+        f"(tensor<16x32x{mlir_dtype}>, tensor<32x16x{mlir_dtype}>) ->"
+        " tensor<16x16xf32>",
+        mlir_text,
+    )
+    self.assertEqual(actual.dtype, torch.float32)
+    self.assert_close(
+        golden_result=expected, torch_tpu_result=actual, rtol=tol, atol=tol
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="e4m3fn_to_float32",
+          in_dtype=torch.float8_e4m3fn,
+          out_dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="e4m3fnuz_to_bfloat16",
+          in_dtype=torch.float8_e4m3fnuz,
+          out_dtype=torch.bfloat16,
+      ),
+  )
+  def test_mm_out_dtype_fp8_keeps_pre_dot_convert(self, in_dtype, out_dtype):
+    """Verifies FP8 mm.dtype preserves pre-dot conversion and numerical parity."""
+    lhs_cpu = torch.randn(16, 16, dtype=torch.float32).to(in_dtype)
+    rhs_cpu = torch.randn(16, 16, dtype=torch.float32).to(in_dtype)
+    expected = torch.mm(lhs_cpu.float(), rhs_cpu.float()).to(out_dtype)
+
+    lhs = lhs_cpu.to("tpu")
+    rhs = rhs_cpu.to("tpu")
+    torch.accelerator.synchronize()
+
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      out = torch.mm(lhs, rhs, out_dtype=out_dtype)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([out], [lhs, rhs])
+    )
+    actual = out.cpu()
+
+    self.assertIn("stablehlo.convert", mlir_text)
+    self.assertIn("stablehlo.dot_general", mlir_text)
+    self.assertEqual(actual.dtype, out_dtype)
+    self.assert_close(
+        golden_result=expected, torch_tpu_result=actual, rtol=1e-2, atol=1e-2
+    )
+
   def test_baddbmm_zero_beta_ignores_nan_input(self):
     """torch.baddbmm() with zero beta should ignore NaN input."""
     nan_input = torch.full((2, 2, 4), float("nan"), dtype=torch.float32)
