@@ -184,7 +184,7 @@ absl::StatusOr<mlir::ElementType> ToElementType(
     case at::ScalarType::Float8_e5m3fnu:
 #endif
 // Float6_e2m3fn_x4 was added in PyTorch 2.17 (PR #202851).
-#if TT_HAS_FLOAT6_E2M3FN_X4
+#if TT_TORCH_VERSION_GE(2, 17)
     case at::ScalarType::Float6_e2m3fn_x4:
 #endif
       // These cases should never happen.
@@ -928,7 +928,7 @@ at::ScalarType ToAccumulateType(at::ScalarType type) {
 #if TT_TORCH_VERSION_GE(2, 16)
     case at::ScalarType::Float8_e5m3fnu:
 #endif
-#if TT_HAS_FLOAT6_E2M3FN_X4
+#if TT_TORCH_VERSION_GE(2, 17)
     case at::ScalarType::Float6_e2m3fn_x4:
 #endif
       return at::ScalarType::Float;
