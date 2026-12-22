@@ -2091,27 +2091,47 @@ mlir::ModuleOp GetModuleOp(mlir::MlirBuilder& builder) {
 
 namespace {
 
-bool NeedsDynamicReshape(mlir::MlirOp input,
-                         const mlir::stablehlo::Dimensions& output_dims) {
+[[nodiscard]] bool IsBounded(const stablehlo::DimensionInfo& dim) {
+  return dim.boundOp.has_value();
+}
+
+[[nodiscard]] bool NeedsDynamicReshape(
+    mlir::MlirOp input, const stablehlo::Dimensions& output_dims) {
   const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
-  if (input_type.hasStaticShape() || output_dims.empty()) {
+  if (input_type.hasStaticShape()) {
     return false;
   }
 
   // stablehlo.reshape restricts its result to at most one bounded dimension,
   // and XLA's HLO reshape shape inference rejects non-outer degenerate bounded
-  // dimensions.
-  const int64_t num_bounded_dims =
-      absl::c_count_if(output_dims, [](const stablehlo::DimensionInfo& dim) {
-        return dim.boundOp.has_value();
-      });
-  if (num_bounded_dims > 1) {
+  // dimensions and cannot reliably infer splits/merges (or shapes with size-0
+  // dims, which CommonFactors merges across). Keep stablehlo.reshape for a
+  // single bounded dim only when it keeps its upper bound and prefix product
+  // with no size-0 dims.
+  const int64_t num_bounded_dims = absl::c_count_if(output_dims, IsBounded);
+  if (num_bounded_dims != 1) {
+    return num_bounded_dims > 1;
+  }
+  const stablehlo::Dimensions input_dims = GetDimensions(input);
+  if (absl::c_count_if(input_dims, IsBounded) != 1) {
     return true;
   }
-  return absl::c_any_of(GetDimensions(input),
-                        [](const stablehlo::DimensionInfo& dim) {
-                          return dim.boundOp.has_value() && dim.size == 1;
-                        });
+  const auto in_it = absl::c_find_if(input_dims, IsBounded);
+  const auto out_it = absl::c_find_if(output_dims, IsBounded);
+  if (in_it->size == 1 || in_it->size != out_it->size) {
+    return true;
+  }
+  const Dimensions input_shape = GetStaticShape(input);
+  const Dimensions output_shape = GetStaticShape(output_dims);
+  if (absl::c_linear_search(input_shape, 0) ||
+      absl::c_linear_search(output_shape, 0)) {
+    return true;
+  }
+  const absl::StatusOr<int64_t> in_prefix = NumElements(
+      absl::MakeConstSpan(input_shape).first(in_it - input_dims.begin()));
+  const absl::StatusOr<int64_t> out_prefix = NumElements(
+      absl::MakeConstSpan(output_shape).first(out_it - output_dims.begin()));
+  return !in_prefix.ok() || !out_prefix.ok() || *in_prefix != *out_prefix;
 }
 
 // Returns the runtime size of each dimension in `dims` as an i32 scalar: the
@@ -2238,7 +2258,7 @@ mlir::MlirOp Flatten(mlir::MlirOp input) {
   // i.e. [1,2,<=10] -> [<=20]
   mlir::stablehlo::Dimensions dims = GetDimensions(input);
   int64_t new_bound = llvm::accumulate(
-      dims, 1, [](int64_t a, const mlir::stablehlo::DimensionInfo& b) {
+      dims, int64_t{1}, [](int64_t a, const mlir::stablehlo::DimensionInfo& b) {
         return a * b.size;
       });
   mlir::stablehlo::DimensionInfo new_dim{.size = new_bound,

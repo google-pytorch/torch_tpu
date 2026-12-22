@@ -820,6 +820,26 @@ class CompileTest(seed_test_utils.RepeatableTest):
       )
     self.assertEqual(compile_counter.frame_count, 1)
 
+  @parameterized.parameters(0, 1)
+  def test_index_select_bounded_index(self, dim: int) -> None:
+    def fn(x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+      return torch.index_select(x, dim, idx)
+
+    x_cpu = torch.randn(5, 4)
+    x_tpu = x_cpu.to(self.device)
+    compiled = torch.compile(fn, backend="tpu", dynamic=None)
+
+    def check(num_indices: int, mark: bool) -> None:
+      idx_cpu = torch.randint(0, x_cpu.shape[dim], (num_indices,))
+      idx_tpu = idx_cpu.to(self.device)
+      if mark:
+        torch._dynamo.mark_dynamic(idx_tpu, 0, min=2, max=8)
+      utils.assert_close(compiled(x_tpu, idx_tpu).to("cpu"), fn(x_cpu, idx_cpu))
+
+    check(6, mark=True)
+    with torch._dynamo.config.patch(error_on_recompile=True):
+      check(3, mark=False)
+
 
 class SymIntArithmeticTest(seed_test_utils.RepeatableTest):
 

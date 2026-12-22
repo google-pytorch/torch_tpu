@@ -1319,6 +1319,7 @@ struct DynamicReshapeParams {
   Dimensions static_output_shape;
   Dimensions expected_bounded_output_shape;
   std::vector<bool> expected_output_bounded;
+  bool expect_dynamic = false;
 };
 
 class DynamicReshapeFromStaticDimensionsTest
@@ -1331,6 +1332,12 @@ TEST_P(DynamicReshapeFromStaticDimensionsTest, ValidReshape) {
       params.bounded_input_shape, params.bound_dims, params.static_input_shape,
       params.static_output_shape, op_builder_utils_builder);
   TT_ASSERT_OK_AND_ASSIGN(auto reshaped_op, result.reshaped_op);
+
+  EXPECT_EQ(static_cast<bool>(
+                reshaped_op.getValue()
+                    .getDefiningOp<mlir::stablehlo::DynamicReshapeOp>()),
+            params.expect_dynamic);
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(result.module.get())));
 
   // Check that the reshaped op has proper bounded dynamic dimensions.
   mlir::stablehlo::Dimensions reshaped_dims = GetDimensions(reshaped_op);
@@ -1352,7 +1359,8 @@ INSTANTIATE_TEST_SUITE_P(
           /*static_input_shape=*/{2, 3, 5},
           /*static_output_shape=*/{6, 5},
           /*expected_bounded_output_shape=*/{26, 5},
-          /*expected_output_bounded=*/{true, false}},
+          /*expected_output_bounded=*/{true, false},
+          /*expect_dynamic=*/true},
          {"Expand",
           /*bounded_input_shape=*/{6, 10},
           /*bound_dims=*/{1},
@@ -1408,14 +1416,16 @@ INSTANTIATE_TEST_SUITE_P(
           /*static_input_shape=*/{2, 3, 5, 6},
           /*static_output_shape=*/{6, 30},
           /*expected_bounded_output_shape=*/{20, 50},
-          /*expected_output_bounded=*/{true, true}},
+          /*expected_output_bounded=*/{true, true},
+          /*expect_dynamic=*/true},
          {"CollapseMultipleBoundedDimstoSingleBoundedDim",
           /*bounded_input_shape=*/{2, 10, 5, 10},
           /*bound_dims=*/{1, 3},
           /*static_input_shape=*/{2, 3, 5, 6},
           /*static_output_shape=*/{2, 90},
           /*expected_bounded_output_shape=*/{2, 500},
-          /*expected_output_bounded=*/{false, true}},
+          /*expected_output_bounded=*/{false, true},
+          /*expect_dynamic=*/true},
          {"ExpandMultipleBoundedDimtoMultipleBoundedDims",
           /*bounded_input_shape=*/{2, 10, 20},
           /*bound_dims=*/{1, 2},
@@ -1423,7 +1433,8 @@ INSTANTIATE_TEST_SUITE_P(
           /*static_output_shape=*/{2, 3, 1, 6, 1, 1},
           /*expected_bounded_output_shape=*/{2, 10, 1, 20, 1, 1},
           /*expected_output_bounded=*/
-          {false, true, false, true, false, false}},
+          {false, true, false, true, false, false},
+          /*expect_dynamic=*/true},
          {"TransposeLikeSingleBoundedDim",
           /*bounded_input_shape=*/{1, 10, 1, 6, 5},
           /*bound_dims=*/{1},
@@ -1438,7 +1449,8 @@ INSTANTIATE_TEST_SUITE_P(
           /*static_output_shape=*/{4, 6, 6, 5, 1, 1},
           /*expected_bounded_output_shape=*/{10, 10, 6, 5, 1, 1},
           /*expected_output_bounded=*/
-          {true, true, false, false, false, false}},
+          {true, true, false, false, false, false},
+          /*expect_dynamic=*/true},
          {"TransposeLikeCrossRankExpand",
           /*bounded_input_shape=*/{4, 128, 1, 32},
           /*bound_dims=*/{1},
@@ -1452,7 +1464,8 @@ INSTANTIATE_TEST_SUITE_P(
           /*static_input_shape=*/{6, 1, 1, 12, 32},
           /*static_output_shape=*/{6, 12, 1, 32},
           /*expected_bounded_output_shape=*/{10, 20, 1, 32},
-          /*expected_output_bounded=*/{true, true, false, false}}}),
+          /*expected_output_bounded=*/{true, true, false, false},
+          /*expect_dynamic=*/true}}),
     [](const testing::TestParamInfo<
         DynamicReshapeFromStaticDimensionsTest::ParamType>& info) {
       return info.param.test_name;
@@ -2896,6 +2909,85 @@ TEST(Reshape, DispatchesStaticAndDynamicReshapeForMultiBoundedModule) {
 
   mlir::func::Return(fb, {unsqueezed, split, single_reshaped, degen_unsq,
                           scalar_squeezed, bounded_scalar});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+struct SingleBoundedReshapeParams {
+  std::string test_name;
+  Dimensions in_shape;
+  Dimensions in_bounded_dims;
+  Dimensions out_shape;
+  Dimensions out_bounded_dims;
+  bool expect_dynamic = false;
+};
+
+class SingleBoundedReshapeTest
+    : public testing::TestWithParam<SingleBoundedReshapeParams> {};
+
+TEST_P(SingleBoundedReshapeTest, SelectsStaticOrDynamicReshape) {
+  const auto& params = GetParam();
+  OpBuilderUtilsBuilder builder;
+  mlir::ModuleBuilder& mb = builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+
+  mlir::MlirOp input =
+      MakeBoundedArg(fb, params.in_shape, params.in_bounded_dims);
+  mlir::stablehlo::Dimensions out_dims;
+  if (params.out_bounded_dims.empty()) {
+    for (int64_t size : params.out_shape) {
+      out_dims.push_back({.size = size});
+    }
+  } else {
+    out_dims = GetDimensions(
+        MakeBoundedArg(fb, params.out_shape, params.out_bounded_dims));
+  }
+  mlir::MlirOp reshaped = Reshape(input, out_dims);
+  EXPECT_EQ(static_cast<bool>(
+                reshaped.getValue()
+                    .getDefiningOp<mlir::stablehlo::DynamicReshapeOp>()),
+            params.expect_dynamic);
+  EXPECT_EQ(GetStaticShape(reshaped), params.out_shape);
+  EXPECT_EQ(GetBoundedDims(reshaped), params.out_bounded_dims);
+
+  mlir::func::Return(fb, {reshaped});
+  mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SingleBoundedReshapeTests, SingleBoundedReshapeTest,
+    testing::ValuesIn<SingleBoundedReshapeParams>({
+        {"SplitNonOuter", {640}, {0}, {5, 128}, {1}, true},
+        {"SplitLeading", {640}, {0}, {128, 5}, {0}, true},
+        {"CombineSplit", {4, 6}, {0}, {12, 2}, {0}, true},
+        {"StaticUnitSqueezed", {1, 4}, {1}, {4}, {0}, false},
+        {"SamePrefixProduct", {2, 3, 4}, {2}, {6, 4}, {1}, false},
+        {"DifferentPrefixProduct", {2, 4, 3}, {1}, {6, 4}, {1}, true},
+        {"LeadingZeroDim", {0, 4}, {1}, {0, 1, 4}, {2}, true},
+        {"TrailingZeroDim", {4, 0}, {0}, {4, 1, 0}, {0}, true},
+        {"OverflowingPrefixProduct",
+         {1'000'000'000, 1'000'000'000, 10, 4},
+         {3},
+         {10, 1'000'000'000, 1'000'000'000, 4},
+         {3},
+         true},
+        {"UnboundedOutputDims", {4}, {0}, {4}, {}, false},
+        {"DegenerateBoundOneToUnboundedOutputDims", {1}, {0}, {1}, {}, false},
+    }),
+    [](const testing::TestParamInfo<SingleBoundedReshapeParams>& info) {
+      return info.param.test_name;
+    });
+
+TEST(Flatten, BoundedUpperBoundUsesInt64Product) {
+  OpBuilderUtilsBuilder builder;
+  mlir::ModuleBuilder& mb = builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MlirOp large_bounded = MakeBoundedArg(fb, {65536, 65536}, {0});
+  mlir::MlirOp flattened = Flatten(large_bounded);
+  EXPECT_THAT(GetStaticShape(flattened), ElementsAre(int64_t{65536} * 65536));
+  EXPECT_THAT(GetBoundedDims(flattened), ElementsAre(0));
+  mlir::func::Return(fb, {flattened});
   mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
   EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
 }
