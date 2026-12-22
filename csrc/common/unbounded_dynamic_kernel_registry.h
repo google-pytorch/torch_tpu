@@ -17,24 +17,17 @@
 #ifndef TORCH_TPU_CSRC_COMMON_UNBOUNDED_DYNAMIC_KERNEL_REGISTRY_H_
 #define TORCH_TPU_CSRC_COMMON_UNBOUNDED_DYNAMIC_KERNEL_REGISTRY_H_
 
-#include <memory>
 #include <optional>
-#include <vector>
 
-#include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
-#include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
-#include "csrc/common/compilation_spec.h"
 #include "csrc/common/shape.h"
 #include "csrc/ops/op_names.h"
-#include "xla/pjrt/pjrt_client.h"
-#include "xla/pjrt/pjrt_executable.h"
 
 namespace torch_tpu {
 
@@ -154,85 +147,6 @@ class UnboundedDynamicKernelRegistry {
 
  private:
   absl::flat_hash_map<OpName, KernelBuilderRegistration> kernel_builders_;
-};
-
-// TODO(suzukiryo): Delete once all precompiled kernels migrate to
-// `UnboundedDynamicKernelRegistry`.
-// Legacy extentless-key unbounded dynamic kernel representation retained while
-// precompiled kernels migrate to op-name-keyed
-// `UnboundedDynamicKernelRegistry`.
-struct LegacyUnboundedDynamicKernel {
-  using BuildFn =
-      absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>> (*)(
-          xla::PjRtClient& client, UniqueCompileOptions compile_options);
-
-  BuildFn absl_nonnull build;
-  UnboundedDynamicExecutionMetadata metadata;
-  // Identifies the kernel, and its executable in the compilation cache.
-  CompilationCacheKey key;
-  // Whether a cache miss may load the kernel when
-  // TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS is "default" (or unset).
-  // Opt-in kernels (false) are only loaded when it is "all".
-  bool enabled_by_default = false;
-};
-
-// A legacy kernel to register. Graphs with the extentless key of `kernel.key`
-// can find it, as can graphs with any of the extentless keys in
-// `additional_search_keys`.
-struct LegacyUnboundedDynamicKernelRegistration {
-  LegacyUnboundedDynamicKernel kernel;
-  std::vector<ExtentlessKey> additional_search_keys;
-};
-
-// TODO(suzukiryo): Delete once all precompiled kernels migrate to
-// `UnboundedDynamicKernelRegistry`.
-// Legacy process-wide registry of unbounded dynamic kernels, grouped by
-// extentless key. Retained while precompiled kernels migrate to
-// `UnboundedDynamicKernelRegistry`.
-class LegacyUnboundedDynamicKernelRegistry {
- public:
-  static LegacyUnboundedDynamicKernelRegistry& GetInstance();
-
-  LegacyUnboundedDynamicKernelRegistry(
-      const LegacyUnboundedDynamicKernelRegistry&) = delete;
-  LegacyUnboundedDynamicKernelRegistry& operator=(
-      const LegacyUnboundedDynamicKernelRegistry&) = delete;
-
-  // Registers `registration.kernel` under its `key`, that key's extentless key
-  // and each of `registration.additional_search_keys`. Must only be called
-  // during static initialization; it is not synchronized with lookups. Returns
-  // kAlreadyExists if a kernel is already registered under
-  // `registration.kernel.key`.
-  absl::Status RegisterKernel(
-      LegacyUnboundedDynamicKernelRegistration registration);
-
-  // Returns the first kernel registered under `key`, in registration order,
-  // whose compatibility predicate accepts the given logical input and output
-  // shapes, or null if there is none.
-  [[nodiscard]] const LegacyUnboundedDynamicKernel* absl_nullable
-  FindUnboundedDynamicKernel(const ExtentlessKey& key,
-                             absl::Span<const Shape> input_shapes,
-                             absl::Span<const Shape> output_shapes) const;
-
- private:
-  // Owns the kernels, indexed by their exact cache key.
-  using KernelMap =
-      absl::flat_hash_map<CompilationCacheKey,
-                          std::unique_ptr<LegacyUnboundedDynamicKernel>,
-                          CompilationCacheKey::Hash>;
-  // Non-owning index from extentless key to the kernels registered under it, in
-  // registration order. Pointers point into `KernelMap`'s heap-allocated
-  // values, which are never freed or moved (the registry is append-only).
-  using KeysMap =
-      absl::flat_hash_map<ExtentlessKey,
-                          std::vector<const LegacyUnboundedDynamicKernel*>,
-                          ExtentlessKey::Hash>;
-
-  friend class absl::NoDestructor<LegacyUnboundedDynamicKernelRegistry>;
-  LegacyUnboundedDynamicKernelRegistry() = default;
-
-  KernelMap kernels_;
-  KeysMap extentless_map_;
 };
 
 }  // namespace torch_tpu

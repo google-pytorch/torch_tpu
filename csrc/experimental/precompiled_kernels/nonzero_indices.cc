@@ -537,8 +537,7 @@ UnboundedDynamicExecutionMetadata MakeNonzeroDynamicMetadata(
   // never see the physical view.
   return MakeUnaryDonatedOutputMetadata(
       NonzeroParameters(dtype, *element, rank, tile_minor_dim),
-      DestinationPhysicalShape, BitcastToLogicalIndices,
-      /*is_compatible=*/nullptr);
+      DestinationPhysicalShape, BitcastToLogicalIndices);
 }
 
 // Returns an HLO operands transform for `dtype`, or null if the kernel reads

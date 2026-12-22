@@ -4,8 +4,8 @@ description: >-
   Adds precompiled unbounded dynamic kernels to TorchTPU: Mosaic kernels written
   in Kiln that the compilation cache loads on an eager cache miss instead of
   compiling a static kernel per shape. Covers the kernel and its buffer
-  contract, adding missing Pallas features to Kiln, the extentless cache key,
-  kernel ids and the compatibility predicate, registration, end-to-end tests
+  contract, adding missing Pallas features to Kiln, the canonical storage key,
+  kernel ids, compatibility predicate and builder, registration, end-to-end tests
   (dynamic_ops_test.py and @also_run_static in ops_test.py), C++ unit tests
   only for what end-to-end tests can't cover, and retiring
   the dynamic_ops_test.py cases once the op is fully implemented. Use when
@@ -26,24 +26,31 @@ directory that holds `csrc/` and `tests/`.
 
 ## How a Kernel Is Found
 
-*   An op's ATen kernel records a graph whose `CompilationCacheKey` combines an
-    extentless key, a dimensions key and a compile options key. The extentless
-    key fingerprints everything within an op lowering graph but the dimension
-    sizes: op names, op param cache keys, operand ranks and dtypes, edges,
-    donated inputs, graph outputs and the core pinning mode
-    (`GraphSignature::GetKey` in `csrc/common/cache_key.cc`).
-*   On an eager cache miss, `UnboundedDynamicKernelRegistry`
-    (`csrc/common/unbounded_dynamic_kernel_registry.h`) returns the first
-    kernel, in registration order, that is registered under the graph's
-    extentless key and whose `is_compatible` accepts the logical input and
-    output shapes. A kernel can be registered under several extentless keys, so
-    that graphs with any of them share its executable. torch.compile never uses
-    these kernels. `is_compatible` is a callback function that is used to filter
-    out kernels within the registry using fields that are not captured in the
-    extentless key.
-*   So a kernel only serves graphs that consist of exactly the op as recorded.
-    If eager execution fuses the op with neighboring ops, the graph's key
-    differs and a static kernel is compiled.
+*   On an eager compilation cache miss, `Traversal::Compile`
+    (`csrc/eager/traversal.cc`) passes `UnboundedDynamicOpInfo` (`op_name` and
+    `op_param_cache_keys`) to `CompilationCache::GetOrCompile` only when
+    `UnboundedKernelPolicy::kAllow` is set, there is no device assignment or
+    pinned-host buffer, `core_pinning_mode_` is `CorePinningMode::kUnpinned`,
+    there are no top-level or op-level donated inputs,
+    `execution_order_.size() == 1` (`IsSimpleNodeTraversal`), and the op's
+    inputs match the traversal's arguments positionally 1:1.
+*   `CompilationCache` skips bounded-dynamic shapes
+    (`on_device_shape_is_dynamic()` or non-empty `dynamic_dimensions()`) and
+    queries `UnboundedDynamicKernelRegistry::FindUnboundedDynamicKernel`
+    (`csrc/common/unbounded_dynamic_kernel_registry.h`) with an
+    `UnboundedDynamicKernelRequest` (`op_name`, `input_shapes`, `output_shapes`,
+    and `op_param_cache_keys`). The registry stores at most one
+    `KernelBuilderRegistration` per `OpName`. If one is registered for
+    `request.op_name` and its `is_compatible(request)` returns `true`, it calls
+    `builder(request)` to produce an `UnboundedDynamicKernel` (canonical storage
+    `key`, `build` callback, lazy `make_metadata` factory invoked only on a
+    tier-1 miss, and `enabled_by_default`). Multiple variants can share one
+    executable by returning the same canonical storage `key` from `builder`.
+    torch.compile never uses these kernels.
+*   So a kernel only serves eligible single-op eager graphs. If eager execution
+    fuses the op with neighboring ops (making `execution_order_.size() > 1`),
+    `unbounded_dynamic_op_info` is not populated and a static kernel is
+    compiled.
 *   Kernels in the registry are marked as either `enabled_by_default=true` or
     `enabled_by_default=false`.
     `TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS`, read once per process,
@@ -53,20 +60,21 @@ directory that holds `csrc/` and `tests/`.
 
 ## Reference Implementation: nonzero
 
-*   Kernels, keys and metadata:
+*   Kernels, compatibility, storage keys and metadata:
     `csrc/experimental/precompiled_kernels/nonzero_indices.{h,cc}`.
 *   Registration: `kernel_registration.cc` and `BUILD` in the same directory.
 *   Compatibility unit test: `nonzero_indices_test.cc`, also there.
-*   The ATen kernel whose graph the key mirrors:
+*   The ATen kernel whose `OpName`, op params and shapes `is_compatible` checks:
     `csrc/ops/nonzero/nonzero_aten_kernels.cc`.
 *   End-to-end tests: `tests/dynamic_ops_test.py`, and `test_nonzero` in
     `tests/ops_test.py`.
 *   Kiln: `csrc/internal/mosaic/kiln/kiln.h` maps its concepts to Pallas,
     `lib/pipeline.h` declares `EmitPipeline`, and `kiln_test.cc` and
     `kiln_e2e_test.cc` hold small kernels.
-*   A kernel registered under several extentless keys:
-    `csrc/experimental/precompiled_kernels/sort/sort.{h,cc}`, whose one stable
-    kernel serves both stable and unstable sorts.
+*   A kernel that shares one executable across op param values:
+    `csrc/experimental/precompiled_kernels/sort/sort.{h,cc}`, whose single
+    `OpName::kSortValuesStable` registration accepts both stable and unstable
+    sorts and returns the same storage key.
 
 nonzero is not fully implemented (step 7): its kernels serve F32 inputs of rank
 1 to 8 in their default layouts, and other inputs fall back to static kernels.
@@ -80,10 +88,12 @@ Kiln features that the kernel needs go in a parent commit (step 2), and steps
 
 Decide, and document in the header, before writing code:
 
-*   **The graphs it serves**: for each ATen overload, the ranks, dtypes and op
-    param values. Each combination has its own extentless key, and each overload
-    records its own `OpName` (e.g. `nonzero.out` records `kNonzeroOut`, not
-    `kNonzero`).
+*   **The ops it serves**: for each ATen overload, its `OpName` (e.g.
+    `nonzero.out` records `kNonzeroOut`, not `kNonzero`), plus the supported
+    ranks, dtypes and op param values. Each `OpName` gets one
+    `KernelBuilderRegistration`, so its `is_compatible` and `builder` cover all
+    supported variants of that `OpName`. Each distinct compiled executable needs
+    its own canonical storage key.
 *   **The buffer contract**: the on-device layout of every input and output, any
     physical view of the outputs, and the arithmetic bounds the caller checks
     (see `nonzero_indices.h`). XLA's default layouts can depend on sizes: the
@@ -118,10 +128,14 @@ Add `csrc/experimental/precompiled_kernels/{kernel}.{h,cc}` (e.g.
 *   **Metadata**: `Make{Op}DynamicMetadata()` returns the kernel's
     `UnboundedDynamicExecutionMetadata` (`csrc/common/compilation.h`): the
     parameter of each logical input, the donated outputs, the metadata parameter
-    of each dynamic payload (`metadata_params`), the parameter shapes, the
-    output transform and `is_compatible` (step 3). Its hooks are plain function
-    pointers cached with the executable, so pass per-kernel constants as
-    template parameters, not captures.
+    of each dynamic payload (`metadata_params`), the parameter shapes, and the
+    output transform (`is_compatible` lives on `KernelBuilderRegistration`, not
+    here). Its `physical_shape_fn` and `output_transform` hooks are plain
+    function pointers cached with the executable, so pass per-kernel constants
+    as template parameters, not captures. Return the metadata lazily from
+    `UnboundedDynamicKernel::make_metadata`, which runs synchronously under
+    `CompilationCache`'s mutex only on a tier-1 miss and must capture
+    specialization parameters by value.
 *   **Build function**: build the `kiln::Kernel` and compile it with
     `CompileMosaicKernel` (`kernel_utils.h`), as `BuildNonzeroIndicesExecutable`
     does. It serializes the kernel, wraps it with `BuildMosaicCustomCall`
@@ -130,13 +144,13 @@ Add `csrc/experimental/precompiled_kernels/{kernel}.{h,cc}` (e.g.
     output's parameter), sets `set_run_backend_only(true)` so that no HLO pass
     rewrites the custom call, sets the result layout and `argument_layouts`, and
     compiles with `client.CompileAndLoad`, wrapped in `WrapXlaError`.
-*   **Header**: exposes only `Get{Op}UnboundedDynamicKernels()`, returning a
-    `std::vector<UnboundedDynamicKernelRegistration>` (or
-    `Get{Op}UnboundedDynamicKernel()`, returning one
-    `UnboundedDynamicKernelRegistration`, for a single kernel, like sort), and
-    documents each kernel's buffer contract. Each registration pairs an
-    `UnboundedDynamicKernel` with `additional_search_keys`, the extentless keys
-    of any other graphs it serves (step 3).
+*   **Header**: exposes only `Get{Op}UnboundedDynamicKernel()`, returning one
+    `KernelBuilderRegistration` (for a single `OpName`, like nonzero, sort, or
+    matmul), or `Get{Op}UnboundedDynamicKernels()`, returning a
+    `std::vector<KernelBuilderRegistration>` (for multiple `OpName`s, like
+    unique), and documents each kernel's buffer contract. Each
+    `KernelBuilderRegistration` pairs an `op_name` with its `is_compatible`
+    predicate and `builder` callback (step 3).
 
 **Missing Kiln features**: Kiln mirrors Pallas TPU (see the concept map in
 `kiln.h`). If the kernel needs something that Pallas TPU has but Kiln lacks
@@ -158,51 +172,67 @@ it is reviewed and lands on its own, then write the kernel with it:
 
 ### 3. Split Keys, Ids and Compatibility
 
-Each `UnboundedDynamicKernel` is identified by its `key`,
+`UnboundedDynamicKernelRegistry` looks up a registration by `request.op_name`,
+validates it with `is_compatible(request)`, and builds an
+`UnboundedDynamicKernel` with `builder(request)`. Both callbacks run
+synchronously under `CompilationCache`'s mutex, so they must be thread-safe,
+lightweight, non-blocking, and never call back into `CompilationCache`. Each
+built kernel is identified by its canonical storage `key`,
 `MakeUnboundedDynamicKernelCacheKey(extentless_key, id)` (`kernel_utils.h`),
-which also names its executable in the compilation cache. Graphs with that
-`extentless_key` find the kernel, as do graphs with any of the extentless keys
-in the `additional_search_keys` of its `UnboundedDynamicKernelRegistration`.
-Each piece of information belongs to exactly one of these three:
+which names its executable in tier-1 (`unbounded_dynamic_cache_`), tier-2 and
+tier-3 caches (it is not used for registry lookup). Split responsibilities
+across these three:
 
-*   **Extentless key** (`{Op}CacheKey`): what the graph records apart from
-    dimension sizes. Build a `GraphSignature` that mirrors the op's ATen kernel
-    exactly: the same core pinning mode, inputs (ranks and dtypes; the
-    dimensions are placeholders), `AddOp` with the same `OpName`,
-    `OpParamCacheKeys` and donated inputs, outputs, and graph outputs. Return
-    `GetKey().extentless_key()`. A mismatch fails silently: the kernel is never
-    found. Kernels for different ranks, dtypes or op param values have different
-    keys, so nothing else needs to tell them apart. The extentless key is
-    constructed by creating a dummy graph upon kernel registration to reuse the
-    key construction logic.
-*   **`is_compatible`**: checks only what the key leaves out, e.g. on-device
-    layouts, compared with the buffer contract by `HasDeviceLayouts`
-    (`kernel_utils.h`, which resolves them with `ResolveXlaLayouts`). A kernel
-    is only compatible with the op if the extentless key matches and
-    is_compatible() == true. Never re-check operand counts, ranks, dtypes or op
-    params: the registry only calls it for graphs with one of the kernel's
-    extentless keys.
-*   **Kernel id** (the `id_key`): tells apart kernels that share an extentless
-    key, so name each id after the property outside the key that its kernel
-    requires or selects, never after rank, dtype or op params. For example,
-    `kNonzeroKGreaterThan2` names the 2-D kernel's K > 2 requirement, and
-    `kNonzeroInputMinorTile1024` to `kNonzeroInputMinorTile128` name the
-    kernels' input tiles. Declare the ids in an `enum class {Op}KernelId : int`
-    with explicit non-negative values. They are persisted in tier-2 cache entry
-    names, so never reuse or renumber them; -1 is reserved for keys that don't
-    identify a kernel.
+*   **Canonical storage key** (the `ExtentlessKey` argument): computed lazily in
+    `builder` as a stable fingerprint of the specialization fields that
+    distinguish executables, e.g.
+    `ExtentlessKey(FingerprintCat(OpName::kNonzero, dtype, rank))` in
+    `nonzero_indices.cc` or
+    `ExtentlessKey(Fingerprint(OpName::kSortValuesStable))` in `sort.cc`. Do not
+    build a dummy `GraphSignature` at registration time, and do not use
+    `absl::Hash` or raw enum integers: tier-2/3 caches persist this key across
+    processes and builds (salted only with `kTorchTpuBinaryVersion` and the PJRT
+    version).
+*   **`is_compatible`** (`UnboundedDynamicCompatibilityFn`): because the
+    registry only matches `request.op_name`,
+    `is_compatible(const UnboundedDynamicKernelRequest&)` **must** validate
+    everything else — operand counts, ranks, dtypes, `op_param_cache_keys`
+    (treating `nullptr` as empty; see `IsUnaryRequestWithoutOpParams` in
+    `kernel_utils.h`, or cached
+    `static const absl::NoDestructor<OpParamCacheKeys>` constants in `sort.cc`
+    and `matmul.cc`), arithmetic bounds, runtime prerequisites, and on-device
+    layouts (compared with the buffer contract by `HasDeviceLayouts` in
+    `kernel_utils.h`, which resolves them with `ResolveXlaLayouts`).
+    `CompilationCache` excludes bounded-dynamic shapes before calling the
+    registry.
+*   **Kernel id** (the `id_key`): tells apart kernels that share the same
+    storage `ExtentlessKey`, so name each id after the property outside that
+    fingerprint that its kernel requires or selects, never after rank, dtype or
+    op params. For example, `kNonzeroKGreaterThan2` names the 2-D kernel's K > 2
+    requirement, and `kNonzeroInputMinorTile1024` to `kNonzeroInputMinorTile128`
+    name the kernels' input tiles. Declare the ids in an
+    `enum class {Op}KernelId : int` with explicit non-negative values
+    (`MakeUnboundedDynamicKernelCacheKey` rejects negative values). They are
+    persisted in tier-2 cache entry names, so never reuse or renumber them; -1
+    is reserved for keys that don't identify a kernel.
 
-When kernels share an extentless key, registration order is lookup order: make
-their predicates disjoint (like the 1-D tiles) or register the most specific
-kernel first.
+Only one `KernelBuilderRegistration` may be registered per `OpName`; there is no
+registration-order scan. When an `OpName` has multiple kernel variants (like
+nonzero's 1-D tiles), `is_compatible` checks that a variant accepts the request
+and `builder` selects the matching variant, returning non-null `build` and
+`make_metadata` callbacks that capture specialization parameters by value
+(`builder` may return `std::nullopt` only defensively if building cannot
+complete, and `build` runs later on the compilation thread pool outside the
+cache mutex).
 
-When one kernel serves graphs with different extentless keys, e.g. a stable sort
-kernel that serves both `torch.sort(x)` and `torch.sort(x, stable=True)`,
-register it once, rather than one kernel per key, so that it compiles once and
-they share its executable: build its `key` from one of the extentless keys and
-list the others in `additional_search_keys`. When merging existing kernels this
-way, keep the `key` of one of them, so that its persisted cache entries stay
-valid, and retire the other ids with a comment in the enum.
+When one kernel serves multiple variants of an `OpName`, e.g. a stable sort
+kernel that serves both `torch.sort(x)` and `torch.sort(x, stable=True)`, accept
+all of them in `is_compatible` and return the same canonical storage `key` from
+`builder` so that it compiles once and they share its executable (to share
+across distinct `OpName`s, register one `KernelBuilderRegistration` per `OpName`
+returning the same `key`). When merging existing kernels this way, keep the
+`key` of one of them, so that its persisted cache entries stay valid, and retire
+the other ids with a comment in the enum.
 
 ### 4. Register
 
@@ -211,11 +241,13 @@ valid, and retire the other ids with a comment in the enum.
     like `sort/`), and make it a dep of `:kernel_registration`, which
     `csrc/eager:tpu_aten_kernels` already links in (`alwayslink`).
 *   **Registration**: in `kernel_registration.cc`, add
-    `TT_REGISTER_DYNAMIC_KERNELS(Get{Op}UnboundedDynamicKernels());`, or
     `TT_REGISTER_DYNAMIC_KERNEL(Get{Op}UnboundedDynamicKernel());` for a single
-    kernel. The argument runs during static initialization, so it must not read
-    flags, the environment or other registries. Two kernels with one `key` crash
-    at startup.
+    `OpName`, or
+    `TT_REGISTER_DYNAMIC_KERNELS(Get{Op}UnboundedDynamicKernels());` for a
+    `std::vector<KernelBuilderRegistration>`. The argument runs during static
+    initialization, so it must not read flags, the environment or other
+    registries. Registering two builders for the same `OpName` (or a null
+    `is_compatible` or `builder`) crashes at startup.
 *   **`enabled_by_default`**: `true` only if the op's static path compiles once
     per data-dependent output shape, as nonzero's does per K. Otherwise, leave
     the kernel opt-in (`false`, loaded with `all`) until benchmarks show that it
@@ -250,7 +282,8 @@ Add, next to existing helpers:
     the other graphs, then call `run_and_check_cache` with `served=False` and
     the expected number of static compilations.
 *   **Warm-up inputs**: create them on the CPU and copy them to the TPU, since a
-    TPU factory op could fuse into the op's graph and change its key.
+    TPU factory op could fuse into the op's graph, making it a multi-op graph
+    that bypasses the registry.
 *   **Mode**: the `dynamic_ops_test` target in `tests/BUILD` runs in the `all`
     mode so all dynamic kernels can be run.
 

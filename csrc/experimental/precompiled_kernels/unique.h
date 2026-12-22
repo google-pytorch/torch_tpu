@@ -23,16 +23,16 @@
 
 namespace torch_tpu {
 
-// Returns the registrations of the unbounded dynamic Kiln kernels for the
-// `OpName::kUniqueValuesFromSorted` and `OpName::kUniqueCountsFromSorted`
-// graphs with int32, float32, bfloat16, float16, int16, int8, uint8 and bool
-// inputs, which compute the value and the length of each run of equal values
-// in the sorted input. Floats are equal if they compare equal on TPU: -0.0
-// equals +0.0, NaN equals nothing, and float32 and bfloat16 subnormals equal
-// zero, while float16 subnormals don't. There is one kernel per graph and input
-// dtype for each of XLA's default 1-D input tiles B_in: {1024, 512, 256, 128}
-// for 32-bit dtypes, {1024, 512, 256} for 16-bit ones and {1024, 512} for 8-bit
-// ones (bool included).
+// Returns the unbounded dynamic Kiln kernel registrations for
+// `OpName::kUniqueValuesFromSorted` and `OpName::kUniqueCountsFromSorted` with
+// int32, float32, bfloat16, float16, int16, int8, uint8 and bool inputs, which
+// compute the value and the length of each run of equal values in the sorted
+// input. Floats are equal if they compare equal on TPU: -0.0 equals +0.0, NaN
+// equals nothing, and float32 and bfloat16 subnormals equal zero, while float16
+// subnormals don't. Specializations are built on demand for each input dtype
+// and XLA's default 1-D input tiles B_in: {1024, 512, 256, 128} for 32-bit
+// dtypes, {1024, 512, 256} for 16-bit ones and {1024, 512} for 8-bit ones (bool
+// included).
 //
 // Buffer contract:
 // - Input: T[N] of dtype T, sorted in ascending order, in XLA's default 1-D

@@ -41,8 +41,6 @@
 #include "csrc/common/version.h"
 #include "csrc/experimental/precompiled_kernels/mosaic_custom_call.h"
 #include "csrc/internal/mosaic/kiln/kiln.h"
-#include "csrc/ops/op_names.h"
-#include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -238,9 +236,8 @@ UnboundedDynamicExecutionMetadata MakeUnaryDonatedOutputMetadata(
     std::vector<xla::Shape> pjrt_param_shapes,
     UnboundedDynamicExecutionMetadata::PhysicalOutputShapeFunc
         physical_shape_fn,
-    UnboundedDynamicExecutionMetadata::OutputTransform output_transform,
-    UnboundedDynamicExecutionMetadata::CompatibilityFunc is_compatible) {
-  ABSL_CHECK_EQ(  // CRASH_OK=static-init registration bug
+    UnboundedDynamicExecutionMetadata::OutputTransform output_transform) {
+  ABSL_CHECK_EQ(  // CRASH_OK=kernel construction bug
       pjrt_param_shapes.size(), 4)
       << "A unary donated-output kernel must have 4 PJRT parameters. This is a "
          "TorchTPU bug.";
@@ -250,7 +247,7 @@ UnboundedDynamicExecutionMetadata MakeUnaryDonatedOutputMetadata(
           UnboundedDynamicExecutionMetadata::DonatedOutputParam{
               .logical_output_idx = 0,
               .pjrt_param_idx = 1,
-              .physical_shape_fn = std::move(physical_shape_fn),
+              .physical_shape_fn = physical_shape_fn,
           },
       },
       .metadata_params = {
@@ -264,31 +261,8 @@ UnboundedDynamicExecutionMetadata MakeUnaryDonatedOutputMetadata(
           },
       },
       .pjrt_param_shapes = std::move(pjrt_param_shapes),
-      .output_transform = std::move(output_transform),
-      .is_compatible = std::move(is_compatible),
+      .output_transform = output_transform,
   };
-}
-
-ExtentlessKey UnaryOpExtentlessKey(const OpName op_name, const int64_t in_rank,
-                                   const mlir::ElementType in_dtype,
-                                   const int64_t out_rank,
-                                   const mlir::ElementType out_dtype) {
-  // Only ranks and dtypes reach the extentless key, so extents are
-  // placeholders.
-  const Dimensions in_dims(in_rank, -1);
-  const Dimensions out_dims(out_rank, -1);
-  GraphSignature graph;
-  graph.SetCorePinningMode(CorePinningMode::kUnpinned);
-  const int in = graph.AddInput(in_dims, in_dtype);
-  int out = -1;
-  graph.AddOp(
-      op_name, OpParamCacheKeys::Empty(), /*donated_inputs=*/{},
-      [in, &out, &out_dims, out_dtype](GraphSignature::OpSignatureBuilder& op) {
-        op.AddInput(in);
-        out = op.AddOutput(out_dims, out_dtype);
-      });
-  graph.AddGraphOutput(out);
-  return graph.GetKey().extentless_key();
 }
 
 bool HasDeviceLayouts(absl::Span<const Shape> shapes,

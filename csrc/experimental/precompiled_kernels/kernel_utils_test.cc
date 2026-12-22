@@ -198,23 +198,6 @@ TEST(KernelUtilsTest, MakeKernelInputTypeTransform) {
       << operands[1]->shape();
 }
 
-TEST(KernelUtilsTest, UnaryOpExtentlessKeyDistinguishesSignature) {
-  const ExtentlessKey nonzero_1d =
-      UnaryOpExtentlessKey(OpName::kNonzero, /*in_rank=*/1, ElementType::F32,
-                           /*out_rank=*/2, ElementType::I64);
-  const ExtentlessKey nonzero_2d =
-      UnaryOpExtentlessKey(OpName::kNonzero, /*in_rank=*/2, ElementType::F32,
-                           /*out_rank=*/2, ElementType::I64);
-  const ExtentlessKey unique_1d = UnaryOpExtentlessKey(
-      OpName::kUniqueValuesFromSorted, /*in_rank=*/1, ElementType::I32,
-      /*out_rank=*/1, ElementType::I32);
-  EXPECT_EQ(nonzero_1d, UnaryOpExtentlessKey(OpName::kNonzero, /*in_rank=*/1,
-                                             ElementType::F32, /*out_rank=*/2,
-                                             ElementType::I64));
-  EXPECT_NE(nonzero_1d, nonzero_2d);
-  EXPECT_NE(nonzero_1d, unique_1d);
-}
-
 TEST(KernelUtilsTest,
      MakeUnboundedDynamicKernelCacheKeyDistinguishesExtentlessKeyAndId) {
   const ExtentlessKey base_extentless(

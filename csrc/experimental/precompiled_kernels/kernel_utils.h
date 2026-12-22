@@ -30,8 +30,6 @@
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
 #include "csrc/experimental/precompiled_kernels/mosaic_custom_call.h"
 #include "csrc/internal/mosaic/kiln/kiln.h"
-#include "csrc/ops/op_names.h"
-#include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "xla/layout.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
@@ -155,17 +153,7 @@ BitcastToLogical1D(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
     std::vector<xla::Shape> pjrt_param_shapes,
     UnboundedDynamicExecutionMetadata::PhysicalOutputShapeFunc
         physical_shape_fn,
-    UnboundedDynamicExecutionMetadata::OutputTransform output_transform,
-    UnboundedDynamicExecutionMetadata::CompatibilityFunc is_compatible);
-
-// Returns the ExtentlessKey of an unpinned single-op graph with empty op param
-// cache keys, one input of (`in_rank`, `in_dtype`), and one output of
-// (`out_rank`, `out_dtype`).
-[[nodiscard]] ExtentlessKey UnaryOpExtentlessKey(OpName op_name,
-                                                 int64_t in_rank,
-                                                 mlir::ElementType in_dtype,
-                                                 int64_t out_rank,
-                                                 mlir::ElementType out_dtype);
+    UnboundedDynamicExecutionMetadata::OutputTransform output_transform);
 
 // Whether `shapes` resolve to exactly the on-device `layouts`, e.g. those a
 // kernel was compiled for.

@@ -298,9 +298,7 @@ bool IsShapeSupported(const ElementType dtype,
 
 // Returns the execution metadata of the kernel for matrices of the dtype of
 // `lhs`.
-UnboundedDynamicExecutionMetadata MakeMatmulMetadata(
-    const Shape& lhs,
-    const UnboundedDynamicExecutionMetadata::CompatibilityFunc is_compatible) {
+UnboundedDynamicExecutionMetadata MakeMatmulMetadata(const Shape& lhs) {
   using Metadata = UnboundedDynamicExecutionMetadata;
   return Metadata{
       .logical_input_to_pjrt_param = {0, 1},
@@ -315,7 +313,6 @@ UnboundedDynamicExecutionMetadata MakeMatmulMetadata(
                                          .shape_pjrt_idx = 5},
       },
       .pjrt_param_shapes = MatmulParameters(lhs.dtype()),
-      .is_compatible = is_compatible,
   };
 }
 
@@ -399,9 +396,7 @@ std::optional<UnboundedDynamicKernel> BuildMatmulUnboundedDynamicKernel(
         return BuildMatmulExecutable(lhs, kernel_precision, client,
                                      std::move(compile_options));
       },
-      .make_metadata = [lhs]() {
-        return MakeMatmulMetadata(lhs, /*is_compatible=*/nullptr);
-      },
+      .make_metadata = [lhs]() { return MakeMatmulMetadata(lhs); },
       .enabled_by_default = false,
   };
 }

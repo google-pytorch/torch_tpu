@@ -21,11 +21,11 @@
 
 namespace torch_tpu {
 
-// Returns the registration of the Mosaic matmul kernels with
-// `UnboundedDynamicKernelRegistry`. They are opt-in, so they only run
-// when TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS is "all".
+// Returns the Mosaic matmul kernel registration for `OpName::kMmOut` with
+// `UnboundedDynamicKernelRegistry`. It is opt-in, so it only runs when
+// TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS is "all".
 //
-// They serve `torch.mm(a, b)` of F32 or BF16 matrices at every matmul
+// It serves `torch.mm(a, b)` of F32 or BF16 matrices at every matmul
 // precision. Other dtypes and `torch.mm(a, b, out_dtype=...)` stay on static
 // kernels.
 //

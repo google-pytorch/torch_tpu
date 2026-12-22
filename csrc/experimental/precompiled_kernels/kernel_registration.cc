@@ -57,83 +57,37 @@ class UnboundedDynamicKernelRegistrar {
   }
 };
 
-// Registers kernels with `LegacyUnboundedDynamicKernelRegistry` when
-// constructed. Prefer `TT_REGISTER_LEGACY_DYNAMIC_KERNEL` or
-// `TT_REGISTER_LEGACY_DYNAMIC_KERNELS` over instantiating this class directly.
-class LegacyUnboundedDynamicKernelRegistrar {
- public:
-  explicit LegacyUnboundedDynamicKernelRegistrar(
-      LegacyUnboundedDynamicKernelRegistration registration) {
-    Register(std::move(registration));
-  }
-
-  // Registers `registrations` in order.
-  explicit LegacyUnboundedDynamicKernelRegistrar(
-      std::vector<LegacyUnboundedDynamicKernelRegistration> registrations) {
-    for (LegacyUnboundedDynamicKernelRegistration& registration :
-         registrations) {
-      Register(std::move(registration));
-    }
-  }
-
- private:
-  static void Register(LegacyUnboundedDynamicKernelRegistration registration) {
-    ABSL_CHECK_OK(  // CRASH_OK=static-init registration bug
-        LegacyUnboundedDynamicKernelRegistry::GetInstance().RegisterKernel(
-            std::move(registration)));
-  }
-};
-
 #define TT_REGISTER_DYNAMIC_KERNEL_CONCAT_INNER_(x, y) x##y
 #define TT_REGISTER_DYNAMIC_KERNEL_CONCAT_(x, y) \
   TT_REGISTER_DYNAMIC_KERNEL_CONCAT_INNER_(x, y)
 
-// Registers an unbounded dynamic kernel with
-// `LegacyUnboundedDynamicKernelRegistry` at static initialization time. Invoke
-// at namespace scope in a library built with `alwayslink = True`:
+// Registers an unbounded dynamic kernel with `UnboundedDynamicKernelRegistry`
+// at static initialization time. Invoke at namespace scope in a library built
+// with `alwayslink = True`:
 //
-//   TT_REGISTER_LEGACY_DYNAMIC_KERNEL(GetFooUnboundedDynamicKernel());
+//   TT_REGISTER_DYNAMIC_KERNEL(GetFooUnboundedDynamicKernel());
 //
-// `registration` is a `LegacyUnboundedDynamicKernelRegistration`: a
-// `LegacyUnboundedDynamicKernel`, registered under its `key`, which graphs with
-// that key's extentless key find, and `additional_search_keys`, the extentless
-// keys of other graphs that can also find it. Each kernel defines its key next
-// to its builder, e.g. with `MakeUnboundedDynamicKernelCacheKey`.
+// `registration` is a `KernelBuilderRegistration` mapping an `OpName` to a
+// compatibility predicate (`is_compatible`) and a builder (`builder`) that
+// returns an `UnboundedDynamicKernel` carrying the canonical storage key,
+// compilation callback, and lazy metadata factory.
 //
 // The argument is evaluated during static initialization, so it must not
 // depend on dynamically initialized globals from other translation units
 // (flags, environment-derived settings, other registries, ...).
 //
-// Registering two kernels under the same key is a programming error and
-// crashes at startup.
-#define TT_REGISTER_LEGACY_DYNAMIC_KERNEL(registration)                 \
-  const ::torch_tpu::LegacyUnboundedDynamicKernelRegistrar              \
-  TT_REGISTER_DYNAMIC_KERNEL_CONCAT_(kUnboundedDynamicKernelRegistrar_, \
-                                     __COUNTER__)((registration))
-
-// Registers a list of unbounded dynamic kernels, in order, like
-// `TT_REGISTER_LEGACY_DYNAMIC_KERNEL`. `registrations` is a
-// `std::vector<LegacyUnboundedDynamicKernelRegistration>`:
-//
-//   TT_REGISTER_LEGACY_DYNAMIC_KERNELS(GetFooUnboundedDynamicKernels());
-#define TT_REGISTER_LEGACY_DYNAMIC_KERNELS(registrations)               \
-  const ::torch_tpu::LegacyUnboundedDynamicKernelRegistrar              \
-  TT_REGISTER_DYNAMIC_KERNEL_CONCAT_(kUnboundedDynamicKernelRegistrar_, \
-                                     __COUNTER__)((registrations))
-
-// Registers an unbounded dynamic kernel builder with
-// `UnboundedDynamicKernelRegistry` at static initialization time, like
-// `TT_REGISTER_LEGACY_DYNAMIC_KERNEL`. `registration` is a
-// `KernelBuilderRegistration`; registering two for the same `OpName` is a
-// programming error and crashes at startup.
+// Registering two kernel builders for the same `OpName` is a programming error
+// and crashes at startup.
 #define TT_REGISTER_DYNAMIC_KERNEL(registration)                        \
   const ::torch_tpu::UnboundedDynamicKernelRegistrar                    \
   TT_REGISTER_DYNAMIC_KERNEL_CONCAT_(kUnboundedDynamicKernelRegistrar_, \
                                      __COUNTER__)((registration))
 
-// Registers a list of unbounded dynamic kernel builders, in order, like
+// Registers a list of unbounded dynamic kernels, in order, like
 // `TT_REGISTER_DYNAMIC_KERNEL`. `registrations` is a
-// `std::vector<KernelBuilderRegistration>`.
+// `std::vector<KernelBuilderRegistration>`:
+//
+//   TT_REGISTER_DYNAMIC_KERNELS(GetUniqueUnboundedDynamicKernels());
 #define TT_REGISTER_DYNAMIC_KERNELS(registrations)                      \
   const ::torch_tpu::UnboundedDynamicKernelRegistrar                    \
   TT_REGISTER_DYNAMIC_KERNEL_CONCAT_(kUnboundedDynamicKernelRegistrar_, \

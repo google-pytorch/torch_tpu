@@ -379,8 +379,7 @@ BuildUniqueExecutable(const Shape& input, const UniqueOutput output_type,
 
 UnboundedDynamicExecutionMetadata MakeUniqueMetadata(
     const Shape& input, const UniqueOutput output_type,
-    const int64_t input_tile_minor,
-    const UnboundedDynamicExecutionMetadata::CompatibilityFunc is_compatible) {
+    const int64_t input_tile_minor) {
   // One logical input, the sorted input. The output is a donated output:
   // `Execute` allocates it directly in the S32[R,128] view the kernel was
   // compiled against.
@@ -388,7 +387,7 @@ UnboundedDynamicExecutionMetadata MakeUniqueMetadata(
       UniqueParameters(input.dtype(), input_tile_minor),
       output_type == UniqueOutput::kCounts ? CountsPhysicalShape
                                            : Vector32RowViewShape,
-      BitcastToLogical1D, is_compatible);
+      BitcastToLogical1D);
 }
 
 // Returns the op name of the graphs that the `output_type` kernels serve.
@@ -521,8 +520,7 @@ std::optional<UnboundedDynamicKernel> BuildUniqueUnboundedDynamicKernel(
                                      client, std::move(compile_options));
       },
       .make_metadata = [input, input_tile_minor]() {
-        return MakeUniqueMetadata(input, kOutputType, input_tile_minor,
-                                  /*is_compatible=*/nullptr);
+        return MakeUniqueMetadata(input, kOutputType, input_tile_minor);
       },
       .enabled_by_default = true,
   };

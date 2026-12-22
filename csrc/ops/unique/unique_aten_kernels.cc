@@ -111,10 +111,10 @@ absl::StatusOr<UniqueSortAndCountResult> UniqueSortAndCount(
                                   MakeTensor(std::move(results[2]))};
 }
 
-// The graphs dispatched below have no op param cache keys: the data-dependent
-// `output_size` appears only in their output dimensions, so their shapeless
-// cache keys are the same for every input, as unbounded dynamic kernels
-// require.
+// The ops dispatched below keep `op_param_cache_keys` empty, putting the
+// data-dependent `output_size` only in their output dimensions, so
+// `IsUnaryRequestWithoutOpParams` accepts them for the unbounded dynamic
+// unique kernels.
 
 absl::StatusOr<at::Tensor> UniqueValuesFromSorted(const at::Tensor& sorted,
                                                   const int64_t output_size) {

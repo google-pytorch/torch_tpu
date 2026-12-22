@@ -21,12 +21,12 @@
 
 namespace torch_tpu {
 
-// Returns the registration of the Mosaic nonzero indices kernels, each 1-D to
-// 8-D, with `UnboundedDynamicKernelRegistry`: F32, U8, PRED (torch.bool), S32,
-// U32, BF16, F16, S16, U16 and S8. Each serves the nonzero graphs with an
-// input of its dtype and rank. The predicate excludes only zeros and negative
-// zeros, matching torch.nonzero, except that BF16 subnormals are zero too, as
-// in the TPU computation that counts K.
+// Returns the Mosaic nonzero indices kernel registration for `OpName::kNonzero`
+// (serving F32, U8, PRED/torch.bool, S32, U32, BF16, F16, S16, U16, and S8
+// inputs of rank 1 to 8) with `UnboundedDynamicKernelRegistry`. Specializations
+// are built on demand per (dtype, rank, input layout). The predicate excludes
+// only zeros and negative zeros, matching torch.nonzero, except that BF16
+// subnormals are zero too, as in the TPU computation that counts K.
 //
 // Buffer contracts (all payloads have no dynamic-metadata prefix). The input is
 // the only buffer the caller supplies; `Execute` allocates the destination
