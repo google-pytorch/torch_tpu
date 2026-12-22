@@ -11504,5 +11504,36 @@ class TorchTpuCompiledExecutableErrorsTest(et.TpuOnlyErrorTestBase):
       )
 
 
+class ExportedMlirErrorsTest(et.TpuOnlyErrorTestBase):
+
+  @et.why_tpu_only("ExportedMlir is a TPU-specific MLIR export container.")
+  def test_serialize_noop_errors(self):
+    class NoOp(torch.nn.Module):
+
+      def forward(self, x):
+        del x
+        return None
+
+    x = torch.randn(4, 4, device=et.device())
+    gm_noop = torch.fx.symbolic_trace(NoOp())
+    exported_noop = torch_tpu_export.fx_to_mlir(gm_noop, [x])
+
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""ExportedMlir.serialize_text(): cannot serialize an ExportedMlir with no MLIR module""",
+    ):
+      exported_noop.serialize_text()
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""ExportedMlir.serialize_bytecode(): cannot serialize an ExportedMlir with no MLIR module""",
+    ):
+      exported_noop.serialize_bytecode()
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""ExportedMlir.serialize_portable_artifact(): cannot serialize an ExportedMlir with no MLIR module""",
+    ):
+      exported_noop.serialize_portable_artifact()
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)

@@ -503,6 +503,7 @@ class StaticCompiler(Compiler):
         # trivial executable.
         return NoOpCompiledArtifact(exported_mlir.reconstruct_fx_outputs_fn)
 
+      assert exported_mlir.executable is not None
       executable = TorchTpuCompiledExecutable(
           executable=exported_mlir.executable,
           reconstruct_fx_outputs_fn=exported_mlir.reconstruct_fx_outputs_fn,

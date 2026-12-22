@@ -3461,6 +3461,36 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
     dedup_mlir_text = tpu_torch_compile.serialize_mlir_text(dedup_result.module)
     self.assertIn('mhlo.layout_mode = "{0,1}"', dedup_mlir_text)
 
+  @parameterized.named_parameters(
+      ('execute', lambda: tpu_torch_compile.execute(None, [])),
+      (
+          'make_compiled_runner',
+          lambda: tpu_torch_compile.make_compiled_runner(None),
+      ),
+      ('compile_mlir', lambda: tpu_torch_compile.compile_mlir(None)),
+      (
+          'serialize_mlir_text',
+          lambda: tpu_torch_compile.serialize_mlir_text(None),
+      ),
+      (
+          'serialize_mlir_bytecode',
+          lambda: tpu_torch_compile.serialize_mlir_bytecode(None),
+      ),
+      (
+          'serialize_mlir_portable_artifact',
+          lambda: tpu_torch_compile.serialize_mlir_portable_artifact(None),
+      ),
+      (
+          'serialize_executable',
+          lambda: tpu_torch_compile.serialize_executable(None),
+      ),
+  )
+  def test_non_nullable_bindings_reject_none(self, call_fn):
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=pybind11 TypeError from .none(false)
+        TypeError, 'incompatible function arguments'
+    ):
+      call_fn()
+
 
 def _make_static(
     dbg: bool | TpuCompileDebug | None,

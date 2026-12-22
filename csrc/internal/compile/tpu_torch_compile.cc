@@ -2529,7 +2529,7 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
 
   m.def("execute", PyExecuteCompiledModel,
         // Type: PjRtLoadedExecutable
-        py::arg("executable"), py::arg("argument_tensors"),
+        py::arg("executable").none(false), py::arg("argument_tensors"),
         py::arg("output_shapes") = py::none(),
         py::arg("reconstruct_fn") = py::none(),
         "Executes a compiled PJRT executable with the given arguments.\n\n"
@@ -2556,7 +2556,7 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
               return runner->RunFast(py_args);
             }));
       },
-      py::arg("executable"), py::arg("output_shapes") = py::none(),
+      py::arg("executable").none(false), py::arg("output_shapes") = py::none(),
       py::arg("reconstruct_fn") = py::none(),
       py::arg("updates_default_generator_state") = false,
       "Creates a pre-bound C++ runner callable for zero-lookup fast dispatch.");
@@ -2635,20 +2635,21 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         py::arg("argument_tensors"), py::arg("use_stablehlo_bounds") = false,
         "Builds an MLIR module from the graph.");
   // Returns: PjRtLoadedExecutable
-  m.def("compile_mlir", PyCompileMlir, py::arg("module"),
+  m.def("compile_mlir", PyCompileMlir, py::arg("module").none(false),
         py::arg("fast_compile") = false,
         py::arg("argument_layouts") =
             std::vector<std::vector<int64_t>>{},  // INT_VEC_OK
         "Compiles an MLIR module to a PjRtLoadedExecutable.");
   m.def("parse_mlir_text", PyParseMlirText, py::arg("mlir_text"),
         "Parses a StableHLO MLIR text string and returns a ContextedModule.");
-  m.def("serialize_mlir_text", PySerializeMlirText, py::arg("module"),
-        py::arg("enable_debug_info") = false,
+  m.def("serialize_mlir_text", PySerializeMlirText,
+        py::arg("module").none(false), py::arg("enable_debug_info") = false,
         "Serializes a ContextedModule to MLIR text.");
-  m.def("serialize_mlir_bytecode", PySerializeMlirBytecode, py::arg("module"),
+  m.def("serialize_mlir_bytecode", PySerializeMlirBytecode,
+        py::arg("module").none(false),
         "Serializes a ContextedModule to bytecode.");
   m.def("serialize_mlir_portable_artifact", PySerializePortableArtifact,
-        py::arg("module"),
+        py::arg("module").none(false),
         "Serializes a ContextedModule to a versioned portable artifact.");
   m.def("get_or_compile_pad_module", PyGetOrCompilePadModule,
         py::arg("tensor_info"), py::arg("bounds_list"),

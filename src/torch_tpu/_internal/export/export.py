@@ -26,6 +26,7 @@ from absl import logging
 import torch
 import torch.export
 import torch.utils._pytree as pytree
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.profiler import named_scope
@@ -120,7 +121,7 @@ class ExportedMlir:
   """
 
   module: tpu_torch_compile.ContextedModule | None
-  executable: tpu_torch_compile.LoadedExecutableWithMetadata
+  executable: tpu_torch_compile.LoadedExecutableWithMetadata | None
   mlir_result_tensors: list[torch.Tensor]
   reconstruct_fx_outputs_fn: Callable[
       [Sequence[Any], Sequence[torch.Tensor]], Any
@@ -130,19 +131,29 @@ class ExportedMlir:
   dynamic_outputs: Sequence[bool] | None = None
   unique_output_indices: Sequence[int] | None = None
 
+  def _require_module(self) -> tpu_torch_compile.ContextedModule:
+    if self.module is None:
+      raise tt_errors.tt_error(
+          ValueError,
+          "cannot serialize an ExportedMlir with no MLIR module",
+      )
+    return self.module
+
   def serialize_text(self, enable_debug_info: bool = False) -> str:
     """Returns the MLIR representation of the graph as text."""
     return tpu_torch_compile.serialize_mlir_text(
-        self.module, enable_debug_info=enable_debug_info
+        self._require_module(), enable_debug_info=enable_debug_info
     )
 
   def serialize_bytecode(self) -> bytes:
     """Returns the MLIR representation of the graph as bytecode."""
-    return tpu_torch_compile.serialize_mlir_bytecode(self.module)
+    return tpu_torch_compile.serialize_mlir_bytecode(self._require_module())
 
   def serialize_portable_artifact(self) -> bytes:
     """Returns the MLIR representation of the graph as a versioned portable artifact."""
-    return tpu_torch_compile.serialize_mlir_portable_artifact(self.module)
+    return tpu_torch_compile.serialize_mlir_portable_artifact(
+        self._require_module()
+    )
 
 
 # Dynamo roots module FQNs at the frame local or global that holds the module,
