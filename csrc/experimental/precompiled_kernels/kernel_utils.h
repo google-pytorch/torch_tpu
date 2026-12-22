@@ -121,8 +121,12 @@ absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>>
 BitcastToLogical1D(std::vector<std::unique_ptr<xla::PjRtBuffer>> results,
                    absl::Span<const Shape> logical_output_shapes);
 
-// Returns the static S32[rank]{0:T(128)} shape for a disjoint runtime dimension
-// metadata parameter.
+// Returns the static S32[rank]{0:T(128)S(5)} shape of a disjoint runtime
+// dimension metadata parameter, which holds the runtime dimensions of a
+// rank-`rank` dynamic operand (see `operand_to_metadata` of
+// `BuildMosaicCustomCall`). The parameter is in pinned host memory, so that
+// each execution overwrites a pooled buffer rather than creating one: see
+// `RuntimeShapeMetadataPool`.
 [[nodiscard]] xla::Shape MakeRuntimeDimsShape(int64_t rank);
 
 // Returns the element type that a kernel reads `type` inputs as. Mosaic rejects

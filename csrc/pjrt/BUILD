@@ -95,6 +95,7 @@ torch_tpu_cc_library(
     hdrs = ["pjrt_state.h"],
     deps = [
         ":pjrt",
+        ":runtime_shape_metadata_pool",
         "//csrc/common:contain",
         "//csrc/common:device_type",
         "//csrc/common:dimension_types",
@@ -218,6 +219,7 @@ torch_tpu_cc_library(
     deps = [
         ":pjrt_state",
         ":pjrt_utils",
+        ":runtime_shape_metadata_pool",
         "//csrc/common:compilation",
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",

@@ -44,7 +44,6 @@
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout.h"
-#include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
@@ -81,9 +80,11 @@ class PjrtExecuteTest : public testing::Test {
   xla::PjRtMemorySpace* memory_space_ = nullptr;
 };
 
-// An XLA computation and its unbounded dynamic execution metadata.
+// An XLA computation, its compile options, and its unbounded dynamic execution
+// metadata.
 struct DynamicMetadataProgram {
   xla::XlaComputation computation;
+  xla::CompileOptions compile_options;
   UnboundedDynamicExecutionMetadata metadata;
 };
 
@@ -91,23 +92,38 @@ struct DynamicMetadataProgram {
 // 1 logical output (M = 1):
 //   param 0: f32[2, 3] (logical input 0)
 //   param 1: f32[2, 3] (pre-allocated donated output 0)
-//   param 2: s32[2]    (disjoint metadata for param 0)
-//   param 3: s32[2]    (disjoint metadata for param 1)
+//   param 2: s32[2]    (disjoint host-memory metadata for param 0)
+//   param 3: s32[2]    (disjoint host-memory metadata for param 1)
 // Computation returns:
 //   param 0 + dim0(param 2) + dim1(param 3)
-absl::StatusOr<DynamicMetadataProgram> MakeDynamicMetadataProgram() {
+absl::StatusOr<DynamicMetadataProgram> MakeDynamicMetadataProgram(
+    xla::PjRtClient& client) {
   xla::XlaBuilder builder("dynamic_metadata_test");
   xla::Shape data_shape =
       xla::ShapeUtil::MakeShape(xla::F32, /*dimensions=*/{2, 3});
-  xla::LayoutUtil::SetToDefaultLayout(&data_shape);
+  TT_ASSIGN_OR_RETURN(*data_shape.mutable_layout(),
+                      client.GetDefaultLayout(xla::F32, {2, 3}));
   xla::Shape meta_shape =
       xla::ShapeUtil::MakeShape(xla::S32, /*dimensions=*/{2});
-  xla::LayoutUtil::SetToDefaultLayout(&meta_shape);
+  *meta_shape.mutable_layout() =
+      xla::Layout({0}, {xla::Tile({128})})
+          .set_memory_space(xla::Layout::kHostMemorySpace);
 
+  const xla::Shape device_meta_shape =
+      xla::ShapeUtil::MakeShape(xla::S32, /*dimensions=*/{2});
   xla::XlaOp p0 = xla::Parameter(&builder, 0, data_shape, "input_0");
   xla::XlaOp p1 = xla::Parameter(&builder, 1, data_shape, "donated_out_0");
-  xla::XlaOp p2 = xla::Parameter(&builder, 2, meta_shape, "meta_in0_s32");
-  xla::XlaOp p3 = xla::Parameter(&builder, 3, meta_shape, "meta_out0_s32");
+  // Full XLA compilation (unlike backend-only BuildMosaicCustomCall) relies on
+  // HostOffloader's MoveToDevice custom call to move S(5) parameters to device
+  // memory before slicing.
+  xla::XlaOp p2 =
+      xla::CustomCall(&builder, "MoveToDevice",
+                      {xla::Parameter(&builder, 2, meta_shape, "meta_in0_s32")},
+                      device_meta_shape);
+  xla::XlaOp p3 = xla::CustomCall(
+      &builder, "MoveToDevice",
+      {xla::Parameter(&builder, 3, meta_shape, "meta_out0_s32")},
+      device_meta_shape);
 
   // Extract dim 0 from p2 (value = 2) and dim 1 from p3 (value = 3).
   // Insert into p1.
@@ -122,6 +138,10 @@ absl::StatusOr<DynamicMetadataProgram> MakeDynamicMetadataProgram() {
 
   DynamicMetadataProgram program;
   TT_ASSIGN_OR_RETURN(program.computation, builder.Build(result));
+  // Pin S(5) on the metadata parameters while keeping TPU default layouts for
+  // the data parameters so `input_buf` matches.
+  program.compile_options.argument_layouts = {data_shape, data_shape,
+                                              meta_shape, meta_shape};
 
   UnboundedDynamicExecutionMetadata& dynamic_meta = program.metadata;
   dynamic_meta.logical_input_to_pjrt_param = {0};
@@ -151,10 +171,10 @@ absl::StatusOr<DynamicMetadataProgram> MakeDynamicMetadataProgram() {
 TEST_F(PjrtExecuteTest,
        Execute_WithDynamicExecutionMetadata_RoutesInputsOutputsAndMetadata) {
   TT_ASSERT_OK_AND_ASSIGN(DynamicMetadataProgram program,
-                          MakeDynamicMetadataProgram());
+                          MakeDynamicMetadataProgram(*client_));
   TT_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<xla::PjRtLoadedExecutable> loaded_exec,
-      client_->CompileAndLoad(program.computation, xla::CompileOptions()));
+      client_->CompileAndLoad(program.computation, program.compile_options));
 
   TT_ASSERT_OK_AND_ASSIGN(
       SharedLoadedExecutableWithMetadata executable,
@@ -713,12 +733,11 @@ TEST_F(PjrtExecuteTest,
 TEST_F(PjrtExecuteTest,
        Execute_PortableWithDynamicExecutionMetadata_RunsOnProcessDevice) {
   TT_ASSERT_OK_AND_ASSIGN(DynamicMetadataProgram program,
-                          MakeDynamicMetadataProgram());
-  xla::CompileOptions compile_options;
-  compile_options.compile_portable_executable = true;
+                          MakeDynamicMetadataProgram(*client_));
+  program.compile_options.compile_portable_executable = true;
   TT_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<xla::PjRtLoadedExecutable> loaded_exec,
-      client_->CompileAndLoad(program.computation, compile_options));
+      client_->CompileAndLoad(program.computation, program.compile_options));
   auto counting_exec =
       std::make_unique<CountingPjRtLoadedExecutable>(std::move(loaded_exec));
   const CountingPjRtLoadedExecutable* const counting_exec_ptr =
@@ -860,18 +879,27 @@ TEST_F(
   xla::XlaBuilder builder("dynamic_suppress_donation_test");
   xla::Shape data_shape =
       xla::ShapeUtil::MakeShape(xla::F32, /*dimensions=*/{2, 3});
-  xla::LayoutUtil::SetToDefaultLayout(&data_shape);
+  TT_ASSERT_OK_AND_ASSIGN(*data_shape.mutable_layout(),
+                          client_->GetDefaultLayout(xla::F32, {2, 3}));
   xla::Shape meta_shape =
       xla::ShapeUtil::MakeShape(xla::S32, /*dimensions=*/{2});
-  xla::LayoutUtil::SetToDefaultLayout(&meta_shape);
+  *meta_shape.mutable_layout() =
+      xla::Layout({0}, {xla::Tile({128})})
+          .set_memory_space(xla::Layout::kHostMemorySpace);
 
+  const xla::Shape device_meta_shape =
+      xla::ShapeUtil::MakeShape(xla::S32, /*dimensions=*/{2});
   const xla::XlaOp p0_out =
       xla::Parameter(&builder, 0, data_shape, "donated_out_0");
   const xla::XlaOp p1_in = xla::Parameter(&builder, 1, data_shape, "input_0");
   const xla::XlaOp p2_meta_in =
-      xla::Parameter(&builder, 2, meta_shape, "meta_in0_s32");
-  const xla::XlaOp p3_meta_out =
-      xla::Parameter(&builder, 3, meta_shape, "meta_out0_s32");
+      xla::CustomCall(&builder, "MoveToDevice",
+                      {xla::Parameter(&builder, 2, meta_shape, "meta_in0_s32")},
+                      device_meta_shape);
+  const xla::XlaOp p3_meta_out = xla::CustomCall(
+      &builder, "MoveToDevice",
+      {xla::Parameter(&builder, 3, meta_shape, "meta_out0_s32")},
+      device_meta_shape);
 
   const xla::XlaOp dim0_f32 = xla::ConvertElementType(
       xla::Reshape(xla::Slice(p2_meta_in, {0}, {1}, {1}), {}), xla::F32);
@@ -909,9 +937,12 @@ TEST_F(
       meta_shape,
   };
 
+  xla::CompileOptions compile_options;
+  compile_options.argument_layouts = {data_shape, data_shape, meta_shape,
+                                      meta_shape};
   TT_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<xla::PjRtLoadedExecutable> loaded_exec,
-      client_->CompileAndLoad(computation, xla::CompileOptions()));
+      client_->CompileAndLoad(computation, std::move(compile_options)));
   auto counting_exec =
       std::make_unique<CountingPjRtLoadedExecutable>(std::move(loaded_exec));
   const CountingPjRtLoadedExecutable* const counting_exec_ptr =
