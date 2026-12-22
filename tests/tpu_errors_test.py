@@ -3294,6 +3294,28 @@ Please use clone() or contiguous() to copy the tensor before writing""",
         torch.ops.higher_order.scan(gm, [init], [xs], [])
 
   @et.why_tpu_only(
+      "Upstream generic_scan returns (init, []) for empty xs instead of"
+      " raising, whereas TorchTPU rejects it."
+  )
+  def test_scan_empty_xs(self):
+    """Tests higher_order.scan rejects empty xs leaves."""
+
+    class Step(torch.nn.Module):
+
+      def forward(self, carry: torch.Tensor, x: torch.Tensor):
+        return carry + x, carry + x
+
+    device = et.device()
+    gm = torch.fx.symbolic_trace(Step())
+    init = torch.zeros((2,), dtype=torch.float32, device=device)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""torch.ops.higher_order.scan(): expected at least 1 xs leaf, got 0""",
+    ):
+      torch.ops.higher_order.scan(gm, [init], [], [])
+
+  @et.why_tpu_only(
       "TPU scan uses an int32 loop counter and rejects static scan dims >"
       " INT32_MAX."
   )

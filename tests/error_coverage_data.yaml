@@ -30,7 +30,7 @@ _internal/compile/fx_passes/mark_activation_checkpoints.py: {not_covered: 1, tot
 _internal/compile/fx_passes/sink_get_attr_constants.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/compile/meta_registration_overrides.py: {not_covered: 1, total: 2, infeasible: 1}
 _internal/compile/nested_compile_region.py: {not_covered: 2, total: 2, infeasible: 0}
-_internal/compile/scan.py: {not_covered: 4, total: 5, infeasible: 0}
+_internal/compile/scan.py: {not_covered: 4, total: 8, infeasible: 0}
 _internal/compile/split_compiler.py: {not_covered: 13, total: 14, infeasible: 0}
 _internal/compile/torch_tpu_compiled_executable.py: {not_covered: 2, total: 2, infeasible: 0}
 _internal/compile/while_loop.py: {total: 22, infeasible: 1}

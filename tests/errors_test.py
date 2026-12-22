@@ -34449,5 +34449,83 @@ class LinearCrossEntropyErrorTest(et.ErrorTestBase):
       loss.sum().backward()
 
 
+class ScanErrorTest(et.ErrorTestBase):
+
+  def test_scan_scalar_xs_leaf(self):
+    """Tests higher_order.scan rejects rank-0 xs leaves at index 0 or 1."""
+
+    class Step(torch.nn.Module):
+
+      def forward(self, carry: torch.Tensor, x: torch.Tensor):
+        return carry + x, carry + x
+
+    class PairStep(torch.nn.Module):
+
+      def forward(
+          self, carry: torch.Tensor, x0: torch.Tensor, x1: torch.Tensor
+      ):
+        return carry + x0 + x1, carry + x0 + x1
+
+    device = et.device()
+    gm = torch.fx.symbolic_trace(Step())
+    pair_gm = torch.fx.symbolic_trace(PairStep())
+    init = torch.zeros((2,), dtype=torch.float32, device=device)
+    x0 = torch.ones((4, 2), dtype=torch.float32, device=device)
+    scalar_x = torch.tensor(1.0, dtype=torch.float32, device=device)
+
+    with self.subTest("first_leaf"):
+      with et.assert_raises_message(
+          IndexError if et.is_on_gpu() else RuntimeError,
+          tpu="""torch.ops.higher_order.scan(): expected xs leaf 0 to be at least 1D, got 0D""",
+          gpu="""tuple index out of range""",
+      ):
+        torch.ops.higher_order.scan(gm, [init], [scalar_x], [])
+
+    with self.subTest("second_leaf"):
+      with et.assert_raises_message(
+          IndexError if et.is_on_gpu() else RuntimeError,
+          tpu="""torch.ops.higher_order.scan(): expected xs leaf 1 to be at least 1D, got 0D""",
+          gpu="""tuple index out of range""",
+      ):
+        torch.ops.higher_order.scan(pair_gm, [init], [x0, scalar_x], [])
+
+  def test_scan_non_tensor_xs_leaf(self):
+    """Tests higher_order.scan rejects non-Tensor xs leaves at index 0 or 1."""
+
+    class Step(torch.nn.Module):
+
+      def forward(self, carry: torch.Tensor, x: torch.Tensor):
+        return carry + x, carry + x
+
+    class PairStep(torch.nn.Module):
+
+      def forward(
+          self, carry: torch.Tensor, x0: torch.Tensor, x1: torch.Tensor
+      ):
+        return carry + x0, carry + x0
+
+    device = et.device()
+    gm = torch.fx.symbolic_trace(Step())
+    pair_gm = torch.fx.symbolic_trace(PairStep())
+    init = torch.zeros((2,), dtype=torch.float32, device=device)
+    x0 = torch.ones((4, 2), dtype=torch.float32, device=device)
+
+    with self.subTest("first_leaf"):
+      with et.assert_raises_message(
+          AttributeError if et.is_on_gpu() else RuntimeError,
+          tpu="""torch.ops.higher_order.scan(): expected xs leaf 0 to be a Tensor, got NoneType""",
+          gpu="""'NoneType' object has no attribute 'shape'""",
+      ):
+        torch.ops.higher_order.scan(gm, [init], [None], [])
+
+    with self.subTest("second_leaf"):
+      with et.assert_raises_message(
+          AttributeError if et.is_on_gpu() else RuntimeError,
+          tpu="""torch.ops.higher_order.scan(): expected xs leaf 1 to be a Tensor, got NoneType""",
+          gpu="""'NoneType' object has no attribute 'shape'""",
+      ):
+        torch.ops.higher_order.scan(pair_gm, [init], [x0, None], [])
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)

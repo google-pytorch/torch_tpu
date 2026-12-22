@@ -175,6 +175,26 @@ def _handle_scan_impl(combine_fn, init, xs, additional_inputs, reverse=False):
   xs_list, _ = pytree.tree_flatten(xs)
   extra_list, _ = pytree.tree_flatten(additional_inputs)
 
+  if not xs_list:
+    raise tt_errors.tt_error(
+        RuntimeError,
+        "expected at least 1 xs leaf, got 0",
+        api_name="torch.ops.higher_order.scan",
+    )
+  for i, item in enumerate(xs_list):
+    if not isinstance(item, torch.Tensor):
+      raise tt_errors.tt_error(
+          RuntimeError,
+          f"expected xs leaf {i} to be a Tensor, got {type(item).__name__}",
+          api_name="torch.ops.higher_order.scan",
+      )
+    if item.ndim < 1:
+      raise tt_errors.tt_error(
+          RuntimeError,
+          f"expected xs leaf {i} to be at least 1D, got {item.ndim}D",
+          api_name="torch.ops.higher_order.scan",
+      )
+
   for i, item in enumerate(init_list):
     _check_no_dynamic_shape(
         item, "init", i, api_name="torch.ops.higher_order.scan"
