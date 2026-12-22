@@ -16,14 +16,15 @@
 
 #include "csrc/experimental/precompiled_kernels/mosaic_custom_call.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/status/status_matchers.h"
-#include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/status_test_utils.h"
@@ -33,8 +34,13 @@
 #include "gtest/gtest.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_schedule.h"
+#include "xla/layout.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/service/hlo_runner.h"
 #include "xla/shape.h"
@@ -45,7 +51,9 @@
 namespace torch_tpu {
 namespace {
 
-TEST(DynamicMosaic, CopiesDifferentShapesWithOneExecutable) {
+using DynamicMosaicWithMetadataSpace = ::testing::TestWithParam<int64_t>;
+
+TEST_P(DynamicMosaicWithMetadataSpace, CopiesDifferentShapesWithOneExecutable) {
   TT_ASSERT_OK_AND_ASSIGN(auto client, CreateKernelTestClient());
   xla::HloRunner runner(std::move(client));
   // Copy from src to dst, with runtime-varying dimensions.
@@ -82,6 +90,7 @@ TEST(DynamicMosaic, CopiesDifferentShapesWithOneExecutable) {
   }
   auto metadata = xla::ShapeUtil::MakeShape(xla::S32, {2});
   metadata.mutable_layout()->add_tiles()->add_dimensions(128);
+  metadata.mutable_layout()->set_memory_space(GetParam());
   TT_ASSERT_OK_AND_ASSIGN(
       auto hlo, BuildMosaicCustomCall(
                     serialized_kernel, {dynamic, dynamic, metadata, metadata},
@@ -116,6 +125,9 @@ TEST(DynamicMosaic, CopiesDifferentShapesWithOneExecutable) {
     TT_ASSERT_OK_AND_ASSIGN(
         auto buffers, runner.TransferLiteralsToDefaultDevice(
                           layouts, {&input, &destination, &extents, &extents}));
+    EXPECT_EQ(
+        buffers[2]->memory_space()->kind(),
+        GetParam() == xla::Layout::kHostMemorySpace ? "pinned_host" : "device");
     xla::ExecuteOptions options;
     options.strict_shape_checking = false;
     options.non_donatable_input_indices = {0, 2, 3};
@@ -131,7 +143,7 @@ TEST(DynamicMosaic, CopiesDifferentShapesWithOneExecutable) {
   }
 }
 
-TEST(DynamicMosaic, BitcastsPredOperandToU8) {
+TEST_P(DynamicMosaicWithMetadataSpace, BitcastsPredOperandToU8) {
   TT_ASSERT_OK_AND_ASSIGN(auto client, CreateKernelTestClient());
   xla::HloRunner runner(std::move(client));
   // Copy from a u8 src to a u8 dst, with runtime-varying dimensions.
@@ -183,6 +195,7 @@ TEST(DynamicMosaic, BitcastsPredOperandToU8) {
   const xla::Shape dynamic_u8 = make_unbounded(u8_payload);
   xla::Shape metadata = xla::ShapeUtil::MakeShape(xla::S32, {2});
   metadata.mutable_layout()->add_tiles()->add_dimensions(128);
+  metadata.mutable_layout()->set_memory_space(GetParam());
 
   TT_ASSERT_OK_AND_ASSIGN(
       auto hlo,
@@ -246,6 +259,32 @@ TEST(DynamicMosaic, BitcastsPredOperandToU8) {
   }
 }
 
+INSTANTIATE_TEST_SUITE_P(MemorySpaces, DynamicMosaicWithMetadataSpace,
+                         testing::Values(xla::Layout::kDefaultMemorySpace,
+                                         xla::Layout::kHostMemorySpace));
+
+TEST(DynamicMosaic, StartsEveryHostMemoryCopyBeforeItWaitsForOne) {
+  const xla::Shape tensor = xla::ShapeUtil::MakeShape(xla::F32, {8, 128});
+  xla::Shape metadata = xla::ShapeUtil::MakeShape(xla::S32, {2});
+  metadata.mutable_layout()->set_memory_space(xla::Layout::kHostMemorySpace);
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::unique_ptr<xla::HloModule> hlo,
+      BuildMosaicCustomCall("", {tensor, tensor, metadata, metadata}, tensor,
+                            {2, 3, -1, -1}, /*aliased_parameter=*/-1));
+
+  std::vector<xla::HloOpcode> opcodes;
+  for (const xla::HloInstruction* const instruction :
+       hlo->schedule().sequence(hlo->entry_computation()).instructions()) {
+    opcodes.push_back(instruction->opcode());
+  }
+  // The copies overlap only if both start before the wait for the first.
+  const auto first_wait = absl::c_find(opcodes, xla::HloOpcode::kCopyDone);
+  EXPECT_EQ(std::count(opcodes.begin(), first_wait, xla::HloOpcode::kCopyStart),
+            2);
+  EXPECT_EQ(absl::c_count(opcodes, xla::HloOpcode::kCopyDone), 2);
+  EXPECT_EQ(opcodes.back(), xla::HloOpcode::kCustomCall);
+}
+
 TEST(DynamicMosaic, RejectsOutOfRangeAliasedParameter) {
   const xla::Shape shape = xla::ShapeUtil::MakeShape(xla::F32, {8, 128});
   EXPECT_THAT(BuildMosaicCustomCall("", {shape, shape}, shape, {-1, -1},
@@ -253,6 +292,16 @@ TEST(DynamicMosaic, RejectsOutOfRangeAliasedParameter) {
               absl_testing::StatusIs(
                   error::kInvalidArgument,
                   testing::HasSubstr("aliased parameter 2 is out of range")));
+}
+
+TEST(DynamicMosaicDeathTest, RejectsHostMemoryAliasedParameter) {
+  const xla::Shape device_shape = xla::ShapeUtil::MakeShape(xla::F32, {8, 128});
+  xla::Shape host_shape = device_shape;
+  host_shape.mutable_layout()->set_memory_space(xla::Layout::kHostMemorySpace);
+  EXPECT_DEATH(static_cast<void>(
+                   BuildMosaicCustomCall("", {host_shape}, device_shape, {-1},
+                                         /*aliased_parameter=*/0)),
+               "Aliased parameter 0 must be in device memory");
 }
 
 }  // namespace
