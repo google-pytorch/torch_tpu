@@ -890,7 +890,11 @@ class LstmOpTest(seed_test_utils.RepeatableTest):
   @parameterized.named_parameters(
       ("single_layer_with_bias_train", 4, 1, False, True, True),
       ("single_layer_no_bias_infer", 4, 1, False, False, False),
+      ("single_layer_chunked_no_bias_train", 10, 1, False, False, True),
       ("multi_layer_bidir_chunked_train", 10, 2, True, True, True),
+      ("multi_layer_unidir_chunked_train", 10, 2, False, True, True),
+      ("multi_layer_unidir_chunked_no_bias_train", 10, 2, False, False, True),
+      ("multi_layer_unidir_chunked_infer", 10, 2, False, True, False),
   )
   def test_zero_projected_lstm_parity(
       self,

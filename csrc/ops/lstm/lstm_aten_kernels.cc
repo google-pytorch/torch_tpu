@@ -183,6 +183,19 @@ namespace torch_tpu {
 namespace {
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 
+// Matches at::native::lstm: out_h == 0 < hidden is still projected.
+[[nodiscard]] constexpr bool IsProjectedLstm(const int64_t out_h,
+                                             const int64_t hidden) {
+  return out_h != hidden;
+}
+
+[[nodiscard]] constexpr size_t LstmParamsPerDirection(const bool has_biases,
+                                                      const int64_t out_h,
+                                                      const int64_t hidden) {
+  const bool is_projected = IsProjectedLstm(out_h, hidden);
+  return has_biases ? (is_projected ? 5 : 4) : (is_projected ? 3 : 2);
+}
+
 // Static unrolling factor kLstmUnrollFactor for chunked recurrent loop
 // execution.
 //
@@ -279,13 +292,12 @@ absl::Status ValidateLstmWeights(const at::TensorList params,
                                  const bool has_biases,
                                  const int64_t num_layers,
                                  const c10::SymInt& input_size,
-                                 const c10::SymInt& hidden,
-                                 const c10::SymInt& out_h,
+                                 const int64_t hidden, const int64_t out_h,
                                  const bool bidirectional) {
   const int64_t num_directions = bidirectional ? 2 : 1;
-  const bool is_projected = (out_h != hidden);
+  const bool is_projected = IsProjectedLstm(out_h, hidden);
   const size_t params_per_direction =
-      has_biases ? (is_projected ? 5 : 4) : (is_projected ? 3 : 2);
+      LstmParamsPerDirection(has_biases, out_h, hidden);
   const size_t params_per_layer = params_per_direction * num_directions;
   TT_RET_CHECK(
       params.size() == static_cast<size_t>(num_layers * params_per_layer),
@@ -724,7 +736,7 @@ BackwardStepResult ComputeBackwardStep(
     mlir::stablehlo::Precision precision) {
   const mlir::Type acc_dtype =
       GetTensorTypeOrDie(cur_delta_c_next).getElementType();
-  // If projected LSTM (proj_size > 0), backprop delta_h [B, out_h] through
+  // If projected LSTM (out_h != hidden), backprop delta_h [B, out_h] through
   // W_hr [out_h, hidden] to obtain unprojected cell output adjoint delta_r [B,
   // hidden].
   mlir::MlirOp delta_r =
@@ -1984,8 +1996,8 @@ struct MultiLayerBackwardOutputs {
 // - grad_w_ih_fwd, grad_w_hh_fwd: forward branch weight gradients
 // - grad_w_ih_rev, grad_w_hh_rev: reverse branch weight gradients
 // - grad_bias_fwd, grad_bias_rev: combined bias gradients (if bias=True)
-// - grad_w_hr_fwd, grad_w_hr_rev: projection weight gradients (if proj_size >
-// 0)
+// - grad_w_hr_fwd, grad_w_hr_rev: projection weight gradients (if out_h !=
+// hidden)
 struct LstmBidirLayerBackwardOutputs {
   mlir::MlirOp grad_x_layer;
   mlir::MlirOp grad_h0_fwd;
@@ -4812,10 +4824,10 @@ absl::StatusOr<DeviceBufferRefArray<3>> LstmInputImpl(
   const at::Tensor& c_0 = hx[1];
   const int64_t out_h = h_0.size(2);
   const int64_t hidden = c_0.size(2);
-  const bool is_projected = (out_h != hidden);
+  const bool is_projected = IsProjectedLstm(out_h, hidden);
   const int64_t num_directions = bidirectional ? 2 : 1;
   const size_t params_per_direction =
-      has_biases ? (is_projected ? 5 : 4) : (is_projected ? 3 : 2);
+      LstmParamsPerDirection(has_biases, out_h, hidden);
   const size_t params_per_layer = params_per_direction * num_directions;
 
   std::vector<at::Tensor> inputs;
@@ -5251,10 +5263,10 @@ absl::StatusOr<std::vector<DeviceBufferRef>> LstmInputBackwardImpl(
   const at::Tensor& c_0 = hx[1];
   const int64_t out_h = h_0.size(2);
   const int64_t hidden = c_0.size(2);
-  const bool is_projected = (out_h != hidden);
+  const bool is_projected = IsProjectedLstm(out_h, hidden);
   const int64_t num_directions = bidirectional ? 2 : 1;
   const size_t params_per_direction =
-      has_biases ? (is_projected ? 5 : 4) : (is_projected ? 3 : 2);
+      LstmParamsPerDirection(has_biases, out_h, hidden);
 
   // Collect input tensors: grad_output, grad_hy, grad_cy, input, hx[0], hx[1],
   // params..., cached_activations...
@@ -5784,10 +5796,10 @@ absl::StatusOr<std::vector<DeviceBufferRef>> LstmInputForwardCachedImpl(
   const at::Tensor& c_0 = hx[1];
   const int64_t out_h = h_0.size(2);
   const int64_t hidden = c_0.size(2);
-  const bool is_projected = (out_h != hidden);
+  const bool is_projected = IsProjectedLstm(out_h, hidden);
   const int64_t num_directions = bidirectional ? 2 : 1;
   const size_t params_per_direction =
-      has_biases ? (is_projected ? 5 : 4) : (is_projected ? 3 : 2);
+      LstmParamsPerDirection(has_biases, out_h, hidden);
   const bool has_dropout = (dropout > 0.0 && train && num_layers > 1);
 
   // --- Step 2: Flatten Input Tensors for DispatchOp ---
