@@ -1119,7 +1119,7 @@ class CollectiveHandshakeConsensus:
     # to other pending requests:
     # * any response can settle the ranks that they wait for (R2)
     # * any response can leave them waiting for each other (R3)
-    while True:
+    while self._pending.pending_part_of_rank:
       # `or` is evaluated lazily, so only the first rule that applies gives
       # responses in this iteration. R2 never applies to a pending cluster part
       # that R3 applies to.
@@ -1129,8 +1129,9 @@ class CollectiveHandshakeConsensus:
       if not new_responses:
         # No rule applies in this iteration, so nothing changes before the
         # next `submit`.
-        return responses
+        break
       responses.update(new_responses)
+    return responses
 
   def _apply_mismatch_rule(self) -> dict[int, CollectiveHandshakeResponse]:
     """Applies R1 Mismatch to the pending requests.
