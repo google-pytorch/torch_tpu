@@ -230,9 +230,6 @@ class OutputModifyTest(seed_test_utils.RepeatableTest):
       (compiled_bn(x1_c).sum() + compiled_bn(x2_c).sum()).backward()
     self.assertEqual(compilations.count, 0)
 
-  # TODO(b/545738245): Remove once compiled input mutations donate buffers with
-  # runtime non-donatable guards.
-  @absltest.expectedFailure
   def test_compiled_inplace_mutation_donates_buffer(self):
     def write_slice(buf: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
       buf[7:8] = update

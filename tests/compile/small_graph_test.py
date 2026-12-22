@@ -1551,6 +1551,81 @@ class FunctionTest(seed_test_utils.RepeatableTest):
     x_tpu_cpu = args_tpu[0].to("cpu")
     utils.assert_close(x_tpu_cpu, torch.tensor([14.0, 16.0]))
 
+  def test_inplace_view_and_non_contiguous_input_mutations_not_donated(self):
+    def step(state, x):
+      state.mul_(x)
+      return state + 1
+
+    cases = (
+        (
+            "slice_nonzero_offset",
+            torch.randn(3, 4, 32),
+            lambda tensor: tensor[1],
+            (4, 32),
+        ),
+        (
+            "slice_zero_offset",
+            torch.randn(3, 4, 32),
+            lambda tensor: tensor[0],
+            (4, 32),
+        ),
+        ("transposed", torch.randn(4, 32), torch.Tensor.t, (32, 4)),
+    )
+    for name, base_cpu, make_view, x_shape in cases:
+      with self.subTest(name=name):
+        base = base_cpu.to("tpu")
+        debugs: list[compile_lib.TpuCompileDebug] = []
+        compiled = torch.compile(
+            step,
+            backend="tpu",
+            options={"serializable": False, "debug_callback": debugs.append},
+        )
+        with torch.no_grad():
+          x_cpu = torch.randn(*x_shape)
+          out = compiled(make_view(base), x_cpu.to("tpu"))
+          expected_out = step(make_view(base_cpu), x_cpu)
+        utils.assert_close(out.cpu(), expected_out)
+        utils.assert_close(base.cpu(), base_cpu)
+        self.assertLen(debugs, 1)
+        self.assertNotIn(
+            "jax.buffer_donor", debugs[0].stablehlo_forward_text[0]
+        )
+
+  def test_inplace_mutation_full_compile_reused_on_zero_offset_slice(self):
+    def step(state, x):
+      state.mul_(x)
+      return state + 1
+
+    debugs: list[compile_lib.TpuCompileDebug] = []
+    compiled = torch.compile(
+        step,
+        backend="tpu",
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    full_cpu = torch.randn(4, 32)
+    full = full_cpu.to("tpu")
+    x1_cpu = torch.randn(4, 32)
+    base_cpu = torch.randn(3, 4, 32)
+    base = base_cpu.to("tpu")
+    x2_cpu = torch.randn(4, 32)
+
+    with torch.no_grad():
+      out_full = compiled(full, x1_cpu.to("tpu"))
+      expected_full = step(full_cpu, x1_cpu)
+      # `base[0]` has identical shape/stride/storage_offset=0 and reuses the
+      # compiled executable that has `jax.buffer_donor = true`.
+      out_slice = compiled(base[0], x2_cpu.to("tpu"))
+      expected_slice = step(base_cpu[0], x2_cpu)
+
+    self.assertLen(debugs, 1)
+    self.assertIn(
+        "jax.buffer_donor = true", debugs[0].stablehlo_forward_text[0]
+    )
+    utils.assert_close(out_full.cpu(), expected_full)
+    utils.assert_close(full.cpu(), full_cpu)
+    utils.assert_close(out_slice.cpu(), expected_slice)
+    utils.assert_close(base.cpu(), base_cpu)
+
   def test_embedded_empty_constants(self):
     """Test that we can handle embedded zero-sized tensor constants."""
 

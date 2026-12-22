@@ -30,7 +30,7 @@ The `torch.compile()` function has the following relevant arguments:
     Disables the compilation. No ops for us.
 """
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 import concurrent.futures
 import contextlib
 import dataclasses
@@ -285,9 +285,24 @@ def _get_reload_source_placeholder(
     return None
 
 
+def _get_pinned_host_inputs(
+    x: Any, desc: _aot_descriptors.AOTInput
+) -> set[_aot_descriptors.AOTInput]:
+  """Returns AOT input descriptors for pinned-host tensors in `x`."""
+  if not _python_dispatch.is_traceable_wrapper_subclass(x):
+    return {desc} if compiler.is_pinned_host_tensor(x) else set()
+  pinned: set[_aot_descriptors.AOTInput] = set()
+  inner_tensor_names, _ = x.__tensor_flatten__()
+  for name in inner_tensor_names:
+    inner_desc = _aot_descriptors.SubclassGetAttrAOTInput(desc, name)
+    pinned.update(_get_pinned_host_inputs(getattr(x, name), inner_desc))
+  return pinned
+
+
 def _mark_pinned_host_inputs(
     graph_module: torch.fx.GraphModule,
     example_inputs: Sequence[Any],
+    pinned_host_inputs: Set[_aot_descriptors.AOTInput] = frozenset(),
 ) -> None:
   """Marks example inputs corresponding to offloaded activations."""
   placeholders = []
@@ -305,6 +320,7 @@ def _mark_pinned_host_inputs(
     if isinstance(example_input, torch.Tensor) and (
         compiler.is_pinned_host_tensor(example_input)
         or node in reload_placeholders
+        or node.meta.get("desc") in pinned_host_inputs
     ):
       example_input._is_pinned_host = True
 
@@ -1035,15 +1051,18 @@ class TpuBackend:
     _guard_input_storage_offsets(graph_module)
     _guard_matmul_precision()
     input_layouts = {}
+    pinned_host_inputs: set[_aot_descriptors.AOTInput] = set()
     # The inputs with non-default layouts, which are checked on each call.
     input_indices = []
     for i, x in enumerate(example_inputs):
-      layouts = _get_device_layouts(x, _aot_descriptors.PlainAOTInput(i))
+      desc = _aot_descriptors.PlainAOTInput(i)
+      layouts = _get_device_layouts(x, desc)
       input_layouts.update(layouts)
       if layouts:
         input_indices.append(i)
-    if input_layouts:
-      # AOTAutogradCache keys don't include device layouts.
+      pinned_host_inputs.update(_get_pinned_host_inputs(x, desc))
+    if input_layouts or pinned_host_inputs:
+      # AOTAutogradCache keys don't include device layouts or pinned-host flags.
       serializable = False
 
     custom_module_name = name or _infer_default_base_name(graph_module)
@@ -1076,6 +1095,7 @@ class TpuBackend:
               debug,
               compiled_artifacts,
               input_layouts,
+              pinned_host_inputs,
           ),
       )
     else:
@@ -1087,6 +1107,7 @@ class TpuBackend:
           debug,
           compiled_artifacts,
           input_layouts,
+          pinned_host_inputs,
       )
 
     bw_compiler = functools.partial(
@@ -1097,6 +1118,7 @@ class TpuBackend:
         debug,
         compiled_artifacts,
         input_layouts,
+        pinned_host_inputs,
     )
 
     save_context = (
@@ -1206,6 +1228,7 @@ class TpuBackend:
       debug: TpuCompileDebug | None,
       compiled_artifacts: list[compiler.CompiledArtifact],
       input_layouts: Mapping[_aot_descriptors.AOTInput, Any],
+      pinned_host_inputs: Set[_aot_descriptors.AOTInput],
       graph_module: torch.fx.GraphModule,
       example_inputs: Sequence[torch.Tensor],
   ) -> Callable[..., Any]:
@@ -1223,6 +1246,8 @@ class TpuBackend:
       compiled_artifacts: Per-call container tracking compiled artifacts.
       input_layouts: The non-default on-device layouts of the inputs from
         Dynamo, keyed by AOTAutograd input descriptors.
+      pinned_host_inputs: AOTAutograd input descriptors of Dynamo inputs backed
+        by pinned host memory.
       graph_module: The FX graph module to compile.
       example_inputs: Example inputs to the FX graph for tracing (not the actual
         inputs).
@@ -1230,7 +1255,7 @@ class TpuBackend:
     Returns:
       A function that executes the compiled graph on the TPU.
     """
-    _mark_pinned_host_inputs(graph_module, example_inputs)
+    _mark_pinned_host_inputs(graph_module, example_inputs, pinned_host_inputs)
     _mark_device_layouts(graph_module, example_inputs, input_layouts)
 
     fwd_or_bwd_str = "FORWARD" if is_fwd else "BACKWARD"

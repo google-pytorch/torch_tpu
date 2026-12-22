@@ -19,12 +19,14 @@ import gc
 import operator
 import pickle
 import re
+import types
 from typing import Any, NamedTuple
 import unittest.mock
 from absl import logging
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
+from torch._functorch._aot_autograd import descriptors as _aot_descriptors
 from torch._subclasses import fake_tensor as fake_tensor_mod
 from torch.fx.experimental import proxy_tensor
 from torch.fx.experimental import symbolic_shapes
@@ -3248,6 +3250,189 @@ class SplitCompileHermeticTest(seed_test_utils.RepeatableTest):
         loop_restored.args[3][0].target, torch.ops.aten._to_copy.default
     )
     self.assertIs(loop_restored.args[3][0].args[0], pr_cpu)
+
+  def test_extract_donatable_mutated_inputs_handles_subclasses_and_guards(self):
+    def make_input_info(
+        *,
+        mutates_data: bool = True,
+        mutates_metadata: bool = False,
+        mutates_storage_metadata: bool = False,
+    ) -> types.SimpleNamespace:
+      return types.SimpleNamespace(
+          mutates_data=mutates_data,
+          mutates_metadata=mutates_metadata,
+          mutates_storage_metadata=mutates_storage_metadata,
+          mutation_inductor_storage_resize=False,
+      )
+
+    graph = torch.fx.Graph()
+    specs = (
+        (
+            "plain",
+            _aot_descriptors.PlainAOTInput(0),
+            _aot_descriptors.InputMutationAOTOutput(
+                _aot_descriptors.PlainAOTInput(0)
+            ),
+            make_input_info(),
+        ),
+        (
+            "sub_local",
+            _aot_descriptors.SubclassGetAttrAOTInput(
+                _aot_descriptors.PlainAOTInput(1), "_local_tensor"
+            ),
+            _aot_descriptors.SubclassGetAttrAOTOutput(
+                _aot_descriptors.InputMutationAOTOutput(
+                    _aot_descriptors.PlainAOTInput(1)
+                ),
+                "_local_tensor",
+            ),
+            make_input_info(),
+        ),
+        (
+            "returned",
+            _aot_descriptors.PlainAOTInput(2),
+            _aot_descriptors.InputMutationAOTOutput(
+                _aot_descriptors.PlainAOTInput(2)
+            ),
+            make_input_info(),
+        ),
+        (
+            "metadata_only",
+            _aot_descriptors.PlainAOTInput(3),
+            _aot_descriptors.InputMutationAOTOutput(
+                _aot_descriptors.PlainAOTInput(3)
+            ),
+            make_input_info(mutates_data=False, mutates_metadata=True),
+        ),
+        (
+            "storage_set",
+            _aot_descriptors.PlainAOTInput(4),
+            _aot_descriptors.InputMutationAOTOutput(
+                _aot_descriptors.PlainAOTInput(4)
+            ),
+            make_input_info(
+                mutates_data=True,
+                mutates_metadata=True,
+                mutates_storage_metadata=True,
+            ),
+        ),
+        (
+            "fp4_packed",
+            _aot_descriptors.PlainAOTInput(5),
+            _aot_descriptors.InputMutationAOTOutput(
+                _aot_descriptors.PlainAOTInput(5)
+            ),
+            make_input_info(),
+        ),
+        (
+            "pinned_host",
+            _aot_descriptors.PlainAOTInput(6),
+            _aot_descriptors.InputMutationAOTOutput(
+                _aot_descriptors.PlainAOTInput(6)
+            ),
+            make_input_info(),
+        ),
+    )
+    placeholders, outputs, output_descs, input_infos = [], [], [], []
+    with fake_tensor_mod.FakeTensorMode() as fake_mode:
+      example_inputs = []
+      for name, _, _, _ in specs:
+        dtype = (
+            torch.float4_e2m1fn_x2 if name == "fp4_packed" else torch.float32
+        )
+        tensor = torch.empty((4,), dtype=dtype, device="tpu")
+        if name == "pinned_host":
+          tensor._is_pinned_host = True  # pylint: disable=protected-access
+        example_inputs.append(tensor)
+      for (name, ph_desc, out_desc, info), example_input in zip(
+          specs, example_inputs, strict=True
+      ):
+        placeholder = graph.placeholder(name)
+        placeholder.meta["desc"] = ph_desc
+        out = graph.call_function(torch.ops.aten.add.Tensor, (placeholder, 1.0))
+        out.meta["val"] = torch.empty_like(example_input)
+        placeholders.append(placeholder)
+        outputs.append(out)
+        output_descs.append(out_desc)
+        input_infos.append(info)
+      output = graph.output((*outputs, placeholders[2]))
+      output.meta["desc"] = [*output_descs, _aot_descriptors.PlainAOTOutput(0)]
+      gm = torch.fx.GraphModule({}, graph)
+
+      # Without TracingContext.fw_metadata, extraction safely returns empty.
+      self.assertEmpty(
+          split_compiler._extract_donatable_mutated_inputs(gm, example_inputs)
+      )
+
+      tracing_context = torch._guards.TracingContext(fake_mode)
+      tracing_context.fw_metadata = types.SimpleNamespace(
+          num_graphsafe_rng_states=0,
+          input_info=input_infos,
+      )
+      with torch._guards.tracing(tracing_context):
+        self.assertEqual(
+            split_compiler._extract_donatable_mutated_inputs(
+                gm, example_inputs
+            ),
+            {0, 1},
+        )
+        # Presence of a SyntheticBaseAOTInput disables donation for the graph.
+        placeholders[0].meta["desc"] = _aot_descriptors.SyntheticBaseAOTInput(
+            _aot_descriptors.PlainAOTInput(0)
+        )
+        self.assertEmpty(
+            split_compiler._extract_donatable_mutated_inputs(gm, example_inputs)
+        )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="before_cpu",
+          mutate_after_cpu=False,
+          expect_donor=False,
+      ),
+      dict(
+          testcase_name="after_cpu",
+          mutate_after_cpu=True,
+          expect_donor=True,
+      ),
+  )
+  def test_split_graph_only_donates_mutated_input_in_last_submodule(
+      self, mutate_after_cpu: bool, expect_donor: bool
+  ):
+    if mutate_after_cpu:
+
+      def fn(state, scale_cpu):
+        scale = (scale_cpu + 1.0).to(state.device)
+        state.mul_(scale)
+        return state.sum()
+
+      arg_cpu = torch.tensor(2.0, device="cpu")
+      arg_tpu = arg_cpu
+    else:
+
+      def fn(state, x):
+        state.add_(x)
+        return (state.sum() + 1).cpu()
+
+      arg_cpu = torch.randn(4, 16)
+      arg_tpu = arg_cpu.to("tpu")
+
+    state_cpu = torch.randn(4, 16)
+    state = state_cpu.to("tpu")
+    debugs: list[tpu_debug.TpuCompileDebug] = []
+    compiled = torch.compile(
+        fn,
+        backend="tpu",
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    with torch.no_grad():
+      out = compiled(state, arg_tpu)
+      expected = fn(state_cpu, arg_cpu)
+    utils.assert_close(out.cpu(), expected)
+    utils.assert_close(state.cpu(), state_cpu)
+    self.assertLen(debugs, 1)
+    mlir = "".join(debugs[0].stablehlo_forward_text)
+    self.assertEqual("jax.buffer_donor = true" in mlir, expect_donor)
 
 
 if __name__ == "__main__":

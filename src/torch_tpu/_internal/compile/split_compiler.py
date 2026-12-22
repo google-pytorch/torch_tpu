@@ -33,6 +33,7 @@ from typing import Any, ClassVar
 from absl import logging
 import torch
 from torch._dynamo.utils import detect_fake_mode
+from torch._functorch._aot_autograd import descriptors as _aot_descriptors
 from torch._inductor.utils import InputType
 from torch._logging import LazyString
 from torch._subclasses.fake_tensor import FakeTensor
@@ -1130,6 +1131,110 @@ def _matches_fake_mode(val: Any, fake_mode: FakeTensorMode) -> bool:
   return True
 
 
+def _mutated_input_descriptor(desc: Any) -> _aot_descriptors.AOTInput | None:
+  """Maps an input-mutation output descriptor to its plain input descriptor.
+
+  Args:
+    desc: An AOTAutograd output descriptor.
+
+  Returns:
+    The corresponding `PlainAOTInput` (or `SubclassGetAttrAOTInput` wrapping
+    one), or `None` if `desc` is not a plain input mutation output.
+  """
+  if isinstance(desc, _aot_descriptors.InputMutationAOTOutput):
+    if isinstance(desc.mutated_input, _aot_descriptors.PlainAOTInput):
+      return desc.mutated_input
+  elif isinstance(desc, _aot_descriptors.SubclassGetAttrAOTOutput):
+    if (base := _mutated_input_descriptor(desc.base)) is not None:
+      return _aot_descriptors.SubclassGetAttrAOTInput(base, desc.attr)
+  return None
+
+
+def _is_donatable_mutated_input(input_arg: Any) -> bool:
+  """Returns whether `input_arg` is safe to donate for AOTAutograd's copy_.
+
+  Mirrors `is_contiguous_overwrite` in `AssignBufferToAtTensor`
+  (`csrc/eager/tensor_to_buffer.cc`), where `copy_` replaces the storage
+  buffer without reading the old one, excludes packed `float4_e2m1fn_x2`
+  (whose storage bytes are packed while XLA buffer bytes are unpacked), and
+  excludes pinned-host buffers because PJRT cannot deny their donation at
+  runtime.
+  """
+  return (
+      compiler.is_full_storage_contiguous(input_arg)
+      and input_arg.device.type == _Device.TPU
+      and input_arg.nbytes > 0
+      and input_arg.dtype != torch.float4_e2m1fn_x2
+      and not input_arg.is_conj()
+      and not compiler.is_pinned_host_tensor(input_arg)
+  )
+
+
+def _extract_donatable_mutated_inputs(
+    graph_module: torch.fx.GraphModule,
+    example_inputs: Sequence[Any],
+) -> Set[int]:
+  """Returns placeholder indices of mutated inputs eligible for donation."""
+  tracing_context = torch._guards.TracingContext.try_get()  # pylint: disable=protected-access
+  fw_metadata = getattr(tracing_context, "fw_metadata", None)
+  if fw_metadata is None:
+    return set()
+
+  output_node = graph_module.graph.output_node()
+  output_descs = output_node.meta.get("desc")
+  if not isinstance(output_descs, (list, tuple)) or not output_node.args:
+    return set()
+  flat_outputs = pytree.tree_leaves(output_node.args[0])
+  if len(flat_outputs) != len(output_descs):
+    return set()
+
+  placeholders = graph_module.graph.find_nodes(op="placeholder")
+  expected_placeholders = len(fw_metadata.input_info) + getattr(
+      fw_metadata, "num_graphsafe_rng_states", 0
+  )
+  if len(placeholders) != expected_placeholders:
+    return set()
+
+  returned_nodes = {
+      node for node in flat_outputs if isinstance(node, torch.fx.Node)
+  }
+  desc_to_placeholder_idx: dict[Any, int] = {}
+  for idx, placeholder in enumerate(placeholders):
+    desc = placeholder.meta.get("desc")
+    if isinstance(
+        desc,
+        (
+            _aot_descriptors.SyntheticBaseAOTInput,
+            _aot_descriptors.ViewBaseAOTInput,
+        ),
+    ):
+      return set()
+    if desc is not None and placeholder not in returned_nodes:
+      desc_to_placeholder_idx[desc] = idx
+
+  donatable_indices: set[int] = set()
+  for out_node, output_desc in zip(flat_outputs, output_descs, strict=True):
+    if not isinstance(out_node, torch.fx.Node):
+      continue
+    input_desc = _mutated_input_descriptor(output_desc)
+    placeholder_idx = desc_to_placeholder_idx.get(input_desc)
+    if placeholder_idx is None or placeholder_idx >= len(
+        fw_metadata.input_info
+    ):
+      continue
+    input_info = fw_metadata.input_info[placeholder_idx]
+    if (
+        not input_info.mutates_data
+        or input_info.mutates_metadata
+        or input_info.mutates_storage_metadata
+        or input_info.mutation_inductor_storage_resize
+    ):
+      continue
+    if _is_donatable_mutated_input(example_inputs[placeholder_idx]):
+      donatable_indices.add(placeholder_idx)
+  return donatable_indices
+
+
 class _SubmodCompiler(torch.fx.interpreter.Interpreter):
   """Interpreter to propagate shape information and compile submodules.
 
@@ -1147,6 +1252,7 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
       base_module_name: str | None = None,
       cpu_submods: Collection[str] = frozenset(),
       eager_tpu_submods: Collection[str] = frozenset(),
+      donated_placeholders: Collection[torch.fx.Node] = frozenset(),
   ):
     super().__init__(module)
     self.compiler_fn = compiler_fn
@@ -1154,6 +1260,7 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
     self.base_module_name = base_module_name
     self.cpu_submods = cpu_submods
     self.eager_tpu_submods = eager_tpu_submods
+    self.donated_placeholders = donated_placeholders
     self.eager_tpu_nodes: set[torch.fx.Node] = set()
     self.has_multiple_submods = (
         sum(1 for n in module.graph.nodes if n.op == "call_module") > 1
@@ -1189,6 +1296,7 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
       eager_tpu_arg_layouts: Sequence[
           tuple[int, Sequence[int] | None, Sequence[int] | None]
       ] = (),
+      donated_inputs: Sequence[int] = (),
   ) -> Any:
     """Compiles a single submodule into a PJRT executable wrapper."""
     if len(kwargs) != 0:
@@ -1253,8 +1361,13 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
       )
       if target_device is not None:
         cpu_arg_devices = {i: target_device for i in cpu_arg_indices}
+    compile_kwargs: dict[str, Any] = {"module_name": full_submod_name}
+    if donated_inputs:
+      compile_kwargs["donated_inputs"] = donated_inputs
     compiled_submod_real = self.compiler_fn(
-        input_mod, compile_args, module_name=full_submod_name
+        input_mod,
+        compile_args,
+        **compile_kwargs,
     )
     wrapper = _WrapperModule(
         compiled_submod_real,
@@ -1420,12 +1533,26 @@ class _SubmodCompiler(torch.fx.interpreter.Interpreter):
             ph.meta["tensor_meta"] = shape_prop._extract_tensor_metadata(  # pylint: disable=protected-access
                 normalized_arg
             )
+      donated_inputs: list[int] = []
+      if self.donated_placeholders:
+        tensor_args = [
+            node_arg
+            for node_arg, arg in zip(n.args, submod_args, strict=True)
+            if isinstance(arg, torch.Tensor)
+        ]
+        donated_inputs = [
+            idx
+            for idx, node_arg in enumerate(tensor_args)
+            if isinstance(node_arg, torch.fx.Node)
+            and node_arg in self.donated_placeholders
+        ]
       compiled_submod_real = self.compile_submod(
           comp_mod,
           submod_args,
           kwargs,
           submod_name=str(n.target),
           eager_tpu_arg_layouts=eager_tpu_arg_layouts,
+          donated_inputs=donated_inputs,
       )
 
       # Propagate fake output shapes to downstream submodules. The submodule's
@@ -2066,6 +2193,11 @@ class SplitCompiler(compiler.Compiler):
       **kwargs,
   ) -> _SplitCompiledExecutable:
     """Splits the graph on collectives and devices and compiles the submodules."""
+    donatable_input_indices = (
+        _extract_donatable_mutated_inputs(graph_module, example_inputs)
+        if is_fwd and isinstance(self.base_compiler, compiler.StaticCompiler)
+        else set()
+    )
     graph_transform_observer.GraphTransformObserver(
         graph_module, "clone_mutated_returned_placeholders"
     ).apply_graph_pass(clone_mutated_returned_placeholders.apply)
@@ -2267,6 +2399,22 @@ class SplitCompiler(compiler.Compiler):
           static_shapes=True,
       )
 
+    donated_placeholders: set[torch.fx.Node] = set()
+    if donatable_input_indices:
+      split_placeholders = split_gm.graph.find_nodes(op="placeholder")
+      last_call_module = next(
+          (
+              node
+              for node in reversed(split_gm.graph.nodes)
+              if node.op == "call_module"
+          ),
+          None,
+      )
+      for idx in donatable_input_indices:
+        placeholder = split_placeholders[idx]
+        if list(placeholder.users) == [last_call_module]:
+          donated_placeholders.add(placeholder)
+
     compiler_fn = functools.partial(
         self.base_compiler.__call__, is_fwd=is_fwd, **kwargs
     )
@@ -2277,6 +2425,7 @@ class SplitCompiler(compiler.Compiler):
         base_module_name=module_name,
         cpu_submods=cpu_submods,
         eager_tpu_submods=eager_tpu_submods,
+        donated_placeholders=donated_placeholders,
     )
 
     # See NOTE: [Deferring tensor pack/unpack hooks until runtime]

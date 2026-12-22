@@ -216,6 +216,26 @@ def is_pinned_host_tensor(t: Any) -> bool:
     return False
 
 
+def is_full_storage_contiguous(tensor: Any) -> bool:
+  """Returns whether `tensor` is strided, contiguous, and spans its storage."""
+  if not isinstance(tensor, torch.Tensor) or tensor.layout != torch.strided:
+    return False
+  storage_nbytes = tensor.untyped_storage().nbytes()
+  storage_offset = tensor.storage_offset()
+  if not (
+      isinstance(storage_nbytes, int)
+      and isinstance(storage_offset, int)
+      and all(isinstance(dim, int) for dim in tensor.shape)
+      and all(isinstance(stride, int) for stride in tensor.stride())
+  ):
+    return False
+  return (
+      storage_offset == 0
+      and tensor.nbytes == storage_nbytes
+      and tensor.is_contiguous()
+  )
+
+
 def get_non_default_device_layout(t: Any) -> Any | None:
   """Returns the on-device layout of `t` if it isn't the default layout.
 
@@ -331,13 +351,7 @@ def _create_storage_aware_placeholders(
 
       # Check if one of the tensors already spans the full storage contiguously.
       base_tensor = next(
-          (
-              arg
-              for _, arg in entries
-              if arg.is_contiguous()
-              and arg.storage_offset() == 0
-              and arg.numel() == storage_numel
-          ),
+          (arg for _, arg in entries if is_full_storage_contiguous(arg)),
           None,
       )
 

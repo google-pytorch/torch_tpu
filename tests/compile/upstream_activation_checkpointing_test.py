@@ -178,6 +178,7 @@ class _TpuAotAutogradBackend:
         debug,
         compiled_artifacts,
         input_layouts,
+        pinned_host_inputs,
         graph_module,
         inputs,
     ):
@@ -191,6 +192,7 @@ class _TpuAotAutogradBackend:
           debug,
           compiled_artifacts,
           input_layouts,
+          pinned_host_inputs,
           graph_module,
           inputs,
       )
