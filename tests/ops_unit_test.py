@@ -23529,6 +23529,59 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         )
         self.assert_close(golden_result=golden, torch_tpu_result=actual)
 
+  @parameterized.named_parameters(
+      ("bf16_sum_no_saturation", torch.bfloat16, "sum", 1024, 1.0, None),
+      ("bf16_mean_no_saturation", torch.bfloat16, "mean", 1024, 1.0, None),
+      ("bf16_sum_with_initial", torch.bfloat16, "sum", 1024, 1.0, 10.0),
+      ("f16_mean_no_sum_overflow", torch.float16, "mean", 512, 200.0, None),
+      (
+          "f16_mean_no_length_overflow",
+          torch.float16,
+          "mean",
+          70000,
+          1.0,
+          None,
+      ),
+      (
+          "f16_mean_with_initial_no_overflow",
+          torch.float16,
+          "mean",
+          2,
+          -30000.0,
+          70000.0,
+      ),
+  )
+  def test_segment_reduce_low_precision_accumulation(
+      self, dtype, reduce_mode, length, fill_value, initial
+  ):
+    """Tests that bf16/f16 segment_reduce promotes accumulation to float32."""
+    data_cpu = torch.full(
+        (length, 8), fill_value, dtype=dtype, device=self.golden_device
+    )
+    lengths_cpu = torch.tensor(
+        [length], dtype=torch.long, device=self.golden_device
+    )
+    # CPU segment_reduce did not promote bfloat16/float16 to float32 before
+    # PyTorch 2.16.
+    if utils.get_torch_version() < (2, 16):
+      golden = torch.segment_reduce(
+          data_cpu.float(),
+          reduce=reduce_mode,
+          lengths=lengths_cpu,
+          initial=initial,
+      ).to(dtype)
+    else:
+      golden = torch.segment_reduce(
+          data_cpu, reduce=reduce_mode, lengths=lengths_cpu, initial=initial
+      )
+    actual = torch.segment_reduce(
+        data_cpu.to("tpu"),
+        reduce=reduce_mode,
+        lengths=lengths_cpu.to("tpu"),
+        initial=initial,
+    )
+    self.assert_close(golden_result=golden, torch_tpu_result=actual)
+
   @parameterized.parameters(
       itertools.product(
           ("sum", "mean", "max", "amax", "min", "amin", "prod"),

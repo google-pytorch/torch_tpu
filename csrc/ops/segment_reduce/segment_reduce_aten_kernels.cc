@@ -380,9 +380,15 @@ absl::StatusOr<mlir::MlirOp> BuildSegmentReduceShlo(
   mlir::MlirBuilder& builder = data.getBuilder();
   const mlir::RankedTensorType data_type = GetTensorTypeOrDie(data);
   const int64_t rank = data_type.getRank();
-  const mlir::Type computation_type = data_type.getElementType();
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType orig_elem_type,
+                      ConvertTo<mlir::ElementType>(data_type.getElementType()));
   TT_ASSIGN_OR_RETURN(const mlir::ElementType comp_elem_type,
-                      ConvertTo<mlir::ElementType>(computation_type));
+                      InferComputationDtype(orig_elem_type));
+  const bool needs_cast = comp_elem_type != orig_elem_type;
+  if (needs_cast) {
+    data = mlir::stablehlo::ConvertElementType(data, comp_elem_type);
+  }
+  const mlir::Type computation_type = GetTensorTypeOrDie(data).getElementType();
 
   TT_ASSIGN_OR_RETURN(
       const auto boundaries_and_lengths,
@@ -409,12 +415,16 @@ absl::StatusOr<mlir::MlirOp> BuildSegmentReduceShlo(
                               computation_type, comp_elem_type, init_dims, axis,
                               rank, initial_op));
 
+  mlir::MlirOp result = scatter_res;
   if (reduce_op == SegmentReduceOp::kMean) {
-    return PostProcessMeanReduction(scatter_res, lengths, axis,
-                                    computation_type, initial_op);
+    TT_ASSIGN_OR_RETURN(result,
+                        PostProcessMeanReduction(scatter_res, lengths, axis,
+                                                 computation_type, initial_op));
   }
 
-  return scatter_res;
+  return needs_cast
+             ? mlir::stablehlo::ConvertElementType(result, orig_elem_type)
+             : result;
 }
 
 }  // namespace
@@ -445,6 +455,7 @@ at::Tensor AtenSegmentReduce(const at::Tensor& data, std::string_view reduce,
 
         TT_CHECK_THROW(!IsIntegral(data), error::kPythonNotImplementedError)
             << "not implemented for " << ToString(data.scalar_type());
+        TT_THROW_IF_ERROR(ValidateNotLowPrecisionFloat(data));
 
         TT_ASSIGN_OR_THROW(const SegmentReduceOp reduce_op,
                            ParseSegmentReduceOp(reduce));
@@ -481,7 +492,8 @@ at::Tensor AtenSegmentReduce(const at::Tensor& data, std::string_view reduce,
         std::optional<at::Tensor> initial_tensor;
         if (promoted_initial.has_value()) {
           TT_ASSIGN_OR_THROW(auto t,
-                             promoted_initial->GetTensor(data.scalar_type()));
+                             promoted_initial->GetTensor(
+                                 InferComputationDtype(data.scalar_type())));
           initial_tensor = std::move(t);
         }
 

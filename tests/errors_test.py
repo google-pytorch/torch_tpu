@@ -800,6 +800,17 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
     ):
       torch.segment_reduce(t, "sum", lengths=lengths)
 
+  def test_segment_reduce_float8_e4m3fn_not_implemented(self):
+    """Tests that segment_reduce with float8_e4m3fn raises expected error."""
+    t = torch.empty(5, device=et.device(), dtype=torch.float8_e4m3fn)
+    lengths = torch.tensor([2, 3], device=et.device(), dtype=torch.long)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""segment_reduce(): not implemented for float8_e4m3fn""",
+        gpu=""""segment_reduce_cuda" not implemented for 'Float8_e4m3fn'""",
+    ):
+      torch.segment_reduce(t, "sum", lengths=lengths)
+
   def test_segment_reduce_indices_not_supported(self):
     """Tests that segment_reduce with indices raises expected error."""
     t = torch.ones(5, device=et.device(), dtype=torch.float32)

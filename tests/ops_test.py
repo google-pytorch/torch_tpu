@@ -817,10 +817,6 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.float16: {"rtol": 1.6e-1, "atol": 1.7e-1},
         torch.float32: {"rtol": 2e-1, "atol": 3.2e-1},
     },
-    "_segment_reduce": {
-        torch.bfloat16: {"rtol": 1.7e-2, "atol": 3.8e-2},
-        torch.float16: {"rtol": 1.6e-3, "atol": 2.1e-3},
-    },
     "_transformer_encoder_layer_fwd": {
         torch.bfloat16: {"rtol": 4.5e-2, "atol": 1.1e-1},
         torch.float16: {"rtol": 7.6e-2, "atol": 1.8e-1},
