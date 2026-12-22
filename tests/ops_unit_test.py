@@ -22586,6 +22586,117 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         atol=1e-2,
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="bfloat16_return",
+          dtype=torch.bfloat16,
+          mlir_dtype="bf16",
+          use_out=False,
+          tol=None,
+      ),
+      dict(
+          testcase_name="bfloat16_out",
+          dtype=torch.bfloat16,
+          mlir_dtype="bf16",
+          use_out=True,
+          tol=None,
+      ),
+      dict(
+          testcase_name="float16_return",
+          dtype=torch.float16,
+          mlir_dtype="f16",
+          use_out=False,
+          # Under HIGH precision on TPU MXU, native f16 dot drops the low*low
+          # bf16-decomposition term (~1e-4 diff vs exact f32 CPU reference).
+          tol=1e-3,
+      ),
+      dict(
+          testcase_name="float16_out",
+          dtype=torch.float16,
+          mlir_dtype="f16",
+          use_out=True,
+          tol=1e-3,
+      ),
+  )
+  def test_mm_out_dtype_f32_native_dot_general(
+      self, dtype, mlir_dtype, use_out, tol
+  ):
+    """Verifies bf16/fp16 -> f32 mm lowers without pre-dot operand upcasts."""
+    lhs_cpu = torch.randn(16, 32, dtype=dtype)
+    rhs_cpu = torch.randn(32, 16, dtype=dtype)
+    expected = torch.mm(lhs_cpu.float(), rhs_cpu.float())
+
+    lhs = lhs_cpu.to("tpu")
+    rhs = rhs_cpu.to("tpu")
+    out_buf = (
+        torch.empty(16, 16, dtype=torch.float32, device="tpu")
+        if use_out
+        else None
+    )
+    torch.accelerator.synchronize()
+
+    with torch.tpu.precision(torch.tpu.Precision.HIGH):
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode.DEFER_AND_FUSE
+      ):
+        if use_out:
+          out = torch.mm(lhs, rhs, out_dtype=torch.float32, out=out_buf)
+          self.assertIs(out, out_buf)
+        else:
+          out = torch.mm(lhs, rhs, out_dtype=torch.float32)
+      mlir_text = tpu_torch_compile.serialize_mlir_text(
+          tpu_torch_compile.build_mlir([out], [lhs, rhs])
+      )
+      actual = out.cpu()
+
+    self.assertIn("stablehlo.dot_general", mlir_text)
+    self.assertNotIn("stablehlo.convert", mlir_text)
+    self.assertIn(
+        f"(tensor<16x32x{mlir_dtype}>, tensor<32x16x{mlir_dtype}>) ->"
+        " tensor<16x16xf32>",
+        mlir_text,
+    )
+    self.assertEqual(actual.dtype, torch.float32)
+    self.assert_close(
+        golden_result=expected, torch_tpu_result=actual, rtol=tol, atol=tol
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="e4m3fn_to_float32",
+          in_dtype=torch.float8_e4m3fn,
+          out_dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="e4m3fnuz_to_bfloat16",
+          in_dtype=torch.float8_e4m3fnuz,
+          out_dtype=torch.bfloat16,
+      ),
+  )
+  def test_mm_out_dtype_fp8_keeps_pre_dot_convert(self, in_dtype, out_dtype):
+    """Verifies FP8 mm.dtype preserves pre-dot conversion and numerical parity."""
+    lhs_cpu = torch.randn(16, 16, dtype=torch.float32).to(in_dtype)
+    rhs_cpu = torch.randn(16, 16, dtype=torch.float32).to(in_dtype)
+    expected = torch.mm(lhs_cpu.float(), rhs_cpu.float()).to(out_dtype)
+
+    lhs = lhs_cpu.to("tpu")
+    rhs = rhs_cpu.to("tpu")
+    torch.accelerator.synchronize()
+
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      out = torch.mm(lhs, rhs, out_dtype=out_dtype)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([out], [lhs, rhs])
+    )
+    actual = out.cpu()
+
+    self.assertIn("stablehlo.convert", mlir_text)
+    self.assertIn("stablehlo.dot_general", mlir_text)
+    self.assertEqual(actual.dtype, out_dtype)
+    self.assert_close(
+        golden_result=expected, torch_tpu_result=actual, rtol=1e-2, atol=1e-2
+    )
+
   def test_baddbmm_zero_beta_ignores_nan_input(self):
     """torch.baddbmm() with zero beta should ignore NaN input."""
     nan_input = torch.full((2, 2, 4), float("nan"), dtype=torch.float32)
@@ -28978,6 +29089,200 @@ module {{
         " and 5",
     ):
       compiled_fn(a, b, offs)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="float32_to_bfloat16",
+          in_dtype=torch.float32,
+          out_dtype=torch.bfloat16,
+          expected_msg=(
+              "expected out_dtype to match self dtype float32 or be float32 for"
+              " float16/bfloat16 inputs, got bfloat16"
+          ),
+      ),
+      dict(
+          testcase_name="bfloat16_to_float16",
+          in_dtype=torch.bfloat16,
+          out_dtype=torch.float16,
+          expected_msg=(
+              "expected out_dtype to match self dtype bfloat16 or be float32"
+              " for float16/bfloat16 inputs, got float16"
+          ),
+      ),
+  )
+  def test_aten_grouped_mm_compiled_rejects_invalid_out_dtype(
+      self, in_dtype, out_dtype, expected_msg
+  ):
+    """Tests compile rejects invalid out_dtype with the same error as eager."""
+    device = torch.device("tpu")
+    a = torch.randn(4, 8, dtype=in_dtype, device=device)
+    b = torch.randn(2, 8, 8, dtype=in_dtype, device=device)
+    offs = torch.tensor([2, 4], dtype=torch.int32, device=device)
+    torch.compiler.reset()
+    compiled_fn = torch.compile(
+        lambda x, y, o: torch._grouped_mm(x, y, offs=o, out_dtype=out_dtype),
+        backend="tpu",
+        fullgraph=True,
+    )
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing compile parity.
+        RuntimeError, expected_msg
+    ):
+      compiled_fn(a, b, offs)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="2d_3d_bfloat16",
+          layout="2d_3d",
+          dtype=torch.bfloat16,
+          tol=None,
+      ),
+      dict(
+          testcase_name="2d_3d_float16",
+          layout="2d_3d",
+          dtype=torch.float16,
+          tol=1e-3,
+      ),
+      dict(
+          testcase_name="3d_2d_bfloat16",
+          layout="3d_2d",
+          dtype=torch.bfloat16,
+          tol=None,
+      ),
+      dict(
+          testcase_name="3d_2d_float16",
+          layout="3d_2d",
+          dtype=torch.float16,
+          tol=1e-3,
+      ),
+      dict(
+          testcase_name="2d_2d_bfloat16",
+          layout="2d_2d",
+          dtype=torch.bfloat16,
+          tol=None,
+      ),
+      dict(
+          testcase_name="2d_2d_float16",
+          layout="2d_2d",
+          dtype=torch.float16,
+          tol=1e-3,
+      ),
+      dict(
+          testcase_name="3d_3d_bfloat16",
+          layout="3d_3d",
+          dtype=torch.bfloat16,
+          tol=None,
+      ),
+      dict(
+          testcase_name="3d_3d_float16",
+          layout="3d_3d",
+          dtype=torch.float16,
+          tol=1e-3,
+      ),
+  )
+  def test_grouped_mm_out_dtype_f32(self, layout, dtype, tol):
+    """Tests bf16/fp16 -> f32 widening across all 4 rank layouts and MLIR."""
+    if layout == "2d_3d":
+      a_cpu = torch.randn(16, 32, dtype=dtype)
+      b_cpu = torch.randn(2, 32, 16, dtype=dtype)
+      offs_cpu = torch.tensor([6, 16], dtype=torch.int32)
+      expected = torch.cat(
+          [
+              a_cpu[:6].float() @ b_cpu[0].float(),
+              a_cpu[6:16].float() @ b_cpu[1].float(),
+          ],
+          dim=0,
+      )
+    elif layout == "3d_2d":
+      a_cpu = torch.randn(2, 16, 32, dtype=dtype)
+      b_cpu = torch.randn(32, 16, dtype=dtype)
+      offs_cpu = torch.tensor([6, 16], dtype=torch.int32)
+      expected = torch.cat(
+          [
+              a_cpu[0].float() @ b_cpu[:, :6].float(),
+              a_cpu[1].float() @ b_cpu[:, 6:16].float(),
+          ],
+          dim=1,
+      )
+    elif layout == "2d_2d":
+      a_cpu = torch.randn(16, 32, dtype=dtype)
+      b_cpu = torch.randn(32, 16, dtype=dtype)
+      offs_cpu = torch.tensor([12, 32], dtype=torch.int32)
+      expected = torch.stack(
+          [
+              a_cpu[:, :12].float() @ b_cpu[:12, :].float(),
+              a_cpu[:, 12:32].float() @ b_cpu[12:32, :].float(),
+          ],
+          dim=0,
+      )
+    else:  # 3d_3d
+      a_cpu = torch.randn(2, 16, 32, dtype=dtype)
+      b_cpu = torch.randn(2, 32, 16, dtype=dtype)
+      offs_cpu = None
+      expected = torch.bmm(a_cpu.float(), b_cpu.float())
+
+    device = torch.device("tpu")
+    a = a_cpu.to(device)
+    b = b_cpu.to(device)
+    offs = offs_cpu.to(device) if offs_cpu is not None else None
+
+    with torch.tpu.precision(torch.tpu.Precision.HIGH):
+      actual_eager = torch._grouped_mm(
+          a, b, offs=offs, out_dtype=torch.float32
+      ).cpu()
+      self.assertEqual(actual_eager.dtype, torch.float32)
+      self.assert_close(
+          golden_result=expected,
+          torch_tpu_result=actual_eager,
+          rtol=tol,
+          atol=tol,
+      )
+
+      torch.compiler.reset()
+      debugs = []
+      if offs is not None:
+        compiled_fn = torch.compile(
+            lambda x, y, o: torch._grouped_mm(
+                x, y, offs=o, out_dtype=torch.float32
+            ),
+            backend="tpu",
+            fullgraph=True,
+            options={"serializable": False, "debug_callback": debugs.append},
+        )
+        actual_compiled = compiled_fn(a, b, offs).cpu()
+      else:
+        compiled_fn = torch.compile(
+            lambda x, y: torch._grouped_mm(x, y, out_dtype=torch.float32),
+            backend="tpu",
+            fullgraph=True,
+            options={"serializable": False, "debug_callback": debugs.append},
+        )
+        actual_compiled = compiled_fn(a, b).cpu()
+
+    self.assertEqual(actual_compiled.dtype, torch.float32)
+    self.assert_close(
+        golden_result=expected,
+        torch_tpu_result=actual_compiled,
+        rtol=tol,
+        atol=tol,
+    )
+
+    self.assertNotEmpty(debugs)
+    shlo = debugs[0].stablehlo_forward_text[0]
+    dot_op = "stablehlo.dot_general" if layout == "3d_3d" else "chlo.ragged_dot"
+    self.assertIn(dot_op, shlo)
+    self.assertIn("HIGH", shlo)
+    self.assertNotIn("DEFAULT", shlo)
+    if dtype == torch.bfloat16:
+      self.assertNotIn("stablehlo.convert", shlo)
+      dot_mlir_dtype = "bf16"
+    else:
+      self.assertIn("stablehlo.convert", shlo.split(dot_op)[0])
+      dot_mlir_dtype = "f32"
+    self.assertRegex(
+        shlo,
+        rf"{re.escape(dot_op)}.*tensor<[^>]*{dot_mlir_dtype}>,"
+        rf" tensor<[^>]*{dot_mlir_dtype}>.*-> tensor<[^>]*f32>",
+    )
 
   def _ragged_k_group_sizes(
       self, num_tokens: int, num_groups: int, layout: str
