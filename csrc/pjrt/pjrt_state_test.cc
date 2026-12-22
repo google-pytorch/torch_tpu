@@ -145,6 +145,15 @@ TEST(DefaultLayoutCacheTest, ClearDropsCachedLayouts) {
               IsOkAndHolds(RowMajor()));
 }
 
+TEST(DefaultLayoutCacheTest, RejectsOverflowingShapesWithoutQueryingClient) {
+  FakePjRtClient client;
+  EXPECT_CALL(client, GetDefaultLayout).Times(0);
+  DefaultLayoutCache cache;
+
+  EXPECT_THAT(cache.Get(client, xla::F32, {1 << 30, 1 << 30, 1 << 30}),
+              StatusIs(error::kInvalidArgument));
+}
+
 TEST(DefaultLayoutCacheTest, ClearsWhenFull) {
   FakePjRtClient client;
   EXPECT_CALL(client, GetDefaultLayout(xla::BF16, ElementsAre(1)))

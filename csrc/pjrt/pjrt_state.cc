@@ -61,6 +61,7 @@
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_device_description.h"
 #include "xla/pjrt/plugin/plugin_names.h"
+#include "xla/shape_util.h"
 #include "xla/tsl/framework/allocator.h"
 #include "xla/xla_data.pb.h"
 
@@ -192,6 +193,9 @@ absl::StatusOr<xla::Layout> DefaultLayoutCache::Get(
       return it->second;
     }
   }
+  // The TPU client crashes on invalid shapes, e.g. if their size overflows.
+  TT_RETURN_IF_ERROR(
+      xla::ShapeUtil::MakeValidatedShape(element_type, dims).status());
   TT_ASSIGN_OR_RETURN(xla::Layout layout,
                       client.GetDefaultLayout(element_type, dims));
   absl::MutexLock lock(mu_);
