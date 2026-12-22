@@ -129,7 +129,7 @@ csrc/experimental/precompiled_kernels/kernel_utils.cc: {total: 2, infeasible: 2}
 csrc/experimental/precompiled_kernels/mosaic_custom_call.cc: {total: 1, infeasible: 1}
 csrc/internal/compile/compiled_mode.cc: {total: 17, infeasible: 1}
 csrc/internal/compile/dispatch_invoke_subgraph.cc: {total: 17, infeasible: 17}
-csrc/internal/compile/dispatch_scan.cc: {total: 32, infeasible: 31}
+csrc/internal/compile/dispatch_scan.cc: {total: 35, infeasible: 32}
 csrc/internal/compile/dispatch_while_loop.cc: {total: 30, infeasible: 28}
 csrc/internal/compile/tpu_torch_compile.cc: {total: 24, infeasible: 3}
 csrc/internal/device/device_rt.cc: {total: 8, infeasible: 6}
@@ -321,7 +321,7 @@ csrc/ops/scaled_dot_product_attention/scaled_dot_product_attention_aten_kernels.
 csrc/ops/scaled_dot_product_attention/scaled_dot_product_attention_shlo.cc: {total: 7, infeasible: 0}
 csrc/ops/scaled_dot_product_attention/util.cc: {total: 3, infeasible: 3}
 csrc/ops/scaled_mm/scaled_mm_aten_kernels.cc: {total: 38, infeasible: 0}
-csrc/ops/scan_builder.cc: {total: 9, infeasible: 8}
+csrc/ops/scan_builder.cc: {total: 11, infeasible: 10}
 csrc/ops/scatter/scatter.cc: {total: 1, infeasible: 1}
 csrc/ops/scatter/scatter_aten_kernels.cc: {total: 8, infeasible: 0}
 csrc/ops/searchsorted_aten_kernels.cc: {total: 11, infeasible: 0}

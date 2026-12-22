@@ -3441,6 +3441,64 @@ Please use clone() or contiguous() to copy the tensor before writing""",
           )
           _ = final_carry.cpu()
 
+    class MultiCarryOnlyStep(torch.nn.Module):
+
+      def forward(
+          self, carry: torch.Tensor, x0: torch.Tensor, x1: torch.Tensor
+      ):
+        return carry + x0 + x1
+
+    multi_carry_gm = torch.fx.symbolic_trace(MultiCarryOnlyStep())
+
+    with self.subTest("carry_only_mismatched_dynamic_scan_lens"):
+      init = torch.zeros((2,), dtype=torch.float32, device=device)
+      x0 = dynamism.mark_dynamic(
+          torch.ones((4, 2), dtype=torch.float32, device=device), 0, 2, 8
+      )
+      x1 = dynamism.mark_dynamic(
+          torch.ones((3, 2), dtype=torch.float32, device=device), 0, 2, 8
+      )
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""create_scan_op(): expected scannable input 1 to have size 4 along the scan dimension (matching input 0), got 3""",
+      ):
+        with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+          torch.ops.higher_order.scan(multi_carry_gm, [init], [x0, x1], [])
+
+    with self.subTest("carry_only_unverifiable_dynamic_scan_len"):
+      init = torch.zeros((2,), dtype=torch.float32, device=device)
+      base0 = torch.ones((8, 2), dtype=torch.float32, device=device)
+      base1 = torch.ones((8, 2), dtype=torch.float32, device=device)
+      size0 = torch.tensor(4, dtype=torch.int32, device=device)
+      size1 = torch.tensor(3, dtype=torch.int32, device=device)
+      with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+        x0 = torch.ops.tpu._set_dimension_logical_size(base0, 0, size0)
+        x1 = torch.ops.tpu._set_dimension_logical_size(base1, 0, size1)
+        with et.assert_raises_message(
+            NotImplementedError,
+            tpu="""create_scan_op(): dynamic shapes with unverifiable runtime length are not supported for multi-input scan xs leaf 0""",
+        ):
+          torch.ops.higher_order.scan(multi_carry_gm, [init], [x0, x1], [])
+
+    with self.subTest("carry_only_known_device_dynamic_scan_len"):
+      init = torch.zeros((2,), dtype=torch.float32, device=device)
+      base0 = torch.ones((8, 2), dtype=torch.float32, device=device)
+      base1 = torch.ones((8, 2), dtype=torch.float32, device=device)
+      size0 = torch.tensor(4, dtype=torch.int32, device=device)
+      with execution_mode.set_eager_mode(EagerMode.DEFER_NEVER):
+        known_dyn_x0 = torch.ops.tpu._set_dimension_logical_size(
+            base0, 0, size0
+        )
+        torch.accelerator.synchronize()
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""create_scan_op(): dynamic shapes with unverifiable runtime length are not supported for multi-input scan xs leaf 0""",
+      ):
+        with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+          torch.ops.higher_order.scan(
+              multi_carry_gm, [init], [known_dyn_x0, base1], []
+          )
+
     with self.subTest("associative_scan_dynamic_input"):
       dyn_x = dynamism.mark_dynamic(
           torch.ones((4, 2), dtype=torch.float32, device=device), 0, 2, 8

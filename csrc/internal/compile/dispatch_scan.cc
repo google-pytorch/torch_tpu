@@ -1115,6 +1115,43 @@ absl::StatusOr<DynamicMlirOpResults> BuildAssociativeScan(
                            std::move(body_builder));
 }
 
+void ValidateMultiInputScanLengths(
+    const absl::Span<const at::Tensor> inputs,
+    const absl::Span<const DeviceBufferRef> input_buffers,
+    const int64_t num_carries, const int64_t num_scan_inputs) {
+  if (num_scan_inputs <= 1) {
+    return;
+  }
+  const int64_t scan_len = inputs[0].size(0);
+  for (int64_t i = 0; i < num_scan_inputs; ++i) {
+    const DeviceBufferRef& buf = input_buffers[num_carries + i];
+    // For `mark_dynamic` buffers (or dynamic placeholders), `inputs[i]`
+    // carries the authoritative host-known runtime length. Reject
+    // on-device/deferred dynamic shapes whose runtime length can diverge from
+    // `inputs[i].size(0)` (e.g. `_set_dimension_logical_size`); deferred
+    // descendants of `mark_dynamic` tensors (e.g. `x * 2`) are also
+    // conservatively rejected here because `has_bounded_dynamic_producer()`
+    // does not distinguish them from logical-size producers.
+    const auto* const known_shape = buf.known_device_shape();
+    const bool has_unverifiable_dynamic_shape =
+        buf.on_device_shape_is_dynamic() ||
+        (known_shape != nullptr
+             ? known_shape->is_dynamic()
+             : buf.device_buffer_list()->has_bounded_dynamic_producer());
+    TT_CHECK_THROW(!has_unverifiable_dynamic_shape,
+                   error::kPythonNotImplementedError)
+        << "dynamic shapes with unverifiable runtime length are not "
+           "supported for multi-input scan xs leaf "
+        << i;
+    if (i > 0) {
+      TT_CHECK_THROW(inputs[i].size(0) == scan_len, error::kInvalidArgument)
+          << "expected scannable input " << i << " to have size " << scan_len
+          << " along the scan dimension (matching input 0), got "
+          << inputs[i].size(0);
+    }
+  }
+}
+
 }  // namespace
 
 std::vector<at::Tensor> PyCreateScanOp(
@@ -1137,6 +1174,14 @@ std::vector<at::Tensor> PyCreateScanOp(
       << "expected num_scan_inputs (" << num_scan_inputs
       << ") to be less than or equal to the number of inputs (" << inputs.size()
       << ")";
+
+  for (int64_t i = 0; i < num_scan_inputs; ++i) {
+    TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=_internal/compile/scan.py rejects
+                     // rank-0 xs leaves before create_scan_op.
+        inputs[i].dim() >= 1, error::kInvalidArgument)
+        << "expected scannable input " << i << " to be at least 1D, got "
+        << inputs[i].dim() << "D";
+  }
 
   TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
       body_module != nullptr && body_module->get(), error::kInvalidArgument)
@@ -1161,6 +1206,10 @@ std::vector<at::Tensor> PyCreateScanOp(
       num_outputs == dummy_outputs.size(), error::kInvalidArgument)
       << "expected " << num_outputs << " dummy outputs, got "
       << dummy_outputs.size();
+
+  std::vector<DeviceBufferRef> input_buffers = GetInputBuffers(inits, inputs);
+  ValidateMultiInputScanLengths(inputs, input_buffers, num_carries,
+                                num_scan_inputs);
 
   // Cache the location-invariant fingerprint for cache keys and bytecode for
   // cross-MLIRContext parsing on `body_module`. Bytecode preserves debug
@@ -1250,7 +1299,6 @@ std::vector<at::Tensor> PyCreateScanOp(
                            .SetParam("num_scan_inputs", num_scan_inputs)
                            .SetParam("num_carries", num_carries)));
 
-  std::vector<DeviceBufferRef> input_buffers = GetInputBuffers(inits, inputs);
   std::vector<Shape> output_shapes = GetOutputShapes(inits, dummy_outputs);
   TT_ASSIGN_OR_THROW(
       const auto result_refs,

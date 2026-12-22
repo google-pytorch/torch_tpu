@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <utility>
 
 #include "ATen/core/ATen_fwd.h"
@@ -280,31 +281,55 @@ absl::Status PopulateScanBody(
 }
 
 absl::Status VerifyScanDimSizes(llvm::ArrayRef<mlir::MlirOp> scan_inputs,
-                                int64_t dim, int64_t num_scan_inputs) {
-  if (num_scan_inputs <= 1) {
-    return absl::OkStatus();
-  }
+                                const int64_t dim,
+                                const int64_t num_scan_inputs) {
+  std::optional<int64_t> static_size;
+  int64_t static_index = -1;
+  int64_t min_upper_bound = mlir::ShapedType::kDynamic;
+  int64_t min_bound_index = -1;
 
-  const mlir::RankedTensorType first_type =
-      GetTensorTypeOrDie(scan_inputs.front());
-  TT_ASSIGN_OR_RETURN(const int64_t first_scan_dim,
-                      SafeWrapDim(dim, first_type.getRank()));
-  const int64_t first_size = first_type.getShape()[first_scan_dim];
-
-  for (int i = 1; i < num_scan_inputs; ++i) {
+  for (int64_t i = 0; i < num_scan_inputs; ++i) {
     const mlir::RankedTensorType current_type =
         GetTensorTypeOrDie(scan_inputs[i]);
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+        current_type.getRank() >= 1, error::kInvalidArgument)
+        << "expected scannable input " << i << " to be at least 1D, got "
+        << current_type.getRank() << "D";
     TT_ASSIGN_OR_RETURN(const int64_t current_scan_dim,
                         SafeWrapDim(dim, current_type.getRank()));
-    const int64_t current_size = current_type.getShape()[current_scan_dim];
-    if (first_size != mlir::ShapedType::kDynamic &&
-        current_size != mlir::ShapedType::kDynamic) {
-      TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
-          first_size == current_size, error::kInvalidArgument)
-          << "expected all scannable inputs to have matching sizes along the "
-             "scan dimension, but input 0 has size "
-          << first_size << " and input " << i << " has size " << current_size;
+    if (!current_type.isDynamicDim(current_scan_dim)) {
+      const int64_t current_size = current_type.getDimSize(current_scan_dim);
+      if (!static_size.has_value()) {
+        static_size = current_size;
+        static_index = i;
+      } else {
+        TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+            current_size == *static_size, error::kInvalidArgument)
+            << "expected scannable input " << i << " to have size "
+            << *static_size << " along the scan dimension (matching input "
+            << static_index << "), got " << current_size;
+      }
+      continue;
     }
+
+    const int64_t upper_bound =
+        GetDimensions(scan_inputs[i])[current_scan_dim].size;
+    if (upper_bound != mlir::ShapedType::kDynamic &&
+        (min_upper_bound == mlir::ShapedType::kDynamic ||
+         upper_bound < min_upper_bound)) {
+      min_upper_bound = upper_bound;
+      min_bound_index = i;
+    }
+  }
+
+  if (static_size.has_value() &&
+      min_upper_bound != mlir::ShapedType::kDynamic) {
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+        min_upper_bound >= *static_size, error::kInvalidArgument)
+        << "expected scannable input " << min_bound_index
+        << " upper bound along the scan dimension to be at least input "
+        << static_index << " size " << *static_size << ", got "
+        << min_upper_bound;
   }
 
   return absl::OkStatus();
@@ -577,10 +602,22 @@ absl::StatusOr<DynamicMlirOpResults> BuildScanShlo(
       << "expected num_scan_inputs (" << num_scan_inputs
       << ") to be less than or equal to the number of inputs ("
       << scan_inputs.size() << ")";
-  TT_ASSIGN_OR_RETURN(const int64_t scan_dim, SafeWrapDim(dim, type.getRank()));
   TT_RETURN_IF_ERROR(VerifyScanDimSizes(scan_inputs, dim, num_scan_inputs));
+  TT_ASSIGN_OR_RETURN(const int64_t scan_dim, SafeWrapDim(dim, type.getRank()));
 
-  if (type.getShape()[scan_dim] == 0) {
+  bool has_empty_scan_dim = type.getShape()[scan_dim] == 0;
+  if (!has_empty_scan_dim) {
+    for (mlir::MlirOp input : scan_inputs.take_front(num_scan_inputs)) {
+      TT_ASSIGN_OR_RETURN(
+          const int64_t input_scan_dim,
+          SafeWrapDim(dim, GetTensorTypeOrDie(input).getRank()));
+      if (GetDimensions(input)[input_scan_dim].size == 0) {
+        has_empty_scan_dim = true;
+        break;
+      }
+    }
+  }
+  if (has_empty_scan_dim) {
     DynamicMlirOpResults results(carry_inits.begin(), carry_inits.end());
     results.append(output_inits.begin(), output_inits.end());
     return results;

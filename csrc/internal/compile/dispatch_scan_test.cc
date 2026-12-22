@@ -2242,5 +2242,150 @@ TEST_F(DispatchScanTest, ReverseAssociativeScanRejectsNarrowCarryResult) {
                                     __func__);
 }
 
+TEST_F(DispatchScanTest, CreateScanOpValidatesScannableInputRanksAndLengths) {
+  ScopedPythonContextCapturer capturer(OpName::kCustomKernel);
+  constexpr std::string_view kTwoInputCarryOnlyStepMlir = R"mlir(
+    module {
+      func.func @main(%carry: tensor<2xi32>, %x0: tensor<2xi32>,
+                      %x1: tensor<2xi32>) -> tensor<2xi32> {
+        %0 = stablehlo.add %x0, %x1 : tensor<2xi32>
+        %1 = stablehlo.add %carry, %0 : tensor<2xi32>
+        return %1 : tensor<2xi32>
+      }
+    }
+  )mlir";
+  const std::shared_ptr<ContextedModule> body_module =
+      CreateBodyModule(kTwoInputCarryOnlyStepMlir);
+  const at::Tensor carry = MakePlaceholderI32({2});
+
+  // Rank-0 scannable inputs (input 0 and input 1).
+  const at::Tensor scalar = MakePlaceholderI32({});
+  const at::Tensor valid_x = MakePlaceholderI32({4, 2});
+  EXPECT_THAT(
+      [&] {
+        PyCreateScanOp({carry}, {scalar, valid_x}, body_module,
+                       ScanDirection::kForward, /*dummy_outputs=*/{},
+                       /*num_scan_inputs=*/2);
+      },
+      ThrowsTtError(
+          HasSubstr("expected scannable input 0 to be at least 1D, got 0D")));
+  EXPECT_THAT(
+      [&] {
+        PyCreateScanOp({carry}, {valid_x, scalar}, body_module,
+                       ScanDirection::kForward, /*dummy_outputs=*/{},
+                       /*num_scan_inputs=*/2);
+      },
+      ThrowsTtError(
+          HasSubstr("expected scannable input 1 to be at least 1D, got 0D")));
+
+  // Mismatched runtime scan lengths with identical dynamic bounds.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor dyn_len_4,
+      MakePlaceholder(Shape({4, 2}, mlir::ElementType::I32, {{0, 2, 8}}),
+                      /*requires_grad=*/false));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor dyn_len_3,
+      MakePlaceholder(Shape({3, 2}, mlir::ElementType::I32, {{0, 2, 8}}),
+                      /*requires_grad=*/false));
+  EXPECT_THAT(
+      [&] {
+        PyCreateScanOp({carry}, {dyn_len_4, dyn_len_3}, body_module,
+                       ScanDirection::kForward, /*dummy_outputs=*/{},
+                       /*num_scan_inputs=*/2);
+      },
+      ThrowsTtError(
+          HasSubstr("expected scannable input 1 to have size 4 along the scan "
+                    "dimension (matching input 0), got 3")));
+
+  // Static vs bounded-dynamic mismatched runtime lengths.
+  EXPECT_THAT(
+      [&] {
+        PyCreateScanOp({carry}, {valid_x, dyn_len_3}, body_module,
+                       ScanDirection::kForward, /*dummy_outputs=*/{},
+                       /*num_scan_inputs=*/2);
+      },
+      ThrowsTtError(
+          HasSubstr("expected scannable input 1 to have size 4 along the scan "
+                    "dimension (matching input 0), got 3")));
+
+  // Derived deferred dynamic input (`has_bounded_dynamic_producer() == true`)
+  // is rejected for multi-input scans even when its container shape matches.
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef dyn_len_4_buf,
+                          GetBuffer(dyn_len_4));
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> derived_bufs,
+      internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+          .op_name = OpName::kCustomKernel,
+          .op_builder = [](mlir::MlirBuilder& /*builder*/,
+                           const absl::Span<mlir::MlirOp> inputs)
+              -> absl::StatusOr<DynamicMlirOpResults> {
+            return DynamicMlirOpResults{inputs[0]};
+          },
+          .op_param_cache_keys = OpParamCacheKeys::Empty(),
+          .inputs = {dyn_len_4_buf},
+          .output_shapes = {Shape({4, 2}, mlir::ElementType::I32)},
+      }));
+  ASSERT_EQ(derived_bufs.size(), 1);
+  const at::Tensor derived_dyn = MakeTensor(std::move(derived_bufs[0]));
+  EXPECT_THAT(
+      [&] {
+        PyCreateScanOp({carry}, {valid_x, derived_dyn}, body_module,
+                       ScanDirection::kForward, /*dummy_outputs=*/{},
+                       /*num_scan_inputs=*/2);
+      },
+      ThrowsTtError(HasSubstr(
+          "dynamic shapes with unverifiable runtime length are not supported "
+          "for multi-input scan xs leaf 1")));
+
+  // `on_device_shape_is_dynamic()` is also rejected even when explicit
+  // `dynamic_dimensions()` annotations are present.
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef valid_x_buf,
+                          GetBuffer(valid_x));
+  Shape device_dyn_shape({4, 2}, mlir::ElementType::I32, {{0, 2, 8}});
+  device_dyn_shape.set_on_device_shape_is_dynamic(true);
+  TT_ASSERT_OK_AND_ASSIGN(
+      std::vector<DeviceBufferRef> device_dyn_bufs,
+      internal::CreateDeferredDeviceBufferList(internal::DeferredOpParams{
+          .op_name = OpName::kCustomKernel,
+          .op_builder = [](mlir::MlirBuilder& /*builder*/,
+                           const absl::Span<mlir::MlirOp> inputs)
+              -> absl::StatusOr<DynamicMlirOpResults> {
+            return DynamicMlirOpResults{inputs[0]};
+          },
+          .op_param_cache_keys = OpParamCacheKeys::Empty(),
+          .inputs = {valid_x_buf},
+          .output_shapes = {std::move(device_dyn_shape)},
+      }));
+  ASSERT_EQ(device_dyn_bufs.size(), 1);
+  ASSERT_FALSE(
+      device_dyn_bufs[0].device_buffer_list()->has_bounded_dynamic_producer());
+  ASSERT_TRUE(device_dyn_bufs[0].on_device_shape_is_dynamic());
+  const at::Tensor device_dyn = MakeTensor(std::move(device_dyn_bufs[0]));
+  EXPECT_THAT(
+      [&] {
+        PyCreateScanOp({carry}, {valid_x, device_dyn}, body_module,
+                       ScanDirection::kForward, /*dummy_outputs=*/{},
+                       /*num_scan_inputs=*/2);
+      },
+      ThrowsTtError(HasSubstr(
+          "dynamic shapes with unverifiable runtime length are not supported "
+          "for multi-input scan xs leaf 1")));
+
+  // Matching runtime lengths succeed and lower even with different dynamic
+  // upper bounds.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const at::Tensor dyn_len_4_bound_6,
+      MakePlaceholder(Shape({4, 2}, mlir::ElementType::I32, {{0, 2, 6}}),
+                      /*requires_grad=*/false));
+  const std::vector<at::Tensor> results = PyCreateScanOp(
+      {carry}, {dyn_len_4, dyn_len_4_bound_6}, body_module,
+      ScanDirection::kForward, /*dummy_outputs=*/{}, /*num_scan_inputs=*/2);
+  ASSERT_EQ(results.size(), 1);
+  EXPECT_THAT(ExtractMlirFromGraph({carry, dyn_len_4, dyn_len_4_bound_6},
+                                   results, /*use_stablehlo_bounds=*/true)
+                  .status(),
+              absl_testing::IsOk());
+}
+
 }  // namespace
 }  // namespace torch_tpu

@@ -1237,9 +1237,162 @@ TEST_P(MultiScanBuilderTest, MismatchedInputScanDimSizeError) {
   EXPECT_THAT(
       result,
       StatusIs(error::kInvalidArgument,
-               HasSubstr("expected all scannable inputs to have matching sizes "
-                         "along the scan dimension, but input 0 has size 4 and "
-                         "input 1 has size 3")));
+               HasSubstr("expected scannable input 1 to have size 4 along the "
+                         "scan dimension (matching input 0), got 3")));
+}
+
+TEST_P(MultiScanBuilderTest, VerifyScanDimSizesBoundedDynamicBounds) {
+  mlir::func::FunctionBuilder function_builder(module_builder(), "main");
+  const mlir::Type i32 = op_builder().getI32Type();
+
+  mlir::MlirOp static_len_4 = MakeConstant(function_builder, 0, i32, {4, 5});
+  mlir::MlirOp static_len_6 = MakeConstant(function_builder, 0, i32, {6, 5});
+  mlir::MlirOp bounded_max_3 =
+      CreateBoundedTensorArg(function_builder, {3, 5}, {0}, i32);
+  mlir::MlirOp bounded_max_4 =
+      CreateBoundedTensorArg(function_builder, {4, 5}, {0}, i32);
+  mlir::MlirOp bounded_max_5 =
+      CreateBoundedTensorArg(function_builder, {5, 5}, {0}, i32);
+  mlir::MlirOp bounded_max_8 =
+      CreateBoundedTensorArg(function_builder, {8, 5}, {0}, i32);
+  mlir::MlirOp unencoded_dynamic = mlir::func::Argument(
+      function_builder,
+      mlir::RankedTensorType::get({mlir::ShapedType::kDynamic, 5}, i32));
+  mlir::MlirOp output_init = MakeConstant(function_builder, 0, i32, {4, 5});
+  mlir::MlirOp carry_init = MakeConstant(function_builder, 0, i32, {1, 5});
+
+  EXPECT_THAT(
+      Scan(function_builder, {static_len_4, bounded_max_3}, /*dim=*/0,
+           /*num_scan_inputs=*/2, {carry_init, carry_init},
+           {output_init, output_init}, CreateIdentityBodyBuilder()),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected scannable input 1 upper bound along the "
+                         "scan dimension to be at least input 0 size 4, got "
+                         "3")));
+  EXPECT_THAT(
+      Scan(function_builder, {bounded_max_3, static_len_4}, /*dim=*/0,
+           /*num_scan_inputs=*/2, {carry_init, carry_init},
+           {output_init, output_init}, CreateIdentityBodyBuilder()),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected scannable input 0 upper bound along the "
+                         "scan dimension to be at least input 1 size 4, got "
+                         "3")));
+  // 3-input cases where leaf 0 is dynamic must still catch conflicts among
+  // later leaves (both static-vs-bound and static-vs-static).
+  EXPECT_THAT(
+      Scan(function_builder, {bounded_max_8, bounded_max_3, static_len_4},
+           /*dim=*/0, /*num_scan_inputs=*/3,
+           {carry_init, carry_init, carry_init},
+           {output_init, output_init, output_init},
+           CreateIdentityBodyBuilder()),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected scannable input 1 upper bound along the "
+                         "scan dimension to be at least input 2 size 4, got "
+                         "3")));
+  EXPECT_THAT(
+      Scan(function_builder, {bounded_max_8, static_len_4, static_len_6},
+           /*dim=*/0, /*num_scan_inputs=*/3,
+           {carry_init, carry_init, carry_init},
+           {output_init, output_init, output_init},
+           CreateIdentityBodyBuilder()),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected scannable input 2 to have size 4 along the "
+                         "scan dimension (matching input 1), got 6")));
+  // Later unencoded or looser dynamic bounds must not overwrite an earlier
+  // tighter upper bound.
+  EXPECT_THAT(
+      Scan(function_builder, {bounded_max_3, unencoded_dynamic, static_len_4},
+           /*dim=*/0, /*num_scan_inputs=*/3,
+           {carry_init, carry_init, carry_init},
+           {output_init, output_init, output_init},
+           CreateIdentityBodyBuilder()),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected scannable input 0 upper bound along the "
+                         "scan dimension to be at least input 2 size 4, got "
+                         "3")));
+  EXPECT_THAT(
+      Scan(function_builder, {bounded_max_3, bounded_max_8, static_len_4},
+           /*dim=*/0, /*num_scan_inputs=*/3,
+           {carry_init, carry_init, carry_init},
+           {output_init, output_init, output_init},
+           CreateIdentityBodyBuilder()),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected scannable input 0 upper bound along the "
+                         "scan dimension to be at least input 2 size 4, got "
+                         "3")));
+  // Static size within (or equal to) the bounded dynamic upper bound, and
+  // unencoded dynamic inputs, are allowed.
+  EXPECT_THAT(Scan(function_builder, {static_len_4, bounded_max_5}, /*dim=*/0,
+                   /*num_scan_inputs=*/2, {carry_init, carry_init},
+                   {output_init, output_init}, CreateIdentityBodyBuilder()),
+              absl_testing::IsOk());
+  EXPECT_THAT(Scan(function_builder, {bounded_max_5, static_len_4}, /*dim=*/0,
+                   /*num_scan_inputs=*/2, {carry_init, carry_init},
+                   {output_init, output_init}, CreateIdentityBodyBuilder()),
+              absl_testing::IsOk());
+  EXPECT_THAT(Scan(function_builder, {static_len_4, bounded_max_4}, /*dim=*/0,
+                   /*num_scan_inputs=*/2, {carry_init, carry_init},
+                   {output_init, output_init}, CreateIdentityBodyBuilder()),
+              absl_testing::IsOk());
+  EXPECT_THAT(Scan(function_builder, {static_len_4, unencoded_dynamic},
+                   /*dim=*/0, /*num_scan_inputs=*/2, {carry_init, carry_init},
+                   {output_init, output_init}, CreateIdentityBodyBuilder()),
+              absl_testing::IsOk());
+}
+
+TEST_P(MultiScanBuilderTest, RejectsScalarScannableInputs) {
+  mlir::func::FunctionBuilder function_builder(module_builder(), "main");
+  const mlir::Type i32 = op_builder().getI32Type();
+
+  mlir::MlirOp static_len_4 = MakeConstant(function_builder, 0, i32, {4, 5});
+  mlir::MlirOp scalar = MakeConstant(function_builder, 0, i32, {});
+  mlir::MlirOp output_init = MakeConstant(function_builder, 0, i32, {4, 5});
+  mlir::MlirOp carry_init = MakeConstant(function_builder, 0, i32, {1, 5});
+
+  // Rank-0 scannable inputs are rejected before SafeWrapDim(dim, 0) for both
+  // single- and multi-input scans (including non-zero dim).
+  EXPECT_THAT(
+      Scan(function_builder, {scalar}, /*dim=*/0, /*num_scan_inputs=*/1,
+           {carry_init}, {output_init}, CreateIdentityBodyBuilder()),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected scannable input 0 to be at least 1D, got "
+                         "0D")));
+  EXPECT_THAT(
+      Scan(function_builder, {scalar, static_len_4}, /*dim=*/1,
+           /*num_scan_inputs=*/2, {carry_init, carry_init},
+           {output_init, output_init}, CreateIdentityBodyBuilder()),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected scannable input 0 to be at least 1D, got "
+                         "0D")));
+  EXPECT_THAT(
+      Scan(function_builder, {static_len_4, scalar}, /*dim=*/0,
+           /*num_scan_inputs=*/2, {carry_init, carry_init},
+           {output_init, output_init}, CreateIdentityBodyBuilder()),
+      StatusIs(error::kInvalidArgument,
+               HasSubstr("expected scannable input 1 to be at least 1D, got "
+                         "0D")));
+}
+
+TEST_P(MultiScanBuilderTest, EmptySecondaryScanInputEarlyReturns) {
+  mlir::func::FunctionBuilder function_builder(module_builder(), "main");
+  const mlir::Type i32 = op_builder().getI32Type();
+
+  mlir::MlirOp bounded_max_5 =
+      CreateBoundedTensorArg(function_builder, {5, 5}, {0}, i32);
+  mlir::MlirOp static_len_0 = MakeConstant(function_builder, 0, i32, {0, 5});
+  mlir::MlirOp carry_init = MakeConstant(function_builder, 0, i32, {1, 5});
+  mlir::MlirOp empty_output = MakeConstant(function_builder, 0, i32, {0, 5});
+
+  // Static zero-length second scannable input paired with a dynamic first input
+  // early-returns instead of emitting an invalid DynamicSlice.
+  TT_ASSERT_OK_AND_ASSIGN(
+      const DynamicMlirOpResults empty_results,
+      Scan(function_builder, {bounded_max_5, static_len_0}, /*dim=*/0,
+           /*num_scan_inputs=*/2, {carry_init, carry_init},
+           {empty_output, empty_output}, CreateIdentityBodyBuilder()));
+  ASSERT_EQ(empty_results.size(), 4);
+  EXPECT_EQ(empty_results[0].getValue(), carry_init.getValue());
+  EXPECT_EQ(empty_results[2].getValue(), empty_output.getValue());
 }
 
 TEST_P(MultiScanBuilderTest, Squeeze1DTo0DTensor) {
