@@ -116,14 +116,10 @@ if [ -f "$REQUIREMENTS_FILE" ]; then
   rm "$REQUIREMENTS_FILE"
 fi
 
-uv pip compile pyproject.toml \
-  --all-extras \
+./requirements/compile_lock.sh \
   --python-version "$LATEST_PYTHON_VERSION" \
-  --python-platform "$PYTHON_PLATFORM" \
-  --resolution highest \
-  --generate-hashes \
-  --overrides requirements/overrides_3_15.txt \
-  --output-file "$REQUIREMENTS_FILE"
+  --output-file "$REQUIREMENTS_FILE" \
+  --resolution highest
 
 # Benchmark locks (CPU and CUDA) on DEFAULT_PYTHON_VERSION, anchored to
 # perflab/benchmark_registry.pbtxt (torch, libtpu) and
@@ -152,18 +148,14 @@ for prefix in "requirements_benchmark" "requirements_benchmark_cuda"; do
   fi
   echo "Generating benchmark lock file -> $BENCHMARK_FILE"
   rm -f "$BENCHMARK_FILE"
-  uv pip compile pyproject.toml \
-    "${EXTRA_LOCK_ARGS[@]}" \
-    --all-extras \
+  ./requirements/compile_lock.sh \
     --python-version "$LATEST_PYTHON_VERSION" \
-    --python-platform "$PYTHON_PLATFORM" \
+    --output-file "$BENCHMARK_FILE" \
+    "${EXTRA_LOCK_ARGS[@]}" \
     --resolution highest \
-    --generate-hashes \
     --index-url https://pypi.org/simple \
     --custom-compile-command "./requirements/lock_environments.sh" \
-    --overrides requirements/overrides_3_15.txt \
-    --constraint - \
-    --output-file "$BENCHMARK_FILE" <<< "$BENCHMARK_PINS"
+    --constraint - <<< "$BENCHMARK_PINS"
 done
 
 # Torch-only locks for the extra PyTorch versions the multi-ABI wheel ships a

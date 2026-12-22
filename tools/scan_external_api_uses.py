@@ -81,8 +81,8 @@ from absl import flags
 from absl import logging
 import torch_tpu
 from torch_tpu._internal.utils import annotations
-from torch_tpu.tests import repo_paths
-from torch_tpu.tests.api import scan_tt_apis
+from tests import repo_paths
+from tests.api import scan_tt_apis
 import yaml
 
 ApiEntry = scan_tt_apis.ApiEntry

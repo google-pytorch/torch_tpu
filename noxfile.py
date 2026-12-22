@@ -160,6 +160,7 @@ def test_ci_tools(session: nox.Session) -> None:
       "unittest",
       "ci/tools/resolve_base_sha_test.py",
       "ci/tools/lint_scripts_test.py",
+      "ci/tools/compile_lock_test.py",
       "ci/tools/oot_impacted_targets_test.py",
       "ci/tools/check_directory_layout_test.py",
       "ci/tools/check_agent_skills_test.py",
