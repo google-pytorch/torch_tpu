@@ -1179,6 +1179,39 @@ absl::StatusOr<mlir::MlirOp> ReshapeFromStaticDimensions(
 absl::StatusOr<mlir::MlirOp> ReshapeToStaticDimensions(
     mlir::MlirOp op, const Dimensions& static_shape_after);
 
+// Output element width for `MaskAndNarrowIndicesI64`.
+enum class IndexBitWidth {
+  kKeepI64,
+  kNarrowToI32,
+};
+
+// Returns a boolean mask indicating which signless `i64` elements in
+// `indices_i64` lie in `[0, upper_bound_i64)`, where `upper_bound_i64` is a 0-D
+// signless `i64` scalar. Supports both static and bounded-dynamic
+// `indices_i64` shapes.
+absl::StatusOr<mlir::MlirOp> BuildInRangeMaskI64(mlir::MlirOp indices_i64,
+                                                 mlir::MlirOp upper_bound_i64);
+
+// Replaces signless `i64` elements in `indices_i64` where `valid_mask` is false
+// with `invalid_sentinel` (e.g. `-1`). `valid_mask` must be a 0-D signless `i1`
+// scalar or match `indices_i64`'s shape and encoding. When `output_width ==
+// IndexBitWidth::kNarrowToI32`, narrows to `i32` (requires `invalid_sentinel`
+// to fit in `int32_t`, and callers must guarantee valid values fit in
+// `int32_t`, e.g., by masking to `[0, upper_bound_i64)` with
+// `upper_bound_i64 <= INT32_MAX + 1`).
+absl::StatusOr<mlir::MlirOp> MaskAndNarrowIndicesI64(
+    mlir::MlirOp indices_i64, mlir::MlirOp valid_mask, int64_t invalid_sentinel,
+    IndexBitWidth output_width);
+
+// Range-checks signless `indices_i64` in `[0, upper_bound_i64)`, replaces
+// out-of-range elements with `invalid_sentinel`, and narrows to `i32` so
+// out-of-range 64-bit indices cannot wrap modulo 2^32 onto valid indices.
+// Requires `invalid_sentinel` to fit in `int32_t` and callers to ensure
+// `upper_bound_i64 <= INT32_MAX + 1` so valid indices fit in `int32_t`.
+absl::StatusOr<mlir::MlirOp> GuardAndNarrowIndicesI64(
+    mlir::MlirOp indices_i64, mlir::MlirOp upper_bound_i64,
+    int64_t invalid_sentinel);
+
 }  // namespace torch_tpu
 
 #endif  // TORCH_TPU_CSRC_OPS_OP_BUILDER_UTILS_H_

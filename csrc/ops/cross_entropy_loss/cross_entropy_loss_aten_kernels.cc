@@ -40,7 +40,6 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
-#include "csrc/ops/binary.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/nll_loss/nll_loss.h"
 #include "csrc/ops/nll_loss/nll_loss_aten_kernels.h"
@@ -266,8 +265,9 @@ absl::StatusOr<mlir::MlirOp> BuildCrossEntropyClassIndicesShlo(
 
   TT_ASSIGN_OR_RETURN(mlir::MlirOp target_i64,
                       CastIfNeeded(target, mlir::ElementType::I64));
-  mlir::MlirOp ignore_bcast = MakeConstantLike(target_i64, ignore_index);
-  TT_ASSIGN_OR_RETURN(mlir::MlirOp mask, BuildNeShlo(target_i64, ignore_bcast));
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp mask,
+      BuildValidTargetMaskShlo(log_probs, target_i64, ignore_index));
   mlir::MlirOp zero_smooth = MakeConstantLike(smooth_loss, 0.0, compute_dtype);
   smooth_loss = mlir::stablehlo::Select(mask, smooth_loss, zero_smooth);
 
@@ -402,9 +402,8 @@ absl::StatusOr<mlir::MlirOp> BuildCrossEntropyClassIndicesBackwardShlo(
   const int64_t n_classes = self_type.getDimSize(1);
 
   TT_ASSIGN_OR_RETURN(target, CastIfNeeded(target, mlir::ElementType::I64));
-  mlir::MlirOp ignore_index_bcast = MakeConstantLike(target, ignore_index);
   TT_ASSIGN_OR_RETURN(mlir::MlirOp mask,
-                      BuildNeShlo(target, ignore_index_bcast));
+                      BuildValidTargetMaskShlo(probs, target, ignore_index));
   mlir::MlirOp zero_target = MakeConstantLike(target, 0);
   mlir::MlirOp safe_target = mlir::stablehlo::Select(mask, target, zero_target);
 

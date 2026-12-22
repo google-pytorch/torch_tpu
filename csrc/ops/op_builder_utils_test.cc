@@ -49,6 +49,8 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/APInt.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/CommandLine.h"
@@ -4832,6 +4834,216 @@ TEST(MakeUninitializedBufferDeathTest, DiesOnEncodedTensorType) {
   EXPECT_DEATH((void)MakeUninitializedBuffer(fb, encoded_type),
                "Expected unencoded tensor_type for AllocateBuffer\\. "
                "This is a TorchTPU bug\\.");
+}
+
+bool IsI64SplatConstantValue(const mlir::Value value, const int64_t expected) {
+  if (auto bcast = mlir::dyn_cast_or_null<mlir::stablehlo::BroadcastInDimOp>(
+          value.getDefiningOp())) {
+    return IsI64SplatConstantValue(bcast.getOperand(), expected);
+  }
+  if (auto dyn_bcast =
+          mlir::dyn_cast_or_null<mlir::stablehlo::DynamicBroadcastInDimOp>(
+              value.getDefiningOp())) {
+    return IsI64SplatConstantValue(dyn_bcast.getOperand(), expected);
+  }
+  if (auto set_dim =
+          mlir::dyn_cast_or_null<mlir::stablehlo::SetDimensionSizeOp>(
+              value.getDefiningOp())) {
+    return IsI64SplatConstantValue(set_dim.getOperand(), expected);
+  }
+  auto cst = mlir::dyn_cast_or_null<mlir::stablehlo::ConstantOp>(
+      value.getDefiningOp());
+  if (!cst) {
+    return false;
+  }
+  const auto dense = mlir::dyn_cast<mlir::DenseElementsAttr>(cst.getValue());
+  return dense && dense.isSplat() &&
+         dense.getElementType().isSignlessInteger(64) &&
+         dense.getSplatValue<llvm::APInt>().getSExtValue() == expected;
+}
+
+bool TracesToValueThroughBroadcast(const mlir::Value value,
+                                   const mlir::Value expected) {
+  if (value == expected) {
+    return true;
+  }
+  if (auto bcast = mlir::dyn_cast_or_null<mlir::stablehlo::BroadcastInDimOp>(
+          value.getDefiningOp())) {
+    return TracesToValueThroughBroadcast(bcast.getOperand(), expected);
+  }
+  if (auto dyn_bcast =
+          mlir::dyn_cast_or_null<mlir::stablehlo::DynamicBroadcastInDimOp>(
+              value.getDefiningOp())) {
+    return TracesToValueThroughBroadcast(dyn_bcast.getOperand(), expected);
+  }
+  if (auto set_dim =
+          mlir::dyn_cast_or_null<mlir::stablehlo::SetDimensionSizeOp>(
+              value.getDefiningOp())) {
+    return TracesToValueThroughBroadcast(set_dim.getOperand(), expected);
+  }
+  return false;
+}
+
+void ExpectInRangeSelectGuard(const mlir::Value narrowed_or_safe,
+                              const mlir::Value indices,
+                              const mlir::Value upper_bound,
+                              const int64_t expected_sentinel,
+                              const bool expect_i32_convert) {
+  mlir::Value select_val = narrowed_or_safe;
+  if (expect_i32_convert) {
+    auto conv = mlir::dyn_cast_or_null<mlir::stablehlo::ConvertOp>(
+        narrowed_or_safe.getDefiningOp());
+    ASSERT_TRUE(conv) << "expected ConvertOp(i64 -> i32)";
+    EXPECT_TRUE(mlir::cast<mlir::RankedTensorType>(conv.getResult().getType())
+                    .getElementType()
+                    .isSignlessInteger(32));
+    select_val = conv.getOperand();
+  }
+  auto select_op = mlir::dyn_cast_or_null<mlir::stablehlo::SelectOp>(
+      select_val.getDefiningOp());
+  ASSERT_TRUE(select_op) << "expected SelectOp range guard";
+  EXPECT_EQ(select_op.getOnTrue(), indices);
+  EXPECT_TRUE(
+      IsI64SplatConstantValue(select_op.getOnFalse(), expected_sentinel));
+
+  auto and_op = mlir::dyn_cast_or_null<mlir::stablehlo::AndOp>(
+      select_op.getPred().getDefiningOp());
+  ASSERT_TRUE(and_op) << "expected AndOp(ge_zero, lt_upper)";
+  bool has_ge_zero = false;
+  bool has_lt_upper = false;
+  for (const mlir::Value side : {and_op.getLhs(), and_op.getRhs()}) {
+    auto cmp = mlir::dyn_cast_or_null<mlir::stablehlo::CompareOp>(
+        side.getDefiningOp());
+    ASSERT_TRUE(cmp);
+    EXPECT_EQ(cmp.getLhs(), indices);
+    if (cmp.getComparisonDirection() ==
+            mlir::stablehlo::ComparisonDirection::GE &&
+        IsI64SplatConstantValue(cmp.getRhs(), 0)) {
+      has_ge_zero = true;
+    } else if (cmp.getComparisonDirection() ==
+                   mlir::stablehlo::ComparisonDirection::LT &&
+               TracesToValueThroughBroadcast(cmp.getRhs(), upper_bound)) {
+      has_lt_upper = true;
+    }
+  }
+  EXPECT_TRUE(has_ge_zero);
+  EXPECT_TRUE(has_lt_upper);
+}
+
+TEST(GuardIndicesI64Test, StaticAndScalarRangeMaskAndNarrowing) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MLIRContext& ctx = *fb.getOpBuilder().getContext();
+  const mlir::RankedTensorType idx_type =
+      mlir::makeTensorType(ctx, {2, 3}, mlir::ElementType::I64);
+  const mlir::RankedTensorType scalar_i64_type =
+      mlir::makeTensorType(ctx, {}, mlir::ElementType::I64);
+  mlir::MlirOp indices = mlir::func::Argument(fb, idx_type);
+  mlir::MlirOp scalar_indices = mlir::func::Argument(fb, scalar_i64_type);
+  mlir::MlirOp limit = mlir::func::Argument(fb, scalar_i64_type);
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp narrowed,
+      GuardAndNarrowIndicesI64(indices, limit, /*invalid_sentinel=*/-1));
+  const mlir::RankedTensorType narrowed_type = GetTensorTypeOrDie(narrowed);
+  EXPECT_EQ(narrowed_type.getShape(), llvm::ArrayRef<int64_t>({2, 3}));
+  EXPECT_TRUE(narrowed_type.getElementType().isSignlessInteger(32));
+  ExpectInRangeSelectGuard(narrowed.getValue(), indices.getValue(),
+                           limit.getValue(), /*expected_sentinel=*/-1,
+                           /*expect_i32_convert=*/true);
+
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp scalar_narrowed,
+                          GuardAndNarrowIndicesI64(scalar_indices, limit,
+                                                   /*invalid_sentinel=*/-1));
+  const mlir::RankedTensorType scalar_narrowed_type =
+      GetTensorTypeOrDie(scalar_narrowed);
+  EXPECT_TRUE(scalar_narrowed_type.getShape().empty());
+  EXPECT_TRUE(scalar_narrowed_type.getElementType().isSignlessInteger(32));
+  ExpectInRangeSelectGuard(scalar_narrowed.getValue(),
+                           scalar_indices.getValue(), limit.getValue(),
+                           /*expected_sentinel=*/-1,
+                           /*expect_i32_convert=*/true);
+
+  constexpr int64_t kOutOfI32Sentinel = int64_t{1} << 32;
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp mask,
+                          BuildInRangeMaskI64(indices, limit));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp kept_i64,
+      MaskAndNarrowIndicesI64(indices, mask, kOutOfI32Sentinel,
+                              IndexBitWidth::kKeepI64));
+  const mlir::RankedTensorType kept_type = GetTensorTypeOrDie(kept_i64);
+  EXPECT_EQ(kept_type.getShape(), llvm::ArrayRef<int64_t>({2, 3}));
+  EXPECT_TRUE(kept_type.getElementType().isSignlessInteger(64));
+  ExpectInRangeSelectGuard(kept_i64.getValue(), indices.getValue(),
+                           limit.getValue(), kOutOfI32Sentinel,
+                           /*expect_i32_convert=*/false);
+
+  mlir::func::Return(fb, {narrowed, scalar_narrowed, kept_i64});
+  const mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
+}
+
+TEST(GuardIndicesI64Test, BoundedDynamicMultiDimAndDynamicLimit) {
+  OpBuilderUtilsBuilder op_builder_utils_builder;
+  mlir::ModuleBuilder& mb = op_builder_utils_builder.get();
+  mlir::func::FunctionBuilder fb(mb, "main");
+  mlir::MLIRContext& ctx = *fb.getOpBuilder().getContext();
+  const mlir::RankedTensorType bound_idx_type =
+      mlir::makeTensorType(ctx, {4, 6}, mlir::ElementType::I64);
+  const mlir::RankedTensorType scalar_i32 =
+      mlir::makeTensorType(ctx, {}, mlir::ElementType::I32);
+  mlir::MlirOp indices_arg = mlir::func::Argument(fb, bound_idx_type);
+  mlir::MlirOp dyn_d0 = mlir::func::Argument(fb, scalar_i32);
+  mlir::MlirOp dyn_d1 = mlir::func::Argument(fb, scalar_i32);
+  mlir::MlirOp indices_dyn0 =
+      mlir::stablehlo::SetDimensionSize(indices_arg, dyn_d0, /*dim=*/0);
+  mlir::MlirOp indices_dyn =
+      mlir::stablehlo::SetDimensionSize(indices_dyn0, dyn_d1, /*dim=*/1);
+  mlir::MlirOp dyn_limit = mlir::stablehlo::ConvertElementType(
+      mlir::stablehlo::GetDimensionSize(indices_dyn, /*dimension=*/1),
+      mlir::getElementType(ctx, mlir::ElementType::I64));
+
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp guarded_i32,
+                          GuardAndNarrowIndicesI64(indices_dyn, dyn_limit,
+                                                   /*invalid_sentinel=*/-1));
+  const mlir::RankedTensorType out_i32_type = GetTensorTypeOrDie(guarded_i32);
+  EXPECT_TRUE(out_i32_type.getElementType().isSignlessInteger(32));
+  EXPECT_EQ(out_i32_type.getShape(),
+            llvm::ArrayRef<int64_t>(
+                {mlir::ShapedType::kDynamic, mlir::ShapedType::kDynamic}));
+  const auto ext_i32 =
+      mlir::dyn_cast_or_null<mlir::stablehlo::TypeExtensionsAttr>(
+          out_i32_type.getEncoding());
+  ASSERT_TRUE(ext_i32);
+  EXPECT_EQ(ext_i32.getBounds(), llvm::ArrayRef<int64_t>({4, 6}));
+  ExpectInRangeSelectGuard(guarded_i32.getValue(), indices_dyn.getValue(),
+                           dyn_limit.getValue(), /*expected_sentinel=*/-1,
+                           /*expect_i32_convert=*/true);
+
+  TT_ASSERT_OK_AND_ASSIGN(mlir::MlirOp mask,
+                          BuildInRangeMaskI64(indices_dyn, dyn_limit));
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp guarded_i64,
+      MaskAndNarrowIndicesI64(indices_dyn, mask, /*invalid_sentinel=*/-100,
+                              IndexBitWidth::kKeepI64));
+  const mlir::RankedTensorType out_i64_type = GetTensorTypeOrDie(guarded_i64);
+  EXPECT_TRUE(out_i64_type.getElementType().isSignlessInteger(64));
+  EXPECT_EQ(out_i64_type.getShape(),
+            llvm::ArrayRef<int64_t>(
+                {mlir::ShapedType::kDynamic, mlir::ShapedType::kDynamic}));
+  const auto ext_i64 =
+      mlir::dyn_cast_or_null<mlir::stablehlo::TypeExtensionsAttr>(
+          out_i64_type.getEncoding());
+  ASSERT_TRUE(ext_i64);
+  EXPECT_EQ(ext_i64.getBounds(), llvm::ArrayRef<int64_t>({4, 6}));
+  ExpectInRangeSelectGuard(guarded_i64.getValue(), indices_dyn.getValue(),
+                           dyn_limit.getValue(), /*expected_sentinel=*/-100,
+                           /*expect_i32_convert=*/false);
+
+  mlir::func::Return(fb, {guarded_i32, guarded_i64});
+  const mlir::OwningOpRef<mlir::ModuleOp> module = mb.build();
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(module.get())));
 }
 
 }  // namespace

@@ -816,30 +816,23 @@ absl::Status PrepareIndexTargetPreLoop(mlir::MlirBuilder& builder,
 
   // Range-check class indices in i64 before any i32 narrowing so out-of-range
   // 64-bit targets (e.g. 2^32) cannot wrap modulo 2^32 onto valid classes.
-  mlir::MlirOp zero_i64_pad =
-      MakeConstant(builder, int64_t{0}, target_i64_type);
+  // Folding `in_range` into `active` also treats plain out-of-range targets
+  // (e.g. -1 or >= C) identically to `ignore_index`, matching `nll_loss` and
+  // `cross_entropy`.
   mlir::MlirOp c_limit_i64 =
       inv.c_runtime.has_value()
           ? mlir::stablehlo::ConvertElementType(*inv.c_runtime,
                                                 mlir::ElementType::I64)
           : MakeScalarConstant(builder, inv.c_bound, mlir::ElementType::I64);
-  mlir::MlirOp c_limit_bcast =
-      mlir::stablehlo::BroadcastInDim(target_i64_type, c_limit_i64, {});
-  mlir::MlirOp ge_zero = mlir::stablehlo::Compare(
-      target_i64, zero_i64_pad, mlir::stablehlo::ComparisonDirection::GE);
-  mlir::MlirOp lt_c = mlir::stablehlo::Compare(
-      target_i64, c_limit_bcast, mlir::stablehlo::ComparisonDirection::LT);
-  mlir::MlirOp in_range = mlir::stablehlo::And(ge_zero, lt_c);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp in_range,
+                      BuildInRangeMaskI64(target_i64, c_limit_i64));
   active = mlir::stablehlo::And(active, in_range);
-  mlir::MlirOp neg_one_i64_pad =
-      MakeConstant(builder, int64_t{-1}, target_i64_type);
-  mlir::MlirOp safe_target_i64 =
-      mlir::stablehlo::Select(active, target_i64, neg_one_i64_pad);
   inv.use_i32_target = (inv.c_bound <= std::numeric_limits<int32_t>::max());
-  inv.target_pad = inv.use_i32_target
-                       ? mlir::stablehlo::ConvertElementType(
-                             safe_target_i64, mlir::ElementType::I32)
-                       : safe_target_i64;
+  TT_ASSIGN_OR_RETURN(
+      inv.target_pad,
+      MaskAndNarrowIndicesI64(target_i64, active, /*invalid_sentinel=*/-1,
+                              inv.use_i32_target ? IndexBitWidth::kNarrowToI32
+                                                 : IndexBitWidth::kKeepI64));
 
   const mlir::RankedTensorType w_pad_type =
       mlir::makeTensorType(ctx, {inv.n_pad}, config.reduce_dtype);

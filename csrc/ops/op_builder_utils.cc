@@ -2804,4 +2804,94 @@ absl::StatusOr<mlir::MlirOp> ReshapeToStaticDimensions(
                                      static_shape_after);
 }
 
+namespace {
+
+// Emits pure StableHLO ops (avoiding `chlo.constant_like` so unlegalized unit
+// tests and post-legalization passes can inspect/lower directly).
+absl::StatusOr<mlir::MlirOp> MakeI64SplatLike(mlir::MlirOp like_i64,
+                                              const int64_t value) {
+  const mlir::RankedTensorType like_type = GetTensorTypeOrDie(like_i64);
+  if (like_type.hasStaticShape()) {
+    return MakeConstant(like_i64.getBuilder(), value, like_type);
+  }
+  mlir::MlirOp scalar =
+      MakeScalarConstant(like_i64.getBuilder(), value, mlir::ElementType::I64);
+  return BroadcastIfNeeded(scalar, like_i64, {});
+}
+
+}  // namespace
+
+absl::StatusOr<mlir::MlirOp> BuildInRangeMaskI64(mlir::MlirOp indices_i64,
+                                                 mlir::MlirOp upper_bound_i64) {
+  const mlir::RankedTensorType indices_type = GetTensorTypeOrDie(indices_i64);
+  ABSL_CHECK(  // CRASH_OK=Internal precondition: indices must be i64.
+      indices_type.getElementType().isSignlessInteger(64))
+      << "Expected indices_i64 to have signless i64 element type, got "
+      << ToString(indices_type.getElementType()) << ". This is a TorchTPU bug.";
+  const mlir::RankedTensorType upper_type = GetTensorTypeOrDie(upper_bound_i64);
+  ABSL_CHECK(  // CRASH_OK=Internal precondition: upper_bound must be 0-D i64.
+      upper_type.getRank() == 0 &&
+      upper_type.getElementType().isSignlessInteger(64))
+      << "Expected upper_bound_i64 to be a 0-D signless i64 scalar, got rank "
+      << upper_type.getRank() << " and element type "
+      << ToString(upper_type.getElementType()) << ". This is a TorchTPU bug.";
+
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp upper_bcast,
+                      BroadcastIfNeeded(upper_bound_i64, indices_i64, {}));
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp zero_i64, MakeI64SplatLike(indices_i64, 0));
+  mlir::MlirOp ge_zero = mlir::stablehlo::Compare(
+      indices_i64, zero_i64, mlir::stablehlo::ComparisonDirection::GE);
+  mlir::MlirOp lt_upper = mlir::stablehlo::Compare(
+      indices_i64, upper_bcast, mlir::stablehlo::ComparisonDirection::LT);
+  return mlir::stablehlo::And(ge_zero, lt_upper);
+}
+
+absl::StatusOr<mlir::MlirOp> MaskAndNarrowIndicesI64(
+    mlir::MlirOp indices_i64, mlir::MlirOp valid_mask,
+    const int64_t invalid_sentinel, const IndexBitWidth output_width) {
+  const mlir::RankedTensorType indices_type = GetTensorTypeOrDie(indices_i64);
+  ABSL_CHECK(  // CRASH_OK=Internal precondition: indices must be i64.
+      indices_type.getElementType().isSignlessInteger(64))
+      << "Expected indices_i64 to have signless i64 element type, got "
+      << ToString(indices_type.getElementType()) << ". This is a TorchTPU bug.";
+  const mlir::RankedTensorType mask_type = GetTensorTypeOrDie(valid_mask);
+  ABSL_CHECK(  // CRASH_OK=Internal precondition: mask must be i1.
+      mask_type.getElementType().isSignlessInteger(1))
+      << "Expected valid_mask to have signless i1 element type, got "
+      << ToString(mask_type.getElementType()) << ". This is a TorchTPU bug.";
+  ABSL_CHECK(  // CRASH_OK=Internal precondition: mask must match indices shape.
+      mask_type.getRank() == 0 ||
+      (mask_type.getShape() == indices_type.getShape() &&
+       mask_type.getEncoding() == indices_type.getEncoding()))
+      << "Expected valid_mask to be scalar or match indices_i64 shape and "
+      << "encoding. This is a TorchTPU bug.";
+  if (output_width == IndexBitWidth::kNarrowToI32) {
+    ABSL_CHECK(  // CRASH_OK=Internal precondition: sentinel must fit in i32.
+        invalid_sentinel >= std::numeric_limits<int32_t>::min() &&
+        invalid_sentinel <= std::numeric_limits<int32_t>::max())
+        << "Expected invalid_sentinel to fit in int32_t when narrowing, got "
+        << invalid_sentinel << ". This is a TorchTPU bug.";
+  }
+
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp sentinel_i64,
+                      MakeI64SplatLike(indices_i64, invalid_sentinel));
+  mlir::MlirOp safe_i64 =
+      mlir::stablehlo::Select(valid_mask, indices_i64, sentinel_i64);
+  switch (output_width) {
+    case IndexBitWidth::kKeepI64:
+      return safe_i64;
+    case IndexBitWidth::kNarrowToI32:
+      return CastIfNeeded(safe_i64, mlir::ElementType::I32);
+  }
+}
+
+absl::StatusOr<mlir::MlirOp> GuardAndNarrowIndicesI64(
+    mlir::MlirOp indices_i64, mlir::MlirOp upper_bound_i64,
+    const int64_t invalid_sentinel) {
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp in_range,
+                      BuildInRangeMaskI64(indices_i64, upper_bound_i64));
+  return MaskAndNarrowIndicesI64(indices_i64, in_range, invalid_sentinel,
+                                 IndexBitWidth::kNarrowToI32);
+}
+
 }  // namespace torch_tpu

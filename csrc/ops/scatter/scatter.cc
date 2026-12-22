@@ -32,7 +32,6 @@
 #include "csrc/ops/op_builder_utils.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
-#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
@@ -197,8 +196,22 @@ std::optional<BroadcastScatterPlan> MatchBroadcastScatterIndex(
     mlir::MlirBuilder& builder, mlir::RankedTensorType self_type, int64_t dim,
     mlir::MlirOp index, mlir::RankedTensorType index_type) {
   mlir::Value raw_index_val = index.getValue();
+  // Only strip lossless widening signless-int casts; stripping narrowing or
+  // signedness-changing casts (e.g. i64 -> i32 or ui64 -> i64) would inspect
+  // pre-cast values instead of the runtime index semantics.
   while (auto conv = mlir::dyn_cast_or_null<mlir::stablehlo::ConvertOp>(
              raw_index_val.getDefiningOp())) {
+    const auto src_type =
+        mlir::dyn_cast<mlir::RankedTensorType>(conv.getOperand().getType());
+    const auto dst_type =
+        mlir::dyn_cast<mlir::RankedTensorType>(conv.getResult().getType());
+    if (!src_type || !dst_type ||
+        !src_type.getElementType().isSignlessInteger() ||
+        !dst_type.getElementType().isSignlessInteger() ||
+        dst_type.getElementType().getIntOrFloatBitWidth() <=
+            src_type.getElementType().getIntOrFloatBitWidth()) {
+      break;
+    }
     raw_index_val = conv.getOperand();
   }
   auto broadcast = mlir::dyn_cast_or_null<mlir::stablehlo::BroadcastInDimOp>(
@@ -209,7 +222,9 @@ std::optional<BroadcastScatterPlan> MatchBroadcastScatterIndex(
   auto base_type =
       mlir::dyn_cast<mlir::RankedTensorType>(broadcast.getOperand().getType());
   if (!base_type || base_type.getRank() < 2 || !base_type.hasStaticShape() ||
-      base_type.getNumElements() <= 0) {
+      base_type.getNumElements() <= 0 ||
+      !base_type.getElementType().isSignlessInteger() ||
+      base_type.getElementType().getIntOrFloatBitWidth() > 64) {
     return std::nullopt;
   }
   const int64_t rank = self_type.getRank();
@@ -245,13 +260,11 @@ std::optional<BroadcastScatterPlan> MatchBroadcastScatterIndex(
   return plan;
 }
 
-mlir::MlirOp EmitBroadcastScatterDot(mlir::MlirOp self,
-                                     mlir::RankedTensorType self_type,
-                                     int64_t dim, mlir::MlirOp src,
-                                     mlir::RankedTensorType src_type,
-                                     mlir::Type fast_comp_type,
-                                     mlir::Type original_element_type,
-                                     const BroadcastScatterPlan& plan) {
+absl::StatusOr<mlir::MlirOp> EmitBroadcastScatterDot(
+    mlir::MlirOp self, const mlir::RankedTensorType self_type,
+    const int64_t dim, mlir::MlirOp src, const mlir::RankedTensorType src_type,
+    const mlir::Type fast_comp_type, const mlir::Type original_element_type,
+    const BroadcastScatterPlan& plan) {
   mlir::MlirBuilder& fast_builder = self.getBuilder();
   const int64_t rank = self_type.getRank();
   const int64_t target_len = self_type.getDimSize(dim);
@@ -265,8 +278,16 @@ mlir::MlirOp EmitBroadcastScatterDot(mlir::MlirOp self,
       src_type.getElementType() != fast_comp_type
           ? mlir::stablehlo::ConvertElementType(src, fast_comp_type)
           : src;
-  mlir::MlirOp base_i32 =
-      mlir::stablehlo::ConvertElementType(plan.base_op, i32_type);
+  mlir::MlirOp base_i32;
+  if (plan.base_type.getElementType().isSignlessInteger(64)) {
+    mlir::MlirOp limit_i64 =
+        MakeScalarConstant(fast_builder, target_len, mlir::ElementType::I64);
+    TT_ASSIGN_OR_RETURN(base_i32,
+                        GuardAndNarrowIndicesI64(plan.base_op, limit_i64,
+                                                 /*invalid_sentinel=*/-1));
+  } else {
+    base_i32 = mlir::stablehlo::ConvertElementType(plan.base_op, i32_type);
+  }
   const int64_t base_rank = plan.base_type.getRank();
   Dimensions ind_shape = CopyIntVector(plan.base_type.getShape());
   ind_shape.push_back(target_len);

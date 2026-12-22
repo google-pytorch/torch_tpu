@@ -26,6 +26,12 @@
 
 namespace torch_tpu {
 
+// Builds the valid-target mask `(target_i64 != ignore_index) & (0 <=
+// target_i64 < C)` where `C` is dimension 1 of `self`.
+absl::StatusOr<mlir::MlirOp> BuildValidTargetMaskShlo(mlir::MlirOp self,
+                                                      mlir::MlirOp target_i64,
+                                                      int64_t ignore_index);
+
 // Gathers class weights from 1D `weight` ([C]) using `safe_target` of arbitrary
 // shape ([N, d1, ..., dk]). Flattens `safe_target` to 1D before calling
 // `BuildIndexSelectShlo` and reshapes the result back to `safe_target`'s shape.

@@ -25,7 +25,6 @@ torch_tpu_cc_library(
     hdrs = ["cross_entropy_loss_aten_kernels.h"],
     deps = [
         "//csrc/common:aten_utils",
-        "//csrc/common:cache_key",
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
@@ -34,7 +33,6 @@ torch_tpu_cc_library(
         "//csrc/eager:device_buffer",
         "//csrc/eager:op_dispatcher",
         "//csrc/eager:tensor_to_buffer",
-        "//csrc/ops:binary",
         "//csrc/ops:op_builder_utils",
         "//csrc/ops:op_names",
         "//csrc/ops/macros:kernel",

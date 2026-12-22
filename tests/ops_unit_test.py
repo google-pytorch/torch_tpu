@@ -17977,6 +17977,156 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     self.assertIn("stablehlo.dot_general", scatter_mlir)
     self.assertNotIn("stablehlo.scatter", scatter_mlir)
 
+  def test_broadcast_gather_and_scatter_add_oob_int64_no_i32_aliasing(self):
+    """Ensures broadcast gather/scatter_add int64 OOB indices do not wrap."""
+    idx_base = torch.tensor(
+        [
+            [0, 1 << 32, -(1 << 32), 6, -1],
+            [5, 1 << 31, -(1 << 63), (1 << 63) - 1, 2],
+        ],
+        dtype=torch.int64,
+    )
+    x_cpu = torch.arange(2 * 6 * 4, dtype=torch.float32).reshape(2, 6, 4) + 1.0
+    src_cpu = (
+        torch.arange(2 * 5 * 4, dtype=torch.float32).reshape(2, 5, 4) + 1.0
+    )
+
+    idx_tpu_base = idx_base.to("tpu")
+    x_tpu = x_cpu.to("tpu")
+    src_tpu = src_cpu.to("tpu")
+
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      idx_exp = idx_tpu_base.unsqueeze(2).expand(2, 5, 4)
+      gathered = torch.gather(x_tpu, 1, idx_exp)
+    gather_mlir = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([gathered], [idx_tpu_base, x_tpu])
+    )
+    self.assertIn("stablehlo.dot_general", gather_mlir)
+    self.assertNotIn("stablehlo.gather", gather_mlir)
+
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      out = torch.zeros(2, 6, 4, dtype=torch.float32, device="tpu")
+      idx_exp = idx_tpu_base.unsqueeze(2).expand(2, 5, 4)
+      scattered = out.scatter_add(1, idx_exp, src_tpu)
+    scatter_mlir = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([scattered], [idx_tpu_base, src_tpu])
+    )
+    self.assertIn("stablehlo.dot_general", scatter_mlir)
+    self.assertNotIn("stablehlo.scatter", scatter_mlir)
+
+    def compiled_gather(x, base):
+      return torch.gather(x, 1, base.unsqueeze(2).expand(2, 5, 4))
+
+    def compiled_scatter(x, base, src):
+      return x.scatter_add(1, base.unsqueeze(2).expand(2, 5, 4), src)
+
+    got_gather = torch.compile(compiled_gather, backend="tpu", fullgraph=True)(
+        x_tpu, idx_tpu_base
+    ).cpu()
+    self.assert_close(
+        golden_result=x_cpu[0, 0],
+        torch_tpu_result=got_gather[0, 0],
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    self.assert_close(
+        golden_result=x_cpu[1, 5],
+        torch_tpu_result=got_gather[1, 0],
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    self.assert_close(
+        golden_result=x_cpu[1, 2],
+        torch_tpu_result=got_gather[1, 4],
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    # Out-of-range int64 indices produce zeros (never wrap modulo 2^32 to idx 0).
+    for b_idx, pos in ((0, 1), (0, 2), (0, 3), (0, 4), (1, 1), (1, 2), (1, 3)):
+      self.assertEqual(got_gather[b_idx, pos].tolist(), [0.0] * 4)
+
+    # Explicit narrowing to int32 on valid broadcast index semantics must not
+    # be stripped back to int64 in the broadcast-dot matcher.
+    idx_wrapped_i32_base = torch.tensor(
+        [[0, 1 << 32, (1 << 32) + 2, 3, 5], [1, 2, 1 << 32, 4, 0]],
+        dtype=torch.int64,
+    ).to("tpu")
+
+    def compiled_gather_narrowed_i32(x, base_i64):
+      return torch.gather(
+          x, 1, base_i64.unsqueeze(2).expand(2, 5, 4).to(torch.int32)
+      )
+
+    got_gather_narrowed = torch.compile(
+        compiled_gather_narrowed_i32, backend="tpu", fullgraph=True
+    )(x_tpu, idx_wrapped_i32_base).cpu()
+    expected_gather_narrowed = torch.gather(
+        x_cpu,
+        1,
+        (idx_wrapped_i32_base.cpu().to(torch.int32))
+        .to(torch.int64)
+        .unsqueeze(2)
+        .expand(2, 5, 4),
+    )
+    self.assert_close(
+        golden_result=expected_gather_narrowed,
+        torch_tpu_result=got_gather_narrowed,
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+    scatter_init = (
+        torch.arange(2 * 6 * 4, dtype=torch.float32).reshape(2, 6, 4) + 10.0
+    )
+    got_scatter = torch.compile(
+        compiled_scatter, backend="tpu", fullgraph=True
+    )(
+        scatter_init.to("tpu"),
+        idx_tpu_base,
+        src_tpu,
+    ).cpu()
+    expected_scatter = scatter_init.clone()
+    expected_scatter[0, 0] += src_cpu[0, 0]
+    expected_scatter[1, 5] += src_cpu[1, 0]
+    expected_scatter[1, 2] += src_cpu[1, 4]
+    self.assert_close(
+        golden_result=expected_scatter,
+        torch_tpu_result=got_scatter,
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+    def compiled_scatter_narrowed_i32(x, base_i64, src):
+      return x.scatter_add(
+          1, base_i64.unsqueeze(2).expand(2, 5, 4).to(torch.int32), src
+      )
+
+    got_scatter_narrowed = torch.compile(
+        compiled_scatter_narrowed_i32, backend="tpu", fullgraph=True
+    )(
+        scatter_init.to("tpu"),
+        idx_wrapped_i32_base,
+        src_tpu,
+    ).cpu()
+    expected_scatter_narrowed = scatter_init.clone().scatter_add(
+        1,
+        (idx_wrapped_i32_base.cpu().to(torch.int32))
+        .to(torch.int64)
+        .unsqueeze(2)
+        .expand(2, 5, 4),
+        src_cpu,
+    )
+    self.assert_close(
+        golden_result=expected_scatter_narrowed,
+        torch_tpu_result=got_scatter_narrowed,
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
   @parameterized.product(
       reduce_op=["add", "multiply"],
       dtype=[torch.float32, torch.int32, torch.bfloat16],
@@ -34919,12 +35069,20 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
 
     # 1D and 3D inputs and custom ignore_index interactions (`-1`, `0`, `1 << 32`).
     logits_1d = torch.randn(num_classes, generator=g)
-    loss_1d = torch.nn.functional.cross_entropy(
+    loss_1d_none = torch.nn.functional.cross_entropy(
         logits_1d.to("tpu"),
         torch.tensor(1 << 32, dtype=torch.int64, device="tpu"),
+        reduction="none",
         ignore_index=-100,
     ).cpu()
-    self.assertEqual(loss_1d.item(), 0.0)
+    self.assertEqual(loss_1d_none.item(), 0.0)
+    loss_1d_mean = torch.nn.functional.cross_entropy(
+        logits_1d.to("tpu"),
+        torch.tensor(1 << 32, dtype=torch.int64, device="tpu"),
+        reduction="mean",
+        ignore_index=-100,
+    ).cpu()
+    self.assertTrue(torch.isnan(loss_1d_mean).item())
 
     logits_3d = torch.randn(2, num_classes, 2, generator=g)
     t_3d = torch.tensor(
@@ -34982,39 +35140,176 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
           self.assertEqual(got_none[idx].item(), 0.0)
 
     # Verify custom ignore_index = 1 << 32 excludes the row from the mean
-    # denominator (divisor is 2, not 3).
-    ref_mean_ignored = torch.nn.functional.cross_entropy(
-        logits_2d[[0, 3]],
-        torch.tensor([0, 3], dtype=torch.int64),
-        reduction="mean",
+    # denominator and yields zero backward gradient identically to CPU golden.
+    x_ign_ref = logits_2d[[0, 3]].detach().clone().requires_grad_(True)
+    loss_ign_ref = torch.nn.functional.cross_entropy(
+        x_ign_ref, torch.tensor([0, 3], dtype=torch.int64), reduction="mean"
     )
-    got_mean_ignored = torch.nn.functional.cross_entropy(
-        logits_2d[[0, 1, 3]].to("tpu"),
+    loss_ign_ref.backward()
+
+    x_ign_tpu = logits_2d[[0, 1, 3]].to("tpu").detach().requires_grad_(True)
+    loss_ign_tpu = torch.nn.functional.cross_entropy(
+        x_ign_tpu,
         torch.tensor([0, 1 << 32, 3], dtype=torch.int64, device="tpu"),
         reduction="mean",
         ignore_index=1 << 32,
-    ).cpu()
+    )
+    loss_ign_tpu.backward()
     self.assert_close(
-        golden_result=ref_mean_ignored,
-        torch_tpu_result=got_mean_ignored,
+        golden_result=loss_ign_ref.detach(),
+        torch_tpu_result=loss_ign_tpu.detach().cpu(),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    self.assert_close(
+        golden_result=x_ign_ref.grad[0],
+        torch_tpu_result=x_ign_tpu.grad.cpu()[0],
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    self.assertEqual(x_ign_tpu.grad.cpu()[1].abs().max().item(), 0.0)
+    self.assert_close(
+        golden_result=x_ign_ref.grad[1],
+        torch_tpu_result=x_ign_tpu.grad.cpu()[2],
         rtol=1e-4,
         atol=1e-4,
     )
 
-    # Confirm the masked-sum path still avoids stablehlo.gather.
-    x_comp = logits_2d.to("tpu")
-    y_comp = torch.tensor(all_targets, dtype=torch.int64, device="tpu")
-    with torch.no_grad():
-      with execution_mode.set_eager_mode(
-          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
-      ):
-        loss_comp = torch.nn.functional.cross_entropy(
-            x_comp, y_comp, reduction="none"
+    # Verify plain out-of-range targets match ignore_index across forward mean,
+    # label smoothing, and backward gradients (unweighted and weighted) against
+    # CPU golden for both F.cross_entropy and F.nll_loss.
+    t_wrapped_mean = torch.tensor([0, 1 << 32, -1, 3], dtype=torch.int64)
+    t_ignored_mean = torch.tensor([0, -100, -100, 3], dtype=torch.int64)
+    log_probs = torch.nn.functional.log_softmax(logits_2d[:4], dim=1)
+    for cur_weight in (None, weight):
+      cur_weight_tpu = cur_weight.to("tpu") if cur_weight is not None else None
+      for label_smoothing in (0.0, 0.1):
+        x_ce_ref = logits_2d[:4].detach().clone().requires_grad_(True)
+        loss_ce_ref = torch.nn.functional.cross_entropy(
+            x_ce_ref,
+            t_ignored_mean,
+            weight=cur_weight,
+            reduction="mean",
+            ignore_index=-100,
+            label_smoothing=label_smoothing,
         )
-    mlir_text = tpu_torch_compile.serialize_mlir_text(
-        tpu_torch_compile.build_mlir([loss_comp], [x_comp, y_comp])
+        loss_ce_ref.backward()
+
+        x_ce_w = logits_2d[:4].detach().clone().to("tpu").requires_grad_(True)
+        loss_ce_w = torch.nn.functional.cross_entropy(
+            x_ce_w,
+            t_wrapped_mean.to("tpu"),
+            weight=cur_weight_tpu,
+            reduction="mean",
+            ignore_index=-100,
+            label_smoothing=label_smoothing,
+        )
+        loss_ce_w.backward()
+
+        self.assert_close(
+            golden_result=loss_ce_ref.detach(),
+            torch_tpu_result=loss_ce_w.detach().cpu(),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+        self.assert_close(
+            golden_result=x_ce_ref.grad,
+            torch_tpu_result=x_ce_w.grad.cpu(),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+        self.assertEqual(x_ce_w.grad.cpu()[1].abs().max().item(), 0.0)
+        self.assertEqual(x_ce_w.grad.cpu()[2].abs().max().item(), 0.0)
+
+      x_nll_ref = log_probs.detach().clone().requires_grad_(True)
+      loss_nll_ref = torch.nn.functional.nll_loss(
+          x_nll_ref,
+          t_ignored_mean,
+          weight=cur_weight,
+          reduction="mean",
+          ignore_index=-100,
+      )
+      loss_nll_ref.backward()
+
+      x_nll_w = log_probs.detach().clone().to("tpu").requires_grad_(True)
+      loss_nll_w = torch.nn.functional.nll_loss(
+          x_nll_w,
+          t_wrapped_mean.to("tpu"),
+          weight=cur_weight_tpu,
+          reduction="mean",
+          ignore_index=-100,
+      )
+      loss_nll_w.backward()
+
+      self.assert_close(
+          golden_result=loss_nll_ref.detach(),
+          torch_tpu_result=loss_nll_w.detach().cpu(),
+          rtol=1e-4,
+          atol=1e-4,
+      )
+      self.assert_close(
+          golden_result=x_nll_ref.grad,
+          torch_tpu_result=x_nll_w.grad.cpu(),
+          rtol=1e-4,
+          atol=1e-4,
+      )
+      self.assertEqual(x_nll_w.grad.cpu()[1].abs().max().item(), 0.0)
+      self.assertEqual(x_nll_w.grad.cpu()[2].abs().max().item(), 0.0)
+
+    # Verify all-OOB 2D reduction='mean' yields NaN loss and zero gradients,
+    # and F.nll_loss 'none'/'sum' handle extreme int64 boundaries like -100.
+    t_all_oob = torch.tensor(
+        [1 << 32, -1, num_classes, -(1 << 63)], dtype=torch.int64
     )
-    self.assertNotIn("stablehlo.gather", mlir_text)
+    t_all_ign = torch.full((4,), -100, dtype=torch.int64)
+    for label_smoothing in (0.0, 0.1):
+      x_ce_oob = logits_2d[:4].detach().clone().to("tpu").requires_grad_(True)
+      loss_ce_oob = torch.nn.functional.cross_entropy(
+          x_ce_oob,
+          t_all_oob.to("tpu"),
+          reduction="mean",
+          ignore_index=-100,
+          label_smoothing=label_smoothing,
+      )
+      loss_ce_oob.backward()
+      self.assertTrue(torch.isnan(loss_ce_oob.detach().cpu()))
+      self.assertTrue(
+          torch.equal(x_ce_oob.grad.cpu(), torch.zeros(4, num_classes))
+      )
+
+    x_nll_oob = log_probs.detach().clone().to("tpu").requires_grad_(True)
+    loss_nll_oob = torch.nn.functional.nll_loss(
+        x_nll_oob, t_all_oob.to("tpu"), reduction="mean", ignore_index=-100
+    )
+    loss_nll_oob.backward()
+    self.assertTrue(torch.isnan(loss_nll_oob.detach().cpu()))
+    self.assertTrue(
+        torch.equal(x_nll_oob.grad.cpu(), torch.zeros(4, num_classes))
+    )
+
+    t_extreme_nll = torch.tensor(
+        [-(1 << 63), (1 << 63) - 1, -(1 << 32) + 3, num_classes],
+        dtype=torch.int64,
+    )
+    for reduction in ("none", "sum"):
+      x_nll_ext_ref = log_probs.detach().clone().requires_grad_(True)
+      loss_ext_ref = torch.nn.functional.nll_loss(
+          x_nll_ext_ref, t_all_ign, reduction=reduction, ignore_index=-100
+      )
+      (loss_ext_ref.sum() if reduction == "none" else loss_ext_ref).backward()
+
+      x_nll_ext = log_probs.detach().clone().to("tpu").requires_grad_(True)
+      loss_ext = torch.nn.functional.nll_loss(
+          x_nll_ext,
+          t_extreme_nll.to("tpu"),
+          reduction=reduction,
+          ignore_index=-100,
+      )
+      (loss_ext.sum() if reduction == "none" else loss_ext).backward()
+      self.assertTrue(
+          torch.equal(loss_ext.detach().cpu(), loss_ext_ref.detach())
+      )
+      self.assertTrue(torch.equal(x_nll_ext.grad.cpu(), x_nll_ext_ref.grad))
 
   @parameterized.product(
       shape=[(100,), (0,), (2, 10, 5), (2, 2, 2, 2), (1, 0, 2)],
@@ -43440,6 +43735,193 @@ class LinearCrossEntropyUnitTest(TorchTpuVsCpuTestBase):
     else:
       for tensor in (loss_tpu, x_tpu.grad, w_tpu.grad, b_tpu.grad):
         self.assertEqual(tensor.cpu().abs().max().item(), 0.0)
+
+  def test_linear_cross_entropy_out_of_range_int64_targets_no_i32_aliasing(
+      self,
+  ):
+    """Ensures out-of-range int64 targets never alias valid classes via i32."""
+    torch.manual_seed(99)
+    n, d, c = 4, 8, 6
+    x_cpu = torch.randn((n, d), dtype=torch.float32) * 0.25
+    w_cpu = torch.randn((c, d), dtype=torch.float32) * 0.25
+    b_cpu = torch.randn((c,), dtype=torch.float32) * 0.25
+    cw_cpu = torch.rand((c,), dtype=torch.float32) + 0.5
+
+    def run_static(
+        targets, *, use_weight: bool, reduction: str = "none", ignore_index=-100
+    ):
+      x = x_cpu.to("tpu").detach().requires_grad_(True)
+      w = w_cpu.to("tpu").detach().requires_grad_(True)
+      b = b_cpu.to("tpu").detach().requires_grad_(True)
+      cw = cw_cpu.to("tpu") if use_weight else None
+      loss = torch.nn.functional.linear_cross_entropy(
+          x,
+          w,
+          targets.to("tpu"),
+          linear_bias=b,
+          weight=cw,
+          ignore_index=ignore_index,
+          reduction=reduction,
+          options=torch.nn.LinearCrossEntropyOptions(batch_chunk_size=2),
+      )
+      (loss.sum() if reduction == "none" else loss).backward()
+      return loss.detach().cpu(), x.grad.cpu(), w.grad.cpu(), b.grad.cpu()
+
+    def run_cpu_ref(targets, *, use_weight: bool, reduction: str):
+      x = x_cpu.detach().clone().requires_grad_(True)
+      w = w_cpu.detach().clone().requires_grad_(True)
+      b = b_cpu.detach().clone().requires_grad_(True)
+      logits = torch.nn.functional.linear(x, w, b)
+      loss = torch.nn.functional.cross_entropy(
+          logits,
+          targets,
+          weight=(cw_cpu if use_weight else None),
+          ignore_index=-100,
+          reduction=reduction,
+      )
+      (loss.sum() if reduction == "none" else loss).backward()
+      return loss.detach(), x.grad, w.grad, b.grad
+
+    t_wrapped = torch.tensor(
+        [1, 1 << 32, (1 << 32) + 2, -(1 << 32)], dtype=torch.int64
+    )
+    t_oob = torch.tensor([1, -100, -100, -100], dtype=torch.int64)
+    t_aliased = torch.tensor([1, 0, 2, 0], dtype=torch.int64)
+    t_boundaries = torch.tensor(
+        [1 << 31, -(1 << 63), (1 << 63) - 1, -(1 << 32) + 1], dtype=torch.int64
+    )
+    t_equal_c = torch.tensor([6, 6, -1, -1], dtype=torch.int64)
+
+    for use_weight in (False, True):
+      with self.subTest(use_weight=use_weight, reduction="none"):
+        loss_wrapped, gx_wrapped, gw_wrapped, gb_wrapped = run_static(
+            t_wrapped, use_weight=use_weight
+        )
+        loss_oob, gx_oob, gw_oob, gb_oob = run_static(
+            t_oob, use_weight=use_weight
+        )
+        loss_cpu, gx_cpu, gw_cpu, gb_cpu = run_cpu_ref(
+            t_oob, use_weight=use_weight, reduction="none"
+        )
+        loss_aliased, _, _, _ = run_static(t_aliased, use_weight=use_weight)
+
+        self.assertTrue(torch.equal(loss_wrapped[1:], torch.zeros(3)))
+        self.assertTrue(torch.equal(gx_wrapped[1:], torch.zeros(3, d)))
+        for tol, (loss_r, gx_r, gw_r, gb_r) in (
+            (1e-4, (loss_oob, gx_oob, gw_oob, gb_oob)),
+            (1e-2, (loss_cpu, gx_cpu, gw_cpu, gb_cpu)),
+        ):
+          self.assert_close(
+              golden_result=loss_r,
+              torch_tpu_result=loss_wrapped,
+              rtol=tol,
+              atol=tol,
+          )
+          self.assert_close(
+              golden_result=gx_r,
+              torch_tpu_result=gx_wrapped,
+              rtol=tol,
+              atol=tol,
+          )
+          self.assert_close(
+              golden_result=gw_r,
+              torch_tpu_result=gw_wrapped,
+              rtol=tol,
+              atol=tol,
+          )
+          self.assert_close(
+              golden_result=gb_r,
+              torch_tpu_result=gb_wrapped,
+              rtol=tol,
+              atol=tol,
+          )
+        self.assertGreater(
+            (loss_wrapped - loss_aliased).abs().max().item(), 1e-2
+        )
+
+        for t_zero_cases in (t_boundaries, t_equal_c):
+          loss_z, gx_z, _, _ = run_static(t_zero_cases, use_weight=use_weight)
+          self.assertTrue(torch.equal(loss_z, torch.zeros(n)))
+          self.assertTrue(torch.equal(gx_z, torch.zeros(n, d)))
+
+      for reduction in ("mean", "sum"):
+        with self.subTest(use_weight=use_weight, reduction=reduction):
+          loss_w, gx_w, gw_w, gb_w = run_static(
+              t_wrapped, use_weight=use_weight, reduction=reduction
+          )
+          loss_o, gx_o, gw_o, gb_o = run_static(
+              t_oob, use_weight=use_weight, reduction=reduction
+          )
+          loss_cpu_r, gx_cpu_r, gw_cpu_r, gb_cpu_r = run_cpu_ref(
+              t_oob, use_weight=use_weight, reduction=reduction
+          )
+          for tol, (loss_r, gx_r, gw_r, gb_r) in (
+              (1e-4, (loss_o, gx_o, gw_o, gb_o)),
+              (1e-2, (loss_cpu_r, gx_cpu_r, gw_cpu_r, gb_cpu_r)),
+          ):
+            self.assert_close(
+                golden_result=loss_r,
+                torch_tpu_result=loss_w,
+                rtol=tol,
+                atol=tol,
+            )
+            self.assert_close(
+                golden_result=gx_r, torch_tpu_result=gx_w, rtol=tol, atol=tol
+            )
+            self.assert_close(
+                golden_result=gw_r, torch_tpu_result=gw_w, rtol=tol, atol=tol
+            )
+            self.assert_close(
+                golden_result=gb_r, torch_tpu_result=gb_w, rtol=tol, atol=tol
+            )
+
+          for t_zero_cases in (t_boundaries, t_equal_c):
+            loss_z, gx_z, gw_z, gb_z = run_static(
+                t_zero_cases, use_weight=use_weight, reduction=reduction
+            )
+            if reduction == "mean":
+              for tensor in (loss_z, gx_z, gw_z, gb_z):
+                self.assertTrue(torch.isnan(tensor).all().item())
+            else:
+              self.assertTrue(torch.equal(loss_z, torch.tensor(0.0)))
+              self.assertTrue(torch.equal(gx_z, torch.zeros(n, d)))
+              self.assertTrue(torch.equal(gw_z, torch.zeros(c, d)))
+              self.assertTrue(torch.equal(gb_z, torch.zeros(c)))
+
+    for ignore_index, t_case, t_ref in (
+        (-1, [1, -1, 1 << 32, -2], [1, -1, -1, -1]),
+        (0, [1, 0, 1 << 32, -(1 << 32)], [1, 0, -1, -1]),
+        (1 << 32, [1, 1 << 32, 2, -1], [1, 1 << 32, 2, 1 << 32]),
+    ):
+      for reduction in ("none", "mean", "sum"):
+        with self.subTest(ignore_index=ignore_index, reduction=reduction):
+          loss_c, gx_c, gw_c, gb_c = run_static(
+              torch.tensor(t_case, dtype=torch.int64),
+              use_weight=True,
+              reduction=reduction,
+              ignore_index=ignore_index,
+          )
+          loss_r, gx_r, gw_r, gb_r = run_static(
+              torch.tensor(t_ref, dtype=torch.int64),
+              use_weight=True,
+              reduction=reduction,
+              ignore_index=ignore_index,
+          )
+          self.assert_close(
+              golden_result=loss_r,
+              torch_tpu_result=loss_c,
+              rtol=1e-4,
+              atol=1e-4,
+          )
+          self.assert_close(
+              golden_result=gx_r, torch_tpu_result=gx_c, rtol=1e-4, atol=1e-4
+          )
+          self.assert_close(
+              golden_result=gw_r, torch_tpu_result=gw_c, rtol=1e-4, atol=1e-4
+          )
+          self.assert_close(
+              golden_result=gb_r, torch_tpu_result=gb_c, rtol=1e-4, atol=1e-4
+          )
 
   def test_linear_cross_entropy_inf_on_ignored_rows(self):
     torch.manual_seed(3)

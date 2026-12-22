@@ -130,8 +130,22 @@ std::optional<BroadcastGatherPlan> MatchBroadcastGatherIndex(
     mlir::MlirBuilder& builder, mlir::RankedTensorType self_type, int64_t dim,
     mlir::MlirOp index, mlir::RankedTensorType index_type) {
   mlir::Value raw_index_val = index.getValue();
+  // Only strip lossless widening signless-int casts; stripping narrowing or
+  // signedness-changing casts (e.g. i64 -> i32 or ui64 -> i64) would inspect
+  // pre-cast values instead of the runtime index semantics.
   while (auto conv = mlir::dyn_cast_or_null<stablehlo::ConvertOp>(
              raw_index_val.getDefiningOp())) {
+    const auto src_type =
+        mlir::dyn_cast<mlir::RankedTensorType>(conv.getOperand().getType());
+    const auto dst_type =
+        mlir::dyn_cast<mlir::RankedTensorType>(conv.getResult().getType());
+    if (!src_type || !dst_type ||
+        !src_type.getElementType().isSignlessInteger() ||
+        !dst_type.getElementType().isSignlessInteger() ||
+        dst_type.getElementType().getIntOrFloatBitWidth() <=
+            src_type.getElementType().getIntOrFloatBitWidth()) {
+      break;
+    }
     raw_index_val = conv.getOperand();
   }
   auto broadcast = mlir::dyn_cast_or_null<stablehlo::BroadcastInDimOp>(
@@ -142,7 +156,9 @@ std::optional<BroadcastGatherPlan> MatchBroadcastGatherIndex(
   auto base_type =
       mlir::dyn_cast<mlir::RankedTensorType>(broadcast.getOperand().getType());
   if (!base_type || base_type.getRank() < 2 || !base_type.hasStaticShape() ||
-      base_type.getNumElements() <= 0) {
+      base_type.getNumElements() <= 0 ||
+      !base_type.getElementType().isSignlessInteger() ||
+      base_type.getElementType().getIntOrFloatBitWidth() > 64) {
     return std::nullopt;
   }
   const int64_t rank = self_type.getRank();
@@ -178,15 +194,23 @@ std::optional<BroadcastGatherPlan> MatchBroadcastGatherIndex(
   return plan;
 }
 
-mlir::MlirOp EmitBroadcastGatherDot(mlir::MlirOp self, int64_t dim,
-                                    int64_t rank, int64_t vocab_len,
-                                    mlir::Type computation_type,
-                                    mlir::Type original_element_type,
-                                    const BroadcastGatherPlan& plan) {
+absl::StatusOr<mlir::MlirOp> EmitBroadcastGatherDot(
+    mlir::MlirOp self, const int64_t dim, const int64_t rank,
+    const int64_t vocab_len, const mlir::Type computation_type,
+    const mlir::Type original_element_type, const BroadcastGatherPlan& plan) {
   mlir::MlirBuilder& builder = self.getBuilder();
   const mlir::Type i32_type =
       mlir::getElementType(self.getContext(), mlir::ElementType::I32);
-  mlir::MlirOp base_i32 = stablehlo::ConvertElementType(plan.base_op, i32_type);
+  mlir::MlirOp base_i32;
+  if (plan.base_type.getElementType().isSignlessInteger(64)) {
+    mlir::MlirOp limit_i64 =
+        MakeScalarConstant(builder, vocab_len, mlir::ElementType::I64);
+    TT_ASSIGN_OR_RETURN(base_i32,
+                        GuardAndNarrowIndicesI64(plan.base_op, limit_i64,
+                                                 /*invalid_sentinel=*/-1));
+  } else {
+    base_i32 = stablehlo::ConvertElementType(plan.base_op, i32_type);
+  }
   const int64_t base_rank = plan.base_type.getRank();
   Dimensions ind_shape = CopyIntVector(plan.base_type.getShape());
   ind_shape.push_back(vocab_len);

@@ -27,6 +27,7 @@
 #include "gtest/gtest.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
@@ -89,19 +90,22 @@ bool TracesToDynamicClassDimSize(const mlir::Value value,
 }
 
 bool MatchesTargetI64RangePredicate(const mlir::Value pred,
-                                    const mlir::Value safe_target_i64,
+                                    const mlir::Value target_i64,
                                     const int64_t num_classes) {
-  auto and_op =
-      mlir::dyn_cast_or_null<mlir::stablehlo::AndOp>(pred.getDefiningOp());
-  if (!and_op) {
-    return false;
-  }
+  llvm::SmallVector<mlir::Value> worklist = {pred};
   bool has_ge_zero = false;
   bool has_lt_c = false;
-  for (const mlir::Value operand : {and_op.getLhs(), and_op.getRhs()}) {
-    auto cmp = mlir::dyn_cast_or_null<mlir::stablehlo::CompareOp>(
-        operand.getDefiningOp());
-    if (!cmp || cmp.getLhs() != safe_target_i64) {
+  while (!worklist.empty()) {
+    const mlir::Value cur = worklist.pop_back_val();
+    if (auto and_op = mlir::dyn_cast_or_null<mlir::stablehlo::AndOp>(
+            cur.getDefiningOp())) {
+      worklist.push_back(and_op.getLhs());
+      worklist.push_back(and_op.getRhs());
+      continue;
+    }
+    auto cmp =
+        mlir::dyn_cast_or_null<mlir::stablehlo::CompareOp>(cur.getDefiningOp());
+    if (!cmp || cmp.getLhs() != target_i64) {
       continue;
     }
     if (cmp.getComparisonDirection() ==
@@ -190,6 +194,7 @@ TEST_F(NllLossTest, MaskedSumRangeChecksInt64TargetsBeforeNarrowing2DAnd3D) {
       auto select_op = mlir::dyn_cast_or_null<mlir::stablehlo::SelectOp>(
           convert_op.getOperand().getDefiningOp());
       if (!select_op) {
+        ADD_FAILURE() << "expected SelectOp guarding i64 -> i32 convert";
         return;
       }
       if (MatchesTargetI64RangePredicate(
@@ -298,14 +303,17 @@ TEST_F(NllLossTest, MaskedSumHandlesDynamicClassDim) {
     if (!select_op || !IsI64SplatValue(select_op.getOnFalse(), -1)) {
       return;
     }
-    auto and_op = mlir::dyn_cast_or_null<mlir::stablehlo::AndOp>(
-        select_op.getPred().getDefiningOp());
-    if (!and_op) {
-      return;
-    }
-    for (const mlir::Value operand : {and_op.getLhs(), and_op.getRhs()}) {
+    llvm::SmallVector<mlir::Value> worklist = {select_op.getPred()};
+    while (!worklist.empty()) {
+      const mlir::Value cur = worklist.pop_back_val();
+      if (auto and_op = mlir::dyn_cast_or_null<mlir::stablehlo::AndOp>(
+              cur.getDefiningOp())) {
+        worklist.push_back(and_op.getLhs());
+        worklist.push_back(and_op.getRhs());
+        continue;
+      }
       auto cmp = mlir::dyn_cast_or_null<mlir::stablehlo::CompareOp>(
-          operand.getDefiningOp());
+          cur.getDefiningOp());
       if (!cmp || cmp.getComparisonDirection() !=
                       mlir::stablehlo::ComparisonDirection::LT) {
         continue;

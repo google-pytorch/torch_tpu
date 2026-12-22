@@ -20,10 +20,10 @@
 
 #include "ATen/core/Reduction.h"
 #include "absl/algorithm/container.h"
+#include "absl/log/absl_check.h"
 #include "absl/status/statusor.h"
 #include "csrc/common/aten_utils.h"
 #include "csrc/common/error_utils.h"
-#include "csrc/ops/binary.h"
 #include "csrc/ops/gather/gather.h"
 #include "csrc/ops/index_select/index_select.h"
 #include "csrc/ops/op_builder_utils.h"
@@ -40,38 +40,26 @@
 namespace torch_tpu {
 namespace {
 
-// Returns `self[n, safe_target[n, ...], ...]` for in-range targets, computed as
-// a sum over the class dimension 1 of `self` with every other class set to 0.
+// Returns `self[n, target[n, ...], ...]` for positions where `mask` is true,
+// computed as a sum over the class dimension 1 of `self` with every other class
+// set to 0.
 absl::StatusOr<mlir::MlirOp> SelectTargetByMaskedSum(mlir::MlirOp self,
-                                                     mlir::MlirOp safe_target) {
+                                                     mlir::MlirOp target,
+                                                     mlir::MlirOp mask) {
   const mlir::RankedTensorType self_type = GetTensorTypeOrDie(self);
   const int64_t rank = self_type.getRank();
   const int64_t num_classes_bound = GetStaticShape(self)[1];
   // Class indices fit in 32 bits when num_classes_bound <= INT32_MAX, and
-  // 64-bit compares are emulated on TPU. Range-check `safe_target` in i64
-  // before narrowing so out-of-range 64-bit targets cannot alias valid classes
-  // mod 2^32.
+  // 64-bit compares are emulated on TPU. Mask out ignored/out-of-range
+  // `target` values in i64 before narrowing so out-of-range 64-bit targets
+  // cannot alias valid classes mod 2^32.
   const bool use_i32 = num_classes_bound >= 0 &&
                        num_classes_bound <= std::numeric_limits<int32_t>::max();
-  mlir::MlirOp compare_target = safe_target;
-  if (use_i32) {
-    const mlir::Type i64_type =
-        mlir::getElementType(self.getContext(), mlir::ElementType::I64);
-    mlir::MlirOp num_classes_i64 = GetNumElements(self, i64_type, {1});
-    TT_ASSIGN_OR_RETURN(mlir::MlirOp upper_bound,
-                        BroadcastIfNeeded(num_classes_i64, safe_target, {}));
-    mlir::MlirOp zero_i64 = MakeConstantLike(safe_target, int64_t{0});
-    mlir::MlirOp ge_zero = mlir::stablehlo::Compare(
-        safe_target, zero_i64, mlir::stablehlo::ComparisonDirection::GE);
-    mlir::MlirOp lt_classes = mlir::stablehlo::Compare(
-        safe_target, upper_bound, mlir::stablehlo::ComparisonDirection::LT);
-    mlir::MlirOp in_range = mlir::stablehlo::And(ge_zero, lt_classes);
-    mlir::MlirOp neg_one_i64 = MakeConstantLike(safe_target, int64_t{-1});
-    mlir::MlirOp guarded_target =
-        mlir::stablehlo::Select(in_range, safe_target, neg_one_i64);
-    TT_ASSIGN_OR_RETURN(compare_target,
-                        CastIfNeeded(guarded_target, mlir::ElementType::I32));
-  }
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp compare_target,
+      MaskAndNarrowIndicesI64(
+          target, mask, /*invalid_sentinel=*/-1,
+          use_i32 ? IndexBitWidth::kNarrowToI32 : IndexBitWidth::kKeepI64));
   const mlir::Type compare_type =
       mlir::getElementType(self.getContext(), use_i32 ? mlir::ElementType::I32
                                                       : mlir::ElementType::I64);
@@ -90,17 +78,24 @@ absl::StatusOr<mlir::MlirOp> SelectTargetByMaskedSum(mlir::MlirOp self,
   return BuildSumShlo(masked, {1}, ReductionMode::kDropDims);
 }
 
-// Returns `self[n, safe_target[n, ...], ...]` along class dimension 1.
+// Returns `self[n, target[n, ...], ...]` along class dimension 1 for positions
+// where `mask` is true.
 absl::StatusOr<mlir::MlirOp> SelectTargetLogProbs(
-    mlir::MlirOp self, mlir::MlirOp safe_target,
-    NllTargetSelection target_selection) {
+    mlir::MlirOp self, mlir::MlirOp target,
+    std::optional<mlir::MlirOp> safe_target, mlir::MlirOp mask,
+    const NllTargetSelection target_selection) {
   switch (target_selection) {
     case NllTargetSelection::kGather: {
+      ABSL_CHECK(  // CRASH_OK=Internal precondition: kGather requires
+                   // safe_target.
+          safe_target.has_value())
+          << "Expected safe_target to be set for kGather. This is a TorchTPU "
+          << "bug.";
       // `self` is already in the compute dtype.
       TT_ASSIGN_OR_RETURN(const mlir::ElementType compute_dtype,
                           GetElementType(self));
       TT_ASSIGN_OR_RETURN(mlir::MlirOp target_unsqueeze,
-                          Unsqueeze(safe_target, 1));
+                          Unsqueeze(*safe_target, 1));
       TT_ASSIGN_OR_RETURN(
           mlir::MlirOp gathered_unsqueeze,
           BuildGatherShlo(self, 1, target_unsqueeze, /*sparse_grad=*/false,
@@ -108,11 +103,86 @@ absl::StatusOr<mlir::MlirOp> SelectTargetLogProbs(
       return Squeeze(gathered_unsqueeze, {1});
     }
     case NllTargetSelection::kMaskedSum:
-      return SelectTargetByMaskedSum(self, safe_target);
+      return SelectTargetByMaskedSum(self, target, mask);
+  }
+}
+
+absl::StatusOr<MlirOpResults<2>> BuildEmptyNllLossOutput(
+    mlir::MlirBuilder& builder, mlir::MlirOp target, const int64_t reduction,
+    const mlir::ElementType orig_self_dtype) {
+  mlir::MlirOp loss_output;
+  switch (static_cast<at::Reduction::Reduction>(reduction)) {
+    case at::Reduction::None:
+      loss_output = MakeConstantLike(target, 0.0, orig_self_dtype);
+      break;
+    case at::Reduction::Sum:
+      loss_output = MakeScalarConstant(builder, 0.0, orig_self_dtype);
+      break;
+    case at::Reduction::Mean:
+      loss_output = MakeScalarConstant(
+          builder, std::numeric_limits<double>::quiet_NaN(), orig_self_dtype);
+      break;
+    default:
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=Validated before calling
+                        // builder.
+                 error::kInvalidArgument)
+             << "expected reduction to be one of ['none', 'mean', 'sum'], "
+             << "got " << reduction;
+  }
+  mlir::MlirOp total_weight_scalar =
+      MakeScalarConstant(builder, 0.0, orig_self_dtype);
+  return {{loss_output, total_weight_scalar}};
+}
+
+absl::StatusOr<mlir::MlirOp> BuildScaledNllGradVal(
+    mlir::MlirOp grad_output, mlir::MlirOp total_weight,
+    const mlir::RankedTensorType target_type, const int64_t reduction) {
+  mlir::MlirOp grad_val = mlir::stablehlo::Neg(grad_output);
+  switch (static_cast<at::Reduction::Reduction>(reduction)) {
+    case at::Reduction::None:
+      return BroadcastIfNeeded(grad_val, target_type.getShape());
+    case at::Reduction::Sum:
+      if (GetTensorTypeOrDie(grad_val).getRank() != 0) {
+        grad_val = mlir::stablehlo::Reshape(grad_val, {});
+      }
+      return BroadcastIfNeeded(grad_val, target_type.getShape());
+    case at::Reduction::Mean:
+      if (GetTensorTypeOrDie(grad_val).getRank() != 0) {
+        grad_val = mlir::stablehlo::Reshape(grad_val, {});
+      }
+      if (GetTensorTypeOrDie(total_weight).getRank() != 0) {
+        total_weight = mlir::stablehlo::Reshape(total_weight, {});
+      }
+      grad_val = mlir::stablehlo::Div(grad_val, total_weight);
+      return BroadcastIfNeeded(grad_val, target_type.getShape());
+    default:
+      return TT_ERROR(  // ERROR_COV_INFEASIBLE=Validated before calling
+                        // builder.
+                 error::kInvalidArgument)
+             << "expected reduction to be one of ['none', 'mean', 'sum'], "
+             << "got " << reduction;
   }
 }
 
 }  // namespace
+
+absl::StatusOr<mlir::MlirOp> BuildValidTargetMaskShlo(
+    mlir::MlirOp self, mlir::MlirOp target_i64, const int64_t ignore_index) {
+  const int64_t self_rank = GetTensorTypeOrDie(self).getRank();
+  ABSL_CHECK(  // CRASH_OK=Internal precondition: self must have rank >= 2.
+      self_rank >= 2)
+      << "Expected self to have rank >= 2, got " << self_rank
+      << ". This is a TorchTPU bug.";
+  mlir::MlirOp ignore_index_bcast = MakeConstantLike(target_i64, ignore_index);
+  mlir::MlirOp ne_ignore = mlir::stablehlo::Compare(
+      target_i64, ignore_index_bcast, mlir::stablehlo::ComparisonDirection::NE);
+  const mlir::Type i64_type =
+      mlir::getElementType(self.getContext(), mlir::ElementType::I64);
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp in_range,
+      BuildInRangeMaskI64(target_i64, GetNumElements(self, i64_type, {1})));
+  return mlir::stablehlo::And(ne_ignore, in_range);
+}
 
 mlir::MlirOp GatherWeightsShlo(mlir::MlirOp weight, mlir::MlirOp safe_target) {
   const mlir::RankedTensorType target_type = GetTensorTypeOrDie(safe_target);
@@ -143,28 +213,7 @@ absl::StatusOr<MlirOpResults<2>> BuildNllLossForwardOutShlo(
 
   if (absl::c_linear_search(orig_self_type.getShape(), 0) ||
       absl::c_linear_search(orig_target_type.getShape(), 0)) {
-    mlir::MlirOp loss_output;
-    switch (static_cast<at::Reduction::Reduction>(reduction)) {
-      case at::Reduction::None:
-        loss_output = MakeConstantLike(target, 0.0, orig_self_dtype);
-        break;
-      case at::Reduction::Sum:
-        loss_output = MakeScalarConstant(builder, 0.0, orig_self_dtype);
-        break;
-      case at::Reduction::Mean:
-        loss_output = MakeScalarConstant(
-            builder, std::numeric_limits<double>::quiet_NaN(), orig_self_dtype);
-        break;
-      default:
-        return TT_ERROR(  // ERROR_COV_INFEASIBLE=Validated before calling
-                          // builder.
-                   error::kInvalidArgument)
-               << "expected reduction to be one of ['none', 'mean', 'sum'], "
-               << "got " << reduction;
-    }
-    mlir::MlirOp total_weight_scalar =
-        MakeScalarConstant(builder, 0.0, orig_self_dtype);
-    return {{loss_output, total_weight_scalar}};
+    return BuildEmptyNllLossOutput(builder, target, reduction, orig_self_dtype);
   }
 
   const int64_t orig_target_rank = orig_target_type.getRank();
@@ -187,27 +236,32 @@ absl::StatusOr<MlirOpResults<2>> BuildNllLossForwardOutShlo(
   }
   TT_ASSIGN_OR_RETURN(target, CastIfNeeded(target, mlir::ElementType::I64));
 
-  // mask = (target != ignore_index), shape [N, d1, ..., dk]
-  // Clamp ignored target indices to 0 before gathering from `self` and `weight`
-  // so out-of-bounds `ignore_index` values (e.g. -100) never index into index 0
-  // or last class with `-inf` and cause `-inf * 0 = NaN`.
-  mlir::MlirOp ignore_index_bcast = MakeConstantLike(target, ignore_index);
+  // mask = (target != ignore_index) & (0 <= target < C), shape [N, d1, ..., dk]
+  // Fold in-range check into `mask` so ignored and out-of-bounds targets are
+  // handled consistently (zero loss and excluded from `mean` denominator).
   TT_ASSIGN_OR_RETURN(mlir::MlirOp mask,
-                      BuildNeShlo(target, ignore_index_bcast));
-  mlir::MlirOp zero_target = MakeConstantLike(target, 0);
-  mlir::MlirOp safe_target = mlir::stablehlo::Select(mask, target, zero_target);
+                      BuildValidTargetMaskShlo(self, target, ignore_index));
+  // Clamp masked target indices to 0 before gathering from `self` and `weight`
+  // so invalid values never index out of bounds or multiply `-inf * 0 = NaN`.
+  // Skip when unweighted `kMaskedSum` needs neither gather nor weight lookup.
+  std::optional<mlir::MlirOp> safe_target;
+  if (target_selection == NllTargetSelection::kGather || weight.has_value()) {
+    mlir::MlirOp zero_target = MakeConstantLike(target, 0);
+    safe_target = mlir::stablehlo::Select(mask, target, zero_target);
+  }
 
-  // raw_loss = -self[safe_target] along class dimension 1.
+  // raw_loss = -self[target] along class dimension 1.
   TT_ASSIGN_OR_RETURN(
       mlir::MlirOp gathered,
-      SelectTargetLogProbs(self, safe_target, target_selection));
+      SelectTargetLogProbs(self, target, safe_target, mask, target_selection));
   mlir::MlirOp raw_loss = mlir::stablehlo::Neg(gathered);
 
   // Apply class weights and mask out ignored positions using Select (not Mul).
   mlir::MlirOp zero_float = MakeConstantLike(raw_loss, 0.0, compute_dtype);
   mlir::MlirOp weight_to_apply;
   if (weight.has_value()) {
-    mlir::MlirOp sample_weight = GatherWeightsShlo(weight.value(), safe_target);
+    mlir::MlirOp sample_weight =
+        GatherWeightsShlo(weight.value(), *safe_target);
     raw_loss = mlir::stablehlo::Mul(raw_loss, sample_weight);
     weight_to_apply = mlir::stablehlo::Select(mask, sample_weight, zero_float);
   } else {
@@ -314,46 +368,14 @@ absl::StatusOr<mlir::MlirOp> BuildNllLossBackwardGradInputShlo(
   TT_ASSIGN_OR_RETURN(target, CastIfNeeded(target, mlir::ElementType::I64));
   const mlir::RankedTensorType target_type = GetTensorTypeOrDie(target);
 
-  mlir::MlirOp ignore_index_bcast = MakeConstantLike(target, ignore_index);
   TT_ASSIGN_OR_RETURN(mlir::MlirOp mask,
-                      BuildNeShlo(target, ignore_index_bcast));
+                      BuildValidTargetMaskShlo(self, target, ignore_index));
   mlir::MlirOp zero_target = MakeConstantLike(target, 0);
   mlir::MlirOp safe_target = mlir::stablehlo::Select(mask, target, zero_target);
 
-  mlir::MlirOp grad_val = mlir::stablehlo::Neg(grad_output);
-  switch (static_cast<at::Reduction::Reduction>(reduction)) {
-    case at::Reduction::None: {
-      TT_ASSIGN_OR_RETURN(grad_val,
-                          BroadcastIfNeeded(grad_val, target_type.getShape()));
-      break;
-    }
-    case at::Reduction::Sum: {
-      if (GetTensorTypeOrDie(grad_val).getRank() != 0) {
-        grad_val = mlir::stablehlo::Reshape(grad_val, {});
-      }
-      TT_ASSIGN_OR_RETURN(grad_val,
-                          BroadcastIfNeeded(grad_val, target_type.getShape()));
-      break;
-    }
-    case at::Reduction::Mean: {
-      if (GetTensorTypeOrDie(grad_val).getRank() != 0) {
-        grad_val = mlir::stablehlo::Reshape(grad_val, {});
-      }
-      if (GetTensorTypeOrDie(total_weight).getRank() != 0) {
-        total_weight = mlir::stablehlo::Reshape(total_weight, {});
-      }
-      grad_val = mlir::stablehlo::Div(grad_val, total_weight);
-      TT_ASSIGN_OR_RETURN(grad_val,
-                          BroadcastIfNeeded(grad_val, target_type.getShape()));
-      break;
-    }
-    default:
-      return TT_ERROR(  // ERROR_COV_INFEASIBLE=Validated before calling
-                        // builder.
-                 error::kInvalidArgument)
-             << "expected reduction to be one of ['none', 'mean', 'sum'], "
-             << "got " << reduction;
-  }
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp grad_val,
+      BuildScaledNllGradVal(grad_output, total_weight, target_type, reduction));
 
   if (weight.has_value()) {
     mlir::MlirOp sample_weight = GatherWeightsShlo(weight.value(), safe_target);
