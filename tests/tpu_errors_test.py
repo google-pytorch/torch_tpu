@@ -3474,6 +3474,58 @@ Please use clone() or contiguous() to copy the tensor before writing""",
         with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
           torch.ops.higher_order.associative_scan(combine_gm, [xs], [scale])
 
+  @et.why_tpu_only(
+      "Tests TorchTPU's create_associative_scan_op multi-input rank and"
+      " scan-dim length validation."
+  )
+  def test_associative_scan_multi_input_validation(self):
+    """Tests associative_scan rejects mismatched multi-input ranks/lengths."""
+
+    class PairCombine(torch.nn.Module):
+
+      def forward(
+          self,
+          a_l: torch.Tensor,
+          b_l: torch.Tensor,
+          a_r: torch.Tensor,
+          b_r: torch.Tensor,
+      ):
+        return (a_l + a_r, b_l + b_r)
+
+    device = et.device()
+    combine_gm = torch.fx.symbolic_trace(PairCombine())
+    len1 = torch.ones((1, 2), dtype=torch.float32, device=device)
+    len4 = torch.ones((4, 2), dtype=torch.float32, device=device)
+    scalar = torch.tensor(1.0, dtype=torch.float32, device=device)
+
+    with self.subTest("hop_scalar_first_input"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""create_associative_scan_op(): expected scannable input 0 to have rank >= 1, got 0""",
+      ):
+        with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+          torch.ops.higher_order.associative_scan(
+              combine_gm, [scalar, len4], []
+          )
+
+    with self.subTest("hop_scalar_second_input"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""create_associative_scan_op(): expected scannable input 1 to have rank > 0, got 0""",
+      ):
+        with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+          torch.ops.higher_order.associative_scan(
+              combine_gm, [len4, scalar], []
+          )
+
+    with self.subTest("hop_mismatched_scan_dim_len"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""create_associative_scan_op(): expected scannable input 1 to have size 1 along the scan dimension (matching input 0), got 4""",
+      ):
+        with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+          torch.ops.higher_order.associative_scan(combine_gm, [len1, len4], [])
+
   @et.why_tpu_only("TPU while_loop v1 does not support RNG inside cond_fn.")
   def test_while_loop_rng_in_cond_fn(self):
     step = torch.tensor(0, dtype=torch.int32, device=et.device())

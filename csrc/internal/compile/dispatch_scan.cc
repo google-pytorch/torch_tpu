@@ -1076,9 +1076,26 @@ absl::StatusOr<DynamicMlirOpResults> BuildAssociativeScan(
   }
   const mlir::RankedTensorType scan_inputs0_type =
       GetTensorTypeOrDie(scan_inputs[0]);
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+      scan_inputs0_type.getRank() >= 1, error::kInvalidArgument)
+      << "expected scannable input 0 to have rank >= 1, got "
+      << scan_inputs0_type.getRank();
   TT_ASSIGN_OR_RETURN(const int64_t scan_dim,
                       SafeWrapDim(effective_dim, scan_inputs0_type.getRank()));
   const int64_t seq_len = scan_inputs0_type.getDimSize(scan_dim);
+  for (int64_t i = 1; i < num_scan_inputs; ++i) {
+    const mlir::RankedTensorType input_type =
+        GetTensorTypeOrDie(scan_inputs[i]);
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+        input_type.getRank() > scan_dim, error::kInvalidArgument)
+        << "expected scannable input " << i << " to have rank > " << scan_dim
+        << ", got " << input_type.getRank();
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+        input_type.getDimSize(scan_dim) == seq_len, error::kInvalidArgument)
+        << "expected scannable input " << i << " to have size " << seq_len
+        << " along the scan dimension (matching input 0), got "
+        << input_type.getDimSize(scan_dim);
+  }
 
   // An associative scan along a dimension of length 0 or 1 is an identity
   // operation on the scanned inputs.
@@ -1311,6 +1328,35 @@ std::vector<at::Tensor> PyCreateAssociativeScanOp(
       actual_num_args == expected_num_args, error::kInvalidArgument)
       << "expected associative combine function to have " << expected_num_args
       << " arguments, but it has " << actual_num_args;
+
+  const int64_t first_input_rank = inputs[0].dim();
+  TT_CHECK_THROW(first_input_rank >= 1, error::kInvalidArgument)
+      << "expected scannable input 0 to have rank >= 1, got "
+      << first_input_rank;
+  TT_ASSIGN_OR_THROW(const int64_t canonical_dim,
+                     SafeWrapDim(dim, first_input_rank));
+  const int64_t scan_len = inputs[0].size(canonical_dim);
+  for (int64_t i = 1; i < num_scan_inputs; ++i) {
+    const int64_t input_rank = inputs[i].dim();
+    if (dim < 0) {
+      TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=Internal TorchTPU error.
+                       // _tpu_scan_dim rejects mixed ranks when dim < 0 and
+                       // _handle_associative_scan_impl always passes dim=0.
+          input_rank == first_input_rank, error::kInvalidArgument)
+          << "expected scannable input " << i << " to have rank "
+          << first_input_rank
+          << " when dim is negative (matching input 0), got " << input_rank;
+    } else {
+      TT_CHECK_THROW(input_rank > canonical_dim, error::kInvalidArgument)
+          << "expected scannable input " << i << " to have rank > "
+          << canonical_dim << ", got " << input_rank;
+    }
+    TT_CHECK_THROW(inputs[i].size(canonical_dim) == scan_len,
+                   error::kInvalidArgument)
+        << "expected scannable input " << i << " to have size " << scan_len
+        << " along the scan dimension (matching input 0), got "
+        << inputs[i].size(canonical_dim);
+  }
 
   // If the caller normalized `dim` to 0 via `torch.movedim(base, d, 0)`,
   // unwrap the `movedim` view to scan the underlying contiguous base buffers

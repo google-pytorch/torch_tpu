@@ -616,8 +616,21 @@ def _tpu_scan_dim(leaves_xs, dim, reverse) -> int | None:
   ):
     return None
   ndim = leaves_xs[0].ndim
+  # A negative dim resolves against the first leaf's rank only; mirror upstream
+  # `_validate_input` so mixed ranks fall back to upstream's error message.
+  if dim < 0 and any(t.ndim != ndim for t in leaves_xs[1:]):
+    return None
   canonical_dim = dim + ndim if dim < 0 else dim
-  return canonical_dim if 0 <= canonical_dim < ndim else None
+  if not (0 <= canonical_dim < ndim):
+    return None
+  if any(t.ndim <= canonical_dim for t in leaves_xs[1:]):
+    return None
+  if any(
+      t.shape[canonical_dim] != leaves_xs[0].shape[canonical_dim]
+      for t in leaves_xs[1:]
+  ):
+    return None
+  return canonical_dim
 
 
 def _can_use_eager_fast_path(combine_fn, leaves_xs, combine_mode) -> bool:
