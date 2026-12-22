@@ -69,9 +69,8 @@ def _extract_sample_arguments(exported: torch.export.ExportedProgram):
   def _to_aval(arg_meta):
     """Convert from torch type to TPU meta buffer for tracing."""
     val = arg_meta["val"]
-    is_scalar = not isinstance(val, torch.Tensor)
-    if is_scalar:
-      return tpu_torch_compile.placeholder([], type(arg_meta["val"]), False)
+    if not isinstance(val, torch.Tensor):
+      return val
 
     tensor_meta = arg_meta["tensor_meta"]
     # tensor_meta is a torch.TensorMetadata, which is a NamedTuple and not
@@ -316,7 +315,12 @@ def exported_to_mlir(
   _, state = _extract_states_from_exported_program(exported)
 
   args = state + sample_args
-  args = [tpu_torch_compile.placeholder_like(arg) for arg in args]
+  args = [
+      tpu_torch_compile.placeholder_like(arg)
+      if isinstance(arg, torch.Tensor)
+      else arg
+      for arg in args
+  ]
 
   device = torch.accelerator.current_accelerator()
   to_xla = lambda x: x.to(device)

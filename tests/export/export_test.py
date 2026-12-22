@@ -470,6 +470,25 @@ class ExportTest(seed_test_utils.RepeatableTest):
     # Check for the MLïR magic string that denotes bytecode.
     self.assertIn(b"ML\xefR", mlir_bytecode)
 
+  def test_export_scalar_and_none_user_inputs(self):
+    class ScalarInputModule(torch.nn.Module):
+
+      def forward(self, x, scale=2.0, offset=3, use_offset=True, unused=None):
+        del unused
+        out = x * scale
+        if use_offset:
+          out = out + offset
+        return out
+
+    exported = torch.export.export(
+        ScalarInputModule(),
+        args=(torch.ones(4), 2.0, 3, True, None),
+    )
+    mlir_text = torch_tpu_export.exported_to_mlir(exported).serialize_text()
+    self.assertIn("func.func @main(%arg0: tensor<4xf32>)", mlir_text)
+    self.assertIn("stablehlo.multiply", mlir_text)
+    self.assertIn("stablehlo.add", mlir_text)
+
   def test_serialize_portable_artifact(self):
     sample_input = (
         torch.tensor([0.1, 0.2, 0.3, 0.4, 0.5]),
