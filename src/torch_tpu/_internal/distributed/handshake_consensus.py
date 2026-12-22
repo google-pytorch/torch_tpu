@@ -34,6 +34,7 @@ from collections.abc import Collection, Hashable, Iterator, Mapping, Sequence
 import dataclasses
 from typing import NamedTuple, TypeVar
 
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal.distributed import handshake_messages
 from torch_tpu._internal.distributed import process_group_utils
 
@@ -79,6 +80,9 @@ class _ProcessGroupState:
       or None if no pending request claims it.
     _num_decided: Number of decided collectives of each rank, by rank.
     _max_num_decided: Largest value in `_num_decided`.
+    _min_num_decided: Smallest value in `_num_decided`.
+    _num_ranks_at_min: Number of ranks whose decided count equals
+      `_min_num_decided`.
     _expected_claim: The claim that all claimants make. None without claimants.
   """
 
@@ -87,6 +91,8 @@ class _ProcessGroupState:
     self._pending_part: "_PendingClusterPart | None" = None
     self._num_decided = dict.fromkeys(process_group.ranks, 0)
     self._max_num_decided = 0
+    self._min_num_decided = 0
+    self._num_ranks_at_min = len(process_group)
     self._expected_claim: _ExpectedHandshakeClaim | None = None
 
   @property
@@ -104,13 +110,27 @@ class _ProcessGroupState:
     # request on the process group ended, so `end` is never before the current
     # value. The guard is defensive: it keeps a request that breaks the
     # contract from moving the rank back.
-    if end > self._num_decided[rank]:
-      self._num_decided[rank] = end
-      if end > self._max_num_decided:
-        self._max_num_decided = end
+    decided = self._num_decided[rank]
+    if end <= decided:
+      return
+    self._num_decided[rank] = end
+    if end > self._max_num_decided:
+      self._max_num_decided = end
+    if decided == self._min_num_decided:
+      self._num_ranks_at_min -= 1
+      if not self._num_ranks_at_min:
+        values = list(self._num_decided.values())
+        self._min_num_decided = min(values)
+        self._num_ranks_at_min = values.count(self._min_num_decided)
+
+  def has_rank_without_response_before(self, end: int) -> bool:
+    """Returns whether any rank lacks a response before `end`."""
+    return self._min_num_decided < end
 
   def ranks_without_response_before(self, end: int) -> Collection[int]:
     """Returns the ranks without a response for a collective before `end`."""
+    if not self.has_rank_without_response_before(end):
+      return ()
     return [
         rank for rank, decided in self._num_decided.items() if decided < end
     ]
@@ -473,6 +493,9 @@ class _RejectedClusterPart:
     self._process_group_claim_intervals: dict[
         _ProcessGroupState, list[tuple[int, int]]
     ] = {}
+    # Upper end of claimed collectives per process group that may still have
+    # ranks without a response. Closed entries are pruned lazily in `is_open`.
+    self._open_process_group_max_ends: dict[_ProcessGroupState, int] = {}
 
   @property
   def num_claimed_process_groups(self) -> int:
@@ -496,6 +519,19 @@ class _RejectedClusterPart:
         start, end = min(start, other_start), max(end, other_end)
     disjoint.append((start, end))
     self._process_group_claim_intervals[state] = disjoint
+    if state.has_rank_without_response_before(end):
+      open_end = self._open_process_group_max_ends.get(state)
+      if open_end is None or end > open_end:
+        self._open_process_group_max_ends[state] = end
+
+  def is_open(self) -> bool:
+    """Returns whether any rank lacks a response for a claimed collective."""
+    while self._open_process_group_max_ends:
+      state, end = self._open_process_group_max_ends.popitem()
+      if state.has_rank_without_response_before(end):
+        self._open_process_group_max_ends[state] = end
+        return True
+    return False
 
   def overlaps(
       self, process_group_claims: Collection[_ProcessGroupClaim]
@@ -513,9 +549,8 @@ class _RejectedClusterPart:
   def ranks_without_response(self) -> Collection[int]:
     """Returns the ranks that keep the rejected cluster part open."""
     ranks: set[int] = set()
-    for state, intervals in self._process_group_claim_intervals.items():
-      max_end = max(end for _, end in intervals)
-      ranks.update(state.ranks_without_response_before(max_end))
+    for state, end in self._open_process_group_max_ends.items():
+      ranks.update(state.ranks_without_response_before(end))
     return ranks
 
   def absorb(self, other: "_RejectedClusterPart") -> None:
@@ -526,6 +561,7 @@ class _RejectedClusterPart:
       for start, end in intervals:
         self.add_claim(state, start, end)
     other._process_group_claim_intervals.clear()
+    other._open_process_group_max_ends.clear()
 
 
 class _RejectionHistory:
@@ -620,7 +656,8 @@ class _RejectionHistory:
 
   def is_settled(self, rank: int) -> bool:
     """Returns whether `rank` is settled."""
-    return not self.lagging_ranks(rank)
+    rejected_part = self._last_rejected_part(rank)
+    return rejected_part is None or not self._has_lagging_ranks(rejected_part)
 
   def all_ranks_are_settled(self) -> bool:
     """Returns True only if every rank is settled."""
@@ -659,7 +696,7 @@ class _RejectionHistory:
     # cluster parts when a long chain of closed parts sits behind one open part.
     kept: set[_RejectedClusterPart] = set()
     for rejected_part in self._rejected_parts:
-      if self._lagging_ranks_of_rejected_part(rejected_part):
+      if self._has_lagging_ranks(rejected_part):
         kept.add(rejected_part)
       else:
         self._maybe_stale_previous_parts.pop(rejected_part, None)
@@ -678,6 +715,18 @@ class _RejectionHistory:
     while (parent := self._absorbed_into.get(part)) is not None:
       part = parent
     return part if part in self._rejected_parts else None
+
+  def _has_lagging_ranks(self, rejected_part: _RejectedClusterPart) -> bool:
+    """Returns whether `rejected_part` or a part of its chain is open."""
+    tt_errors.internal_check(
+        rejected_part in self._rejected_parts,
+        "Unexpected inactive rejected cluster part during collective handshake."
+        " Please file a bug at"
+        " https://github.com/google-pytorch/torch_tpu/issues",
+    )
+    return any(
+        member.is_open() for member in self._rejected_parts_chain(rejected_part)
+    )
 
   def _last_rejected_part(self, rank: int) -> _RejectedClusterPart | None:
     """Returns `rank`'s resolved part if in `_rejected_parts`, else `None`."""

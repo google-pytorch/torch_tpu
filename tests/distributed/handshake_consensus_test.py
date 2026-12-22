@@ -661,6 +661,38 @@ class ProcessGroupStateTest(seed_test_utils.RepeatableTest):
     self.assertTrue(self.state.mismatch_rule_applies(_Claim(1, 3, "a")))
     self.assertFalse(self.state.mismatch_rule_applies(_Claim(2, 3, "a")))
 
+  def test_has_rank_without_response_before_tracks_minimum_across_levels(
+      self,
+  ) -> None:
+    self.assertTrue(self.state.has_rank_without_response_before(1))
+    self.assertFalse(self.state.has_rank_without_response_before(0))
+
+    # Advance ranks to three distinct levels so the minimum steps through each.
+    self.state.advance_rank(0, 3)
+    self.state.advance_rank(1, 2)
+    self.assertTrue(self.state.has_rank_without_response_before(1))
+
+    self.state.advance_rank(2, 1)
+    self.assertFalse(self.state.has_rank_without_response_before(1))
+    self.assertEmpty(self.state.ranks_without_response_before(1))
+    self.assertTrue(self.state.has_rank_without_response_before(2))
+
+    # Equal or backward advances are no-ops and must not alter the minimum.
+    self.state.advance_rank(2, 1)
+    self.state.advance_rank(2, 0)
+    self.assertFalse(self.state.has_rank_without_response_before(1))
+    self.assertTrue(self.state.has_rank_without_response_before(2))
+
+    # Advancing rank 2 past rank 1 makes rank 1 the new minimum (2).
+    self.state.advance_rank(2, 4)
+    self.assertFalse(self.state.has_rank_without_response_before(2))
+    self.assertTrue(self.state.has_rank_without_response_before(3))
+
+    # Advancing rank 1 past rank 0 makes rank 0 the new minimum (3).
+    self.state.advance_rank(1, 5)
+    self.assertFalse(self.state.has_rank_without_response_before(3))
+    self.assertTrue(self.state.has_rank_without_response_before(4))
+
 
 class PendingRequestsTest(seed_test_utils.RepeatableTest):
   """Tests for the pending cluster parts that the pending requests form."""
@@ -979,6 +1011,22 @@ class RejectedClusterPartTest(seed_test_utils.RepeatableTest):
 
     self.assertEqual(part.num_claimed_process_groups, 1)
     self.assertCountEqual(part.ranks_without_response(), [0, 1])
+
+  def test_add_claim_with_smaller_end_keeps_open_max_end(self) -> None:
+    g01 = _ProcessGroupState(ProcessGroupId([0, 1]))
+    part = _RejectedClusterPart()
+    part.add_claim(g01, 2, 4)
+    part.add_claim(g01, 0, 1)
+
+    g01.advance_rank(0, 1)
+    g01.advance_rank(1, 1)
+    # Ranks reached 1, but still lack collectives [2, 4).
+    self.assertTrue(part.is_open())
+    self.assertCountEqual(part.ranks_without_response(), [0, 1])
+
+    g01.advance_rank(0, 4)
+    g01.advance_rank(1, 4)
+    self.assertFalse(part.is_open())
 
 
 class RejectionHistoryTest(seed_test_utils.RepeatableTest):
