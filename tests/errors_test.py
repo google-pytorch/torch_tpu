@@ -34438,5 +34438,52 @@ class LinearCrossEntropyErrorTest(et.ErrorTestBase):
       loss.sum().backward()
 
 
+class AssociativeScanErrorTest(et.ErrorTestBase):
+
+  def test_associative_scan_pointwise_multi_input_validation(self):
+    device = et.device()
+    len1 = torch.ones((1, 2), dtype=torch.float32, device=device)
+    len4 = torch.ones((4, 2), dtype=torch.float32, device=device)
+    combine_fn = lambda x, y: (x[0] + y[0], x[1] + y[1])
+
+    with self.subTest("pointwise_mismatched_scan_dim_len"):
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""All xs leaves must have the same scan dimension size""",
+      ):
+        torch._higher_order_ops.associative_scan(
+            combine_fn,
+            (len1, len4),
+            dim=0,
+            combine_mode="pointwise",
+        )
+
+    with self.subTest("pointwise_mixed_rank_negative_dim"):
+      rank3 = torch.ones((2, 4, 2), dtype=torch.float32, device=device)
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""All xs leaves must have the same number of dimensions when dim is negative""",
+      ):
+        torch._higher_order_ops.associative_scan(
+            combine_fn,
+            (len4, rank3),
+            dim=-2,
+            combine_mode="pointwise",
+        )
+
+    with self.subTest("pointwise_rank_too_small_non_negative_dim"):
+      rank1 = torch.ones((2,), dtype=torch.float32, device=device)
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""All xs leaves must have at least 'dim + 1' dimensions""",
+      ):
+        torch._higher_order_ops.associative_scan(
+            combine_fn,
+            (len4, rank1),
+            dim=1,
+            combine_mode="pointwise",
+        )
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)

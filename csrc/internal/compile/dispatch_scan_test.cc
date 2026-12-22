@@ -75,7 +75,6 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
-#include "xla/mlir/utils/error_util.h"
 
 namespace torch_tpu {
 namespace {
@@ -2240,6 +2239,68 @@ TEST_F(DispatchScanTest, ReverseAssociativeScanRejectsNarrowCarryResult) {
                                  "int32")));
   MaybeCheckErrorMessageFormatOrDie(status.message(), __FILE__, __LINE__,
                                     __func__);
+}
+
+TEST_F(DispatchScanTest, AssociativeScanValidatesMultiInputRanksAndLengths) {
+  const std::shared_ptr<ContextedModule> body_module =
+      CreateBodyModule(kAssociativeMambaSsmCombineMlir);
+  const at::Tensor len1 = MakePlaceholderI32({1, 3});
+  const at::Tensor len4 = MakePlaceholderI32({4, 3});
+  const at::Tensor len2 = MakePlaceholderI32({2, 3});
+  const at::Tensor scalar = MakePlaceholderI32({});
+  const at::Tensor rank3 = MakePlaceholderI32({2, 4, 3});
+
+  // Input 0 of rank 0.
+  EXPECT_THAT(
+      [&] {
+        (void)PyCreateAssociativeScanOp({scalar, len4}, body_module,
+                                        ScanDirection::kForward, /*dim=*/0,
+                                        /*num_scan_inputs=*/2);
+      },
+      ThrowsTtError(
+          HasSubstr("expected scannable input 0 to have rank >= 1, got 0")));
+
+  // Input 1 with rank <= canonical_dim for non-negative dim.
+  const at::Tensor rank1 = MakePlaceholderI32({3});
+  EXPECT_THAT(
+      [&] {
+        (void)PyCreateAssociativeScanOp({len4, rank1}, body_module,
+                                        ScanDirection::kForward, /*dim=*/1,
+                                        /*num_scan_inputs=*/2);
+      },
+      ThrowsTtError(
+          HasSubstr("expected scannable input 1 to have rank > 1, got 1")));
+
+  // Mixed ranks with negative dim.
+  EXPECT_THAT(
+      [&] {
+        (void)PyCreateAssociativeScanOp({len4, rank3}, body_module,
+                                        ScanDirection::kForward, /*dim=*/-2,
+                                        /*num_scan_inputs=*/2);
+      },
+      ThrowsTtError(HasSubstr(
+          "expected scannable input 1 to have rank 2 when dim is negative "
+          "(matching input 0), got 3")));
+
+  // Mismatched scan-dim length, including [len=1, len=4].
+  EXPECT_THAT(
+      [&] {
+        (void)PyCreateAssociativeScanOp({len1, len4}, body_module,
+                                        ScanDirection::kForward, /*dim=*/0,
+                                        /*num_scan_inputs=*/2);
+      },
+      ThrowsTtError(HasSubstr(
+          "expected scannable input 1 to have size 1 along the scan dimension "
+          "(matching input 0), got 4")));
+  EXPECT_THAT(
+      [&] {
+        (void)PyCreateAssociativeScanOp({len4, len2}, body_module,
+                                        ScanDirection::kForward, /*dim=*/0,
+                                        /*num_scan_inputs=*/2);
+      },
+      ThrowsTtError(HasSubstr(
+          "expected scannable input 1 to have size 4 along the scan dimension "
+          "(matching input 0), got 2")));
 }
 
 }  // namespace
