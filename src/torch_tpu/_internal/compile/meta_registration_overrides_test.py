@@ -19,6 +19,7 @@ import warnings as py_warnings
 from absl.testing import absltest
 import torch
 from torch import _decomp
+from torch._dynamo import source as dynamo_source
 from torch._subclasses import fake_tensor
 from torch.fx.experimental import symbolic_shapes
 from torch_tpu._internal import warnings as tt_warning_types
@@ -453,6 +454,250 @@ class MetaRegistrationOverridesTest(seed_test_utils.RepeatableTest):
       cpu_out = op(torch.empty((4,), device="cpu"))
       self.assertEqual(tpu_out.shape, (19,))
       self.assertEqual(cpu_out.shape, (18,))
+
+  def test_baddbmm_dtype_static_and_out(self):
+    meta_registration_overrides.register()
+    dtype_cases = (
+        (torch.bfloat16, torch.bfloat16, torch.float32),
+        (torch.bfloat16, torch.float32, torch.float32),
+        (torch.float16, torch.float16, torch.float32),
+        (torch.float16, torch.float32, torch.float32),
+        (torch.bfloat16, torch.bfloat16, torch.bfloat16),
+    )
+    # Sweep dtypes on a representative non-zero scale/shape, then sweep
+    # self_shapes, beta=0 scaling, and zero-element out= resizing on one dtype.
+    cases = [
+        (mat_dtype, self_dtype, out_dtype, (2, 3, 5), 2.0, 0.5, (2, 3, 5))
+        for mat_dtype, self_dtype, out_dtype in dtype_cases
+    ]
+    cases.extend(
+        (torch.bfloat16, torch.bfloat16, torch.float32, shape, 1, 1, (2, 3, 5))
+        for shape in ((1, 3, 5), (2, 1, 5), (5,))
+    )
+    cases.extend([
+        (
+            torch.bfloat16,
+            torch.bfloat16,
+            torch.float32,
+            (2, 3, 5),
+            0,
+            2.0,
+            (2, 3, 5),
+        ),
+        (
+            torch.bfloat16,
+            torch.bfloat16,
+            torch.float32,
+            (2, 3, 5),
+            1,
+            1,
+            (0,),
+        ),
+    ])
+
+    with fake_tensor.FakeTensorMode():
+      for (
+          mat_dtype,
+          self_dtype,
+          out_dtype,
+          self_shape,
+          beta,
+          alpha,
+          out_shape,
+      ) in cases:
+        with self.subTest(
+            mat_dtype=mat_dtype,
+            self_dtype=self_dtype,
+            out_dtype=out_dtype,
+            self_shape=self_shape,
+            beta=beta,
+            alpha=alpha,
+            out_shape=out_shape,
+        ):
+          b1 = torch.empty((2, 3, 4), dtype=mat_dtype, device="tpu")
+          b2 = torch.empty((2, 4, 5), dtype=mat_dtype, device="tpu")
+          self_t = torch.empty(self_shape, dtype=self_dtype, device="tpu")
+          res = torch.ops.aten.baddbmm.dtype(
+              self_t, b1, b2, out_dtype, beta=beta, alpha=alpha
+          )
+          self.assertEqual(res.shape, (2, 3, 5))
+          self.assertEqual(res.dtype, out_dtype)
+          self.assertEqual(res.device.type, "tpu")
+          self.assertTrue(res.is_contiguous())
+
+          out_buf = torch.empty(out_shape, dtype=out_dtype, device="tpu")
+          returned = torch.ops.aten.baddbmm.dtype_out(
+              self_t,
+              b1,
+              b2,
+              out_dtype,
+              beta=beta,
+              alpha=alpha,
+              out=out_buf,
+          )
+          self.assertIs(returned, out_buf)
+          self.assertEqual(out_buf.shape, (2, 3, 5))
+          self.assertEqual(out_buf.dtype, out_dtype)
+
+      # Default beta/alpha, non-contiguous self, and rejecting wider self.
+      b1 = torch.empty((2, 3, 4), dtype=torch.bfloat16, device="tpu")
+      b2 = torch.empty((2, 4, 5), dtype=torch.bfloat16, device="tpu")
+      strided_self = torch.empty(
+          (2, 5, 3), dtype=torch.float32, device="tpu"
+      ).transpose(1, 2)
+      default_res = torch.ops.aten.baddbmm.dtype(
+          strided_self, b1, b2, torch.float32
+      )
+      self.assertEqual(default_res.shape, (2, 3, 5))
+      self.assertEqual(default_res.dtype, torch.float32)
+      self.assertTrue(default_res.is_contiguous())
+
+      wider_self = torch.empty((4, 3, 5), dtype=torch.float32, device="tpu")
+      with self.assertRaisesRegex(RuntimeError, "expand"):
+        torch.ops.aten.baddbmm.dtype(wider_self, b1, b2, torch.float32)
+
+    # Direct Meta dispatch outside FakeTensorMode.
+    meta_self = torch.empty((1, 3, 5), dtype=torch.bfloat16, device="meta")
+    meta_b1 = torch.empty((2, 3, 4), dtype=torch.bfloat16, device="meta")
+    meta_b2 = torch.empty((2, 4, 5), dtype=torch.bfloat16, device="meta")
+    meta_res = torch.ops.aten.baddbmm.dtype(
+        meta_self, meta_b1, meta_b2, torch.float32, beta=0.5, alpha=2.0
+    )
+    self.assertEqual(meta_res.shape, (2, 3, 5))
+    self.assertEqual(meta_res.dtype, torch.float32)
+    meta_out = torch.empty((0,), dtype=torch.float32, device="meta")
+    meta_ret = torch.ops.aten.baddbmm.dtype_out(
+        meta_self, meta_b1, meta_b2, torch.float32, out=meta_out
+    )
+    self.assertIs(meta_ret, meta_out)
+    self.assertEqual(meta_out.shape, (2, 3, 5))
+    self.assertEqual(meta_out.dtype, torch.float32)
+
+  def test_baddbmm_dtype_symbolic_shapes(self):
+    meta_registration_overrides.register()
+    shape_env = symbolic_shapes.ShapeEnv()
+    with fake_tensor.FakeTensorMode(shape_env=shape_env):
+      b = shape_env.create_unbacked_symint()
+      m = shape_env.create_unbacked_symint()
+      k = shape_env.create_unbacked_symint()
+      n = shape_env.create_unbacked_symint()
+      b_expr, m_expr, k_expr, n_expr = (
+          b.node.expr,
+          m.node.expr,
+          k.node.expr,
+          n.node.expr,
+      )
+
+      b1 = torch.empty((b, m, k), dtype=torch.bfloat16, device="tpu")
+      b2 = torch.empty((b, k, n), dtype=torch.bfloat16, device="tpu")
+      self_cases = (
+          torch.empty((b, m, n), dtype=torch.float32, device="tpu"),
+          torch.empty((1, m, n), dtype=torch.bfloat16, device="tpu"),
+          torch.empty((n,), dtype=torch.float32, device="tpu"),
+      )
+
+      for self_t in self_cases:
+        for kwargs in (
+            {},
+            {"beta": 0, "alpha": 2.0},
+            {"beta": 0.5, "alpha": 2.0},
+        ):
+          res = torch.ops.aten.baddbmm.dtype(
+              self_t, b1, b2, torch.float32, **kwargs
+          )
+          self.assertEqual(res.dtype, torch.float32)
+          self.assertEqual(res.size(0).node.expr, b_expr)
+          self.assertEqual(res.size(1).node.expr, m_expr)
+          self.assertEqual(res.size(2).node.expr, n_expr)
+
+    for sym_expr in (b_expr, m_expr, k_expr, n_expr):
+      self.assertNotIn(sym_expr, shape_env.replacements)
+
+    # Test `dtype_out` (both pre-sized and zero-element `out=` resizing) with
+    # backed SymInts: on PyTorch 2.11, `copy_` inside `out_wrapper._safe_copy_out`
+    # guards `Eq(dim, 1)` and raises `GuardOnDataDependentSymNode` on unbacked
+    # SymInts.
+    backed_env = symbolic_shapes.ShapeEnv(duck_shape=False)
+    with fake_tensor.FakeTensorMode(shape_env=backed_env):
+      s_b, s_m, s_k, s_n = (
+          backed_env.create_symintnode(
+              backed_env.create_symbol(
+                  val, source=dynamo_source.LocalSource(name)
+              ),
+              hint=val,
+          )
+          for name, val in (("b", 2), ("m", 3), ("k", 4), ("n", 5))
+      )
+      b1 = torch.empty((s_b, s_m, s_k), dtype=torch.bfloat16, device="tpu")
+      b2 = torch.empty((s_b, s_k, s_n), dtype=torch.bfloat16, device="tpu")
+      self_t = torch.empty((1, s_m, s_n), dtype=torch.float32, device="tpu")
+      for out_shape in ((s_b, s_m, s_n), (0,)):
+        out_buf = torch.empty(out_shape, dtype=torch.float32, device="tpu")
+        returned = torch.ops.aten.baddbmm.dtype_out(
+            self_t, b1, b2, torch.float32, beta=0.5, alpha=2.0, out=out_buf
+        )
+        self.assertIs(returned, out_buf)
+        self.assertEqual(out_buf.dtype, torch.float32)
+        self.assertEqual(out_buf.size(0).node.expr, s_b.node.expr)
+        self.assertEqual(out_buf.size(1).node.expr, s_m.node.expr)
+        self.assertEqual(out_buf.size(2).node.expr, s_n.node.expr)
+
+    for sym in (s_b, s_m, s_k, s_n):
+      self.assertNotIn(sym.node.expr, backed_env.replacements)
+
+  def test_bmm_dtype_symbolic_shapes(self):
+    meta_registration_overrides.register()
+    shape_env = symbolic_shapes.ShapeEnv()
+    with fake_tensor.FakeTensorMode(shape_env=shape_env):
+      b = shape_env.create_unbacked_symint()
+      m = shape_env.create_unbacked_symint()
+      k = shape_env.create_unbacked_symint()
+      n = shape_env.create_unbacked_symint()
+      b_expr, m_expr, k_expr, n_expr = (
+          b.node.expr,
+          m.node.expr,
+          k.node.expr,
+          n.node.expr,
+      )
+      b1 = torch.empty((b, m, k), dtype=torch.bfloat16, device="tpu")
+      b2 = torch.empty((b, k, n), dtype=torch.bfloat16, device="tpu")
+      res = torch.ops.aten.bmm.dtype(b1, b2, torch.float32)
+      self.assertEqual(res.dtype, torch.float32)
+      self.assertEqual(res.size(0).node.expr, b_expr)
+      self.assertEqual(res.size(1).node.expr, m_expr)
+      self.assertEqual(res.size(2).node.expr, n_expr)
+
+    for sym_expr in (b_expr, m_expr, k_expr, n_expr):
+      self.assertNotIn(sym_expr, shape_env.replacements)
+
+    # Test `bmm.dtype_out` with backed SymInts (see comment above on PyTorch
+    # 2.11 `copy_` guarding `Eq(dim, 1)` on unbacked SymInts).
+    backed_env = symbolic_shapes.ShapeEnv(duck_shape=False)
+    with fake_tensor.FakeTensorMode(shape_env=backed_env):
+      s_b, s_m, s_k, s_n = (
+          backed_env.create_symintnode(
+              backed_env.create_symbol(
+                  val, source=dynamo_source.LocalSource(name)
+              ),
+              hint=val,
+          )
+          for name, val in (("b", 2), ("m", 3), ("k", 4), ("n", 5))
+      )
+      b1 = torch.empty((s_b, s_m, s_k), dtype=torch.bfloat16, device="tpu")
+      b2 = torch.empty((s_b, s_k, s_n), dtype=torch.bfloat16, device="tpu")
+      for out_shape in ((s_b, s_m, s_n), (0,)):
+        out_buf = torch.empty(out_shape, dtype=torch.float32, device="tpu")
+        returned = torch.ops.aten.bmm.dtype_out(
+            b1, b2, torch.float32, out=out_buf
+        )
+        self.assertIs(returned, out_buf)
+        self.assertEqual(out_buf.dtype, torch.float32)
+        self.assertEqual(out_buf.size(0).node.expr, s_b.node.expr)
+        self.assertEqual(out_buf.size(1).node.expr, s_m.node.expr)
+        self.assertEqual(out_buf.size(2).node.expr, s_n.node.expr)
+
+    for sym in (s_b, s_m, s_k, s_n):
+      self.assertNotIn(sym.node.expr, backed_env.replacements)
 
 
 if __name__ == "__main__":
