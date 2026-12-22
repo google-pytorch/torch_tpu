@@ -25,3 +25,10 @@ self-hosted-runner:
     - linux-x86-n4-16
     - linux-x86-tpu7x-56-1tpu
     - linux-x86-tpu7x-224-4tpu
+
+paths:
+  # actionlint v1.7.12 predates GitHub's native Issue Fields webhook activity
+  # types (`field_added` and `field_removed`).
+  .github/workflows/sync-priority-labels.yml:
+    ignore:
+      - 'invalid activity type "field_(added|removed)" for "issues" Webhook event'
