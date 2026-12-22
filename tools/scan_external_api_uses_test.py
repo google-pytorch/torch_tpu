@@ -20,7 +20,7 @@ import subprocess
 import textwrap
 
 from absl.testing import absltest
-from torch_tpu.oss.tools import scan_external_api_uses as scanner
+from tools import scan_external_api_uses as scanner
 import yaml
 
 Category = scanner.Category
