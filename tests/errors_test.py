@@ -14703,7 +14703,7 @@ Note: this function is intended to be used with the output produced by torch.lin
     out_i32 = torch.empty(0, device=et.device(), dtype=torch.int32)
 
     with et.assert_raises_message(
-        (RuntimeError, NotImplementedError),
+        RuntimeError,
         tpu="""smooth_l1_loss(): expected the input dtype to be floating point, got int32""",
         gpu=""""smooth_l1_cuda" not implemented for 'Int'""",
     ):

@@ -41543,9 +41543,7 @@ class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
         )
         self.assertIs(res, out_tpu)
         tol = 1e-2 if dtype == torch.bfloat16 else 1e-5
-        utils.assert_close(
-            out_tpu.cpu(), out_cpu, rtol=tol, atol=tol, equal_nan=True
-        )
+        utils.assert_close(out_tpu.cpu(), out_cpu, rtol=tol, atol=tol)
 
         go_cpu = (
             torch.tensor([[1.0, -0.5, 2.0], [0.25, -1.5, 1.0]], dtype=dtype)
@@ -41566,9 +41564,7 @@ class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
             grad_input=gi_tpu,
         )
         self.assertIs(res_gi, gi_tpu)
-        utils.assert_close(
-            gi_tpu.cpu(), gi_cpu, rtol=tol, atol=tol, equal_nan=True
-        )
+        utils.assert_close(gi_tpu.cpu(), gi_cpu, rtol=tol, atol=tol)
 
   def test_smooth_l1_loss_edge_cases(self):
     # Special values: +-0.0, +-inf, NaN, boundary |x - y| == beta.
@@ -41586,7 +41582,7 @@ class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
         torch.ops.aten.smooth_l1_loss.out(
             x_cpu.to("tpu"), t_cpu.to("tpu"), 0, beta, out=out_tpu
         )
-        utils.assert_close(out_tpu.cpu(), out_cpu, equal_nan=True)
+        utils.assert_close(out_tpu.cpu(), out_cpu)
 
         gi_cpu = torch.empty(0, dtype=torch.float32)
         torch.ops.aten.smooth_l1_loss_backward.grad_input(
@@ -41601,7 +41597,7 @@ class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
             beta,
             grad_input=gi_tpu,
         )
-        utils.assert_close(gi_tpu.cpu(), gi_cpu, equal_nan=True)
+        utils.assert_close(gi_tpu.cpu(), gi_cpu)
 
     # Empty tensors for none/mean/sum (mean -> NaN, sum -> 0).
     empty_cpu = torch.empty(0, dtype=torch.float32)
@@ -41616,7 +41612,7 @@ class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
         torch.ops.aten.smooth_l1_loss.out(
             empty_tpu, empty_tpu, reduction, 1.0, out=out_tpu
         )
-        utils.assert_close(out_tpu.cpu(), out_cpu, equal_nan=True)
+        utils.assert_close(out_tpu.cpu(), out_cpu)
 
     # Broadcast backward with reduction="mean" divides by self.numel(), not the
     # broadcasted diff.numel().
