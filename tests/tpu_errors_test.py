@@ -392,6 +392,24 @@ class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
     ):
       torch.masked_scatter(t, mask, source)
 
+  @et.why_tpu_only(
+      "Bounded dynamism is a TorchTPU feature and TPU masked_scatter uses"
+      " int32 source offsets."
+  )
+  def test_masked_scatter_bounded_input_too_large(self):
+    """Tests masked_scatter_ rejects a bounded upper bound larger than int32."""
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      t = torch.empty(16, 65536, device=et.device(), dtype=torch.float32)
+      dynamism.mark_dynamic(t, 0, 2, 32768)
+      mask = torch.zeros(1, device=et.device(), dtype=torch.bool)
+      source = torch.ones(1, device=et.device(), dtype=torch.float32)
+
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""masked_scatter_(): expected the input upper-bound shape to contain at most 2147483647 elements because masked_scatter_ uses int32 source offsets, got [32768, 65536]""",
+      ):
+        torch.masked_scatter(t, mask, source).cpu()
+
   @et.why_tpu_only("For testing TPU op dispatching.")
   def test_prod_with_op_dispatch_failure(self):
     """Tests that prod() bubbles up errors in op dispatching."""

@@ -605,7 +605,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # BroadcastIfNeeded (op_builder_utils.cc).
         "linalg.svd": {EAGER, COMPILE},
         "linalg.svdvals": ALL_MODES,
-        "masked_scatter": {EAGER},
         "multinomial": {EAGER},
         "nn.functional.nll_loss": {COMPILE_GRAD},
     },
@@ -642,8 +641,6 @@ DYNAMISM_DENY_LISTS: DenyList = {
         # SliceOp::build fails return type inference on bounded hidden slices.
         # Aborts the test process.
         "lstm.input": ALL_MODES,
-        # Calls getNumElements() on bounded operands. Aborts the test process.
-        "masked_scatter": {COMPILE, COMPILE_GRAD},
         # Backward pass calls local_scalar_dense on a placeholder tensor.
         "mean": {COMPILE_GRAD},
         # PropagateBoundedDynamism fails MarkDynamic when pooling reduces a
@@ -757,6 +754,7 @@ DYNAMISM_DENY_LISTS: DenyList = {
         "logical_and": {COMPILE},
         "lt": {COMPILE},
         "masked_fill": {COMPILE, COMPILE_GRAD},
+        "masked_scatter": {COMPILE, COMPILE_GRAD},
         "max": {COMPILE},
         "min": {COMPILE},
         "native_dropout_backward": {COMPILE, COMPILE_GRAD},

@@ -628,6 +628,34 @@ def _patch_lu_unpack_meta() -> None:
   # pylint: enable=protected-access
 
 
+def _masked_scatter_inplace_meta(
+    self: torch.Tensor, mask: torch.Tensor, source: torch.Tensor
+) -> torch.Tensor:
+  """Meta kernel for `aten.masked_scatter_` that also checks mask broadcast.
+
+  Applied across all devices (not just TPU) because validating that `mask`
+  broadcasts into `self` matches upstream C++ `expand_inplace` semantics and
+  `FakeTensor` dimension-coupling discovery runs on CPU tensors.
+  """
+  # pylint: disable=protected-access
+  out = _meta_registrations.meta_masked_scatter_(self, mask, source)
+  _meta_registrations.check_inplace_broadcast(self.shape, mask.shape)
+  return out
+  # pylint: enable=protected-access
+
+
+# TODO(htian): Remove once upstream PyTorch's `meta_masked_scatter_` calls
+# `check_inplace_broadcast(self.shape, mask.shape)` (matching
+# `meta_masked_fill_`).
+def _patch_masked_scatter_inplace_meta() -> None:
+  """Patches the `aten.masked_scatter_` Meta kernel to check mask broadcast."""
+  # pylint: disable=protected-access
+  if not hasattr(_meta_registrations, "meta_masked_scatter_"):
+    return
+  register_meta_override("masked_scatter_", _masked_scatter_inplace_meta)
+  # pylint: enable=protected-access
+
+
 @decompositions.out_wrapper("Q", "R")
 def _linalg_qr_meta(
     A: torch.Tensor,  # pylint: disable=invalid-name
@@ -971,6 +999,7 @@ def register() -> None:
   _patch_bmm_dtype_meta()
   _patch_fused_dropout_meta()
   _patch_lu_unpack_meta()
+  _patch_masked_scatter_inplace_meta()
   _patch_linalg_qr_meta()
   _patch_fft_meta(meta_lib)
   _patch_quantize_tensor_meta()

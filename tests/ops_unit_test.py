@@ -38037,6 +38037,127 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
     self.assertIn("tensor<2048x64xf32>", mlir_text)
     self.assertNotIn("tensor<131072x1xf32>", mlir_text)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="aligned_rank2_source",
+          source_shape=(10, 64),
+          expected_substrings=(
+              "stablehlo.gather",
+              "slice_sizes = array<i64: 1, 64>",
+              "#stablehlo.bounds<256>",
+          ),
+          unexpected_substrings=("#stablehlo.bounds<16384>",),
+      ),
+      dict(
+          testcase_name="aligned_rank2_expanded_mask",
+          source_shape=(10, 64),
+          expand_mask=True,
+          expected_substrings=(
+              "stablehlo.gather",
+              "slice_sizes = array<i64: 1, 64>",
+              "#stablehlo.bounds<256>",
+          ),
+          unexpected_substrings=("#stablehlo.bounds<16384>",),
+      ),
+      dict(
+          testcase_name="aligned_rank3_source",
+          source_shape=(10, 8, 8),
+          expected_substrings=(
+              "stablehlo.gather",
+              "slice_sizes = array<i64: 1, 64>",
+              "#stablehlo.bounds<256>",
+          ),
+          unexpected_substrings=("#stablehlo.bounds<16384>",),
+      ),
+      dict(
+          testcase_name="unaligned_source",
+          source_shape=(20, 10),
+          expected_substrings=(
+              "stablehlo.gather",
+              "slice_sizes = array<i64: 1, 1>",
+              "#stablehlo.bounds<16384>",
+          ),
+          unexpected_substrings=("#stablehlo.bounds<256>",),
+      ),
+  )
+  def test_masked_scatter_dynamic_broadcast_mask_lowers_to_row_gather(
+      self,
+      source_shape: tuple[int, ...],
+      expected_substrings: tuple[str, ...],
+      unexpected_substrings: tuple[str, ...],
+      expand_mask: bool = False,
+  ):
+    """Static trailing size-1 mask dims fold into rows when source aligns."""
+    seq_len = 128 if expand_mask else 16
+    base = torch.zeros(2, seq_len, 64, device="cpu").to("tpu")
+    mask = torch.zeros(2, seq_len, 1, dtype=torch.bool, device="cpu").to("tpu")
+    source = torch.ones(source_shape, device="cpu").to("tpu")
+    extra_inputs = []
+    if expand_mask:
+      extra_inputs = [
+          torch.tensor(2, dtype=torch.int32, device="tpu"),
+          torch.tensor(16, dtype=torch.int32, device="tpu"),
+          torch.tensor(64, dtype=torch.int32, device="tpu"),
+      ]
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      dynamism.mark_dynamic(base, 1, 2, 128)
+      dynamism.mark_dynamic(mask, 1, 2, 128)
+      dynamism.mark_dynamic(source, 0, 2, 64)
+      scatter_mask = mask
+      if expand_mask:
+        scatter_mask = torch.ops.tpu._dynamic_broadcast(
+            mask, extra_inputs, [0, 1, 2], [2, 128, 64], [False, True, False]
+        )
+      result = torch.masked_scatter(base, scatter_mask, source)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir(
+            [result], [base, mask, source, *extra_inputs]
+        )
+    )
+    for expected in expected_substrings:
+      self.assertIn(expected, mlir_text)
+    for unexpected in unexpected_substrings:
+      self.assertNotIn(unexpected, mlir_text)
+
+  @oss_utils.skip_if_libtpu_version(
+      lambda v: v < (0, 0, 54),
+      "Requires libtpu >= 0.0.54 for 1-byte multi-dim dynamic layouts.",
+  )
+  @parameterized.named_parameters(
+      dict(testcase_name="aligned_rank2_source", source_shape=(10, 64)),
+      dict(
+          testcase_name="aligned_rank2_expanded_mask",
+          source_shape=(10, 64),
+          expand_mask=True,
+      ),
+      dict(testcase_name="aligned_rank3_source", source_shape=(10, 8, 8)),
+      dict(testcase_name="unaligned_source", source_shape=(20, 10)),
+  )
+  def test_masked_scatter_dynamic_broadcast_mask_numerics(
+      self, source_shape: tuple[int, ...], expand_mask: bool = False
+  ):
+    """Compiled dynamic broadcast mask matches CPU for aligned and unaligned sources."""
+    base_cpu = torch.randn(2, 16, 64, dtype=torch.float32)
+    mask_cpu = torch.zeros(2, 16, 1, dtype=torch.bool)
+    mask_cpu[0, 1, 0] = True
+    mask_cpu[0, 7, 0] = True
+    mask_cpu[1, 12, 0] = True
+    source_cpu = torch.randn(source_shape, dtype=torch.float32) + 5.0
+
+    def fn(x: torch.Tensor, m: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+      return torch.masked_scatter(x, m.expand_as(x) if expand_mask else m, s)
+
+    base = base_cpu.to("tpu")
+    mask = mask_cpu.to("tpu")
+    source = source_cpu.to("tpu")
+    torch._dynamo.mark_dynamic(base, 1, min=2, max=128)
+    torch._dynamo.mark_dynamic(mask, 1, min=2, max=128)
+    torch._dynamo.mark_dynamic(source, 0, min=2, max=64)
+    compiled = torch.compile(fn, backend="tpu", dynamic=None)
+    utils.assert_close(
+        compiled(base, mask, source).cpu(), fn(base_cpu, mask_cpu, source_cpu)
+    )
+
   def test_masked_scatter_elementwise_mask_lowers_to_element_gather(self):
     """A mask with no broadcast trailing dimension stays element-wise.
 
