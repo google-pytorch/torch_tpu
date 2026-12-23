@@ -29,6 +29,7 @@ from typing import Any
 from absl import flags
 from absl.testing import absltest
 import torch
+from torch._subclasses import fake_impls
 from torch.nn import attention
 from torch_tpu._internal.utils import test_utils
 from tests import op_testing
@@ -1656,6 +1657,15 @@ if test_utils.get_torch_version() < (2, 17, 0):
           "TorchTPU's autograd pins all input and hidden dims"
       ),
   })
+if (
+    torch.ops.aten._ctc_loss.Tensor  # pylint: disable=protected-access
+    in fake_impls.op_implementations_dict
+):
+  # pytorch/pytorch#203983 added a fake impl for `_ctc_loss.Tensor`, so the
+  # symbolic-shape check now reaches TorchTPU's eager kernel with FakeTensors.
+  SYMBOLIC_SHAPES_KNOWN_FAILURES["nn.functional.ctc_loss"] = (
+      "TorchTPU's ctc_loss has no FakeTensor/symbolic-shape support"
+  )
 
 
 def _if_tpu_vs_gpu_compiled(true_value: Any, false_value: Any) -> Any:
@@ -6602,6 +6612,11 @@ class TestOps(op_testing.OpInfoTestBase):
   @op_testing.unimplemented_on_tpu
   def test_tile(self):
     self.do_test_op("tile")
+
+  @op_testing.min_torch_version((2, 17), require_opinfo="_to_dtype_rounded")
+  @op_testing.unimplemented_on_tpu
+  def test_to_dtype_rounded(self):
+    self.do_test_op("_to_dtype_rounded")
 
   @op_testing.unimplemented_on_tpu
   def test_to_sparse(self):

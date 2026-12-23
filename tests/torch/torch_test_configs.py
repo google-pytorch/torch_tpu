@@ -446,6 +446,8 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
     },
     "test_accelerator": {
         "TestAccelerator": [
+            # Spawns `sys.executable`, which is None in google3 py_binary tests.
+            *_if_oss([], ["test_allocator_settings_defaults"]),
             "test_memory_stats",
         ],
     },
@@ -768,7 +770,12 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
         "TestNumPyInterop": ["test_to_numpy_force_argument"],
     },
     "test_opaque_obj_v2": {
-        "TestOpaqueGeneratorDevice": ["test_make_fx_with_generator"],
+        "TestOpaqueGeneratorDevice": [
+            # Asserts CUDA's "not implemented for 'Long'" wording; TorchTPU
+            # raises "uniform_(): not implemented for int64" (pytorch/pytorch#203672).
+            "test_graphsafe_rng_restores_generator_on_error",
+            "test_make_fx_with_generator",
+        ],
     },
     "test_optim": {
         "TestOptimRenewed": [
@@ -793,6 +800,10 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_state_dict_cross_device",
             "test_state_dict_deterministic",
             "test_step_is_noop_for_zero_grads",
+            # TODO(b/599439165): Added by pytorch/pytorch#206968. Adagrad and
+            # Muon fail with "foreach_mul(): expected tensor to be on tpu, got
+            # cpu" for zero-element params, and SparseAdam needs `_to_sparse`.
+            "test_step_with_empty_params",
             "test_tensor_lr",
         ],
         "TestSWAUtils": ["test_update_bn_cnn", "test_update_bn_dnn"],

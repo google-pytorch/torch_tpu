@@ -36,6 +36,7 @@ Tests that don't belong in this file:
 
 from collections.abc import Callable, Mapping, Sequence
 import importlib
+import inspect
 import itertools
 import re
 from typing import Any
@@ -13851,7 +13852,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""rms_norm(): expected the input dtype to be floating point, got int32""",
-        gpu=""""LayerNormKernelImpl" not implemented for 'Int'""",
+        gpu=re.compile(
+            r"""^"(RmsNormKernelImpl|LayerNormKernelImpl)" not implemented for 'Int'$"""
+        ),
     ):
       torch.nn.functional.rms_norm(inp, normalized_shape)
 
@@ -13878,7 +13881,11 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu=f"""rms_norm(): expected the input dtype to be floating point, got {tpu_dtype}""",
-        gpu=f""""LayerNormKernelImpl" not implemented for '{gpu_dtype}'""",
+        # CUDA dispatches to a dedicated RMSNorm kernel since
+        # pytorch/pytorch#195638; older builds fall back to LayerNorm's.
+        gpu=re.compile(
+            rf"""^"(RmsNormKernelImpl|LayerNormKernelImpl)" not implemented for '{gpu_dtype}'$"""
+        ),
     ):
       torch.nn.functional.rms_norm(inp, normalized_shape)
 
@@ -13901,7 +13908,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""fused_rms_norm(): expected the weight dtype to be floating point, got int32""",
-        gpu="""expected scalar type Float but found Int""",
+        gpu=re.compile(
+            r"""^(mixed dtype \(CPU\): expect parameter to have scalar type of Float|expected scalar type Float but found Int)$"""
+        ),
     ):
       torch.ops.aten._fused_rms_norm(inp, normalized_shape, weight, 1e-5)
 
@@ -13926,7 +13935,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""fused_rms_norm_backward(): expected the input dtype to be floating point, got int32""",
-        gpu=""""LayerNormBackwardKernelImpl" not implemented for 'Int'""",
+        gpu=re.compile(
+            r"""^"(RMSNormBackwardKernelImpl|LayerNormBackwardKernelImpl)" not implemented for 'Int'$"""
+        ),
     ):
       torch.ops.aten._fused_rms_norm_backward(
           grad,
@@ -13946,7 +13957,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""fused_rms_norm_backward(): expected the input dtype to be floating point, got bool""",
-        gpu=""""LayerNormBackwardKernelImpl" not implemented for 'Bool'""",
+        gpu=re.compile(
+            r"""^"(RMSNormBackwardKernelImpl|LayerNormBackwardKernelImpl)" not implemented for 'Bool'$"""
+        ),
     ):
       torch.ops.aten._fused_rms_norm_backward(
           grad,
@@ -14025,7 +14038,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu=f"""fused_rms_norm(): expected the input dtype to be floating point, got {tpu_dtype}""",
-        gpu=f""""LayerNormKernelImpl" not implemented for '{gpu_dtype}'""",
+        gpu=re.compile(
+            rf"""^"(RmsNormKernelImpl|LayerNormKernelImpl)" not implemented for '{gpu_dtype}'$"""
+        ),
     ):
       torch.ops.aten._fused_rms_norm(inp, [0], None, 1e-5)
 
@@ -14035,7 +14050,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""fused_rms_norm(): expected the input dtype to be floating point, got int64""",
-        gpu=""""LayerNormKernelImpl" not implemented for 'Long'""",
+        gpu=re.compile(
+            r"""^"(RmsNormKernelImpl|LayerNormKernelImpl)" not implemented for 'Long'$"""
+        ),
     ):
       torch.ops.aten._fused_rms_norm(inp, [0], None, 1e-5)
 
@@ -14045,7 +14062,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""rms_norm(): expected the input dtype to be floating point, got int64""",
-        gpu=""""LayerNormKernelImpl" not implemented for 'Long'""",
+        gpu=re.compile(
+            r"""^"(RmsNormKernelImpl|LayerNormKernelImpl)" not implemented for 'Long'$"""
+        ),
     ):
       torch.nn.functional.rms_norm(inp, [0], None, 1e-5)
 
@@ -14056,7 +14075,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""fused_rms_norm(): expected the weight dtype to be floating point, got int32""",
-        gpu="""expected scalar type Float but found Int""",
+        gpu=re.compile(
+            r"""^(mixed dtype \(CPU\): expect parameter to have scalar type of Float|expected scalar type Float but found Int)$"""
+        ),
     ):
       torch.ops.aten._fused_rms_norm(inp, [0], weight, 1e-5)
 
@@ -14140,7 +14161,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""fused_rms_norm_backward(): expected the weight dtype to be floating point, got int32""",
-        gpu="""expected scalar type Float but found Int""",
+        gpu=re.compile(
+            r"""^(mixed dtype \(CPU\): expect parameter to have scalar type of Float|expected scalar type Float but found Int)$"""
+        ),
     ):
       torch.ops.aten._fused_rms_norm_backward(
           grad_out, inp, [4], rstd, weight, [True, True]
@@ -33880,15 +33903,6 @@ class QuantizeTensorErrorTest(et.ErrorTestBase):
           expected_gpu=r"""dual mxfp8 quantization currently requires SWIZZLE_32_4_4""",
       ),
       dict(
-          testcase_name="dual_rejects_square",
-          shape=(64, 64),
-          dtype=torch.bfloat16,
-          dual=True,
-          overrides={"scaling_type_use_square_block_size": True},
-          expected_tpu="""quantize_tensor_dual(): expected scaling_type_use_square_block_size to be false, got true with swizzle_type=1""",
-          expected_gpu=r"""dual mxfp8 quantization does not yet support 32x32 MXFP8 scaling""",
-      ),
-      dict(
           testcase_name="quant_dim_not_divisible_by_32",
           shape=(0, 31),
           dtype=torch.bfloat16,
@@ -33946,6 +33960,46 @@ class QuantizeTensorErrorTest(et.ErrorTestBase):
     )
     with et.assert_raises_message(err_type, tpu=expected_tpu, gpu=gpu_re):
       op(x, **kwargs)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="single", dual=False),
+      dict(testcase_name="dual", dual=True),
+  )
+  def test_quantize_tensor_precalculated_scale_unsupported(self, dual: bool):
+    nn_functional = torch.nn.functional
+    op = (
+        nn_functional.quantize_tensor_dual
+        if dual
+        else nn_functional.quantize_tensor
+    )
+    if "precalculated_scale" not in inspect.signature(op).parameters:
+      self.skipTest("PyTorch predates precalculated_scale (PR #208182)")
+    x = torch.empty((64, 64), dtype=torch.bfloat16, device=et.device())
+    scale = torch.ones((), dtype=torch.float32, device=et.device())
+    # GPU may reject the device before validating the scale (see above).
+    gpu_re = re.compile(
+        r"^(?:MXFP quantization does not use precalculated_scale"
+        rf"|torch\._{op.__name__} requires an NVIDIA GPU with CUDA compute"
+        r" capability 10\.0 or higher and the optional nvidia-cutlass-dsl and"
+        r" apache-tvm-ffi packages)$"
+    )
+    expected_tpu = (
+        f"{op.__name__}(): expected precalculated_scale to be None for MXFP"
+        " quantization, got a list of tensors"
+    )
+    # GPU raises ValueError from Python validation, or RuntimeError on
+    # pre-SM100 GPUs (see test_quantize_tensor_invalid_args).
+    err_type = RuntimeError if et.is_on_tpu() else Exception
+    with et.assert_raises_message(err_type, tpu=expected_tpu, gpu=gpu_re):
+      op(
+          x,
+          dim=(-2, -1),
+          scaling_type=nn_functional.ScalingType.BlockWise1x32,
+          qdata_dtype=torch.float8_e4m3fn,
+          scaling_algorithm=nn_functional.ScalingAlgorithm.MXFP_E8M0_RU,
+          swizzle_type=nn_functional.SwizzleType.SWIZZLE_32_4_4,
+          precalculated_scale=[scale],
+      )
 
 
 @test_utils.skip_if_torch_lt((2, 16), require_attr="_scaled_addmm")

@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <numeric>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,9 @@
 #include "ATen/ceil_div.h"
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
+#include "ATen/core/dispatch/Dispatcher.h"
+#include "ATen/core/ivalue.h"
+#include "ATen/core/stack.h"
 #include "absl/algorithm/container.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -212,7 +216,8 @@ absl::StatusOr<QuantizePlan> ValidateAndPlanQuantize(
     const at::Tensor& input, const at::IntArrayRef dim,
     const int64_t scaling_type, const at::ScalarType qdata_dtype,
     const int64_t scaling_algorithm, const int64_t swizzle_type,
-    const bool scaling_type_use_square_block_size, const QuantizeMode mode) {
+    const bool scaling_type_use_square_block_size,
+    const std::string_view precalculated_scale_arg, const QuantizeMode mode) {
   const at::ScalarType input_dtype = input.scalar_type();
   TT_RET_CHECK(input_dtype == at::kFloat || input_dtype == at::kHalf ||
                    input_dtype == at::kBFloat16,
@@ -238,6 +243,21 @@ absl::StatusOr<QuantizePlan> ValidateAndPlanQuantize(
                       ValidateAndNormalizeQuantizeAxes(input.dim(), dim));
   TT_RETURN_IF_ERROR(ValidateQuantizeModeAndSwizzle(
       swizzle_type, scaling_type_use_square_block_size, mode));
+  // Only reachable through the post-#208182 schemas (see the header). A 2.16
+  // build can still hit it when the OSS 2.16 wheel glue runs on a newer
+  // PyTorch, but no 2.16 test can reach it.
+  // TODO(b/599494065): Drop the branching once all pins include #208182.
+#if TT_TORCH_VERSION_GE(2, 17)
+  TT_RET_CHECK(precalculated_scale_arg.empty(), error::kInvalidArgument)
+      << "expected " << precalculated_scale_arg
+      << " to be None for MXFP quantization, got a list of tensors";
+#else
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=only reachable with a post-#208182
+                 // PyTorch runtime.
+      precalculated_scale_arg.empty(), error::kInvalidArgument)
+      << "expected " << precalculated_scale_arg
+      << " to be None for MXFP quantization, got a list of tensors";
+#endif  // TT_TORCH_VERSION_GE(2, 17)
 
   TT_RET_CHECK(input.size(quant_axis) % kMxfp8BlockSize == 0,
                error::kInvalidArgument)
@@ -639,13 +659,15 @@ absl::StatusOr<std::vector<at::Tensor>> QuantizeTensorImpl(
     const at::Tensor& input, const at::IntArrayRef dim,
     const int64_t scaling_type, const at::ScalarType qdata_dtype,
     const int64_t scaling_algorithm, const int64_t swizzle_type,
-    const bool scaling_type_use_square_block_size, const QuantizeMode mode,
+    const bool scaling_type_use_square_block_size,
+    const std::string_view precalculated_scale_arg, const QuantizeMode mode,
     OpParamCacheKeys param_keys) {
   TT_ASSIGN_OR_RETURN(
       const QuantizePlan plan,
       ValidateAndPlanQuantize(input, dim, scaling_type, qdata_dtype,
                               scaling_algorithm, swizzle_type,
-                              scaling_type_use_square_block_size, mode));
+                              scaling_type_use_square_block_size,
+                              precalculated_scale_arg, mode));
 
   const int64_t m_dim = input.size(plan.row_axis);
   const int64_t k_dim = input.size(plan.quant_axis);
@@ -733,26 +755,30 @@ absl::StatusOr<std::vector<at::Tensor>> QuantizeTensorImpl(
   return results;
 }
 
-}  // namespace
-
+// `precalculated_scale_arg` names the first non-None `precalculated_scale`
+// argument the caller passed (empty when none); see the boxed kernels below.
 std::vector<at::Tensor> AtenQuantizeTensor(
     const at::Tensor& input, const at::IntArrayRef dim,
     const int64_t scaling_type, const at::ScalarType qdata_dtype,
     const int64_t scaling_algorithm, const int64_t swizzle_type,
-    const bool scaling_type_use_square_block_size) {
+    const bool scaling_type_use_square_block_size,
+    const std::string_view precalculated_scale_arg) {
   TT_KERNEL(
       OpName::kQuantizeTensor, param_keys,
       (input,
        IgnoreInCacheKey(dim, "Canonicalized into x_perm before DispatchOp"),
        scaling_type, qdata_dtype, scaling_algorithm, swizzle_type,
-       scaling_type_use_square_block_size),
+       scaling_type_use_square_block_size,
+       IgnoreInCacheKey(precalculated_scale_arg,
+                        "Must be empty; rejected by ValidateAndPlanQuantize")),
       {
         TT_ASSIGN_OR_THROW(
             std::vector<at::Tensor> results,
             QuantizeTensorImpl(input, dim, scaling_type, qdata_dtype,
                                scaling_algorithm, swizzle_type,
                                scaling_type_use_square_block_size,
-                               QuantizeMode::kSingle, std::move(param_keys)));
+                               precalculated_scale_arg, QuantizeMode::kSingle,
+                               std::move(param_keys)));
         return results;
       });
 }
@@ -761,22 +787,71 @@ std::vector<at::Tensor> AtenQuantizeTensorDual(
     const at::Tensor& input, const at::IntArrayRef dim,
     const int64_t scaling_type, const at::ScalarType qdata_dtype,
     const int64_t scaling_algorithm, const int64_t swizzle_type,
-    const bool scaling_type_use_square_block_size) {
+    const bool scaling_type_use_square_block_size,
+    const std::string_view precalculated_scale_arg) {
   TT_KERNEL(
       OpName::kQuantizeTensorDual, param_keys,
       (input,
        IgnoreInCacheKey(dim, "Canonicalized into x_perm before DispatchOp"),
        scaling_type, qdata_dtype, scaling_algorithm, swizzle_type,
-       scaling_type_use_square_block_size),
+       scaling_type_use_square_block_size,
+       IgnoreInCacheKey(precalculated_scale_arg,
+                        "Must be empty; rejected by ValidateAndPlanQuantize")),
       {
         TT_ASSIGN_OR_THROW(
             std::vector<at::Tensor> results,
             QuantizeTensorImpl(input, dim, scaling_type, qdata_dtype,
                                scaling_algorithm, swizzle_type,
                                scaling_type_use_square_block_size,
-                               QuantizeMode::kDual, std::move(param_keys)));
+                               precalculated_scale_arg, QuantizeMode::kDual,
+                               std::move(param_keys)));
         return results;
       });
+}
+
+using QuantizeKernelFn = std::vector<at::Tensor> (*)(const at::Tensor&,
+                                                     at::IntArrayRef, int64_t,
+                                                     at::ScalarType, int64_t,
+                                                     int64_t, bool,
+                                                     std::string_view);
+
+// Unboxes the 7 schema arguments shared by every `_quantize_tensor` variant,
+// names the first non-None trailing `precalculated_scale*` argument, calls
+// `kernel`, and pushes its outputs.
+void RunQuantizeTensorBoxed(const c10::OperatorHandle& op,
+                            torch::jit::Stack* const stack,
+                            const QuantizeKernelFn kernel) {
+  constexpr size_t kBaseArgs = 7;
+  const auto& schema_args = op.schema().arguments();
+  const size_t num_args = schema_args.size();  // 7, 8 or 9, see the header.
+  const at::ArrayRef<c10::IValue> args = torch::jit::last(*stack, num_args);
+  std::string_view precalculated_scale_arg;
+  for (size_t i = kBaseArgs; i < num_args; ++i) {
+    if (!args[i].isNone()) {
+      precalculated_scale_arg = schema_args[i].name();
+      break;
+    }
+  }
+  std::vector<at::Tensor> results =
+      kernel(args[0].toTensor(), args[1].toDimVector(), args[2].toInt(),
+             args[3].toScalarType(), args[4].toInt(), args[5].toInt(),
+             args[6].toBool(), precalculated_scale_arg);
+  torch::jit::drop(*stack, num_args);
+  torch::jit::push(*stack, std::move(results));
+}
+
+}  // namespace
+
+void AtenQuantizeTensorBoxed(const c10::OperatorHandle& op,
+                             torch::jit::Stack* const stack) {
+  TranslateTtErrorToC10Error(RunQuantizeTensorBoxed, op, stack,
+                             &AtenQuantizeTensor);
+}
+
+void AtenQuantizeTensorDualBoxed(const c10::OperatorHandle& op,
+                                 torch::jit::Stack* const stack) {
+  TranslateTtErrorToC10Error(RunQuantizeTensorBoxed, op, stack,
+                             &AtenQuantizeTensorDual);
 }
 
 }  // namespace torch_tpu

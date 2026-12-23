@@ -312,11 +312,17 @@ class NamedScopeTest(seed_test_utils.RepeatableTest):
     out = torch.compile(Outer(), backend=_capturing_backend(graphs))(x)
 
     test_utils.assert_close(out, (x + 1) * 2 - 3)
-    # The outer frame up to the call, the callee up to the break, and the
-    # callee's continuation are compiled separately; all are in the scope.
+    if torch._dynamo.config.nested_graph_breaks:  # pylint: disable=protected-access
+      # Dynamo resumes inside the callee: the outer prefix plus the callee up
+      # to the break form one graph (which also carries the module scope),
+      # and the callee's continuation another; both are in the scope.
+      expected = [{"phase", "phase/inner[Inner]"}, {"phase"}]
+    else:
+      # The outer frame up to the call, the callee up to the break, and the
+      # callee's continuation are compiled separately; all are in the scope.
+      expected = [{"phase"}, {"phase"}, {"phase"}]
     self.assertSequenceEqual(
-        [_graph_name_scopes(gm) for gm in graphs],
-        [{"phase"}, {"phase"}, {"phase"}],
+        [_graph_name_scopes(gm) for gm in graphs], expected
     )
 
   def test_compiled_name_scopes_in_forward_and_backward(self):

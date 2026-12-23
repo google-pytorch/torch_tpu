@@ -2,8 +2,8 @@
   "gcs_bucket": "torchtpu-goldens",
   "goldens": {
     "ops_test_gpu_golden0.gz": {
-      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden0.gz",
-      "sha256": "12408dca0ae5a3668fc6a17fcadacd692da5751f58b1290dd58915c745beed40"
+      "gcs_path": "ops_test/20261221_160948/ops_test_gpu_golden0.gz",
+      "sha256": "a7a3b35ac954c8591cd2a7cce918e030c77f8c108c9a52e1a452ea2a06352d8d"
     },
     "ops_test_gpu_golden1.gz": {
       "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden1.gz",
@@ -26,8 +26,8 @@
       "sha256": "a5d399feb556034127322dcd76031cadf926468597a706872b718806026d498a"
     },
     "ops_test_gpu_golden_compiled0.gz": {
-      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_compiled0.gz",
-      "sha256": "ff33ddb27674cd011900ee1cd383537a7ab4dc20065ada6582aab2f8c0dc480b"
+      "gcs_path": "ops_test/20261221_160948/ops_test_gpu_golden_compiled0.gz",
+      "sha256": "70e71c82fa42882c40b7d2ec17d33781a44373f1d9028452390ea8a88a935002"
     },
     "ops_test_gpu_golden_compiled1.gz": {
       "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_compiled1.gz",
@@ -54,8 +54,8 @@
       "sha256": "143835520b3d7e538cb3b4fea50b50082835657c97ca8bb4e6701ff4f8725eb4"
     },
     "ops_test_gpu_golden_grad0.gz": {
-      "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_grad0.gz",
-      "sha256": "c89ff568a5bf88c42368dc2cffa099a517dddba212131670ead66356f52f0c18"
+      "gcs_path": "ops_test/20261221_160948/ops_test_gpu_golden_grad0.gz",
+      "sha256": "ec0715fa568be8d5e1818663ec5c9f0b712f71b1667ea5401c00d5e40307d4ee"
     },
     "ops_test_gpu_golden_grad1.gz": {
       "gcs_path": "ops_test/20261217_115315/ops_test_gpu_golden_grad1.gz",
