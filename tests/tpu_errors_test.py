@@ -74,6 +74,7 @@ from torch_tpu._internal.compile import flex_attention as tpu_flex_attention
 from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile import torch_tpu_compiled_executable
 from torch_tpu._internal.compile import tpu_torch_compile
+from torch_tpu._internal.compile import trace_context
 from torch_tpu._internal.compile.compiler import StaticCompiler
 from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.distributed import device_utils
@@ -11951,6 +11952,49 @@ class CompiledExecutableErrorsTest(et.TpuOnlyErrorTestBase):
       tpu_torch_compile.CompiledExecutable.deserialize(
           serialized, subslice_origin=[1000, 0, 0]
       )
+
+
+class TraceContextErrorsTest(et.TpuOnlyErrorTestBase):
+
+  @et.why_tpu_only("trace_context is a TPU-specific compilation API.")
+  def test_trace_context_errors(self):
+    x = torch.ones(2, 2, device="tpu")
+    ctx = trace_context.trace_context()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""torch.tpu.compiler.trace_context.prepare_inputs(): must be called inside an active `with torch.tpu.compiler.trace_context() as ctx:` block on the current thread""",
+    ):
+      ctx.prepare_inputs([x])
+
+    with ctx:
+      (ph,) = ctx.prepare_inputs([x])
+      out = ph + 1.0
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""torch.tpu.compiler.trace_context(): cannot nest `torch.tpu.compiler.trace_context` blocks on the same thread""",
+      ):
+        with trace_context.trace_context():
+          pass
+      with et.assert_raises_message(
+          TypeError,
+          tpu="""expected a sequence of torch.Tensor, got Tensor""",
+      ):
+        ctx.prepare_inputs(x)  # pytype: disable=wrong-arg-types
+      with et.assert_raises_message(
+          TypeError,
+          tpu="""expected donated_inputs entry to be an int, got bool""",
+      ):
+        ctx.compile([out], [ph], donated_inputs=[False])
+      with et.assert_raises_message(
+          IndexError,
+          tpu="""donated_inputs index 1 is out of range for 1 inputs""",
+      ):
+        ctx.compile([out], [ph], donated_inputs=[1])
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""`donated_inputs` contains duplicate indices: [0, 0]""",
+      ):
+        ctx.compile([out], [ph], donated_inputs=[0, 0])
 
 
 if __name__ == "__main__":

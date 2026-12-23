@@ -952,4 +952,23 @@ torch_tpu_py_test(
     ],
 )
 
+torch_tpu_py_test(
+    name = "trace_context_test",
+    srcs = ["trace_context_test.py"],
+    strict = True,
+    tags = [
+        "requires-tpu-v5lite",
+    ],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",  # build_cleaner: keep
+        "//src/torch_tpu/_internal:testing",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/compile:trace_context",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
 torch_tpu_package_end()

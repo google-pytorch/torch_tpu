@@ -313,6 +313,18 @@ pybind_extension(
 )
 
 torch_tpu_py_library(
+    name = "trace_context",
+    srcs = ["trace_context.py"],
+    deps = [
+        ":tpu_torch_compile",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal:errors",
+        "//src/torch_tpu/_internal/execution_mode",
+        "//src/torch_tpu/_internal/utils:annotations",
+    ],
+)
+
+torch_tpu_py_library(
     name = "debug",
     srcs = ["debug.py"],
 )

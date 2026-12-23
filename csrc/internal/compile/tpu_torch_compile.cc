@@ -31,6 +31,7 @@
 #include "ATen/core/Generator.h"
 #include "ATen/core/TensorBody.h"
 #include "absl/algorithm/container.h"
+#include "absl/base/attributes.h"
 #include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
 #include "absl/container/flat_hash_map.h"
@@ -46,6 +47,7 @@
 #include "c10/core/DeviceGuard.h"
 #include "c10/core/GradMode.h"
 #include "c10/core/ScalarType.h"
+#include "c10/core/Storage.h"
 #include "c10/util/Optional.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
@@ -461,20 +463,11 @@ PyLayout PyGetDefaultLayout(at::ScalarType dtype,
   return ToPyLayout(layout);
 }
 
-// Returns the on-device layout of `tensor` if it differs from the default
-// layout for `tensor`'s dtype and shape, or `std::nullopt` if `tensor` uses the
-// default layout or does not have a materialized, static-shaped buffer in
-// device memory.
-std::optional<PyLayout> PyGetNonDefaultDeviceLayout(const at::Tensor& tensor) {
-  if (!tensor.has_storage()) {
-    return std::nullopt;
-  }
-  absl::StatusOr<std::optional<DeviceBufferRef>> existing_buffer =
-      PeekBufferWithoutCreatingView(tensor);
-  if (!existing_buffer.ok() || !existing_buffer->has_value()) {
-    return std::nullopt;
-  }
-  const DeviceBufferRef buffer_ref = std::move(**existing_buffer);
+// Returns the on-device layout of `buffer_ref` if it differs from the default
+// layout for its dtype and shape, or `std::nullopt` if it uses the default
+// layout or is not a materialized, static-shaped buffer in device memory.
+[[nodiscard]] std::optional<PyLayout> GetNonDefaultDeviceLayout(
+    const DeviceBufferRef& buffer_ref) {
   // Check non-waiting flags (`is_pinned_host`, `is_materializing`, and
   // `on_device_shape_is_dynamic`) before `AwaitBuffer()`, which waits for
   // in-flight buffers.
@@ -508,6 +501,18 @@ std::optional<PyLayout> PyGetNonDefaultDeviceLayout(const at::Tensor& tensor) {
   return ToPyLayout(layout);
 }
 
+std::optional<PyLayout> PyGetNonDefaultDeviceLayout(const at::Tensor& tensor) {
+  if (!tensor.has_storage()) {
+    return std::nullopt;
+  }
+  absl::StatusOr<std::optional<DeviceBufferRef>> existing_buffer =
+      PeekBufferWithoutCreatingView(tensor);
+  if (!existing_buffer.ok() || !existing_buffer->has_value()) {
+    return std::nullopt;
+  }
+  return GetNonDefaultDeviceLayout(**existing_buffer);
+}
+
 bool PyIsDeviceShapeDynamic(const at::Tensor& tensor) {
   TT_ASSIGN_OR_THROW(std::optional<DeviceBufferRef> buffer_ref,
                      PeekBufferWithoutCreatingView(tensor));
@@ -518,6 +523,171 @@ bool PyHasDynamicShape(const at::Tensor& tensor) {
   TT_ASSIGN_OR_THROW(const bool has_dynamic_shape,
                      HasDynamicShapeWithoutMaterializing(tensor));
   return has_dynamic_shape;
+}
+
+[[nodiscard]] const void* absl_nullable StoragePtr(const at::Tensor& tensor) {
+  if (tensor.device().type() != GetPrivateUse1DeviceType() ||
+      !tensor.has_storage()) {
+    return nullptr;
+  }
+  return tensor.storage().data_ptr().get();
+}
+
+// Registry of placeholders prepared in an active `trace_context`, keyed by
+// storage data pointer so COW clones collide on the same entry.
+class PreparedInputs {
+ public:
+  // Creates placeholders on each input's device and records an input's
+  // non-default device layout when its base buffer matches the placeholder's
+  // base (same dims/dtype, storage_offset 0, not conjugated).
+  [[nodiscard]] std::vector<at::Tensor> Prepare(
+      const std::vector<at::Tensor>& inputs, bool record_layouts);
+
+  // Validates `inputs` against prepared entries and returns per-input recorded
+  // layouts, or an empty vector when every input uses the default layout.
+  [[nodiscard]] std::vector<std::optional<PyLayout>> ValidateAndResolveLayouts(
+      const std::vector<at::Tensor>& inputs) const;
+
+ private:
+  struct Entry {
+    c10::Storage storage ABSL_REQUIRE_EXPLICIT_INIT;  // Keeps data ptr alive.
+    DeviceBufferRef buffer ABSL_REQUIRE_EXPLICIT_INIT;
+    StridedLayout layout ABSL_REQUIRE_EXPLICIT_INIT;
+    at::ScalarType scalar_type ABSL_REQUIRE_EXPLICIT_INIT;
+    // Kept off `buffer` so recorded layouts are passed explicitly via
+    // `argument_layouts` without stamping them onto passthrough outputs.
+    std::optional<PyLayout> recorded_layout = std::nullopt;
+  };
+
+  // Compares buffer identity (catching all in-place mutations, including under
+  // `torch.inference_mode()`, `.data`, and `copy_` aliasing) and view metadata
+  // (rejecting derived views). Placeholders are never conj/neg, so those flags
+  // are checked directly without storing them in `Entry`.
+  static void ValidateEntry(size_t index, const at::Tensor& input,
+                            const Entry& entry,
+                            absl::flat_hash_set<const Entry*>& seen_entries);
+
+  absl::flat_hash_map<const void*, Entry> entries_;
+};
+
+std::vector<at::Tensor> PreparedInputs::Prepare(
+    const std::vector<at::Tensor>& inputs, const bool record_layouts) {
+  std::vector<at::Tensor> placeholders;
+  placeholders.reserve(inputs.size());
+  for (const at::Tensor& input : inputs) {
+    TT_ASSIGN_OR_THROW(const DeviceBufferRef input_base, PeekBaseBuffer(input));
+    const c10::DeviceGuard device_guard(input.device());
+    at::Tensor placeholder = MakePlaceholderLikeImpl(
+        input, /*is_pinned_host=*/false, /*layout=*/std::nullopt);
+    if (const void* const ptr = StoragePtr(placeholder); ptr != nullptr) {
+      TT_ASSIGN_OR_THROW(DeviceBufferRef buffer, PeekBaseBuffer(placeholder));
+      std::optional<PyLayout> recorded_layout;
+      if (record_layouts && !input.is_conj() && input.storage_offset() == 0 &&
+          input_base.dimensions() == buffer.dimensions() &&
+          input_base.element_type() == buffer.element_type()) {
+        recorded_layout = GetNonDefaultDeviceLayout(input_base);
+      }
+      entries_.insert_or_assign(
+          ptr, Entry{
+                   .storage = placeholder.storage(),
+                   .buffer = std::move(buffer),
+                   .layout = StridedLayout::FromTensor(placeholder),
+                   .scalar_type = placeholder.scalar_type(),
+                   .recorded_layout = std::move(recorded_layout),
+               });
+    }
+    placeholders.push_back(std::move(placeholder));
+  }
+  return placeholders;
+}
+
+std::vector<std::optional<PyLayout>> PreparedInputs::ValidateAndResolveLayouts(
+    const std::vector<at::Tensor>& inputs) const {
+  std::vector<std::optional<PyLayout>> resolved_layouts;
+  absl::flat_hash_set<const Entry*> seen_entries;
+  seen_entries.reserve(inputs.size());
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const at::Tensor& input = inputs[i];
+    const auto it = entries_.find(StoragePtr(input));
+    if (it == entries_.end()) {
+      throw py::value_error(  // TT errors cannot raise Python ValueError.
+          absl::StrCat("expected `inputs[", i,
+                       "]` to be a symbolic tensor returned by "
+                       "`ctx.prepare_inputs()` in the active trace_context, "
+                       "got an unrecognized tensor"));
+    }
+    const Entry& entry = it->second;
+    ValidateEntry(i, input, entry, seen_entries);
+    if (!entry.recorded_layout.has_value()) {
+      continue;
+    }
+    if (resolved_layouts.empty()) {
+      resolved_layouts.resize(inputs.size());
+    }
+    resolved_layouts[i] = entry.recorded_layout;
+  }
+  return resolved_layouts;
+}
+
+void PreparedInputs::ValidateEntry(
+    const size_t index, const at::Tensor& input, const Entry& entry,
+    absl::flat_hash_set<const Entry*>& seen_entries) {
+  if (StridedLayout::FromTensor(input) != entry.layout ||
+      input.scalar_type() != entry.scalar_type || input.is_conj() ||
+      input.is_neg()) {
+    throw py::value_error(  // TT errors cannot raise Python ValueError.
+        absl::StrCat("expected `inputs[", index,
+                     "]` to be a symbolic tensor returned by "
+                     "`ctx.prepare_inputs()` in the active trace_context, "
+                     "got a derived view"));
+  }
+  TT_ASSIGN_OR_THROW(const DeviceBufferRef current, PeekBaseBuffer(input));
+  if (current != entry.buffer) {
+    throw py::value_error(  // TT errors cannot raise Python ValueError.
+        absl::StrCat("expected `inputs[", index,
+                     "]` to be an unmutated symbolic tensor from "
+                     "`ctx.prepare_inputs()`, got a tensor modified "
+                     "in-place"));
+  }
+  if (!seen_entries.insert(&entry).second) {
+    throw py::value_error(  // TT errors cannot raise Python ValueError.
+        absl::StrCat("expected `inputs` to contain unique symbolic tensors, "
+                     "got duplicate tensor at `inputs[",
+                     index, "]`"));
+  }
+}
+
+std::vector<at::Tensor> PyPrepareInputs(const std::vector<at::Tensor>& inputs,
+                                        PreparedInputs& prepared_inputs,
+                                        const bool record_layouts) {
+  return prepared_inputs.Prepare(inputs, record_layouts);
+}
+
+// Validates traced outputs and inputs in a single C++ pass. When at least one
+// input has a recorded non-default layout, returns per-input `PyLayout` entries
+// (or `std::nullopt` for default); otherwise returns an empty vector (all
+// default layouts).
+std::vector<std::optional<PyLayout>> PyValidateTraceIo(
+    const std::vector<at::Tensor>& outputs,
+    const std::vector<at::Tensor>& inputs,
+    const PreparedInputs& prepared_inputs) {
+  if (outputs.empty()) {
+    throw py::value_error(  // TT errors cannot raise Python ValueError.
+        "expected `outputs` to contain at least one tensor, got 0");
+  }
+  std::vector<std::optional<PyLayout>> resolved_layouts =
+      prepared_inputs.ValidateAndResolveLayouts(inputs);
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    TT_ASSIGN_OR_THROW(const DeviceBufferRef buffer,
+                       PeekBaseBuffer(outputs[i]));
+    if (buffer.is_materializing()) {
+      throw py::value_error(  // TT errors cannot raise Python ValueError.
+          absl::StrCat("expected `outputs[", i,
+                       "]` to be a traced symbolic tensor, got an "
+                       "already-materializing tensor"));
+    }
+  }
+  return resolved_layouts;
 }
 
 std::vector<std::optional<PyLayout>> PyGetParameterLayouts(
@@ -2898,6 +3068,11 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
       py::arg("reconstruct_fn") = py::none(),
       py::arg("updates_default_generator_state") = false,
       "Creates a pre-bound C++ runner callable for zero-lookup fast dispatch.");
+  PyBindClass<PreparedInputs>(m, "PreparedInputs").def(py::init<>());
+  m.def("prepare_inputs", &PyPrepareInputs, py::arg("inputs"),
+        py::arg("prepared_inputs"), py::arg("record_layouts") = true);
+  m.def("validate_trace_io", &PyValidateTraceIo, py::arg("outputs"),
+        py::arg("inputs"), py::arg("prepared_inputs"));
   m.def("placeholder", PyMakePlaceholder, py::arg("sizes"), py::arg("dtype"),
         py::arg("requires_grad") = false, py::arg("is_pinned_host") = false);
   m.def("placeholder_like", PyMakePlaceholderLike, py::arg("arg_tensor"),

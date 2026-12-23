@@ -1,0 +1,730 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for the `trace_context` direct compilation module."""
+
+from collections.abc import Iterator
+import concurrent.futures
+import contextlib
+import threading
+from unittest import mock
+
+from absl.testing import absltest
+import torch
+from torch._subclasses import fake_tensor
+from torch_tpu._internal import testing as tt_testing
+from torch_tpu._internal.compile import tpu_torch_compile
+from torch_tpu._internal.compile import trace_context
+from torch_tpu._internal.utils import test_utils
+from tests import seed_test_utils
+
+_FORBIDDEN_IN_COMPILE_REGEX = r"Attempt to trace forbidden callable"
+
+
+class TraceContextTest(seed_test_utils.RepeatableTest):
+
+  def setUp(self):
+    super().setUp()
+    tt_testing.reset_eager_state()
+    torch._dynamo.reset()
+
+  @contextlib.contextmanager
+  def _assert_cache_delta(self, *, hits: int, misses: int) -> Iterator[None]:
+    hits_before = torch.tpu._get_cache_hits()  # pylint: disable=protected-access
+    misses_before = torch.tpu._get_cache_misses()  # pylint: disable=protected-access
+    yield
+    self.assertEqual(
+        torch.tpu._get_cache_hits() - hits_before,  # pylint: disable=protected-access
+        hits,
+    )
+    self.assertEqual(
+        torch.tpu._get_cache_misses() - misses_before,  # pylint: disable=protected-access
+        misses,
+    )
+
+  def test_compile_sync_and_execute(self):
+    x = torch.randn(4, 8, device="tpu")
+    w = torch.randn(8, 16, device="tpu")
+    b = torch.randn(16, device="tpu")
+
+    with trace_context.trace_context() as ctx:
+      self.assertTrue(torch.compiler.is_compiling())
+      ph_x, ph_w, ph_b = ctx.prepare_inputs([x, w, b])
+      out = torch.matmul(ph_x, ph_w) + ph_b
+      scale = ph_x.sum()
+      exe = ctx.compile(
+          [out, scale],
+          [ph_x, ph_w, ph_b],
+          module_name="my-model.layer_0/step:1",
+      )
+
+    self.assertFalse(torch.compiler.is_compiling())
+    self.assertIsInstance(exe, trace_context.CompiledExecutable)
+    self.assertTrue(callable(exe))
+    self.assertLen(exe.input_layouts, 3)
+
+    res = exe([x, w, b])
+    expected_out = (torch.matmul(x, w) + b).cpu()
+    expected_scale = x.sum().cpu()
+
+    self.assertLen(res, 2)
+    test_utils.assert_close(res[0].cpu(), expected_out)
+    test_utils.assert_close(res[1].cpu(), expected_scale)
+
+  def test_compile_async_parallel_specializations_and_as_completed(self):
+    shapes = [(4, 8), (8, 8), (16, 8)]
+    futures = []
+    callback_results = []
+
+    for shape in shapes:
+      sample = torch.randn(*shape, device="tpu")
+      with trace_context.trace_context() as ctx:
+        (ph,) = ctx.prepare_inputs([sample])
+        out = torch.sin(ph) + ph
+        future = ctx.compile_async([out], [ph])
+        self.assertIsInstance(future, concurrent.futures.Future)
+        futures.append(future)
+
+    callback_done = threading.Event()
+    futures[0].add_done_callback(
+        lambda future: (callback_results.append(future), callback_done.set())
+    )
+    completed = list(concurrent.futures.as_completed(futures, timeout=60.0))
+    self.assertLen(completed, len(shapes))
+
+    executables = [future.result(timeout=10.0) for future in futures]
+    self.assertTrue(callback_done.wait(timeout=10.0))
+    self.assertEqual(callback_results, [futures[0]])
+    for shape, exe in zip(shapes, executables, strict=True):
+      x = torch.ones(*shape, device="tpu")
+      (out,) = exe([x])
+      expected = torch.sin(torch.ones(*shape)) + 1.0
+      test_utils.assert_close(out.cpu(), expected)
+
+  def test_compile_and_compile_async_cache_hit_and_miss(self):
+    x = torch.ones(4, 8, device="tpu") * 2.0
+    torch.accelerator.synchronize()
+
+    def _trace_and_compile(*, is_async: bool = False):
+      with trace_context.trace_context() as ctx:
+        (ph,) = ctx.prepare_inputs([x])
+        out = (ph * 13.5 + 7.25) - 1.125
+        if is_async:
+          return ctx.compile_async([out], [ph])
+        return ctx.compile([out], [ph])
+
+    with self._assert_cache_delta(hits=0, misses=1):
+      exe1 = _trace_and_compile()
+
+    with self._assert_cache_delta(hits=1, misses=0):
+      exe2 = _trace_and_compile()
+
+    with self._assert_cache_delta(hits=1, misses=0):
+      fut3 = _trace_and_compile(is_async=True)
+    self.assertTrue(fut3.done())
+
+    (res1,) = exe1([x])
+    (res2,) = exe2([x])
+    (res3,) = fut3.result()([x])
+    test_utils.assert_close(res1.cpu(), res2.cpu())
+    test_utils.assert_close(res1.cpu(), res3.cpu())
+
+  def test_compile_async_ready_error_surfaces_through_future(self):
+    x = torch.ones(2, 2, device="tpu")
+
+    class _FailingReadyResult:
+
+      def is_ready(self) -> bool:
+        return True
+
+      def get(self):
+        raise RuntimeError("injected ready compile failure")
+
+    with mock.patch.object(
+        trace_context.tpu_torch_compile,
+        "async_traverse_and_compile",
+        autospec=True,
+        return_value=_FailingReadyResult(),
+    ):
+      with trace_context.trace_context() as ctx:
+        (ph,) = ctx.prepare_inputs([x])
+        fut = ctx.compile_async([ph + 1.0], [ph])
+
+    self.assertTrue(fut.done())
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+        RuntimeError, "injected ready compile failure"
+    ):
+      fut.result()
+
+  def test_prepare_inputs_decouples_sliced_views_and_preserves_layouts(self):
+    pool_64 = torch.arange(64, dtype=torch.float32, device="tpu")
+    pool_16 = torch.arange(16, dtype=torch.float32, device="tpu") * 3.0
+    standalone_8 = torch.full((8,), 5.0, dtype=torch.float32, device="tpu")
+
+    custom_layout = torch.tpu.TpuLayout(minor_to_major=[0, 1])
+    cpu_w = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    with torch.tpu.LayoutContext(custom_layout):
+      w_custom = cpu_w.to("tpu")
+    unused = torch.ones(4, 4, dtype=torch.float32, device="tpu")
+
+    with trace_context.trace_context() as ctx:
+      sym_slice, _, sym_w = ctx.prepare_inputs([pool_64[:8], unused, w_custom])
+      out = sym_slice[2:6] + sym_w.diagonal()
+      exe = ctx.compile([out], [sym_slice, sym_w])
+
+    self.assertEqual(
+        exe.input_layouts[1],
+        torch.tpu.get_device_layout_if_materialized(w_custom),
+    )
+    for runtime_arg in (pool_64[:8], pool_16[:8], standalone_8):
+      (actual,) = exe([runtime_arg, w_custom])
+      expected = runtime_arg.cpu()[2:6] + cpu_w.diagonal()
+      test_utils.assert_close(actual.cpu(), expected)
+
+    m = torch.arange(16, dtype=torch.float32, device="tpu").reshape(4, 4)
+    torch.accelerator.synchronize()
+    with trace_context.trace_context() as ctx:
+      sym_m_t, sym_reshaped = ctx.prepare_inputs(
+          [m.t(), pool_64[:16].view(4, 4)]
+      )
+      exe_t = ctx.compile([sym_m_t + sym_reshaped], [sym_m_t, sym_reshaped])
+
+    m2 = torch.arange(16, 32, dtype=torch.float32, device="tpu").reshape(4, 4)
+    (actual_t,) = exe_t([m2.t(), pool_16.view(4, 4)])
+    test_utils.assert_close(
+        actual_t.cpu(), m2.cpu().t() + pool_16.cpu().view(4, 4)
+    )
+
+    with trace_context.trace_context() as ctx:
+      (sym_w_t,) = ctx.prepare_inputs([w_custom.t()])
+      exe_w_t = ctx.compile([sym_w_t + 1.0], [sym_w_t])
+    (actual_w_t,) = exe_w_t([w_custom.t()])
+    test_utils.assert_close(actual_w_t.cpu(), cpu_w.t() + 1.0)
+
+    # Scalar (0D), empty views over custom-layout storage, and non-default
+    # tiled TpuLayouts work.
+    scalar = torch.tensor(3.0, device="tpu")
+    empty_2d = w_custom[:0]
+    tiled_layout = torch.tpu.TpuLayout(minor_to_major=[0, 1], tiles=[[8, 128]])
+    with torch.tpu.LayoutContext(tiled_layout):
+      tiled_input = torch.ones(8, 128, dtype=torch.float32).to("tpu")
+    with trace_context.trace_context() as ctx:
+      sym_scalar, sym_empty, sym_tiled = ctx.prepare_inputs(
+          [scalar, empty_2d, tiled_input]
+      )
+      exe_recorded = ctx.compile(
+          [sym_scalar + 1.0, sym_empty], [sym_scalar, sym_empty]
+      )
+      exe_tiled = ctx.compile([sym_tiled * 2.0], [sym_tiled])
+    self.assertSequenceEqual(
+        exe_tiled.input_layouts,
+        (torch.tpu.get_device_layout_if_materialized(tiled_input),),
+    )
+    res_scalar, res_empty = exe_recorded([scalar, empty_2d])
+    (res_tiled,) = exe_tiled([tiled_input])
+    test_utils.assert_close(res_scalar.cpu(), torch.tensor(4.0))
+    self.assertEqual(tuple(res_empty.shape), (0, 4))
+    test_utils.assert_close(res_tiled.cpu(), (tiled_input * 2.0).cpu())
+
+  def test_prepare_inputs_without_recording_layouts(self):
+    cpu_w = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    with torch.tpu.LayoutContext(torch.tpu.TpuLayout(minor_to_major=[0, 1])):
+      w_custom = cpu_w.to("tpu")
+    w_default = cpu_w.to("tpu")
+
+    with trace_context.trace_context() as ctx:
+      (sym_w,) = ctx.prepare_inputs([w_custom], record_layouts=False)
+      exe = ctx.compile([sym_w * 2.0], [sym_w])
+
+    (actual,) = exe([w_default])
+    test_utils.assert_close(actual.cpu(), cpu_w * 2.0)
+    # The executable expects the default layout, so an input with another
+    # layout is rejected rather than misread.
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+        RuntimeError, "which the program was compiled for"
+    ):
+      (mismatched,) = exe([w_custom])
+      mismatched.cpu()
+
+  def test_prepare_inputs_rejects_cpu_and_fake_tensors(self):
+    cpu_tensor = torch.ones(2, 2)
+    tpu_tensor = torch.ones(2, 2, device="tpu")
+    with fake_tensor.FakeTensorMode() as fake_mode:
+      fake_tpu_tensor = fake_mode.from_tensor(tpu_tensor)
+
+    with trace_context.trace_context() as ctx:
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+          RuntimeError, "PrivateUse1|TPU|tpu"
+      ):
+        ctx.prepare_inputs([cpu_tensor])
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+          NotImplementedError, "FakeTensor"
+      ):
+        ctx.prepare_inputs([fake_tpu_tensor])
+
+  def test_prepare_inputs_preserves_pinned_host(self):
+    pinned = tpu_torch_compile.placeholder(
+        [4, 8], torch.float32, is_pinned_host=True
+    )
+    device_tensor = torch.ones(4, 8, device="tpu")
+    with trace_context.trace_context() as ctx:
+      sym_pinned, sym_pinned_t, sym_device = ctx.prepare_inputs(
+          [pinned, pinned.t(), device_tensor]
+      )
+    self.assertTrue(tpu_torch_compile.is_pinned_host(sym_pinned))
+    self.assertTrue(tpu_torch_compile.is_pinned_host(sym_pinned_t))
+    self.assertFalse(tpu_torch_compile.is_pinned_host(sym_device))
+
+  def test_donated_inputs(self):
+    x = torch.ones(4, 4, device="tpu") * 5.0
+    y = torch.ones(4, 4, device="tpu") * 2.0
+    x_donated = torch.ones(4, 4, device="tpu") * 5.0
+    torch.accelerator.synchronize()
+
+    with trace_context.trace_context() as ctx:
+      ph_x, ph_y = ctx.prepare_inputs([x, y])
+      out = ph_x + ph_y
+      exe = ctx.compile([out], [ph_x, ph_y], donated_inputs=[0])
+      exe_no_donate = ctx.compile([out], [ph_x, ph_y], donated_inputs=None)
+
+    (res,) = exe([x_donated, y])
+    test_utils.assert_close(res.cpu(), torch.ones(4, 4) * 7.0)
+    test_utils.assert_close(y.cpu(), torch.ones(4, 4) * 2.0)
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+        RuntimeError,
+        r"(Buffer has been deleted or donated|cannot start a device to"
+        r" host copy from a donated or deleted buffer)",
+    ):
+      _ = x_donated.cpu()
+
+    (res_no_donate,) = exe_no_donate([x, y])
+    test_utils.assert_close(res_no_donate.cpu(), torch.ones(4, 4) * 7.0)
+    test_utils.assert_close(x.cpu(), torch.ones(4, 4) * 5.0)
+
+  def test_trace_context_disables_grad_and_restores_on_exception(self):
+    x = torch.ones(4, 4, device="tpu", requires_grad=True)
+    prev_mode = torch.tpu.eager_mode
+    self.assertTrue(torch.is_grad_enabled())
+
+    with trace_context.trace_context() as ctx:
+      self.assertFalse(torch.is_grad_enabled())
+      (ph_x,) = ctx.prepare_inputs([x])
+      out = ph_x * 3.0
+      self.assertFalse(out.requires_grad)
+      exe = ctx.compile([out], [ph_x])
+
+    self.assertTrue(torch.is_grad_enabled())
+    (res,) = exe([x.detach()])
+    test_utils.assert_close(res.cpu(), torch.ones(4, 4) * 3.0)
+
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+        ValueError, "boom"
+    ):
+      with trace_context.trace_context():
+        self.assertTrue(torch.compiler.is_compiling())
+        if torch.compiler.is_compiling():
+          raise ValueError("boom")
+
+    self.assertEqual(torch.tpu.eager_mode, prev_mode)
+    self.assertFalse(torch.compiler.is_compiling())
+    self.assertTrue(torch.is_grad_enabled())
+
+    # Sequential reuse of the same `trace_context` instance works cleanly.
+    reusable_ctx = trace_context.trace_context()
+    with reusable_ctx as ctx:
+      (ph1,) = ctx.prepare_inputs([x])
+      exe1 = ctx.compile([ph1 + 1.0], [ph1])
+    with reusable_ctx as ctx:
+      (ph2,) = ctx.prepare_inputs([x])
+      exe2 = ctx.compile([ph2 + 2.0], [ph2])
+    test_utils.assert_close(exe1([x.detach()])[0].cpu(), torch.ones(4, 4) * 2.0)
+    test_utils.assert_close(exe2([x.detach()])[0].cpu(), torch.ones(4, 4) * 3.0)
+
+  def test_multithreaded_trace_context_concurrency(self):
+    num_threads = 4
+    barrier = threading.Barrier(num_threads)
+    results: list[torch.Tensor | None] = [None] * num_threads
+    errors: list[Exception] = []
+
+    def worker(tid: int) -> None:
+      try:
+        sample = torch.ones(4, 4, device="tpu") * float(tid + 1)
+        barrier.wait(timeout=10.0)
+        with trace_context.trace_context() as ctx:
+          self.assertTrue(torch.compiler.is_compiling())
+          self.assertFalse(torch.is_grad_enabled())
+          (ph,) = ctx.prepare_inputs([sample])
+          out = ph * float(tid + 2)
+          fut = ctx.compile_async([out], [ph])
+        self.assertTrue(torch.is_grad_enabled())
+        exe = fut.result(timeout=60.0)
+        (res,) = exe([sample])
+        results[tid] = res.cpu()
+      # Record any worker exception so the main test thread can fail cleanly.
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(i,)) for i in range(num_threads)
+    ]
+    for thread in threads:
+      thread.start()
+    for thread in threads:
+      thread.join(timeout=60.0)
+
+    self.assertEmpty(errors)
+    self.assertFalse(torch.compiler.is_compiling())
+    for tid in range(num_threads):
+      expected = torch.ones(4, 4) * float(tid + 1) * float(tid + 2)
+      self.assertIsNotNone(results[tid])
+      test_utils.assert_close(results[tid], expected)
+
+  def test_overlapping_trace_context_is_compiling_flag(self):
+    # Deterministic non-LIFO interleaving across two threads:
+    # A enters -> B enters -> A exits -> B checks is_compiling() -> B exits.
+    a_entered = threading.Event()
+    b_entered = threading.Event()
+    a_exited = threading.Event()
+    errors: list[Exception] = []
+    b_compiling_after_a_exit: list[bool] = []
+
+    def thread_a() -> None:
+      try:
+        with trace_context.trace_context():
+          a_entered.set()
+          self.assertTrue(b_entered.wait(timeout=10.0))
+      # Record thread failures so the main test thread can assert on them.
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        errors.append(exc)
+      finally:
+        a_exited.set()
+
+    def thread_b() -> None:
+      try:
+        self.assertTrue(a_entered.wait(timeout=10.0))
+        with trace_context.trace_context():
+          b_entered.set()
+          self.assertTrue(a_exited.wait(timeout=10.0))
+          b_compiling_after_a_exit.append(torch.compiler.is_compiling())
+      # Record thread failures so the main test thread can assert on them.
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        errors.append(exc)
+
+    ta = threading.Thread(target=thread_a)
+    tb = threading.Thread(target=thread_b)
+    ta.start()
+    tb.start()
+    ta.join(timeout=30.0)
+    tb.join(timeout=30.0)
+
+    self.assertEmpty(errors)
+    self.assertEqual(b_compiling_after_a_exit, [True])
+    self.assertFalse(torch.compiler.is_compiling())
+
+    # Also verify the PyTorch <= 2.15 global-flag fallback directly (google3
+    # runs on PyTorch >= 2.16 TLS, which skips this branch).
+    had_flag = hasattr(torch.compiler, "_is_compiling_flag")
+    orig_flag = getattr(torch.compiler, "_is_compiling_flag", False)
+    setattr(torch.compiler, "_is_compiling_flag", False)
+    try:
+      cm_a = trace_context._GlobalCompileFlagSession()  # pylint: disable=protected-access
+      cm_b = trace_context._GlobalCompileFlagSession()  # pylint: disable=protected-access
+      cm_a.__enter__()
+      self.assertTrue(getattr(torch.compiler, "_is_compiling_flag"))
+      cm_b.__enter__()
+      cm_a.__exit__(None, None, None)
+      self.assertTrue(getattr(torch.compiler, "_is_compiling_flag"))
+      cm_b.__exit__(None, None, None)
+      self.assertFalse(getattr(torch.compiler, "_is_compiling_flag"))
+    finally:
+      if had_flag:
+        setattr(torch.compiler, "_is_compiling_flag", orig_flag)
+      else:
+        delattr(torch.compiler, "_is_compiling_flag")
+
+  def test_error_calling_methods_outside_active_context(self):
+    x = torch.ones(4, 4, device="tpu")
+
+    with trace_context.trace_context() as exited_ctx:
+      (ph_x,) = exited_ctx.prepare_inputs([x])
+      out = ph_x + 1.0
+
+    unentered_ctx = trace_context.trace_context()
+    for ctx_name, inactive_ctx in (
+        ("exited", exited_ctx),
+        ("unentered", unentered_ctx),
+    ):
+      for method_name, call in (
+          ("prepare_inputs", lambda c=inactive_ctx: c.prepare_inputs([x])),
+          ("compile", lambda c=inactive_ctx: c.compile([out], [ph_x])),
+          (
+              "compile_async",
+              lambda c=inactive_ctx: c.compile_async([out], [ph_x]),
+          ),
+      ):
+        with self.subTest(context=ctx_name, method=method_name):
+          with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+              RuntimeError, "trace_context"
+          ):
+            call()
+
+  def test_error_nesting_and_execution_while_active(self):
+    x = torch.ones(4, 4, device="tpu")
+
+    with trace_context.trace_context() as ctx:
+      (ph,) = ctx.prepare_inputs([x])
+      exe = ctx.compile([ph + 1.0], [ph])
+
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+          RuntimeError, "cannot nest"
+      ):
+        with ctx:
+          pass
+
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+          RuntimeError, "cannot nest"
+      ):
+        with trace_context.trace_context():
+          pass
+
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+          RuntimeError,
+          "cannot execute a CompiledExecutable while tracing a compiled graph",
+      ):
+        exe([x])
+
+      # The outer context remains usable after rejected nested attempts.
+      exe_after = ctx.compile([ph + 2.0], [ph])
+
+    (res_after,) = exe_after([x])
+    test_utils.assert_close(res_after.cpu(), torch.ones(4, 4) * 3.0)
+
+  def test_error_compile_argument_validation(self):
+    tpu_tensor = torch.ones(2, 2, device="tpu")
+    cpu_tensor = torch.ones(2, 2)
+    torch.accelerator.synchronize()
+    with trace_context.trace_context() as ctx:
+      ph, ph2 = ctx.prepare_inputs([tpu_tensor, tpu_tensor])
+      out = ph + 1.0
+      out_both = ph + ph2
+
+      invalid_calls = (
+          (
+              "prepare_bare_tensor",
+              TypeError,
+              "sequence of torch.Tensor",
+              lambda: ctx.prepare_inputs(tpu_tensor),  # pytype: disable=wrong-arg-types
+          ),
+          (
+              "prepare_set_inputs",
+              TypeError,
+              "sequence of torch.Tensor",
+              # Intentionally pass a set to verify runtime validation.
+              lambda: ctx.prepare_inputs({tpu_tensor}),  # pytype: disable=wrong-arg-types  # pyrefly: ignore[bad-argument-type]
+          ),
+          (
+              "prepare_str_inputs",
+              TypeError,
+              "sequence of torch.Tensor",
+              # Intentionally pass a str (a Sequence) to verify validation.
+              lambda: ctx.prepare_inputs("abc"),  # pytype: disable=wrong-arg-types  # pyrefly: ignore[bad-argument-type]
+          ),
+          (
+              "prepare_string_element",
+              TypeError,
+              "incompatible",
+              lambda: ctx.prepare_inputs(["not_a_tensor"]),  # pytype: disable=wrong-arg-types
+          ),
+          (
+              "empty_outputs",
+              ValueError,
+              "at least one tensor",
+              lambda: ctx.compile([], [ph]),
+          ),
+          (
+              "empty_outputs_async",
+              ValueError,
+              "at least one tensor",
+              lambda: ctx.compile_async([], [ph]),
+          ),
+          (
+              "donated_non_sequence",
+              TypeError,
+              "sequence of int",
+              lambda: ctx.compile(
+                  [out],
+                  [ph],
+                  # Intentionally pass a dict to verify runtime validation.
+                  donated_inputs={0: "x"},  # pytype: disable=wrong-arg-types  # pyrefly: ignore[bad-argument-type]
+              ),
+          ),
+          (
+              "donated_bool",
+              TypeError,
+              "donated_inputs entry to be an int",
+              lambda: ctx.compile([out], [ph], donated_inputs=[False]),
+          ),
+          (
+              "donated_out_of_range",
+              IndexError,
+              "out of range",
+              lambda: ctx.compile([out], [ph], donated_inputs=[1]),
+          ),
+          (
+              "donated_negative",
+              IndexError,
+              "out of range",
+              lambda: ctx.compile([out], [ph], donated_inputs=[-1]),
+          ),
+          (
+              "donated_duplicate",
+              ValueError,
+              "duplicate indices",
+              lambda: ctx.compile([out_both], [ph, ph2], donated_inputs=[0, 0]),
+          ),
+          (
+              "non_sequence_outputs",
+              TypeError,
+              "sequence of torch.Tensor",
+              lambda: ctx.compile(out, [ph]),  # pytype: disable=wrong-arg-types
+          ),
+          (
+              "non_placeholder_input",
+              ValueError,
+              "to be a symbolic tensor returned by",
+              lambda: ctx.compile([out + 1.0], [out]),
+          ),
+          (
+              "cpu_input",
+              ValueError,
+              "to be a symbolic tensor returned by",
+              lambda: ctx.compile([out], [cpu_tensor]),
+          ),
+          (
+              "derived_transpose_view_input",
+              ValueError,
+              "got a derived view",
+              lambda: ctx.compile([ph.t() + 1.0], [ph.t()]),
+          ),
+          (
+              "duplicate_input",
+              ValueError,
+              r"duplicate tensor at `inputs\[1\]`",
+              lambda: ctx.compile([ph + ph], [ph, ph]),
+          ),
+          (
+              "cow_duplicate_input",
+              ValueError,
+              r"duplicate tensor at `inputs\[1\]`",
+              lambda: ctx.compile(
+                  [ph + ph], [ph, torch.ops.aten._lazy_clone(ph)]
+              ),
+          ),
+          (
+              "materialized_output",
+              ValueError,
+              "got an already-materializing tensor",
+              lambda: ctx.compile([tpu_tensor], [ph]),
+          ),
+          (
+              "missing_input",
+              RuntimeError,
+              "failed to validate and reorder traversal inputs",
+              lambda: ctx.compile([out_both], [ph]),
+          ),
+      )
+      for case_name, exc_type, pattern, call in invalid_calls:
+        with self.subTest(case=case_name):
+          with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+              exc_type, pattern
+          ):
+            call()
+
+  def test_forbid_in_torch_compile(self):
+    tpu_tensor = torch.ones(2, 2, device="tpu")
+
+    precreated_ctx = trace_context.trace_context()
+
+    def _enter(context_manager, x):
+      with context_manager:
+        return x + 1.0
+
+    for case_name, fn in (
+        ("trace_context", lambda x: _enter(trace_context.trace_context(), x)),
+        ("precreated_trace_context", lambda x: _enter(precreated_ctx, x)),
+        ("prepare_inputs", lambda x: precreated_ctx.prepare_inputs([x])),
+        ("compile", lambda x: precreated_ctx.compile([x], [x])),
+        ("compile_async", lambda x: precreated_ctx.compile_async([x], [x])),
+    ):
+      with self.subTest(case=case_name):
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+            AssertionError, _FORBIDDEN_IN_COMPILE_REGEX
+        ):
+          torch.compile(fn, backend="tpu")(tpu_tensor)
+
+  def test_batched_input_identity_validation(self):
+    x = torch.arange(8, dtype=torch.float32, device="tpu").reshape(2, 4)
+
+    # Unmutated placeholders succeed under `torch.inference_mode()`, while
+    # in-place mutations are rejected as ValueError.
+    with torch.inference_mode():
+      with trace_context.trace_context() as ctx:
+        (ph,) = ctx.prepare_inputs([x])
+        exe = ctx.compile([ph * 2.0], [ph])
+        ph.add_(1.0)
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+            ValueError, "modified in-place"
+        ):
+          ctx.compile([ph + 1.0], [ph])
+      test_utils.assert_close(exe([x])[0].cpu(), (x * 2.0).cpu())
+
+    # `.data`, `copy_` aliasing (concrete and placeholder), and functional
+    # `batch_norm` (`bump_version=false`) are all caught by buffer identity.
+    with trace_context.trace_context() as ctx:
+      ph_data, ph_copy_concrete, ph_copy_ph, ph_other = ctx.prepare_inputs(
+          [x, x, x, x]
+      )
+      ph_data.data.add_(1.0)
+      ph_copy_concrete.copy_(x)
+      ph_copy_ph.copy_(ph_other)
+      for name, bad_in in (
+          ("data_mutation", ph_data),
+          ("copy_concrete_alias", ph_copy_concrete),
+          ("copy_placeholder_alias", ph_copy_ph),
+      ):
+        with self.subTest(case=name):
+          with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+              ValueError, "modified in-place"
+          ):
+            ctx.compile([bad_in + 1.0], [bad_in])
+
+    bn_x = torch.randn(2, 4, 2, 2, device="tpu")
+    running_mean = torch.zeros(4, device="tpu")
+    running_var = torch.ones(4, device="tpu")
+    with trace_context.trace_context() as ctx:
+      ph_bn_x, ph_mean, ph_var = ctx.prepare_inputs(
+          [bn_x, running_mean, running_var]
+      )
+      bn_out = torch.nn.functional.batch_norm(
+          ph_bn_x, ph_mean, ph_var, training=True
+      )
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+          ValueError, "modified in-place"
+      ):
+        ctx.compile([bn_out], [ph_bn_x, ph_mean, ph_var])
+
+
+if __name__ == "__main__":
+  absltest.main()
