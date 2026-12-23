@@ -185,8 +185,21 @@ class PjrtBackend {
   absl::StatusOr<xla::PjRtDevice* absl_nonnull> GetDevice()
       ABSL_LOCKS_EXCLUDED(mutex_);
 
-  // Returns the global device count. Triggers lazy initialization if needed.
+  // Returns the global device count. When TORCH_TPU_SLICE_RANK is set, this is
+  // the PJRT slice device count (distinct from GetDefaultWorldDeviceIds()).
+  // Triggers lazy initialization if needed.
   absl::StatusOr<int> GetGlobalDeviceCount() ABSL_LOCKS_EXCLUDED(mutex_);
+
+  // Records the global device IDs belonging to this process's default WORLD
+  // (e.g. a subslice job under TORCH_TPU_SLICE_RANK). Cleared on Shutdown().
+  void SetDefaultWorldDeviceIds(
+      absl::Span<const int64_t> device_ids)  // INT_VEC_OK
+      ABSL_LOCKS_EXCLUDED(mutex_);
+
+  // Returns the default WORLD's global device IDs if registered, or an empty
+  // vector otherwise.
+  [[nodiscard]] std::vector<int64_t> GetDefaultWorldDeviceIds()  // INT_VEC_OK
+      ABSL_LOCKS_EXCLUDED(mutex_);
 
   // Returns GetVisibleTpuDeviceCount() at initialization, or the addressable
   // device count if larger. In distributed mode (WORLD_SIZE > 1), returns PJRT
@@ -256,6 +269,8 @@ class PjrtBackend {
   PjRtDeviceType device_type_ ABSL_GUARDED_BY(mutex_) =
       PjRtDeviceType::kUnknown;
   int global_device_count_ ABSL_GUARDED_BY(mutex_) = 0;
+  std::vector<int64_t> default_world_device_ids_  // INT_VEC_OK
+      ABSL_GUARDED_BY(mutex_);
   int visible_device_count_ ABSL_GUARDED_BY(mutex_) = 0;
   int global_device_id_ ABSL_GUARDED_BY(mutex_) = -1;
   PjRtInitializationOptions options_ ABSL_GUARDED_BY(mutex_) = {};
