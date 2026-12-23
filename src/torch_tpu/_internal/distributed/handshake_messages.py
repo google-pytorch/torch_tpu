@@ -14,14 +14,17 @@
 
 """Messages of the distributed handshake protocol.
 
-Ranks send a `CollectiveHandshakeRequest` per compiled graph with collectives
-and receive a `CollectiveHandshakeResponse`.
+Ranks send an `InitHandshakeRequest` at startup and a
+`CollectiveHandshakeRequest`
+for each compiled graph with collectives.
 """
 
 from collections.abc import ItemsView, Iterator, KeysView, Mapping, Sequence, ValuesView
 import dataclasses
+import enum
 import functools
 import json
+import typing
 from typing import Any, ClassVar
 
 from torch_tpu._internal import env
@@ -335,6 +338,22 @@ class RankCollectiveCounts:
     return self._pg_to_count[key].collective_count_after
 
 
+class HandshakeMessageType(enum.IntEnum):
+  """Identifies the message type on the wire."""
+
+  INIT = 0
+  COLLECTIVE = 1
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class InitHandshakeRequest:
+  """Announces that a rank connected to the handshake server."""
+
+  def to_bytes(self) -> bytes:
+    """Encodes the startup request as JSON."""
+    return json.dumps({"type": HandshakeMessageType.INIT}).encode("utf-8")
+
+
 class CollectiveHandshakeRequest:
   """Request payload for collective handshake consensus.
 
@@ -421,6 +440,7 @@ class CollectiveHandshakeRequest:
       JSON UTF-8 encoded bytes representing the request.
     """
     return json.dumps({
+        "type": HandshakeMessageType.COLLECTIVE,
         "executable_unique_identifier": self.executable_unique_identifier,
         "pg_collective_counts": [
             [
@@ -434,24 +454,8 @@ class CollectiveHandshakeRequest:
     }).encode("utf-8")
 
   @classmethod
-  def from_bytes(cls, data: bytes) -> "CollectiveHandshakeRequest":
-    """Deserializes CollectiveHandshakeRequest from JSON UTF-8 encoded bytes.
-
-    Args:
-      data: JSON UTF-8 encoded bytes representing a CollectiveHandshakeRequest.
-
-    Returns:
-      A deserialized CollectiveHandshakeRequest instance.
-
-    Raises:
-      UnicodeDecodeError: If data is not valid UTF-8.
-      json.JSONDecodeError: If data is not valid JSON.
-      KeyError: If required fields are missing from the deserialized JSON
-        object.
-      ValueError: If deserialized values fail parameter validation in
-        __init__.
-    """
-    obj = json.loads(data.decode("utf-8"))
+  def from_wire(cls, obj: Mapping[str, Any]) -> "CollectiveHandshakeRequest":
+    """Builds a collective request from the decoded JSON object."""
     pg_to_count = {}
     for wire_pg, before, num_in_graph in obj["pg_collective_counts"]:
       pg_to_count[ProcessGroupId.from_wire(wire_pg)] = (
@@ -473,6 +477,21 @@ class CollectiveHandshakeRequest:
         f"executable_unique_identifier={self.executable_unique_identifier!r}, "
         f"rank={self.rank!r})"
     )
+
+
+HandshakeMessage = InitHandshakeRequest | CollectiveHandshakeRequest
+
+
+def decode_message(data: bytes) -> HandshakeMessage:
+  """Decodes a handshake message according to its JSON type field."""
+  obj = json.loads(data.decode("utf-8"))
+  message_type = HandshakeMessageType(obj["type"])
+  if message_type is HandshakeMessageType.INIT:
+    return InitHandshakeRequest()
+  elif message_type is HandshakeMessageType.COLLECTIVE:
+    return CollectiveHandshakeRequest.from_wire(obj)
+  else:
+    typing.assert_never(message_type)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

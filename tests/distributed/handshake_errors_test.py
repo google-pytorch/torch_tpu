@@ -36,10 +36,6 @@ import zmq
 _ExpectedHandshakeClaim = handshake_consensus._ExpectedHandshakeClaim
 _PendingClusterPart = handshake_consensus._PendingClusterPart
 _ProcessGroupState = handshake_consensus._ProcessGroupState
-_CollectiveHandshakeConsensus = handshake._CollectiveHandshakeConsensus
-_CollectiveHandshakeRequestZMQEnvelope = (
-    handshake._CollectiveHandshakeRequestZMQEnvelope
-)
 _ZMQClient = handshake._ZMQClient
 _ZMQServer = handshake._ZMQServer
 Handshake = handshake.Handshake
@@ -212,11 +208,13 @@ class CollectiveHandshakeRequestTest(seed_test_utils.RepeatableTest):
 
   def test_from_bytes_invalid_payloads(self) -> None:
     with self.assertRaises(json.JSONDecodeError):
-      CollectiveHandshakeRequest.from_bytes(b"invalid json")
+      handshake_messages.decode_message(b"invalid json")
     with self.assertRaises(UnicodeDecodeError):
-      CollectiveHandshakeRequest.from_bytes(b"\xff\xfe")
+      handshake_messages.decode_message(b"\xff\xfe")
     with self.assertRaises(KeyError):
-      CollectiveHandshakeRequest.from_bytes(b"{}")
+      handshake_messages.decode_message(b"{}")
+    with self.assertRaisesRegex(ValueError, "HandshakeMessageType"):
+      handshake_messages.decode_message(b'{"type": 2}')
 
 
 class CollectiveHandshakeResponseTest(seed_test_utils.RepeatableTest):
@@ -242,50 +240,6 @@ class GetHandshakeTimeoutMsTest(seed_test_utils.RepeatableTest):
           "TORCH_TPU_INTERNAL_HANDSHAKE_TIMEOUT_S must be non-negative",
       ):
         _get_handshake_timeout_s()
-
-
-class CollectiveHandshakeConsensusTest(seed_test_utils.RepeatableTest):
-  """Unit tests for _CollectiveHandshakeConsensus error handling."""
-
-  def test_invalid_num_queues(self) -> None:
-    with self.assertRaisesRegex(
-        ValueError, "num_queues must be strictly positive"
-    ):
-      _CollectiveHandshakeConsensus(num_queues=0)
-    with self.assertRaisesRegex(
-        ValueError, "num_queues must be strictly positive"
-    ):
-      _CollectiveHandshakeConsensus(num_queues=-1)
-
-  def test_invalid_put_request_rank(self) -> None:
-    async def _test() -> None:
-      consensus = _CollectiveHandshakeConsensus(num_queues=4)
-      msg = _make_request(rank=0)
-      env = _CollectiveHandshakeRequestZMQEnvelope(client_id=b"c", request=msg)
-      with self.assertRaisesRegex(ValueError, r"rank \(-1\) must be in range"):
-        await consensus.put_request(-1, env)
-      with self.assertRaisesRegex(ValueError, r"rank \(4\) must be in range"):
-        await consensus.put_request(4, env)
-
-    asyncio.run(_test())
-
-  def test_invalid_get_from_ranks(self) -> None:
-    async def _test() -> None:
-      consensus = _CollectiveHandshakeConsensus(num_queues=4)
-      with self.assertRaisesRegex(
-          ValueError, "ranks must not contain duplicates"
-      ):
-        await consensus.get_from_ranks([0, 1, 0])
-      with self.assertRaisesRegex(
-          ValueError, r"rank \(-1\) in ranks must be in range"
-      ):
-        await consensus.get_from_ranks([-1, 0])
-      with self.assertRaisesRegex(
-          ValueError, r"rank \(4\) in ranks must be in range"
-      ):
-        await consensus.get_from_ranks([0, 4])
-
-    asyncio.run(_test())
 
 
 class HandshakeConsensusSubmitTest(seed_test_utils.RepeatableTest):
@@ -495,10 +449,25 @@ class HandshakeServerTest(seed_test_utils.RepeatableTest):
     super().tearDown()
     handshake._HandshakeServer._reset_instance()
 
+  def test_rejects_unsupported_message(self) -> None:
+    server = handshake._HandshakeServer(
+        current_rank=0, port=portpicker.pick_unused_port(), world_size=1
+    )
+    # Send a type that the signature forbids to reach the fallback branch.
+    server.send("invalid")  # pyrefly: ignore[bad-argument-type]
+    server._loop_runner.run_coroutine(asyncio.wait([server._consensus_task]))
+
+    with self.assertRaises(RuntimeError) as cm:
+      server.recv()
+    self.assertRegex(
+        str(cm.exception.__cause__), "unsupported handshake message type str"
+    )
+
   @parameterized.named_parameters(
       dict(testcase_name="invalid_json", payload=b"not-valid-json"),
       dict(testcase_name="invalid_utf8", payload=b"\xff\xfe\xfd"),
       dict(testcase_name="missing_keys", payload=b"{}"),
+      dict(testcase_name="unknown_type", payload=b'{"type": 2}'),
       dict(testcase_name="json_list", payload=b"[]"),
       dict(
           testcase_name="rank_out_of_range",
@@ -507,15 +476,17 @@ class HandshakeServerTest(seed_test_utils.RepeatableTest):
       dict(
           testcase_name="non_integer_rank",
           payload=(
-              b'{"executable_unique_identifier": "fp", "rank": 1.5,'
-              b' "pg_collective_counts": [[{"range": [0, 2, 1]}, 0, 2]]}'
+              b'{"type": 1, "executable_unique_identifier": "fp",'
+              b' "rank": 1.5, "pg_collective_counts": [[{"range": [0, 2, 1]},'
+              b" 0, 2]]}"
           ),
       ),
       dict(
           testcase_name="malformed_pg_range",
           payload=(
-              b'{"executable_unique_identifier": "fp", "rank": 0,'
-              b' "pg_collective_counts": [[{"range": [0, 2, 0]}, 0, 2]]}'
+              b'{"type": 1, "executable_unique_identifier": "fp",'
+              b' "rank": 0, "pg_collective_counts": [[{"range": [0, 2, 0]}, 0,'
+              b" 2]]}"
           ),
       ),
       dict(
@@ -528,7 +499,15 @@ class HandshakeServerTest(seed_test_utils.RepeatableTest):
   def test_drops_invalid_request_and_keeps_serving(
       self, payload: bytes
   ) -> None:
-    """Tests that an invalid request is dropped without killing server loops."""
+    """Tests that the server drops invalid requests in debug mode."""
+    self.enter_context(
+        mock.patch.object(
+            handshake_messages,
+            "is_torch_tpu_debug_mode",
+            autospec=True,
+            return_value=True,
+        )
+    )
     port = portpicker.pick_unused_port()
     server = handshake._HandshakeServer(current_rank=0, port=port, world_size=2)
     # A raw DEALER socket lets us send arbitrary bytes. All requests, including
@@ -585,28 +564,6 @@ class HandshakeTest(seed_test_utils.RepeatableTest):
         hs = Handshake(current_rank=0, coordinator_rank=0)
         with self.assertRaises(TypeError):
           hs.submit("invalid_string")  # pyrefly: ignore[bad-argument-type]
-
-  def test_submit_subgroup_not_supported(self) -> None:
-    """Tests that submitting participating_ranks != world_size raises RuntimeError."""
-    port = portpicker.pick_unused_port()
-    with mock.patch.object(dist, "get_world_size", return_value=4):
-      with mock.patch.object(
-          env,
-          "get_int_env_once",
-          return_value=port,
-      ):
-        hs = Handshake(current_rank=0, coordinator_rank=0)
-        msg = _make_request(
-            rank=0,
-            participating_ranks=[0, 1],  # len 2 != world_size 4
-            fingerprint="fp",
-            num_collectives_in_graph=2,
-            collective_count_before=0,
-        )
-        with self.assertRaisesRegex(
-            RuntimeError, "do not support subgroup communication"
-        ):
-          hs.submit(msg)
 
 
 if __name__ == "__main__":
