@@ -11615,5 +11615,229 @@ class ExportedMlirErrorsTest(et.TpuOnlyErrorTestBase):
       exported_noop.serialize_portable_artifact()
 
 
+class CompiledExecutableErrorsTest(et.TpuOnlyErrorTestBase):
+
+  @et.why_tpu_only(
+      "CompiledExecutable is a TPU-specific compiled PJRT executable handle."
+  )
+  def test_compiled_executable_errors(self):
+    x = torch.ones(2, 2, device="tpu")
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      ph = tpu_torch_compile.placeholder([2, 2], torch.float32)
+      compile_result = tpu_torch_compile.traverse_and_compile(
+          result_tensors=[ph + 1.0], argument_tensors=[ph]
+      )
+      dup_result = tpu_torch_compile.traverse_and_compile(
+          result_tensors=[ph + ph], argument_tensors=[ph, ph]
+      )
+      u64_out_result = tpu_torch_compile.traverse_and_compile(
+          result_tensors=[torch.zeros(2, dtype=torch.uint64, device="tpu")],
+          argument_tensors=[ph],
+      )
+      zero_param_u64_result = tpu_torch_compile.traverse_and_compile(
+          result_tensors=[torch.zeros(2, dtype=torch.uint64, device="tpu")],
+          argument_tensors=[],
+      )
+      ph_u64 = tpu_torch_compile.placeholder([2], torch.uint64)
+      aliased_rng_result = tpu_torch_compile.traverse_and_compile(
+          result_tensors=[ph_u64],
+          argument_tensors=[ph_u64, ph_u64],
+      )
+      dyn_u64_ph = tpu_torch_compile.dynamic_placeholder(
+          [2], torch.uint64, tpu_torch_compile.TensorBounds(([0], [2]))
+      )
+      dyn_u64_out_exe = tpu_torch_compile.compile_mlir(
+          tpu_torch_compile.build_mlir(
+              [dyn_u64_ph], [dyn_u64_ph], use_stablehlo_bounds=True
+          )
+      )
+      dyn_u64_in_exe = tpu_torch_compile.compile_mlir(
+          tpu_torch_compile.build_mlir(
+              [torch.zeros(2, dtype=torch.uint64, device="tpu")],
+              [dyn_u64_ph],
+              use_stablehlo_bounds=True,
+          )
+      )
+    zero_out_exe = tpu_torch_compile.compile_mlir(
+        tpu_torch_compile.parse_mlir_text(
+            "module { func.func @main(%arg0: tensor<2x2xf32>) { return } }"
+        )
+    )
+    with (
+        tpu_torch_compile.ExportModeGeneratorScope(),
+        execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH),
+    ):
+      ph_rng = tpu_torch_compile.placeholder([2, 2], torch.float32)
+      rng_gen = torch.tpu.default_generators[0]
+      rng_in = tpu_torch_compile.get_device_state_tensor(rng_gen)
+      rng_out_val = ph_rng + torch.rand(
+          [2, 2], device="tpu", dtype=torch.float32
+      )
+      rng_out_state = tpu_torch_compile.get_device_state_tensor(rng_gen)
+      rng_result = tpu_torch_compile.traverse_and_compile(
+          result_tensors=[rng_out_val, rng_out_state],
+          argument_tensors=[ph_rng, rng_in],
+      )
+    exe = tpu_torch_compile.make_compiled_executable(compile_result.executable)
+    dup_exe = tpu_torch_compile.make_compiled_executable(dup_result.executable)
+    zero_in_exe = tpu_torch_compile.make_compiled_executable(
+        zero_param_u64_result.executable
+    )
+    rng_exe = tpu_torch_compile.make_compiled_executable(
+        rng_result.executable, uses_rng=True
+    )
+    serialized = exe.serialize()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""make_compiled_executable(): expected compiled executable to have at least 1 output, got 0""",
+    ):
+      tpu_torch_compile.make_compiled_executable(zero_out_exe)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""make_compiled_executable(): compiled executable with uses_rng=True must end with a 1D uint64[2] RNG state output""",
+    ):
+      tpu_torch_compile.make_compiled_executable(
+          compile_result.executable, uses_rng=True
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""make_compiled_executable(): compiled executable with uses_rng=True must end with a 1D uint64[2] RNG state input""",
+    ):
+      tpu_torch_compile.make_compiled_executable(
+          u64_out_result.executable, uses_rng=True
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""make_compiled_executable(): compiled executable with uses_rng=True must end with a 1D uint64[2] RNG state input""",
+    ):
+      tpu_torch_compile.make_compiled_executable(
+          zero_param_u64_result.executable, uses_rng=True
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""make_compiled_executable(): compiled executable with uses_rng=True cannot alias its RNG state input with another argument""",
+    ):
+      tpu_torch_compile.make_compiled_executable(
+          aliased_rng_result.executable, uses_rng=True
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""make_compiled_executable(): compiled executable with uses_rng=True must end with a 1D uint64[2] RNG state output""",
+    ):
+      tpu_torch_compile.make_compiled_executable(dyn_u64_out_exe, uses_rng=True)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""make_compiled_executable(): compiled executable with uses_rng=True must end with a 1D uint64[2] RNG state input""",
+    ):
+      tpu_torch_compile.make_compiled_executable(dyn_u64_in_exe, uses_rng=True)
+
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""CompiledExecutable.__call__(): cannot execute a CompiledExecutable while tracing a compiled graph""",
+      ):
+        exe([x])
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): expected 1 input tensor, got 0""",
+    ):
+      exe([])
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): expected 1 input tensor, got 2""",
+    ):
+      exe([x, x])
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): expected 2 input tensors, got 1""",
+    ):
+      dup_exe([x])
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): expected 0 input tensors, got 1""",
+    ):
+      zero_in_exe([x])
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): expected 1 input tensor, got 0""",
+    ):
+      rng_exe([])
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): expected 1 input tensor, got 2""",
+    ):
+      rng_exe([x, x])
+    # Default TPU generator remains usable after rejected calls (no reseed).
+    torch.rand((2, 2), device="tpu").cpu()
+    (rng_ok,) = rng_exe([x])
+    rng_ok.cpu()
+
+    with et.assert_raises_message(
+        TypeError,
+        tpu="""expected `inputs` to be a sequence of torch.Tensor, got Tensor""",
+    ):
+      exe(x)
+    with et.assert_raises_message(
+        TypeError,
+        tpu="""expected `inputs` to be a sequence of torch.Tensor, got str""",
+    ):
+      exe("not_a_tensor_seq")
+    with et.assert_raises_message(
+        TypeError,
+        tpu="""expected `inputs[0]` to be a torch.Tensor, got int""",
+    ):
+      exe([1])
+    gen = torch.Generator()
+    with et.assert_raises_message(
+        TypeError,
+        tpu="""expected `inputs[0]` to be a torch.Tensor, got torch._C.Generator""",
+    ):
+      exe([gen])
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.serialize(): cannot serialize a CompiledExecutable with duplicate or aliased input buffers""",
+    ):
+      dup_exe.serialize()
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r"CompiledExecutable\.deserialize\(\): failed to load serialized"
+            r" executable -- the XLA compiler failed with: .*",
+            re.DOTALL,
+        ),
+    ):
+      tpu_torch_compile.CompiledExecutable.deserialize(b"corrupt")
+
+    for bad_origin in ([], [0, 0], [0, 0, 0, 0]):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu=f"""CompiledExecutable.deserialize(): expected subslice_origin to have 3 coordinates [x, y, z], got {len(bad_origin)}""",
+      ):
+        tpu_torch_compile.CompiledExecutable.deserialize(
+            serialized, subslice_origin=bad_origin
+        )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.deserialize(): expected subslice_origin coordinates to be >= 0, got [-1, 0, 0]""",
+    ):
+      tpu_torch_compile.CompiledExecutable.deserialize(
+          serialized, subslice_origin=[-1, 0, 0]
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r"CompiledExecutable\.deserialize\(\): expected subslice_origin"
+            r" coordinate 0 to be < \d+, got 1000"
+        ),
+    ):
+      tpu_torch_compile.CompiledExecutable.deserialize(
+          serialized, subslice_origin=[1000, 0, 0]
+      )
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)

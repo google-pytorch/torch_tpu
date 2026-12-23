@@ -38,6 +38,7 @@
 #include "absl/container/inlined_vector.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
+#include "absl/memory/memory.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
@@ -65,6 +66,7 @@
 #include "csrc/distributed/handshake.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_gen_impl.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/tensor_to_buffer.h"
@@ -1435,21 +1437,17 @@ py::bytes PySerializeExecutable(
 }
 
 absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutableImpl(
-    std::string_view data,
+    xla::PjRtClient& client, const std::string_view data,
     const std::optional<std::vector<int32_t>>& subslice_origin) {
-  TT_ASSIGN_OR_RETURN(xla::PjRtClient* const client,
-                      PjrtBackend::GetInstance().GetClient());
-  // `subslice_origin` comes from the pickle (see
-  // LoadedExecutableWithMetadata::subslice_origin).
   std::optional<xla::PjRtDeviceDimensions> origin;
   if (subslice_origin.has_value()) {
-    TT_RETURN_IF_ERROR(ValidateSubsliceOrigin(*client, *subslice_origin));
+    TT_RETURN_IF_ERROR(ValidateSubsliceOrigin(client, *subslice_origin));
     origin.emplace(absl::MakeConstSpan(*subslice_origin));
   }
   TT_ASSIGN_OR_RETURN(
       std::unique_ptr<xla::PjRtLoadedExecutable> pjrt_executable,
-      WrapXlaError(LoadSerializedExecutableAtOrigin(*client, data, origin),
-                   /* context= */ "failed to load serialized executable"));
+      WrapXlaError(LoadSerializedExecutableAtOrigin(client, data, origin),
+                   /*context=*/"failed to load serialized executable"));
   return LoadedExecutableWithMetadata::MakeShared(
       std::move(pjrt_executable), /*argument_indices=*/{},
       /*unbounded_dynamic_execution_metadata=*/std::nullopt, std::move(origin));
@@ -1459,9 +1457,13 @@ SharedLoadedExecutableWithMetadata PyLoadSerializedExecutable(
     py::bytes& serialized_bytes,
     const std::optional<std::vector<int32_t>>& subslice_origin) {
   const auto data = py::cast<std::string_view>(serialized_bytes);
-  TT_ASSIGN_OR_THROW(SharedLoadedExecutableWithMetadata executable,
-                     LoadSerializedExecutableImpl(data, subslice_origin),
+  TT_ASSIGN_OR_THROW(xla::PjRtClient* const client,
+                     PjrtBackend::GetInstance().GetClient(),
                      _.SetPrepend() << "failed to load executable: ");
+  TT_ASSIGN_OR_THROW(
+      SharedLoadedExecutableWithMetadata executable,
+      LoadSerializedExecutableImpl(*client, data, subslice_origin),
+      _.SetPrepend() << "failed to load executable: ");
   return executable;
 }
 
@@ -2343,6 +2345,227 @@ class CompiledExecutableRunner {
   bool updates_default_generator_state_ = false;
 };
 
+namespace {
+
+// Returns true for Python sequences other than strings, bytes-like objects,
+// and `torch.Tensor` (e.g., list, tuple, namedtuple, custom Sequence
+// subclasses). Needed because CPython's `PySequence_Check` returns true for
+// `str`, `bytes`, `bytearray`, `memoryview`, and `torch.Tensor` (and false for
+// `dict` and `set`).
+[[nodiscard]] bool IsTensorInputSequence(const RawPyObjPtr obj) {
+  if (PyList_CheckExact(obj) || PyTuple_CheckExact(obj)) {
+    return true;
+  }
+  if (PyUnicode_Check(obj) || PyBytes_Check(obj) || PyByteArray_Check(obj) ||
+      PyMemoryView_Check(obj) || THPVariable_Check(obj)) {
+    return false;
+  }
+  return PySequence_Check(obj) != 0;
+}
+
+// Validates that `inputs` is a Python sequence whose elements are all
+// `torch.Tensor`, and returns a `list`/`tuple` pointer (backed by
+// `fast_holder` when `inputs` was another `Sequence` type).
+[[nodiscard]] RawPyObjPtr ValidateTensorInputs(const py::handle inputs,
+                                               py::object* fast_holder) {
+  const RawPyObjPtr inputs_ptr = inputs.ptr();
+  if (!IsTensorInputSequence(inputs_ptr)) {
+    throw py::type_error(  // TT errors cannot raise Python TypeError.
+        absl::StrCat("expected `inputs` to be a sequence of torch.Tensor, got ",
+                     Py_TYPE(inputs_ptr)->tp_name));
+  }
+  const RawPyObjPtr fast_args_ptr = AsFastSequence(inputs_ptr, fast_holder);
+  const Py_ssize_t n = PySequence_Fast_GET_SIZE(fast_args_ptr);
+  const RawPyObjPtr* const items = PySequence_Fast_ITEMS(fast_args_ptr);
+  for (Py_ssize_t i = 0; i < n; ++i) {
+    if (!THPVariable_Check(items[i])) {
+      throw py::type_error(  // TT errors cannot raise Python TypeError.
+          absl::StrCat("expected `inputs[", i, "]` to be a torch.Tensor, got ",
+                       Py_TYPE(items[i])->tp_name));
+    }
+  }
+  return fast_args_ptr;
+}
+
+[[nodiscard]] bool IsValidRngStateShape(const xla::Shape& shape) {
+  return shape.IsArray() && shape.is_static() &&
+         shape.element_type() == xla::PrimitiveType::U64 &&
+         shape.dimensions().size() == 1 && shape.dimensions(0) == 2;
+}
+
+// Immutable C++ handle wrapping a loaded PJRT executable and its pre-bound
+// `CompiledExecutableRunner` for non-Dynamo callers.
+//
+// Retains a shared reference to the `PjRtClient` (declared before `executable_`
+// and `runner_`) so the client outlives the executable even if Python holds the
+// handle until `Py_FinalizeEx`.
+class CompiledExecutable {
+ public:
+  [[nodiscard]] static std::unique_ptr<CompiledExecutable> Create(
+      absl_nonnull std::shared_ptr<xla::PjRtClient> client,
+      SharedLoadedExecutableWithMetadata executable, bool uses_rng);
+
+  [[nodiscard]] static std::unique_ptr<CompiledExecutable> Create(
+      SharedLoadedExecutableWithMetadata executable, bool uses_rng);
+
+  CompiledExecutable(const CompiledExecutable&) = delete;
+  CompiledExecutable& operator=(const CompiledExecutable&) = delete;
+
+  [[nodiscard]] bool uses_rng() const { return uses_rng_; }
+
+  [[nodiscard]] std::vector<std::optional<PyLayout>> InputLayouts() const;
+  [[nodiscard]] std::optional<std::vector<int32_t>> SubsliceOrigin() const;
+  [[nodiscard]] std::string Fingerprint() const;
+  [[nodiscard]] std::string Serialize() const;
+  py::object RunFast(py::handle fast_args) const;
+
+ private:
+  CompiledExecutable(absl_nonnull std::shared_ptr<xla::PjRtClient> client,
+                     SharedLoadedExecutableWithMetadata executable,
+                     const bool uses_rng, const size_t expected_input_count)
+      : client_(std::move(client)),
+        executable_(std::move(executable)),
+        runner_(executable_, /*cached_output_shapes=*/{},
+                /*reconstruct_fn=*/py::none(),
+                /*updates_default_generator_state=*/uses_rng),
+        uses_rng_(uses_rng),
+        expected_input_count_(expected_input_count) {}
+
+  // Declared before `executable_` and `runner_` so the PJRT client is destroyed
+  // last (reverse member destruction order).
+  absl_nonnull std::shared_ptr<xla::PjRtClient> client_;
+  SharedLoadedExecutableWithMetadata executable_;
+  CompiledExecutableRunner runner_;
+  bool uses_rng_;
+  size_t expected_input_count_;
+};
+
+std::unique_ptr<CompiledExecutable> CompiledExecutable::Create(
+    absl_nonnull std::shared_ptr<xla::PjRtClient> client,
+    SharedLoadedExecutableWithMetadata executable, const bool uses_rng) {
+  const absl::Span<const xla::Shape> output_shapes =
+      executable->output_shapes();
+  TT_CHECK_THROW(!output_shapes.empty(), error::kInvalidArgument)
+      << "expected compiled executable to have at least 1 output, got 0";
+  if (uses_rng) {
+    TT_CHECK_THROW(IsValidRngStateShape(output_shapes.back()),
+                   error::kInvalidArgument)
+        << "compiled executable with uses_rng=True must end with a 1D "
+           "uint64[2] RNG state output";
+    const absl::Span<const xla::Shape> param_shapes =
+        executable->parameter_device_shapes();
+    TT_CHECK_THROW(
+        !param_shapes.empty() && IsValidRngStateShape(param_shapes.back()),
+        error::kInvalidArgument)
+        << "compiled executable with uses_rng=True must end with a 1D "
+           "uint64[2] RNG state input";
+    const Indices& arg_indices = executable->argument_indices();
+    if (!arg_indices.empty()) {
+      const int64_t rng_idx = arg_indices.back();
+      const bool rng_aliased = absl::c_any_of(
+          absl::MakeConstSpan(arg_indices).first(arg_indices.size() - 1),
+          [rng_idx](const int64_t idx) { return idx == rng_idx; });
+      TT_CHECK_THROW(!rng_aliased, error::kInvalidArgument)
+          << "compiled executable with uses_rng=True cannot alias its RNG "
+             "state input with another argument";
+    }
+  }
+  size_t expected_input_count = executable->argument_indices().size();
+  if (expected_input_count == 0) {
+    TT_ASSIGN_OR_THROW(
+        const std::vector<std::shared_ptr<const xla::PjRtLayout>> layouts,
+        WrapXlaError(executable->GetLoadedExecutable()->GetParameterLayouts(),
+                     /*context=*/"failed to get executable parameter layouts"));
+    expected_input_count = layouts.size();
+  }
+  if (uses_rng) {
+    --expected_input_count;
+  }
+  return absl::WrapUnique(
+      new CompiledExecutable(std::move(client), std::move(executable), uses_rng,
+                             expected_input_count));
+}
+
+std::unique_ptr<CompiledExecutable> CompiledExecutable::Create(
+    SharedLoadedExecutableWithMetadata executable, const bool uses_rng) {
+  TT_ASSIGN_OR_THROW(absl_nonnull std::shared_ptr<xla::PjRtClient> client,
+                     PjrtBackend::GetInstance().GetSharedClient());
+  return Create(std::move(client), std::move(executable), uses_rng);
+}
+
+std::vector<std::optional<PyLayout>> CompiledExecutable::InputLayouts() const {
+  std::vector<std::optional<PyLayout>> layouts =
+      PyGetParameterLayoutsFromMetadata(*executable_);
+  if (const Indices& arg_indices = executable_->argument_indices();
+      !arg_indices.empty()) {
+    const size_t user_count =
+        uses_rng_ ? arg_indices.size() - 1 : arg_indices.size();
+    std::vector<std::optional<PyLayout>> input_layouts;
+    input_layouts.reserve(user_count);
+    for (size_t i = 0; i < user_count; ++i) {
+      input_layouts.push_back(layouts[arg_indices[i]]);
+    }
+    return input_layouts;
+  }
+  // When `uses_rng_` is true, the trailing PJRT parameter is the implicit
+  // RNG state tensor appended at compile time rather than a user input.
+  if (uses_rng_ && !layouts.empty()) {
+    layouts.pop_back();
+  }
+  return layouts;
+}
+
+std::optional<std::vector<int32_t>> CompiledExecutable::SubsliceOrigin() const {
+  const std::optional<xla::PjRtDeviceDimensions>& origin =
+      executable_->subslice_origin();
+  if (!origin.has_value()) {
+    return std::nullopt;
+  }
+  return std::vector<int32_t>(origin->begin(), origin->end());
+}
+
+std::string CompiledExecutable::Fingerprint() const {
+  TT_ASSIGN_OR_THROW(
+      const std::string unique_identifier,
+      WrapXlaError(executable_->unique_identifier(),
+                   /*context=*/"failed to get executable unique identifier"));
+  return unique_identifier;
+}
+
+std::string CompiledExecutable::Serialize() const {
+  TT_CHECK_THROW(  // ERROR_COV_INFEASIBLE=CompiledExecutable only wraps
+                   // traverse_and_compile or deserialized executables, which
+                   // never set unbounded dynamic execution metadata.
+      !executable_->unbounded_dynamic_execution_metadata().has_value(),
+      error::kInternal)
+      << "cannot serialize an unbounded dynamic kernel executable";
+  TT_CHECK_THROW(executable_->argument_indices().empty(),
+                 error::kInvalidArgument)
+      << "cannot serialize a CompiledExecutable with duplicate or aliased "
+         "input buffers";
+  TT_ASSIGN_OR_THROW(
+      std::string serialized,
+      WrapXlaError(executable_->GetExecutable()->SerializeExecutable(),
+                   /*context=*/"failed to serialize executable"));
+  return serialized;
+}
+
+py::object CompiledExecutable::RunFast(const py::handle fast_args) const {
+  TT_CHECK_THROW(GetEagerMode() != EagerMode::kInternalCompileFxGraph,
+                 error::kPythonRuntimeError)
+      << "cannot execute a CompiledExecutable while tracing a compiled graph";
+  const size_t actual_count =
+      static_cast<size_t>(PySequence_Fast_GET_SIZE(fast_args.ptr()));
+  TT_CHECK_THROW(actual_count == expected_input_count_, error::kInvalidArgument)
+      << "expected " << expected_input_count_
+      << (expected_input_count_ == 1 ? " input tensor, got "
+                                     : " input tensors, got ")
+      << actual_count;
+  return runner_.RunFast(fast_args);
+}
+
+}  // namespace
+
 TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   PyBindClass<FxOutputReconstructor>(
       m, "FxOutputReconstructor",
@@ -2503,6 +2726,121 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
       m, "PjRtLoadedExecutable")
       .def("get_parameter_layouts", &PyGetParameterLayouts)
       .def("get_output_layouts", &PyGetOutputLayouts);
+
+  PyBindClass<CompiledExecutable>(
+      m, "CompiledExecutable",
+      "Callable handle wrapping a compiled PJRT executable.")
+      .def_property_readonly(
+          "uses_rng",
+          [](const CompiledExecutable& self) { return self.uses_rng(); },
+          "Whether this executable reads and updates the TPU default RNG "
+          "state.")
+      .def_property_readonly(
+          "input_layouts",
+          [](const CompiledExecutable& self) { return self.InputLayouts(); },
+          "Expected per-input physical device layouts for this executable.\n\n"
+          "Each entry is a `(minor_to_major, tiles, element_size_in_bits)` "
+          "tuple (or `None` if unavailable), matching "
+          "`torch.tpu.get_device_layout_if_materialized`. Excludes any "
+          "implicit trailing RNG state parameter when `uses_rng` is `True`.")
+      .def_property_readonly(
+          "subslice_origin",
+          [](const CompiledExecutable& self) { return self.SubsliceOrigin(); },
+          "Chip coordinates `[x, y, z]` of the TPU subslice, or `None`.")
+      .def_property_readonly(
+          "fingerprint",
+          [](const CompiledExecutable& self) { return self.Fingerprint(); },
+          "Unique identifier string for this compiled PJRT executable.")
+      .def(
+          "serialize",
+          [](const CompiledExecutable& self) {
+            std::string serialized;
+            {
+              py::gil_scoped_release release;
+              serialized = self.Serialize();
+            }
+            return py::bytes(serialized);
+          },
+          "Serializes this compiled executable to raw PJRT bytes.\n\n"
+          "The returned bytes can be persisted without `pickle` and reloaded "
+          "with `CompiledExecutable.deserialize()`. Callers managing their own "
+          "metadata should record `uses_rng` and `subslice_origin` alongside "
+          "the bytes.")
+      .def_static(
+          "deserialize",
+          [](const py::bytes& data, const bool uses_rng,
+             const std::optional<std::vector<int32_t>>& subslice_origin)
+              -> std::unique_ptr<CompiledExecutable> {
+            // Acquire the shared PjRtClient once before releasing the GIL so it
+            // stays alive across deserialization and is the exact client pinned
+            // by the returned `CompiledExecutable`. Re-acquire the GIL before
+            // `Create()` since `CompiledExecutableRunner` retains `py::none()`.
+            TT_ASSIGN_OR_THROW(
+                absl_nonnull std::shared_ptr<xla::PjRtClient> client,
+                PjrtBackend::GetInstance().GetSharedClient());
+            const auto data_sv = py::cast<std::string_view>(data);
+            absl::StatusOr<SharedLoadedExecutableWithMetadata> executable;
+            {
+              py::gil_scoped_release release;
+              executable = LoadSerializedExecutableImpl(*client, data_sv,
+                                                        subslice_origin);
+            }
+            TT_ASSIGN_OR_THROW(SharedLoadedExecutableWithMetadata loaded,
+                               std::move(executable));
+            return CompiledExecutable::Create(std::move(client),
+                                              std::move(loaded), uses_rng);
+          },
+          py::arg("data").none(false), py::kw_only(),
+          py::arg("uses_rng").noconvert() = false,
+          py::arg("subslice_origin") = std::nullopt,
+          "Loads a `CompiledExecutable` from raw PJRT bytes produced by "
+          "`serialize()`.\n\n"
+          "Args:\n"
+          "  data: Raw PJRT serialized executable bytes.\n"
+          "  uses_rng: Whether the executable reads and updates the TPU "
+          "default RNG state (from `CompiledExecutable.uses_rng`).\n"
+          "  subslice_origin: Optional TPU subslice chip coordinates "
+          "`(x, y, z)` from `CompiledExecutable.subslice_origin`, or `None` "
+          "for the full topology.")
+      .def(
+          "__call__",
+          [](const CompiledExecutable& self, const py::handle inputs) {
+            py::object fast_args_holder;
+            RawPyObjPtr fast_args_ptr =
+                ValidateTensorInputs(inputs, &fast_args_holder);
+            if (PyList_Check(fast_args_ptr)) {
+              // Snapshot mutable lists before `RunFast` because execution can
+              // re-enter Python (e.g., via `TorchDispatchMode` / `Tensor`
+              // subclasses or `ScopedGeneratorLocks` releasing the GIL) while
+              // `CompiledExecutableRunner` holds raw `at::Tensor*` pointers
+              // into the sequence elements.
+              RawPyObjPtr snapshot = PyList_AsTuple(fast_args_ptr);
+              if (!snapshot) {
+                throw py::error_already_set();  // Propagate Python C-API error.
+              }
+              fast_args_holder = py::reinterpret_steal<py::object>(snapshot);
+              fast_args_ptr = snapshot;
+            }
+            return self.RunFast(py::handle(fast_args_ptr));
+          },
+          py::arg("inputs"),
+          "Executes the compiled TPU graph on the given runtime tensor inputs.")
+      .def(
+          "__deepcopy__", [](py::object self, py::object) { return self; },
+          py::arg("memo"),
+          "Returns `self` unchanged so `copy.deepcopy` shares the handle.");
+  // Required for OSS builds (google3's wrap_py_init sets __module__
+  // automatically).
+  m.attr("CompiledExecutable").attr("__module__") =
+      "torch_tpu._internal.compile.tpu_torch_compile";
+  m.def(
+      "make_compiled_executable",
+      [](SharedLoadedExecutableWithMetadata executable, const bool uses_rng) {
+        return CompiledExecutable::Create(std::move(executable), uses_rng);
+      },
+      py::arg("executable").none(false), py::kw_only(),
+      py::arg("uses_rng").noconvert() = false,
+      "Wraps a `LoadedExecutableWithMetadata` in a `CompiledExecutable`.");
 
   PyBindClass<MultiGeneratorLocker>(
       m, "MultiGeneratorLocker",

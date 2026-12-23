@@ -904,6 +904,28 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "compiled_executable_test",
+    srcs = ["compiled_executable_test.py"],
+    oss_presubmit_tpu_generation = tpu_gen(
+        "v7",
+        reason = "Faster compilation on single-chip TPU v7",
+    ),
+    tags = [
+        "requires-tpu-v5lite",
+    ],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",  # buildcleaner: keep
+        "//src/torch_tpu/_internal/execution_mode",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
+torch_tpu_py_test(
     name = "meta_registration_overrides_test",
     srcs = ["meta_registration_overrides_test.py"],
     deps = [

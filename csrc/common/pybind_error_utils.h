@@ -184,6 +184,16 @@ class PyBindClass {
     return *this;
   }
 
+  // Registers the static Python API `name` to the function `f` wrapped with
+  // TorchTPU guidelines conforming error handling.
+  template <typename F, typename... Extra>
+  PyBindClass& def_static(const char* name, const F& f, const Extra&... extra) {
+    const std::string api_name = absl::StrCat(prefix_, name);
+    wrapped_.def_static(name, internal::WrapWithErrorHandling(api_name, f),
+                        extra...);
+    return *this;
+  }
+
   // Forwards `def_readonly()` to the wrapped class_ without wrapping it with
   // error handling.
   //
