@@ -13,6 +13,10 @@
 # limitations under the License.
 
 load(
+    "//build_files:accelerator_specification.bzl",
+    "tpus",
+)
+load(
     "//build_files:build_defs.bzl",
     "internal_target",
     "torch_tpu_package_end",
@@ -39,11 +43,11 @@ torch_tpu_py_library(
 torch_tpu_py_test(
     name = "adamw_test",
     srcs = ["adamw_test.py"],
+    compatible_accelerators = tpus(),
     main = "adamw_test.py",
     tags = [
         "requires-accel-hbm",
         "requires-net:external",
-        "requires-tpu-v5lite",
     ],
     deps = [
         ":test_utils",
@@ -59,11 +63,11 @@ torch_tpu_py_test(
 torch_tpu_py_test(
     name = "sgd_test",
     srcs = ["sgd_test.py"],
+    compatible_accelerators = tpus(),
     main = "sgd_test.py",
     tags = [
         "requires-accel-hbm",
         "requires-net:external",
-        "requires-tpu-v5lite",
     ],
     deps = [
         ":test_utils",
@@ -79,11 +83,11 @@ torch_tpu_py_test(
 torch_tpu_py_test(
     name = "muon_test",
     srcs = ["muon_test.py"],
+    compatible_accelerators = tpus(),
     main = "muon_test.py",
     tags = [
         "requires-accel-hbm",
         "requires-net:external",
-        "requires-tpu-v5lite",
     ],
     deps = [
         ":test_utils",
@@ -99,12 +103,12 @@ torch_tpu_py_test(
 torch_tpu_py_test(
     name = "single_trace_trainer_test",
     srcs = ["single_trace_trainer_test.py"],
+    compatible_accelerators = tpus(),
     main = "single_trace_trainer_test.py",
     nopresubmit = "slow example",
     tags = [
         "requires-accel-hbm",
         "requires-net:external",
-        "requires-tpu-v5lite",
     ],
     deps = [
         "//shims/absl_py/testing:absltest",
@@ -156,12 +160,12 @@ internal_target(
     name = "distributed_single_trace_trainer_tpu_test",
     srcs = ["distributed_single_trace_trainer_test.py"],
     args = ["--device=tpu"],
+    compatible_accelerators = tpus(min_chips = 8),
     main = "distributed_single_trace_trainer_test.py",
     tags = [
         "nosan",  # Spawns TPU processes.
         "requires-accel-hbm",
         "requires-net:external",
-        "requires-tpu-v5lite:8",
     ],
     use_precompile = False,
     deps = _DISTRIBUTED_SINGLE_TRACE_TRAINER_TEST_DEPS,

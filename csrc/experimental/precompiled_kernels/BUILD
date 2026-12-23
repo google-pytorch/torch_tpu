@@ -13,6 +13,12 @@
 # limitations under the License.
 
 load(
+    "//build_files:accelerator_specification.bzl",
+    "run_on_config",
+    "tpu_config",
+    "tpus",
+)
+load(
     "//build_files:build_defs.bzl",
     "torch_tpu_cc_library",
     "torch_tpu_cc_test",
@@ -244,10 +250,10 @@ torch_tpu_cc_test(
 torch_tpu_cc_test(
     name = "matmul_test",
     srcs = ["matmul_test.cc"],
+    compatible_accelerators = tpus(),
     exec_properties = {
         "cpp_link.mem": "16g",  # Needed for asan.
     },
-    tags = ["requires-tpu-v5lite"],
     deps = [
         ":kernel_utils",
         ":matmul",
@@ -267,11 +273,15 @@ torch_tpu_cc_test(
 torch_tpu_cc_test(
     name = "mosaic_custom_call_test",
     srcs = ["mosaic_custom_call_test.cc"],
+    compatible_accelerators = tpus(),
     exec_properties = {
         "cpp_link.mem": "16g",  # Needed for asan.
     },
     notest_oss = True,  # NOTEST_OSS_OK=Requires libtpu >= 0.0.48 with operand_to_metadata support
-    tags = ["requires-tpu-v5p"],
+    run_on = run_on_config(
+        presubmit = [tpu_config("v5p")],
+        reason = "Keeps the pre-migration v5p placement.",
+    ),
     deps = [
         ":kernel_test_utils",
         ":mosaic_custom_call",
@@ -297,10 +307,10 @@ torch_tpu_cc_test(
 torch_tpu_cc_test(
     name = "nonzero_indices_test",
     srcs = ["nonzero_indices_test.cc"],
+    compatible_accelerators = tpus(),
     exec_properties = {
         "cpp_link.mem": "16g",  # Needed for asan.
     },
-    tags = ["requires-tpu-v5lite"],
     deps = [
         ":kernel_utils",
         ":nonzero_indices",
@@ -319,10 +329,10 @@ torch_tpu_cc_test(
 torch_tpu_cc_test(
     name = "unique_test",
     srcs = ["unique_test.cc"],
+    compatible_accelerators = tpus(),
     exec_properties = {
         "cpp_link.mem": "16g",  # Needed for asan.
     },
-    tags = ["requires-tpu-v5lite"],
     deps = [
         ":kernel_utils",
         ":unique",
