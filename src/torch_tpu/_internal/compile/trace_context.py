@@ -98,6 +98,11 @@ _ASYNC_WAIT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 )
 
 
+def shutdown_async_wait_executor() -> None:
+  """Drains and shuts down `_ASYNC_WAIT_EXECUTOR` before runtime teardown."""
+  _ASYNC_WAIT_EXECUTOR.shutdown(wait=True)
+
+
 def _sanitize_module_name(name: str | None) -> str | None:
   """Replaces invalid MLIR symbol chars with `_`; empty/None returns None."""
   return _VALID_SYMBOL_REGEX.sub("_", name) if name else None

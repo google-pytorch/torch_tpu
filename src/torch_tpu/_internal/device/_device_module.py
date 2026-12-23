@@ -997,6 +997,9 @@ class _DeviceModule(abc.ABC, metaclass=_DeviceModuleMeta):
       backend_mod = sys.modules.get("torch_tpu._internal.compile._backend")
       if backend_mod is not None:
         backend_mod.shutdown_cache_save_executor()
+      trace_mod = sys.modules.get("torch_tpu._internal.compile.trace_context")
+      if trace_mod is not None:
+        trace_mod.shutdown_async_wait_executor()
       # Ensure clear_compiled_executables() executes before
       # _shutdown_runtime().
       exec_mod = sys.modules.get(

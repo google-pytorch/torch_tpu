@@ -17,6 +17,7 @@
 from collections.abc import Iterator
 import concurrent.futures
 import contextlib
+import sys
 import threading
 from unittest import mock
 
@@ -26,6 +27,7 @@ from torch._subclasses import fake_tensor
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile import trace_context
+from torch_tpu._internal.device import _device_module
 from torch_tpu._internal.utils import test_utils
 from tests import seed_test_utils
 
@@ -389,6 +391,83 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
       expected = torch.ones(4, 4) * float(tid + 1) * float(tid + 2)
       self.assertIsNotNone(results[tid])
       test_utils.assert_close(results[tid], expected)
+
+  def test_shutdown_runtime_drains_async_wait_executor_before_teardown(self):
+    _ = torch.zeros(1, device="tpu")
+    self.assertTrue(torch.tpu.is_initialized())
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    self.addCleanup(executor.shutdown, wait=True)
+
+    started = threading.Event()
+    release = threading.Event()
+    shutdown_called = threading.Event()
+    events: list[str] = []
+
+    def in_flight_wait() -> None:
+      started.set()
+      self.assertTrue(release.wait(timeout=10.0))
+      events.append("worker_done")
+
+    orig_shutdown = executor.shutdown
+
+    def tracked_shutdown(wait: bool = True, **kwargs) -> None:
+      shutdown_called.set()
+      orig_shutdown(wait=wait, **kwargs)
+
+    future = executor.submit(in_flight_wait)
+    self.assertTrue(started.wait(timeout=10.0))
+
+    with (
+        mock.patch.dict(
+            sys.modules,
+            {
+                "torch_tpu._internal.compile.compiler": None,
+                "torch_tpu._internal.compile._backend": None,
+                "torch_tpu._internal.compile.torch_tpu_compiled_executable": (
+                    None
+                ),
+            },
+        ),
+        mock.patch.object(
+            trace_context,
+            "_ASYNC_WAIT_EXECUTOR",
+            executor,
+        ),
+        mock.patch.object(
+            executor,
+            "shutdown",
+            autospec=True,
+            side_effect=tracked_shutdown,
+        ),
+        mock.patch.object(
+            _device_module._device_ops_backend,
+            "_shutdown_runtime",
+            autospec=True,
+            side_effect=lambda: events.append("backend_shutdown"),
+        ),
+    ):
+      shutdown_thread = threading.Thread(target=torch.tpu._shutdown_runtime)
+      shutdown_thread.start()
+      try:
+        self.assertTrue(shutdown_called.wait(timeout=10.0))
+        self.assertEmpty(events)
+      finally:
+        release.set()
+        shutdown_thread.join(timeout=10.0)
+      self.assertFalse(shutdown_thread.is_alive())
+
+    future.result(timeout=10.0)
+    self.assertEqual(
+        events,
+        [
+            "worker_done",
+            "backend_shutdown",
+        ],
+    )
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+        RuntimeError, "cannot schedule new futures after shutdown"
+    ):
+      executor.submit(lambda: None)
 
   def test_overlapping_trace_context_is_compiling_flag(self):
     # Deterministic non-LIFO interleaving across two threads:
