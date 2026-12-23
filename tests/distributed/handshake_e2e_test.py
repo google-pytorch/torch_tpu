@@ -35,8 +35,8 @@ from torch_tpu._internal.distributed import multiprocessing
 from tests.distributed import continuous_test_utils
 
 
-class _HandshakeE2ETestMixin(metaclass=parameterized.TestGeneratorMetaclass):
-  """Common end-to-end handshake tests shared across handshake stages.
+class _HandshakeWorkersMixin:
+  """Starts the workers with a handshake stage and an unused port.
 
   `TORCH_TPU_SPMD_HANDSHAKE_STAGE` and `TORCH_TPU_INTERNAL_HANDSHAKE_PORT` are
   memoized once per process on first read, so each handshake stage runs in its
@@ -61,6 +61,84 @@ class _HandshakeE2ETestMixin(metaclass=parameterized.TestGeneratorMetaclass):
         },
     ):
       super()._spawn_processes(world_size)  # pyrefly: ignore[missing-attribute]
+
+
+class _HandshakeE2ETestMixin(
+    _HandshakeWorkersMixin, metaclass=parameterized.TestGeneratorMetaclass
+):
+  """Common end-to-end handshake tests shared across handshake stages."""
+
+  @parameterized.named_parameters(("match", False), ("mismatch", True))
+  def test_handshake_subgroups(self, rank_0_diverges: bool) -> None:
+    rank = self.rank
+    half = self.world_size // 2
+    lower = dist.new_group(ranks=list(range(half)))
+    upper = dist.new_group(ranks=list(range(half, self.world_size)))
+    group = lower if rank < half else upper
+    debugs: list[tpu_compile.TpuCompileDebug] = []
+
+    @torch.compile(
+        backend="tpu",
+        fullgraph=True,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    def reduce_subgroup(x):
+      y = x + 1
+      if rank_0_diverges and rank == 0:
+        y = y * 5
+      dist.all_reduce(y, group=group)
+      return y
+
+    result = reduce_subgroup(torch.full((4,), float(rank), device="tpu"))
+    ranks = dist.get_process_group_ranks(group)
+    mismatch = rank_0_diverges and 0 in ranks
+    expected = sum(r + 1 for r in ranks) + (4 if mismatch else 0)
+    utils.assert_close(result.cpu(), torch.full((4,), float(expected)))
+
+    # Only the subgroup with a mismatch needs a separate all-reduce program.
+    programs = debugs[0].compiled_executables[0].mlir_texts
+    self.assertLen(programs, 3 if mismatch else 1)  # pyrefly: ignore[missing-attribute]
+    self.assertIn("stablehlo.all_reduce", programs[len(programs) // 2])  # pyrefly: ignore[missing-attribute]
+
+  def test_handshake_tensor_and_data_parallel(self) -> None:
+    rank = self.rank
+    world_size = self.world_size
+    # Neighbors form tensor-parallel pairs. Each data-parallel group holds the
+    # ranks at the same position in their pairs.
+    tp_groups = [
+        dist.new_group(ranks=[r, r + 1]) for r in range(0, world_size, 2)
+    ]
+    dp_groups = [
+        dist.new_group(ranks=list(range(i, world_size, 2))) for i in range(2)
+    ]
+    tp_group = tp_groups[rank // 2]
+    dp_group = dp_groups[rank % 2]
+    debugs: list[tpu_compile.TpuCompileDebug] = []
+
+    @torch.compile(
+        backend="tpu",
+        fullgraph=True,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    def reduce_both(x):
+      y = x + 1
+      dist.all_reduce(y, group=tp_group)
+      y = y * 2
+      dist.all_reduce(y, group=dp_group)
+      return y
+
+    result = reduce_both(torch.full((4,), float(rank), device="tpu"))
+    expected = 2 * sum(r + 1 for r in range(world_size))
+    utils.assert_close(result.cpu(), torch.full((4,), float(expected)))
+
+    programs = debugs[0].compiled_executables[0].mlir_texts
+    if self._handshake_stage == "COMPILE_STAGE":
+      # This stage compares the generated code, which contains group names.
+      # Ranks that share one group have different names for the other group, so
+      # the handshake fails and each all-reduce is a separate program.
+      self.assertLen(programs, 5)  # pyrefly: ignore[missing-attribute]
+    else:
+      self.assertLen(programs, 1)  # pyrefly: ignore[missing-attribute]
 
   def test_handshake_no_rank_divergence(self) -> None:
     rank = self.rank
@@ -471,6 +549,54 @@ class _HandshakeE2ETestMixin(metaclass=parameterized.TestGeneratorMetaclass):
       unpickled = pickle.loads(payload)
       (unpickled_out,) = unpickled([x, y])
       utils.assert_close(unpickled_out.cpu(), expected)
+
+
+class _HandshakeWithoutCoordinatorMixin(_HandshakeWorkersMixin):
+  """Tests a handshake that rank 0 does not take part in.
+
+  Each subclass has its own workers. In a shared pool, an earlier graph on rank
+  0 can start the server and hide a missing startup during initialization.
+  """
+
+  def test_handshake_without_coordinator(self) -> None:
+    # TPU subgroup creation waits for every rank, so each rank joins a pair.
+    # Only ranks 1 and 2 compile a graph.
+    pairs = [[1, 2], [0, 3]]
+    pairs += [[r, r + 1] for r in range(4, self.world_size, 2)]
+    group, *_ = [dist.new_group(ranks=pair) for pair in pairs]
+    if self.rank not in (1, 2):
+      return
+    debugs: list[tpu_compile.TpuCompileDebug] = []
+
+    @torch.compile(
+        backend="tpu",
+        fullgraph=True,
+        options={"serializable": False, "debug_callback": debugs.append},
+    )
+    def reduce_subgroup(x):
+      y = x + 1
+      dist.all_reduce(y, group=group)
+      return y
+
+    result = reduce_subgroup(torch.full((4,), float(self.rank), device="tpu"))
+    utils.assert_close(result.cpu(), torch.full((4,), 5.0))
+    # The handshake succeeded, so the all-reduce is not a separate program.
+    programs = debugs[0].compiled_executables[0].mlir_texts
+    self.assertLen(programs, 1)  # pyrefly: ignore[missing-attribute]
+
+
+class HandshakeWithoutCoordinatorCompileStageE2ETest(
+    _HandshakeWithoutCoordinatorMixin,
+    continuous_test_utils.TpuMultiProcContinuousTest,
+):
+  _handshake_stage = "COMPILE_STAGE"
+
+
+class HandshakeWithoutCoordinatorDispatchStageE2ETest(
+    _HandshakeWithoutCoordinatorMixin,
+    continuous_test_utils.TpuMultiProcContinuousTest,
+):
+  _handshake_stage = "DISPATCH_STAGE"
 
 
 class HandshakeCompileStageE2ETest(

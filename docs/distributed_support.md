@@ -81,7 +81,7 @@ Handshake decides for any other `torch.compile` graphs.
 | :---- | :---- | :---- | :---- |
 | Skinny collectives (default behavior) | Always on for any collective that the opt-ins below don't fuse | Compiles each collective op into its own standalone ("skinny") StableHLO module by inserting graph breaks around collectives. | General MPMD safety out of the box, at the cost of preventing XLA from overlapping compute and communication. |
 | `@spmd_safe` decorator (opt-in) | `@torch.tpu.distributed.spmd_safe` | Disables graph breaks around collectives inside the decorated function, fusing compute and collectives into a single StableHLO module. | Known-SPMD functions or training steps (e.g., SimpleFSDP or manual tensor parallelism) to maximize XLA compute-communication overlap. |
-| Compilation Handshake (opt-in) | `TORCH_TPU_SPMD_HANDSHAKE_STAGE=COMPILE_STAGE` or `DISPATCH_STAGE` (default: OFF) | In torch.compile graphs, checks that the compiled FX graphs match across all ranks; fuses collectives if they do and falls back to skinny collectives if they don't. | Automatically enabling collective fusion in `torch.compile` while guarding against accidental MPMD divergence. |
+| Compilation Handshake (opt-in) | `TORCH_TPU_SPMD_HANDSHAKE_STAGE=COMPILE_STAGE` or `DISPATCH_STAGE` (default: OFF) | In torch.compile graphs, checks that the compiled FX graphs match across participating ranks; fuses collectives if they do and falls back to skinny collectives if they don't. | Automatically enabling collective fusion in `torch.compile` while guarding against accidental MPMD divergence. |
 <!-- mdformat on -->
 
 Inside a fused program (`@torch.tpu.distributed.spmd_safe` in `DEFER_AND_FUSE`
@@ -127,16 +127,17 @@ functions that should not graph break.
 
 Instead of manually annotating functions with `@spmd_safe`, you can enable
 TorchTPU's Compilation Handshake via the `TORCH_TPU_SPMD_HANDSHAKE_STAGE`
-environment variable. When `torch.compile` traces a graph containing global
-collectives, TorchTPU runs a consensus check across all ranks to verify that
-their compiled FX graphs match before fusing collectives into the graph:
+environment variable. When `torch.compile` traces a graph containing
+collectives, TorchTPU runs a consensus check across participating ranks to
+verify that their compiled FX graphs match before fusing collectives into the
+graph:
 
 *   `OFF` (Default):** Disables the handshake; collectives use default Skinny
     Collectives unless marked `@torch.tpu.distributed.spmd_safe`.
 *   `COMPILE_STAGE`: Verifies graph consensus across ranks prior to PjRT
-    compilation. If all ranks produce identical graphs, graph breaks around
-    collectives are elided. Recommended for standard `torch.compile` workloads
-    where all ranks compile together.
+    compilation. If participating ranks produce identical graphs, graph breaks
+    around collectives are elided. Recommended for standard `torch.compile`
+    workloads where participating ranks compile together.
 *   `DISPATCH_STAGE`: Compiles collectives without graph breaks and verifies
     consensus across ranks at dispatch time, recompiling with split collectives
     if ranks diverge. This mode is necessary for workloads that can trigger
