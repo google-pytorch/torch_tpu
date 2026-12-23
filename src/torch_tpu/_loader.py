@@ -14,6 +14,7 @@
 
 """Module to handle autoloading torch_tpu as torch.tpu."""
 
+import datetime
 import functools
 import importlib.metadata
 import os
@@ -46,6 +47,7 @@ from torch_tpu._internal import env
 from torch_tpu._internal import public_api
 from torch_tpu._internal.compile import _backend
 from torch_tpu._internal.device import _device_module
+from torch_tpu._internal.distributed import handshake
 from torch_tpu._internal.distributed import tpu_distributed
 from torch_tpu._internal.utils import hardware
 
@@ -223,6 +225,19 @@ def _patch_linear_cross_entropy_options() -> None:
   )
 
 
+def _create_process_group(
+    store: torch.distributed.Store,
+    rank: int,
+    size: int,
+    timeout: datetime.timedelta,
+) -> torch.distributed._Backend:
+  backend = tpu_distributed.create_process_group(store, rank, size, timeout)
+  # Initialize the handshake only for the first process group.
+  if not torch.distributed.is_initialized():
+    handshake.Handshake.initialize_handshake(rank, size)
+  return backend
+
+
 def _init_device_impl(device: str) -> torch.device:
   """Initializes a lazy pytorch device.
 
@@ -322,10 +337,10 @@ def _init_device_impl(device: str) -> torch.device:
     # pytorch/pytorch#187960; the list form is correct regardless.
     print("Initializing TPU distributed runtime", file=sys.stderr)
     torch.distributed.Backend.register_backend(
-        "tpu_dist", tpu_distributed.create_process_group, devices=["tpu"]
+        "tpu_dist", _create_process_group, devices=["tpu"]
     )
     torch.distributed.Backend.register_backend(
-        "tpu", tpu_distributed.create_process_group, devices=["tpu"]
+        "tpu", _create_process_group, devices=["tpu"]
     )
 
   # Register the Kineto backend using the internal C++ lifecycle module.
