@@ -92,6 +92,7 @@ torch_tpu_py_library(
     name = "handshake",
     srcs = ["handshake.py"],
     deps = [
+        ":handshake_consensus",
         ":handshake_messages",
         ":process_group_utils",
         "//shims/absl_py/logging",
