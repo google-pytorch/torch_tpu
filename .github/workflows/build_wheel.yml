@@ -76,6 +76,14 @@ jobs:
       - name: Inspect PR diff for wheel-affecting changes
         id: check_diff
         uses: ./.github/actions/docs-only-check
+      - name: Set up uv
+        if: startsWith(github.base_ref, 'release/') || startsWith(github.ref_name, 'release/')
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          enable-cache: true
+      - name: Verify release torch upper bound in pyproject.toml
+        if: startsWith(github.base_ref, 'release/') || startsWith(github.ref_name, 'release/')
+        run: uvx nox -s check_release_torch_pin
       - id: set
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -215,6 +223,11 @@ jobs:
         env:
           PYTHON_VERSION: ${{ matrix.python_version }}
         run: uvx nox --force-python "${PYTHON_VERSION}" -s wheel_test
+      - name: Verify release torch upper bound
+        if: matrix.wheel_version == 'standard' && needs.setup.outputs.is_release_branch == 'true'
+        env:
+          PYTHON_VERSION: ${{ matrix.python_version }}
+        run: uvx nox --force-python "${PYTHON_VERSION}" -s check_release_torch_pin -- --wheel dist/*.whl
 
   # Confirm each intermediate PyTorch patch (one we ship no exact glue for) is
   # served by its same-minor glue: the nox session runs the CPU smoke tests

@@ -21,8 +21,8 @@
 #   smoke_tpu          nox installs the wheel with every released PyTorch and
 #                      runs the smoke suite, for every Python, on v5e/v6e/v7x.
 #   wheel_test         twine metadata check, single-source dependency check,
-#                      wheel structure check, and pywrap split check, for every
-#                      Python.
+#                      wheel structure check, pywrap split check, and release
+#                      torch upper-bound check, for every Python.
 #   compat_cpu         nox installs the wheel at highest dependency resolution
 #                      with every released PyTorch (both CPU and CUDA builds)
 #                      and runs the CPU smoke suite, for every Python.
@@ -160,6 +160,8 @@ jobs:
         run: uv run --isolated --no-project --with twine twine check --strict dist/*.whl
       - name: Run wheel characterization tests via nox
         run: uvx nox --force-python "${PYTHON_VERSION}" -s wheel_test
+      - name: Verify release torch upper bound
+        run: uvx nox --force-python "${PYTHON_VERSION}" -s check_release_torch_pin -- --wheel dist/*.whl
 
   compat_cpu:
     name: "CPU and CUDA compatibility smoke tests (Python ${{ matrix.python_version }})"

@@ -145,15 +145,16 @@ def actionlint(session: nox.Session) -> None:
   session.run("ci/tools/actionlint.sh", external=True)
 
 
-# These scripts need PyYAML (see ci/tools/list_ci_tests.py) and google-re2
-# (see ci/tools/custom_linter/metadata.py) on top of the Python standard
+# These scripts need PyYAML (see ci/tools/list_ci_tests.py), `packaging` (see
+# ci/tools/check_release_torch_pin.py), and google-re2 (see
+# ci/tools/custom_linter/metadata.py) on top of the Python standard library, so
 # library, so this session runs in a managed virtual env instead of on the
 # host interpreter: the GitHub-hosted runner images do not guarantee them for
 # the system Python, and PEP 668 forbids installing them there.
 @nox.session
 def test_ci_tools(session: nox.Session) -> None:
   """Run unit tests for CI scripts, custom lint scripts, and test generation tools."""
-  session.install("google-re2", "pyyaml", "pytest")
+  session.install("google-re2", "packaging", "pyyaml", "pytest")
   session.run(
       "python",
       "-m",
@@ -177,7 +178,25 @@ def test_ci_tools(session: nox.Session) -> None:
       "-m",
       "pytest",
       "ci/tools/bazelrc_test.py",
+      "ci/tools/check_release_torch_pin_test.py",
       "ci/tools/custom_linter/tests",
+  )
+
+
+@nox.session
+def check_release_torch_pin(session: nox.Session) -> None:
+  """Release-only: verify torch is capped to wheel bounds (fails on main).
+
+  Checks pyproject.toml and any --wheel paths against
+  bazel/pytorch_versions.bzl. Intended only for release branches and staged
+  release candidates; main intentionally leaves torch unbounded above.
+  """
+  session.install("packaging")
+  session.run(
+      "python",
+      "-m",
+      "ci.tools.check_release_torch_pin",
+      *session.posargs,
   )
 
 
