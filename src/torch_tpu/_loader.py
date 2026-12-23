@@ -311,22 +311,24 @@ def _init_device_impl(device: str) -> torch.device:
       file=sys.stderr,
   )
 
-  if device == "tpu" and not torch.distributed.is_initialized():
-    # Register the TPU distributed runtime; users will also need to
-    # init_process_group() in their code. Registered unconditionally
-    # (not gated on multi-host) so single-host runs that still go
-    # through init_process_group(backend="tpu_dist") work.
-    #
-    # Pass `devices` as a list (not the bare string "tpu") to work around a
-    # register_backend string-handling bug fixed upstream in
-    # pytorch/pytorch#187960; the list form is correct regardless.
-    print("Initializing TPU distributed runtime", file=sys.stderr)
-    torch.distributed.Backend.register_backend(
-        "tpu_dist", tpu_distributed.create_process_group, devices=["tpu"]
-    )
-    torch.distributed.Backend.register_backend(
-        "tpu", tpu_distributed.create_process_group, devices=["tpu"]
-    )
+  # Register the TPU distributed runtime; users will also need to
+  # init_process_group() in their code. Registered unconditionally (not gated on
+  # multi-host or `not torch.distributed.is_initialized()`) so single-host runs
+  # and processes that initialize another backend (e.g., gloo) before loading
+  # torch_tpu still have `tpu` and `tpu_dist` available. `register_backend` only
+  # updates Backend's class-level registry and does not interact with an active
+  # process group.
+  #
+  # Pass `devices` as a list (not the bare string "tpu") to work around a
+  # register_backend string-handling bug fixed upstream in
+  # pytorch/pytorch#187960; the list form is correct regardless.
+  print("Initializing TPU distributed runtime", file=sys.stderr)
+  torch.distributed.Backend.register_backend(
+      "tpu_dist", tpu_distributed.create_process_group, devices=["tpu"]
+  )
+  torch.distributed.Backend.register_backend(
+      "tpu", tpu_distributed.create_process_group, devices=["tpu"]
+  )
 
   # Register the Kineto backend using the internal C++ lifecycle module.
   from torch_tpu._internal import profiler  # pylint: disable=g-import-not-at-top
