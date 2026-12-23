@@ -7671,6 +7671,118 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(test)
 
+  def test_neg_view_as_copy_source(self):
+    def test(device):
+      x = torch.tensor([[1.0, -2.0], [3.0, -4.0]], device=device)
+      view = torch._neg_view(x)
+      self.assertTrue(view.is_neg())
+      same_dtype = torch.zeros_like(x)
+      same_dtype.copy_(view)
+      other_dtype = torch.zeros(2, 2, dtype=torch.int32, device=device)
+      other_dtype.copy_(view)
+      transposed = torch.zeros_like(x)
+      transposed.t().copy_(view)
+      return (
+          view.clone(),
+          view.resolve_neg(),
+          view.cpu(),
+          same_dtype,
+          other_dtype,
+          transposed,
+          # An operator reads a copy of a lazy negative view.
+          view + 1,
+      )
+
+    self.assert_close_tpu_vs_cpu(test)
+
+  def test_neg_view_as_copy_destination(self):
+    def test(device):
+      y = torch.tensor([[1.0, -2.0], [3.0, -4.0]], device=device)
+      same_dtype = torch.zeros_like(y)
+      torch._neg_view(same_dtype).copy_(y)
+      other_dtype = torch.zeros(2, 2, dtype=torch.int32, device=device)
+      torch._neg_view(other_dtype).copy_(y)
+      transposed = torch.zeros_like(y)
+      torch._neg_view(transposed).t().copy_(y)
+      # The copy converts the values before it negates them.
+      from_bool = torch.zeros_like(y)
+      torch._neg_view(from_bool).copy_(
+          torch.tensor([[True, False], [True, True]], device=device)
+      )
+      from_uint8 = torch.zeros_like(y)
+      torch._neg_view(from_uint8).copy_(
+          torch.tensor([[1, 2], [3, 255]], dtype=torch.uint8, device=device)
+      )
+      # Neither tensor stores other values than its view stands for.
+      both = torch.zeros_like(y)
+      torch._neg_view(both).copy_(torch._neg_view(y))
+      # An in-place operator writes its result to a lazy negative view.
+      added = y.clone()
+      torch._neg_view(added).add_(1)
+      return (
+          same_dtype,
+          other_dtype,
+          transposed,
+          from_bool,
+          from_uint8,
+          both,
+          added,
+      )
+
+    self.assert_close_tpu_vs_cpu(test)
+
+  def test_neg_view_of_imaginary_part(self):
+    def test(device):
+      z = torch.tensor([1 + 2j, 3 - 4j], device=device)
+      imag = z.conj().imag
+      self.assertTrue(imag.is_neg())
+      return imag.clone(), imag * 2
+
+    self.assert_close_tpu_vs_cpu(test)
+
+  def test_neg_view_copy_across_devices(self):
+    x = torch.tensor([[1.0, -2.0], [3.0, -4.0]])
+    from_tpu = torch.zeros_like(x)
+    from_tpu.copy_(torch._neg_view(x.to("tpu")))
+    from_cpu = torch.zeros_like(x, device="tpu")
+    from_cpu.copy_(torch._neg_view(x))
+    to_cpu = torch.zeros_like(x)
+    torch._neg_view(to_cpu).copy_(x.to("tpu"))
+    to_tpu = torch.zeros_like(x, device="tpu")
+    torch._neg_view(to_tpu).copy_(x)
+
+    for name, result in dict(
+        from_tpu=from_tpu, from_cpu=from_cpu, to_cpu=to_cpu, to_tpu=to_tpu
+    ).items():
+      with self.subTest(name):
+        self.assertEqual(result.tolist(), [[-1.0, 2.0], [-3.0, 4.0]])
+
+    # Cross-device copies convert to the destination dtype before negating.
+    u8 = torch.tensor([1, 255], dtype=torch.uint8)
+    u8_from_cpu = torch.zeros(2, dtype=torch.float32, device="tpu")
+    u8_from_cpu.copy_(torch._neg_view(u8))
+    u8_from_tpu = torch.zeros(2, dtype=torch.float32)
+    u8_from_tpu.copy_(torch._neg_view(u8.to("tpu")))
+    self.assertEqual(u8_from_cpu.tolist(), [-1.0, -255.0])
+    self.assertEqual(u8_from_tpu.tolist(), [-1.0, -255.0])
+
+  def test_conj_view_copy_across_devices(self):
+    z = torch.tensor([1 + 2j, 3 - 4j])
+    from_tpu = torch.zeros_like(z)
+    from_tpu.copy_(z.to("tpu").conj())
+    from_cpu = torch.zeros_like(z, device="tpu")
+    from_cpu.copy_(z.conj())
+    to_cpu = torch.zeros_like(z)
+    to_cpu.conj().copy_(z.to("tpu"))
+    to_tpu = torch.zeros_like(z, device="tpu")
+    to_tpu.conj().copy_(z)
+
+    for name, result in dict(
+        from_tpu=from_tpu, from_cpu=from_cpu, to_cpu=to_cpu, to_tpu=to_tpu
+    ).items():
+      with self.subTest(name):
+        self.assertEqual(result.tolist(), [1 - 2j, 3 + 4j])
+
   def test_copy_within_device(self):
     """Tests tensor.copy_() within the same device."""
     self.assert_close_tpu_vs_cpu(

@@ -290,6 +290,12 @@ absl::Status CopyTpuToCpuWithCpuConversion(
   cpu_temp_impl->set_storage_and_dtype(cpu_temp.storage(), src.dtype());
   cpu_temp_impl->set_sizes_and_strides(src.sizes(), src.strides(),
                                        src.storage_offset());
+  if (src.is_conj()) {
+    cpu_temp._set_conj(true);
+  }
+  if (src.is_neg() && dest.scalar_type() != at::ScalarType::Bool) {
+    cpu_temp._set_neg(true);
+  }
 
   // Then do a CPU-to-CPU copy from our temp tensor to the destination.
   // This will do three things:
@@ -328,6 +334,21 @@ absl::Status CopyTpuToCpu(const at::Tensor& src, const at::Tensor& dest,
       dest.unsafeGetTensorImpl()->set_storage_keep_dtype(empty_dest.storage());
     }
     return absl::OkStatus();
+  }
+  // The transfer moves the bytes of the buffer of `src`, which aren't the
+  // values of a lazy conjugate or negative view. An isolated copy cannot
+  // dispatch a TPU op, and a view `dest` must be written through on the host.
+  if ((transfer_sync_mode == TransferSyncMode::kIsolated &&
+       (src.is_conj() || src.is_neg())) ||
+      dest.is_conj() || dest.is_neg()) {
+    return CopyTpuToCpuWithCpuConversion(src, dest, transfer_sync_mode);
+  }
+  if (src.is_conj() || src.is_neg()) {
+    TT_ASSIGN_OR_RETURN(
+        const at::Tensor resolved,
+        MakeEmptyTensor(src.sizes(), dest.scalar_type(), src.device()));
+    TT_RETURN_IF_ERROR(CopyTpuToTpu(src, resolved));
+    return CopyTpuToCpu(resolved, dest, transfer_sync_mode);
   }
   // Pageable memory cannot be held until the transfer lands, so the copy is
   // synchronous on the host, as a cudaMemcpyAsync into pageable memory is.

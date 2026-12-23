@@ -77,6 +77,7 @@ torch_tpu_cc_library(
     hdrs = ["tpu_to_tpu.h"],
     deps = [
         ":copy_common",
+        "//csrc/common:aten_utils",
         "//csrc/common:cache_key",
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",
@@ -127,7 +128,6 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@xla//xla:shape_util",
     ],

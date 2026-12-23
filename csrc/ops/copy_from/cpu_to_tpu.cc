@@ -16,7 +16,6 @@
 
 #include "csrc/ops/copy_from/cpu_to_tpu.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -29,7 +28,6 @@
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "c10/core/ScalarType.h"
 #include "csrc/common/context_manager.h"
@@ -167,7 +165,8 @@ absl::Status CopyCpuToTpu(const at::Tensor& src, const at::Tensor& dest,
     return absl::OkStatus();
   }
 
-  if (ShouldConvertOnHostToKeepLayout(src, dest)) {
+  if (!src.is_conj() && !src.is_neg() &&
+      ShouldConvertOnHostToKeepLayout(src, dest)) {
     return CopyCpuToTpu(src.to(dest.scalar_type()), dest, transfer_sync_mode);
   }
 
@@ -176,12 +175,28 @@ absl::Status CopyCpuToTpu(const at::Tensor& src, const at::Tensor& dest,
   // In these cases, we do a CPU->TPU copy with no broadcasting or dtype
   // conversion, and then do a TPU->TPU copy to the target shape and dtype.
   // The TPU->TPU copy will handle broadcasting and dtype conversion in a
-  // non-blocking fashion.
-  if (src.sizes() != dest.sizes() || src.scalar_type() != dest.scalar_type()) {
+  // non-blocking fashion. It also resolves lazy conjugate and negative views on
+  // `src` or `dest` after converting to `dest`'s dtype.
+  if (src.sizes() != dest.sizes() || src.scalar_type() != dest.scalar_type() ||
+      src.is_conj() || src.is_neg() || dest.is_conj() || dest.is_neg()) {
+    at::Tensor raw_src = src;
+    if (src.is_conj() || src.is_neg()) {
+      // Transfer the stored bytes of `src`, then let `CopyTpuToTpu` apply its
+      // lazy bits after converting to `dest`'s dtype.
+      raw_src = src.alias();
+      raw_src._set_conj(false);
+      raw_src._set_neg(false);
+    }
     TT_ASSIGN_OR_RETURN(
         at::Tensor src_tpu,
         MakeEmptyTensor(src.sizes(), src.scalar_type(), dest.device()));
-    TT_RETURN_IF_ERROR(CopyCpuToTpu(src, src_tpu, transfer_sync_mode));
+    TT_RETURN_IF_ERROR(CopyCpuToTpu(raw_src, src_tpu, transfer_sync_mode));
+    if (src.is_conj()) {
+      src_tpu._set_conj(true);
+    }
+    if (src.is_neg()) {
+      src_tpu._set_neg(true);
+    }
     return CopyTpuToTpu(src_tpu, dest);
   }
 

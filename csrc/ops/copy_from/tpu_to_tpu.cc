@@ -25,6 +25,7 @@
 #include "absl/status/statusor.h"
 #include "c10/core/Device.h"
 #include "c10/core/ScalarType.h"
+#include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
@@ -82,12 +83,18 @@ absl::StatusOr<mlir::MlirOp> PadFP4(mlir::MlirOp input) {
                               interior_padding);
 }
 
+enum class CopySign { kKeep, kNegate };
+
 // Returns the op builder of a TPU-to-TPU copy into `out_dtype`: an identity
 // when the dtypes match, or a dtype conversion (with FP4 packing adjustments).
-auto MakeCopyOpBuilder(mlir::ElementType out_dtype, bool is_src_fp4,
-                       bool is_dest_fp4) {
-  return [out_dtype, is_src_fp4,
-          is_dest_fp4](mlir::MlirOp input) -> absl::StatusOr<mlir::MlirOp> {
+// When `copy_sign` is `kNegate`, the copy stores the opposite of the values
+// that it reads.
+[[nodiscard]] auto MakeCopyOpBuilder(const mlir::ElementType out_dtype,
+                                     const bool is_src_fp4,
+                                     const bool is_dest_fp4,
+                                     const CopySign copy_sign) {
+  return [out_dtype, is_src_fp4, is_dest_fp4,
+          copy_sign](mlir::MlirOp input) -> absl::StatusOr<mlir::MlirOp> {
     auto formatted = input;
 
     // 1. If only the source is FP4, it is physically 2N. Slice it to logical
@@ -95,6 +102,17 @@ auto MakeCopyOpBuilder(mlir::ElementType out_dtype, bool is_src_fp4,
     //    on the packed representation.)
     if (is_src_fp4 && !is_dest_fp4) {
       TT_ASSIGN_OR_RETURN(formatted, SliceFP4(formatted));
+    }
+
+    // Like on CPU, the copy converts the values to the dtype of the
+    // destination, then negates them. A bool is its own opposite.
+    if (copy_sign == CopySign::kNegate &&
+        out_dtype != mlir::ElementType::PRED) {
+      TT_ASSIGN_OR_RETURN(const mlir::ElementType computation_dtype,
+                          InferComputationDtype(out_dtype));
+      TT_ASSIGN_OR_RETURN(formatted, ComplexSafeConvertElementType(
+                                         formatted, computation_dtype));
+      formatted = mlir::stablehlo::Neg(formatted);
     }
 
     // 2. Cast complex -> bool as "either part is non-zero", since
@@ -138,7 +156,11 @@ absl::Status CopyTpuToTpu(const at::Tensor& src, const at::Tensor& dest) {
   TT_RETURN_IF_ERROR(BroadcastAndTranspose(viewed_src, viewed_dest));
   ABSL_CHECK(viewed_src.sizes() == viewed_dest.sizes());  // CRASH_OK
 
-  if (src.dtype() == dest.dtype()) {
+  // A lazy negative view stands for the opposite of the values in its buffer.
+  // A copy between such a view and a tensor that isn't one negates the values.
+  const bool negates = src.is_neg() != dest.is_neg();
+
+  if (src.dtype() == dest.dtype() && !negates) {
     // If both src and dest are pure reinterpretations of all the bytes of
     // src's base buffer, dest can share src's base buffer directly, regardless
     // of its element type.
@@ -160,8 +182,9 @@ absl::Status CopyTpuToTpu(const at::Tensor& src, const at::Tensor& dest) {
     }
   }
 
-  // Otherwise, dispatch a StableHLO copy (a dtype conversion, or an identity
-  // that donates dest's base) and write the result into dest via DispatchOpOut.
+  // Otherwise, dispatch a StableHLO copy (a dtype conversion, a negation, or an
+  // identity that donates dest's base) and write the result into dest via
+  // DispatchOpOut.
   const bool is_dest_fp4 = dest.scalar_type() == at::kFloat4_e2m1fn_x2;
   const bool is_src_fp4 = src.scalar_type() == at::kFloat4_e2m1fn_x2;
 
@@ -174,7 +197,11 @@ absl::Status CopyTpuToTpu(const at::Tensor& src, const at::Tensor& dest) {
   TT_ASSIGN_OR_RETURN(const auto out_dtype,
                       ConvertTo<mlir::ElementType>(dest.scalar_type()));
 
-  auto copy_op_builder = MakeCopyOpBuilder(out_dtype, is_src_fp4, is_dest_fp4);
+  auto copy_op_builder =
+      MakeCopyOpBuilder(out_dtype, is_src_fp4, is_dest_fp4,
+                        negates ? CopySign::kNegate : CopySign::kKeep);
+  OpParamCacheKeys cache_keys = OpParamCacheKeys::Empty();
+  TT_RETURN_IF_ERROR(cache_keys.SetParam("negates", negates));
 
   Dimensions out_dims = CopyIntVector(viewed_dest.sizes());
   if (IsPackedSubByteType(out_dtype)) {
@@ -185,7 +212,7 @@ absl::Status CopyTpuToTpu(const at::Tensor& src, const at::Tensor& dest) {
       DispatchOpOut<1>(std::move(copy_op_builder), viewed_src, viewed_dest,
                        {.out_dtype = out_dtype,
                         .out_dims = out_dims,
-                        .op_param_cache_keys = OpParamCacheKeys::Empty()}))
+                        .op_param_cache_keys = std::move(cache_keys)}))
           .SetPrepend()
       << "failed to copy from 'tpu' to 'tpu' device: ";
   return absl::OkStatus();
