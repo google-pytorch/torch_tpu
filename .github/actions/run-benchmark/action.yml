@@ -451,8 +451,9 @@ runs:
           export LD_PRELOAD="$BENCHMARK_LD_PRELOAD${LD_PRELOAD:+:$LD_PRELOAD}"
           # Fail fast if torch_tpu still reports tcmalloc as missing. The
           # warning fires during `import torch_tpu`, so it must be matched by
-          # message; a category filter cannot be resolved that early.
-          export PYTHONWARNINGS="${PYTHONWARNINGS:+$PYTHONWARNINGS,}error:tcmalloc is not loaded"
+          # its literal prefix (`//TorchTpu/Performance/TcMalloc/`); a category
+          # filter cannot be resolved that early.
+          export PYTHONWARNINGS="${PYTHONWARNINGS:+$PYTHONWARNINGS,}error://TorchTpu/Performance/TcMalloc/"
         fi
 
         echo "----------------------------------------------------------------"
