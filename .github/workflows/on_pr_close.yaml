@@ -55,10 +55,11 @@ jobs:
     # exactly when there are cancelled runs left to delete. `always()` refers
     # to this workflow run's own status, not to the runs being cleaned up.
     #
-    # Skip PRs from forks. GitHub gives those a read-only token, ignoring the
+    # Skip merged PRs (where `cancel_runs` is skipped and no runs are cancelled)
+    # and PRs from forks. GitHub gives fork PRs a read-only token, ignoring the
     # `actions: write` requested below, so every delete would 403 and fail the
     # job.
-    if: always() && github.event.pull_request.head.repo.full_name == github.repository
+    if: always() && !github.event.pull_request.merged && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       actions: write  # Delete workflow runs.
       contents: read  # Check out delete_cancelled_pr_runs.py.

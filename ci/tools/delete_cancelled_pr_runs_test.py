@@ -42,9 +42,12 @@ def _summary(
     deleted: Sequence[int] = (),
     failed: Sequence[int] = (),
     unfinished: Sequence[int] = (),
+    skipped: Sequence[int] = (),
 ) -> delete_cancelled_pr_runs.CleanupSummary:
   """Builds an expected CleanupSummary, defaulting each category to empty."""
-  return delete_cancelled_pr_runs.CleanupSummary(deleted, failed, unfinished)
+  return delete_cancelled_pr_runs.CleanupSummary(
+      deleted, failed, unfinished, skipped
+  )
 
 
 class _FakeGh:
@@ -64,6 +67,7 @@ class _FakeGh:
       list_pages: Sequence[Sequence[Mapping[str, object]]] = (),
       list_error: http.HTTPStatus | None = None,
       statuses: Mapping[int, Sequence[str]] | None = None,
+      conclusions: Mapping[int, str | None] | None = None,
       missing_runs: Sequence[int] = (),
       status_errors: Mapping[int, http.HTTPStatus] | None = None,
       delete_errors: Mapping[int, http.HTTPStatus] | None = None,
@@ -71,6 +75,7 @@ class _FakeGh:
     self._list_pages = list_pages
     self._list_error = list_error
     self._statuses = dict(statuses or {})
+    self._conclusions = dict(conclusions or {})
     self._missing_runs = frozenset(missing_runs)
     self._status_errors = dict(status_errors or {})
     self._delete_errors = dict(delete_errors or {})
@@ -133,10 +138,16 @@ class _FakeGh:
       return self._reply(cmd, http.HTTPStatus.NOT_FOUND)
     if run_id in self._status_errors:
       return self._reply(cmd, self._status_errors[run_id])
+    status = self._status_for(run_id)
+    conclusion = (
+        self._conclusions.get(run_id, "cancelled")
+        if status == "completed"
+        else None
+    )
     return self._reply(
         cmd,
         http.HTTPStatus.OK,
-        json.dumps({"id": run_id, "status": self._status_for(run_id)}),
+        json.dumps({"id": run_id, "status": status, "conclusion": conclusion}),
     )
 
 
@@ -258,24 +269,43 @@ class DeleteCancelledPrRunsTest(unittest.TestCase):
   def test_get_run_status_maps_api_responses(self):
     cases = (
         (
-            _FakeGh(statuses={1: ("completed",)}),
-            delete_cancelled_pr_runs.RunStatus.COMPLETED,
+            "cancelled",
+            _FakeGh(statuses={1: ("completed",)}, conclusions={1: "cancelled"}),
+            delete_cancelled_pr_runs.RunStatus.CANCELLED,
         ),
         (
+            "completed_success",
+            _FakeGh(statuses={1: ("completed",)}, conclusions={1: "success"}),
+            delete_cancelled_pr_runs.RunStatus.COMPLETED_NOT_CANCELLED,
+        ),
+        (
+            "completed_failure",
+            _FakeGh(statuses={1: ("completed",)}, conclusions={1: "failure"}),
+            delete_cancelled_pr_runs.RunStatus.COMPLETED_NOT_CANCELLED,
+        ),
+        (
+            "completed_skipped",
+            _FakeGh(statuses={1: ("completed",)}, conclusions={1: "skipped"}),
+            delete_cancelled_pr_runs.RunStatus.COMPLETED_NOT_CANCELLED,
+        ),
+        (
+            "in_flight",
             _FakeGh(statuses={1: ("in_progress",)}),
             delete_cancelled_pr_runs.RunStatus.IN_FLIGHT,
         ),
         (
+            "nonexistent",
             _FakeGh(missing_runs=(1,)),
             delete_cancelled_pr_runs.RunStatus.NONEXISTENT,
         ),
         (
+            "unknown",
             _FakeGh(status_errors={1: http.HTTPStatus.FORBIDDEN}),
             delete_cancelled_pr_runs.RunStatus.UNKNOWN,
         ),
     )
-    for fake, expected in cases:
-      with self.subTest(expected.name):
+    for name, fake, expected in cases:
+      with self.subTest(name):
         self._install(fake)
         self.assertIs(
             delete_cancelled_pr_runs.get_run_status(_REPO, 1), expected
@@ -343,6 +373,25 @@ class DeleteCancelledPrRunsTest(unittest.TestCase):
     self.assertEqual(summary.deleted, (1,))
     self.assertEqual(summary.unfinished, ())
     self.assertEqual(self.slept, [7, 7])
+
+  def test_skips_in_flight_run_that_completes_without_cancellation(self):
+    fake = _FakeGh(
+        list_pages=(
+            [
+                _run(1, status="in_progress", conclusion=None),
+                _run(2, status="in_progress", conclusion=None),
+            ],
+        ),
+        statuses={
+            1: ("in_progress", "completed"),
+            2: ("in_progress", "completed"),
+        },
+        conclusions={1: "success", 2: "cancelled"},
+    )
+    summary = self._cleanup(fake, poll_interval_seconds=5)
+    self.assertEqual(summary, _summary(deleted=(2,), skipped=(1,)))
+    delete_paths = [cmd[5] for cmd in fake.commands if cmd[4] == "DELETE"]
+    self.assertEqual(delete_paths, [f"repos/{_REPO}/actions/runs/2"])
 
   def test_reports_runs_that_never_complete(self):
     fake = _FakeGh(

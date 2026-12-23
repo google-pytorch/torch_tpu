@@ -39,8 +39,11 @@ _MAX_RUN_PAGES: Final[int] = 100
 class RunStatus(enum.Enum):
   """Cleanup-relevant state of a workflow run."""
 
-  # The run has finished and is ready to be deleted.
-  COMPLETED = enum.auto()
+  # The run finished with conclusion "cancelled" and is ready to be deleted.
+  CANCELLED = enum.auto()
+  # The run finished with a non-cancelled conclusion (e.g. success/failure) and
+  # must not be deleted.
+  COMPLETED_NOT_CANCELLED = enum.auto()
   # The run is still queued or executing; it is not deletable yet.
   IN_FLIGHT = enum.auto()
   # The run no longer exists, so there is nothing left to clean up.
@@ -70,6 +73,8 @@ class CleanupSummary:
   failed: Sequence[int]
   # Runs that never reached a completed status within the polling budget.
   unfinished: Sequence[int]
+  # Runs that finished with a non-cancelled conclusion and were preserved.
+  skipped: Sequence[int] = ()
 
 
 def parse_args(args: Sequence[str] | None = None) -> argparse.Namespace:
@@ -282,9 +287,12 @@ def get_run_status(repository: str, run_id: int) -> RunStatus:
     )
     return RunStatus.UNKNOWN
 
-  if json.loads(response.body).get("status") == "completed":
-    return RunStatus.COMPLETED
-  return RunStatus.IN_FLIGHT
+  payload = json.loads(response.body)
+  if payload.get("status") != "completed":
+    return RunStatus.IN_FLIGHT
+  if payload.get("conclusion") == "cancelled":
+    return RunStatus.CANCELLED
+  return RunStatus.COMPLETED_NOT_CANCELLED
 
 
 def delete_run(repository: str, run_id: int) -> DeletionResult:
@@ -330,6 +338,7 @@ def delete_cancelled_pr_runs(
 
   deleted: list[int] = []
   failed: list[int] = []
+  skipped: list[int] = []
   remaining = set(run_ids)
   for attempt in range(poll_attempts):
     for run_id in sorted(remaining):
@@ -338,13 +347,19 @@ def delete_cancelled_pr_runs(
           logging.info("Run %s is already gone.", run_id)
           deleted.append(run_id)
           remaining.discard(run_id)
-        case RunStatus.COMPLETED:
-          logging.info("Deleting completed run %s...", run_id)
+        case RunStatus.CANCELLED:
+          logging.info("Deleting cancelled run %s...", run_id)
           result = delete_run(repository, run_id)
           if result is DeletionResult.FAILURE:
             failed.append(run_id)
           else:
             deleted.append(run_id)
+          remaining.discard(run_id)
+        case RunStatus.COMPLETED_NOT_CANCELLED:
+          logging.info(
+              "Skipping run %s; completed without cancellation.", run_id
+          )
+          skipped.append(run_id)
           remaining.discard(run_id)
         case RunStatus.IN_FLIGHT | RunStatus.UNKNOWN:
           # Not deletable yet (or not queryable right now); retry next pass.
@@ -376,6 +391,7 @@ def delete_cancelled_pr_runs(
       deleted=tuple(sorted(deleted)),
       failed=tuple(sorted(failed)),
       unfinished=tuple(sorted(remaining)),
+      skipped=tuple(sorted(skipped)),
   )
 
 
