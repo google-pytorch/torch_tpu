@@ -584,6 +584,7 @@ torch_tpu_py_library(
     visibility = ["//:__subpackages__"],
     deps = [
         ":dynamism_test_utils",
+        ":golden_sanitizer",
         ":quantize_utils",
         ":seed_test_utils",
         ":test_utils",
@@ -1630,6 +1631,23 @@ torch_tpu_py_test(
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal/utils:test_utils",
+    ],
+)
+
+torch_tpu_py_library(
+    name = "golden_sanitizer",
+    testonly = True,
+    srcs = ["golden_sanitizer.py"],
+)
+
+torch_tpu_py_test(
+    name = "golden_sanitizer_test",
+    srcs = ["golden_sanitizer_test.py"],
+    deps = [
+        ":golden_sanitizer",
+        ":seed_test_utils",
+        "//shims/absl_py/testing:absltest",
+        "//src/torch_tpu",
     ],
 )
 
