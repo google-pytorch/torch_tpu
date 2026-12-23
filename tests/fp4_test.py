@@ -193,6 +193,24 @@ class FP4Test(seed_test_utils.RepeatableTest):
         [[0x11, 0x22], [0x77, 0x77]],
     )
 
+  def test_fp4_foreach_copy_into_tiled_views(self):
+    # FP4 takes _foreach_copy_'s per-tensor path, which handles its packing,
+    # even when the destinations tile a whole storage or a range of one.
+    device = torch.device("tpu")
+    src_bytes = torch.arange(1, 11, dtype=torch.uint8).reshape(5, 2)
+    srcs = [
+        b.view(torch.float4_e2m1fn_x2).to(device)
+        for b in src_bytes.split([2, 3])
+    ]
+    full = torch.empty(5, 2, dtype=torch.float4_e2m1fn_x2, device=device)
+    partial = torch.empty(7, 2, dtype=torch.float4_e2m1fn_x2, device=device)
+    torch._foreach_copy_(list(full.split([2, 3])), srcs)
+    torch._foreach_copy_(list(partial[1:6].split([2, 3])), srcs)
+    self.assertEqual(full.cpu().view(torch.uint8).tolist(), src_bytes.tolist())
+    self.assertEqual(
+        partial[1:6].cpu().view(torch.uint8).tolist(), src_bytes.tolist()
+    )
+
   def test_fp4_zero_element_tensor(self):
     device = torch.device("tpu")
     x = torch.empty(2, 0, dtype=torch.float4_e2m1fn_x2, device=device)

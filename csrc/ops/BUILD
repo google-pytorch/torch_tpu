@@ -594,6 +594,7 @@ torch_tpu_cc_library(
         "//csrc/eager:op_dispatcher",
         "//csrc/eager:tensor_to_buffer",
         "//csrc/ops/clamp:clamp_aten_kernels",
+        "//csrc/ops/copy_from:copy_common",
         "//csrc/ops/copy_from:copy_from_aten_kernels",
         "//csrc/ops/linalg/vector_norm:pnorm",
         "//csrc/ops/macros:kernel",
