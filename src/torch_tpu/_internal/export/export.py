@@ -409,11 +409,14 @@ class _TensorDedupeKey:
   Two tensors are considered equivalent if and only if they are the same view of
   the same underlying buffer. The data_ptr encodes the buffer (and the storage
   offset, redundantly), and the layout encodes the view's interpretation of the
-  buffer.
+  buffer. A lazy conjugate or negative view stands for other values than the
+  tensor that it is a view of.
   """
 
   data_ptr: int
   layout: _TensorLayout
+  is_conj: bool
+  is_neg: bool
 
   @classmethod
   def from_tensor(cls, tensor: torch.Tensor) -> "_TensorDedupeKey":
@@ -425,6 +428,8 @@ class _TensorDedupeKey:
             stride=tensor.stride(),
             storage_offset=tensor.storage_offset(),
         ),
+        is_conj=tensor.is_conj(),
+        is_neg=tensor.is_neg(),
     )
 
 
@@ -478,6 +483,10 @@ def _process_fx_outputs(
       key = _TensorDedupeKey.from_tensor(item)
       if key not in index_by_dedupe_key:
         index_by_dedupe_key[key] = len(deduped_outputs)
+        if item.is_neg():
+          # The buffer of a lazy negative view holds the opposite of its
+          # values, which is what the executable would return for it.
+          item = torch.neg(torch._neg_view(item))
         deduped_outputs.append(item)
         expected_layouts.append(key.layout)
         unique_output_indices.append(idx)

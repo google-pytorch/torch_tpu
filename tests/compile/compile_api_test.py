@@ -598,6 +598,25 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
           mlir_text.index('stablehlo.cosine'),
       )
 
+  def test_compile_returns_values_of_lazy_views(self):
+    def fn(z):
+      y = z * 2
+      # A lazy conjugate view shares the buffer of `y`, and the imaginary part
+      # of one is a lazy negative view of the imaginary part of `y`.
+      return y, y.conj(), y.imag, y.conj().imag, y.conj().imag
+
+    z = torch.tensor([1 + 2j, 3 - 4j], device='tpu')
+
+    y, conjugate, imaginary, opposite, same_opposite = torch.compile(
+        fn, backend='tpu'
+    )(z)
+
+    self.assertEqual(y.tolist(), [2 + 4j, 6 - 8j])
+    self.assertEqual(conjugate.tolist(), [2 - 4j, 6 + 8j])
+    self.assertEqual(imaginary.tolist(), [4.0, -8.0])
+    self.assertEqual(opposite.tolist(), [-4.0, 8.0])
+    self.assertEqual(same_opposite.tolist(), [-4.0, 8.0])
+
   def test_compile_backend_defaults_to_tpu(self):
     x = torch.ones(10, device=torch.device('tpu'))
     debugs = []
