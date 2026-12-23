@@ -57,7 +57,20 @@ def _install_attn_gym_stub() -> None:
       raise AttributeError(attr)
     return _unavailable
 
-  for name in ("attn_gym", "attn_gym.linear"):
+  for name in (
+      "attn_gym",
+      "attn_gym.linear",
+      "attn_gym.linear.gdn",
+      "attn_gym.linear.gdn.impl",
+      "attn_gym.linear.gdn.impl.cudnn",
+      "attn_gym.linear.gdn.ops",
+      "attn_gym.linear.kda",
+      "attn_gym.linear.kda.fwd",
+      "attn_gym.linear.kda.fwd.triton",
+      "attn_gym.linear.kda.fwd.triton.l2norm_fwd",
+      "attn_gym.linear.short_conv",
+      "attn_gym.linear.short_conv.cute",
+  ):
     module = types.ModuleType(name)
     module.__path__ = []  # Makes it a package so submodules resolve.
     module.__getattr__ = _getattr  # pyrefly: ignore[bad-assignment]
@@ -361,7 +374,9 @@ def text_config(
       attention per 4 layers). Values <= 0 keep all layers.
     seq_len: Max context length used to size the RoPE cache.
   """
-  config = qwen3_5.model_registry(flavor, seq_len=seq_len, attn_backend="sdpa")
+  config = qwen3_5.build_model_config(
+      flavor, seq_len=seq_len, attn_backend="sdpa"
+  )
   if not isinstance(config, qwen3_5.Qwen35Model.Config):
     raise TypeError(f"Unexpected config type {type(config).__name__}")
   if num_layers > 0:

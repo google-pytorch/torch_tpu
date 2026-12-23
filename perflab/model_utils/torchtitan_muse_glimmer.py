@@ -56,7 +56,7 @@ def text_config(
   Raises:
     ValueError: If `seq_len` exceeds a sliding window (SDPA would ignore it).
   """
-  config = muse_glimmer.model_registry(
+  config = muse_glimmer.build_model_config(
       flavor, seq_len=seq_len, attn_backend="sdpa"
   )
   if not isinstance(config, muse_glimmer.MuseGlimmerModel.Config):
