@@ -17,6 +17,7 @@
 #include "csrc/common/environment.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -289,10 +290,25 @@ absl::Status InitializeDistributedEnvironment(
            << "expected RANK to be >= 0, got " << config.rank;
   }
   std::vector<std::string> addresses = absl::StrSplit(config.sb_addrs, ',');
-  const int slice_rank = config.rank % static_cast<int>(addresses.size());
+  int slice_rank = config.rank % static_cast<int>(addresses.size());
+  if (config.slice_rank.has_value()) {
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=covered in C++ environment_test.
+        *config.slice_rank >= 0 &&
+            *config.slice_rank < static_cast<int>(addresses.size()),
+        error::kInvalidArgument)
+        << "expected slice_rank to be in [0, " << addresses.size() << "), got "
+        << *config.slice_rank;
+    slice_rank = *config.slice_rank;
+  }
   SafeSetEnv<kCloudTpuTaskIdEnvVar>(absl::StrCat(slice_rank));
 
-  SelectVisibleDevice(absl::StrCat(config.local_rank));
+  int local_device = config.local_rank;
+  if (config.slice_rank.has_value()) {
+    const int64_t host_device_count = GetTpuDeviceCount();
+    local_device = static_cast<int>(
+        host_device_count > 0 ? (slice_rank % host_device_count) : slice_rank);
+  }
+  SelectVisibleDevice(absl::StrCat(local_device));
 
   const std::vector<std::string> topology_dims =
       absl::StrSplit(config.topology, ',');
@@ -304,9 +320,10 @@ absl::Status InitializeDistributedEnvironment(
   SafeSetEnv<kTpuProcessPortEnvVar>(config.sb_port);
 
   // `addresses` lists the processes of one slice, so a larger world spans
-  // several slices, which libtpu connects over MegaScale (DCN).
+  // several slices, which libtpu connects over MegaScale (DCN). Pass
+  // `local_device` so subslice jobs sharing a host assign disjoint ports.
   if (config.world_size > static_cast<int>(addresses.size())) {
-    AssignMegascalePorts(config.local_rank);
+    AssignMegascalePorts(local_device);
   } else {
     SkipMegascaleClient();
   }

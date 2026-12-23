@@ -501,8 +501,8 @@ static void UpdateFromXlaFlags(xla::CompileOptions& options) {
 
 static absl::Status SetDefaultDeviceAssignment(
     xla::ExecutableBuildOptions& options) {
-  TT_ASSIGN_OR_RETURN(const int num_devices,
-                      PjrtBackend::GetInstance().GetGlobalDeviceCount());
+  const std::vector<int64_t> world_device_ids =  // INT_VEC_OK
+      PjrtBackend::GetInstance().GetDefaultWorldDeviceIds();
   // These options are sensible for 1 partition and 1 replica per device,
   // which aligns with typical single-host parallelism in native PyTorch.
   // Every device runs identical HLO and collectives are included explicitly.
@@ -512,20 +512,32 @@ static absl::Status SetDefaultDeviceAssignment(
   // required by Pallas/Mosaic.
   // LINT.IfChange
   options.set_num_replicas(1);
-  options.set_num_partitions(num_devices);
-  xla::DeviceAssignment da(1, num_devices);
-  if (num_devices == 1) {
-    TT_ASSIGN_OR_RETURN(const int global_device_id,
-                        PjrtBackend::GetInstance().GetGlobalDeviceId());
-    da(0, 0) = global_device_id;
-  } else {
-    TT_ASSIGN_OR_RETURN(const xla::PjRtClient* const pjrt_client,
-                        PjrtBackend::GetInstance().GetClient());
+  if (!world_device_ids.empty()) {
+    const int num_devices = static_cast<int>(world_device_ids.size());
+    options.set_num_partitions(num_devices);
+    xla::DeviceAssignment da(1, num_devices);
     for (int idx = 0; idx < num_devices; ++idx) {
-      da(0, idx) = pjrt_client->devices()[idx]->global_device_id().value();
+      da(0, idx) = world_device_ids[idx];
     }
+    options.set_device_assignment(da);
+  } else {
+    TT_ASSIGN_OR_RETURN(const int num_devices,
+                        PjrtBackend::GetInstance().GetGlobalDeviceCount());
+    options.set_num_partitions(num_devices);
+    xla::DeviceAssignment da(1, num_devices);
+    if (num_devices == 1) {
+      TT_ASSIGN_OR_RETURN(const int global_device_id,
+                          PjrtBackend::GetInstance().GetGlobalDeviceId());
+      da(0, 0) = global_device_id;
+    } else {
+      TT_ASSIGN_OR_RETURN(const xla::PjRtClient* const pjrt_client,
+                          PjrtBackend::GetInstance().GetClient());
+      for (int idx = 0; idx < num_devices; ++idx) {
+        da(0, idx) = pjrt_client->devices()[idx]->global_device_id().value();
+      }
+    }
+    options.set_device_assignment(da);
   }
-  options.set_device_assignment(da);
 
   // Enable SPMD partitioning in order to compile Pallas / Mosaic
   // kernels with RDMAs. Enable Shardy as it is needed for ragged_dot. Since

@@ -21,8 +21,9 @@ from absl import flags
 from absl.testing import absltest
 import torch
 from torch_tpu import _loader
-from torch_tpu._internal.utils import hardware
 from torch_tpu._internal.distributed import multiprocessing
+from torch_tpu._internal.distributed import tpu_distributed
+from torch_tpu._internal.utils import hardware
 from tests import seed_test_utils
 from tests import subprocess_test_utils
 
@@ -73,6 +74,14 @@ class LoaderWorkerTest(seed_test_utils.MultiProcessRepeatableTest):
         torch.distributed.Backend.default_device_backend_map.get("tpu"),
         "tpu_dist",
     )
+    for backend_name in ("TPU_DIST", "TPU"):
+      # pylint: disable-next=protected-access
+      plugin = torch.distributed.Backend._plugins[backend_name]
+      self.assertTrue(plugin.extended_api)
+      self.assertEqual(
+          plugin.creator_fn,
+          tpu_distributed.create_process_group,
+      )
 
 
 class LoaderTest(

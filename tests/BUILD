@@ -288,6 +288,7 @@ torch_tpu_py_test(
         "//src/torch_tpu",
         "//src/torch_tpu:_loader",
         "//src/torch_tpu/_internal/distributed:multiprocessing",
+        "//src/torch_tpu/_internal/distributed:tpu_distributed",
         "//src/torch_tpu/_internal/utils:hardware",
     ],
 )
@@ -2278,6 +2279,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/distributed:largest_common_spanning_subgraph",
         "//src/torch_tpu/_internal/distributed:multiprocessing",
         "//src/torch_tpu/_internal/distributed:spmd_util",
+        "//src/torch_tpu/_internal/distributed:tpu_distributed",
         "//src/torch_tpu/_internal/dynamism",
         "//src/torch_tpu/_internal/execution_mode",
         "//src/torch_tpu/_internal/export",
@@ -2363,6 +2365,7 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/distributed:largest_common_spanning_subgraph",
         "//src/torch_tpu/_internal/distributed:multiprocessing",
         "//src/torch_tpu/_internal/distributed:spmd_util",
+        "//src/torch_tpu/_internal/distributed:tpu_distributed",
         "//src/torch_tpu/_internal/dynamism",
         "//src/torch_tpu/_internal/execution_mode",
         "//src/torch_tpu/_internal/export",
