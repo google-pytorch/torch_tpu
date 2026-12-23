@@ -36,6 +36,7 @@ Tests that don't belong in this file:
 
 from collections.abc import Callable, Mapping, Sequence
 import importlib
+import inspect
 import itertools
 import re
 from typing import Any
@@ -33946,6 +33947,46 @@ class QuantizeTensorErrorTest(et.ErrorTestBase):
     )
     with et.assert_raises_message(err_type, tpu=expected_tpu, gpu=gpu_re):
       op(x, **kwargs)
+
+  @parameterized.named_parameters(
+      dict(testcase_name="single", dual=False),
+      dict(testcase_name="dual", dual=True),
+  )
+  def test_quantize_tensor_precalculated_scale_unsupported(self, dual: bool):
+    nn_functional = torch.nn.functional
+    op = (
+        nn_functional.quantize_tensor_dual
+        if dual
+        else nn_functional.quantize_tensor
+    )
+    if "precalculated_scale" not in inspect.signature(op).parameters:
+      self.skipTest("PyTorch predates precalculated_scale (PR #208182)")
+    x = torch.empty((64, 64), dtype=torch.bfloat16, device=et.device())
+    scale = torch.ones((), dtype=torch.float32, device=et.device())
+    # GPU may reject the device before validating the scale (see above).
+    gpu_re = re.compile(
+        r"^(?:MXFP quantization does not use precalculated_scale"
+        rf"|torch\._{op.__name__} requires an NVIDIA GPU with CUDA compute"
+        r" capability 10\.0 or higher and the optional nvidia-cutlass-dsl and"
+        r" apache-tvm-ffi packages)$"
+    )
+    expected_tpu = (
+        f"{op.__name__}(): expected precalculated_scale to be None for MXFP"
+        " quantization, got a list of tensors"
+    )
+    # GPU raises ValueError from Python validation, or RuntimeError on
+    # pre-SM100 GPUs (see test_quantize_tensor_invalid_args).
+    err_type = RuntimeError if et.is_on_tpu() else Exception
+    with et.assert_raises_message(err_type, tpu=expected_tpu, gpu=gpu_re):
+      op(
+          x,
+          dim=(-2, -1),
+          scaling_type=nn_functional.ScalingType.BlockWise1x32,
+          qdata_dtype=torch.float8_e4m3fn,
+          scaling_algorithm=nn_functional.ScalingAlgorithm.MXFP_E8M0_RU,
+          swizzle_type=nn_functional.SwizzleType.SWIZZLE_32_4_4,
+          precalculated_scale=[scale],
+      )
 
 
 @test_utils.skip_if_torch_lt((2, 16), require_attr="_scaled_addmm")

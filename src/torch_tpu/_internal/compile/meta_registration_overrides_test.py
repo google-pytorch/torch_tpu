@@ -454,6 +454,43 @@ class MetaRegistrationOverridesTest(seed_test_utils.RepeatableTest):
       self.assertEqual(tpu_out.shape, (19,))
       self.assertEqual(cpu_out.shape, (18,))
 
+  def test_tpu_quantize_meta_rejects_precalculated_scale(self):
+    nn_functional = torch.nn.functional
+    if not hasattr(nn_functional, "quantize_tensor"):
+      self.skipTest("PyTorch predates quantize_tensor")
+    single = torch.ops.aten._quantize_tensor.default
+    dual = torch.ops.aten._quantize_tensor_dual.default
+    # pylint: disable=protected-access
+    if "precalculated_scale" not in {a.name for a in single._schema.arguments}:
+      self.skipTest("PyTorch predates precalculated_scale (PR #208182)")
+    # pylint: enable=protected-access
+    meta_registration_overrides.register()
+    kwargs = dict(
+        dim=[-2, -1],
+        scaling_type=nn_functional.ScalingType.BlockWise1x32.value,
+        qdata_dtype=torch.float8_e4m3fn,
+        scaling_algorithm=nn_functional.ScalingAlgorithm.MXFP_E8M0_RU.value,
+        swizzle_type=nn_functional.SwizzleType.SWIZZLE_32_4_4.value,
+    )
+    with fake_tensor.FakeTensorMode():
+      x = torch.empty((64, 64), dtype=torch.bfloat16, device="tpu")
+      scale = torch.ones((), dtype=torch.float32, device="tpu")
+      # Without outer scales, the TPU override traces both ops.
+      self.assertLen(single(x, **kwargs), 2)
+      self.assertLen(dual(x, **kwargs), 4)
+      for op, name in (
+          (single, "precalculated_scale"),
+          (dual, "precalculated_scale"),
+          (dual, "precalculated_scale_reverse"),
+      ):
+        with self.subTest(op=op, name=name):
+          with self.assertRaisesRegex(
+              ValueError,
+              f"expected {name} to be None for MXFP quantization, got a list"
+              " of tensors",
+          ):
+            op(x, **kwargs, **{name: [scale]})
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -802,6 +802,9 @@ def _tpu_quantize_meta(
     scaling_algorithm: int,
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
+    # NVFP4 outer scales (pytorch/pytorch#208182); absent from older schemas.
+    precalculated_scale: list[torch.Tensor] | None = None,
+    precalculated_scale_reverse: list[torch.Tensor] | None = None,
     *,
     qval: Any,
     dual: bool,
@@ -835,6 +838,18 @@ def _tpu_quantize_meta(
     torch._check_value(
         not scaling_type_use_square_block_size or is_swizzled,
         lambda: "compact scales do not support square scaling",
+    )
+  # TPU only implements MXFP8, which has no outer scales.
+  for name, scales in (
+      ("precalculated_scale", precalculated_scale),
+      ("precalculated_scale_reverse", precalculated_scale_reverse),
+  ):
+    torch._check_value(
+        scales is None,
+        lambda name=name: (
+            f"expected {name} to be None for MXFP quantization, got a list of"
+            " tensors"
+        ),
     )
 
   m_dim = input_tensor.shape[d0]

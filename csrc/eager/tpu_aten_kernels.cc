@@ -1212,12 +1212,19 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #endif  // TT_TORCH_VERSION_GE(2, 14)
 #if TT_TORCH_VERSION_GE(2, 16)
   // go/keep-sorted start
-  ImplStable<OpName::kQuantizeTensor>(m, AtenQuantizeTensor);
-  ImplStable<OpName::kQuantizeTensorDual>(m, AtenQuantizeTensorDual);
   ImplStable<OpName::kScaledAddmm>(m, AtenScaledAddmm);
   ImplStable<OpName::kScaledAddmmOut>(m, AtenScaledAddmmOut);
   ImplStable<OpName::kScaledAddmm_>(m, AtenScaledAddmm_);
   // go/keep-sorted end
+  // Boxed: the schemas gained optional trailing arguments in
+  // pytorch/pytorch#208182, see quantize_aten_kernels.h.
+  m.impl(  // M_IMPL_OK=boxed kernel, see quantize_aten_kernels.h.
+      std::string(ToString(OpName::kQuantizeTensor)).c_str(),
+      torch::CppFunction::makeFromBoxedFunction<&AtenQuantizeTensorBoxed>());
+  m.impl(  // M_IMPL_OK=boxed kernel, see quantize_aten_kernels.h.
+      std::string(ToString(OpName::kQuantizeTensorDual)).c_str(),
+      torch::CppFunction::makeFromBoxedFunction<
+          &AtenQuantizeTensorDualBoxed>());
 #endif  // TT_TORCH_VERSION_GE(2, 16)
 }
 
