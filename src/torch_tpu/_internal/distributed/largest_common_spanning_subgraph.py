@@ -26,6 +26,7 @@ import torch
 from torch import fx
 from torch.utils import _pytree as pytree
 from torch_tpu._internal import env
+from torch_tpu._internal import errors as tt_errors
 
 # Corresponding nodes, one per graph, where element `i` belongs to `graphs[i]`.
 _NodePerGraph: TypeAlias = tuple[fx.Node, ...]
@@ -121,27 +122,35 @@ def _validate_inputs(
   anchored: list[set[fx.Node]] = [set() for _ in graphs]
   for anchor_index, anchor in enumerate(anchors):
     if len(anchor) != num_graphs:
-      raise ValueError(
-          f"Anchor at index {anchor_index} has length {len(anchor)}, expected"
-          f" {num_graphs}."
+      raise tt_errors.tt_error(
+          ValueError,
+          f"expected anchor at index {anchor_index} to have length"
+          f" {num_graphs}, got {len(anchor)}",
       )
     for graph_index, (node, graph) in enumerate(
         zip(anchor, graphs, strict=True)
     ):
       if node.graph is not graph:
-        raise ValueError(
-            f"Anchor {anchor_index} element {graph_index} ({node.name!r}) does"
-            f" not belong to graphs[{graph_index}]."
+        raise tt_errors.tt_error(
+            ValueError,
+            f"anchor {anchor_index} element {graph_index}"
+            f" ({tt_errors.to_string(node.name)}) does not belong to"
+            f" graphs[{graph_index}]",
         )
       if not is_partitionable(node):
-        raise ValueError(
-            f"Anchor {anchor_index} element {graph_index} ({node.name!r}) has"
-            f" op {node.op!r}, which `split_module` does not partition."
+        raise tt_errors.tt_error(
+            ValueError,
+            f"anchor {anchor_index} element {graph_index}"
+            f" ({tt_errors.to_string(node.name)}) has op"
+            f" {tt_errors.to_string(node.op)}, which split_module does not"
+            " partition",
         )
       if node in anchored[graph_index]:
-        raise ValueError(
-            f"Anchor {anchor_index} element {graph_index} ({node.name!r}) is"
-            " also in an earlier anchor; anchors must not share nodes."
+        raise tt_errors.tt_error(
+            ValueError,
+            f"anchor {anchor_index} element {graph_index}"
+            f" ({tt_errors.to_string(node.name)}) is also in an earlier anchor;"
+            " anchors must not share nodes",
         )
       anchored[graph_index].add(node)
 
@@ -530,9 +539,11 @@ def _grow_partitions(
     for anchor_map, node in zip(anchor_maps, anchor, strict=True):
       anchor_map[node] = anchor_index
     if not _nodes_match(anchor):
-      raise ValueError(
-          f"Anchor {anchor_index} nodes {[node.name for node in anchor]} do"
-          " not match across graphs."
+      raise tt_errors.tt_error(
+          ValueError,
+          f"anchor {anchor_index} nodes"
+          f" {tt_errors.to_string([node.name for node in anchor])} do not"
+          " match across graphs",
       )
   # `partition_maps[i]` maps each partitioned node of `graphs[i]` to its
   # partition ID.
@@ -656,17 +667,20 @@ def largest_common_spanning_subgraph(
     Partition IDs count up from 0 in an execution order valid on every graph.
 
   Raises:
-    ValueError: If `graphs` is empty or an anchor's nodes do not match.
+    ValueError: If `graphs` is empty, an anchor's nodes do not match, or no
+      valid partition run order exists.
   """
   if not graphs:
-    raise ValueError("graphs must be a non-empty sequence of fx.Graph.")
+    raise tt_errors.tt_error(
+        ValueError, "graphs must be a non-empty sequence of fx.Graph"
+    )
   if _debug_checks_enabled():
     _validate_inputs(graphs, anchors)
   partition_maps, partitions = _grow_partitions(graphs, anchors)
   order = _partition_order(graphs, partition_maps)
   if order is None:
-    raise RuntimeError(
-        "Partition growth produced a cyclic partition run order."
+    raise tt_errors.tt_error(
+        ValueError, "could not find a valid partition run order"
     )
   result: list[dict[str, int]] = [{} for _ in graphs]
   for run_index, partition_id in enumerate(order):

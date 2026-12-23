@@ -79,6 +79,8 @@ from torch_tpu._internal.compile.compiler import StaticCompiler
 from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.distributed import device_utils
 from torch_tpu._internal.distributed import distributed as internal_distributed
+from torch_tpu._internal.distributed import gpu_env
+from torch_tpu._internal.distributed import largest_common_spanning_subgraph as lcs
 from torch_tpu._internal.distributed import spmd_util
 from torch_tpu._internal.export import export as torch_tpu_export
 from torch_tpu._internal.pallas import tpu_torch_pallas
@@ -9877,6 +9879,199 @@ class SlicebuilderDiscoveryErrorsTest(et.TpuOnlyErrorTestBase):
                 pass
             except mp.ProcessRaisedException as e:
               raise RuntimeError(str(e)) from e
+
+
+class LargestCommonSpanningSubgraphErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests input validation errors for `largest_common_spanning_subgraph`.
+
+  All tests exercise `ValueError` checks on the `graphs` and `anchors` arguments
+  of `_internal.distributed.largest_common_spanning_subgraph`.
+  """
+
+  @staticmethod
+  def _make_graph() -> tuple[torch.fx.Graph, dict[str, torch.fx.Node]]:
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    scale = graph.get_attr("scale")
+    sin = graph.call_function(torch.sin, (x,))
+    cos = graph.call_function(torch.cos, (x,))
+    out = graph.output((sin, cos, scale))
+    return graph, {
+        "placeholder": x,
+        "get_attr": scale,
+        "sin": sin,
+        "cos": cos,
+        "output": out,
+    }
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_empty_graphs(self):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): graphs must be a non-empty sequence of fx.Graph""",
+    ):
+      lcs.largest_common_spanning_subgraph([], [])
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_anchor_wrong_length(self):
+    g0, n0 = self._make_graph()
+    g1, _ = self._make_graph()
+    anchors = [(n0["sin"],)]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): expected anchor at index 0 to have length 2, got 1""",
+    ):
+      lcs.largest_common_spanning_subgraph([g0, g1], anchors)
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_anchor_node_from_other_graph(self):
+    g0, n0 = self._make_graph()
+    g1, _ = self._make_graph()
+    anchors = [(n0["sin"], n0["sin"])]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): anchor 0 element 1 ('sin') does not belong to graphs[1]""",
+    ):
+      lcs.largest_common_spanning_subgraph([g0, g1], anchors)
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_anchor_placeholder_node(self):
+    g0, n0 = self._make_graph()
+    g1, n1 = self._make_graph()
+    anchors = [(n0["placeholder"], n1["placeholder"])]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): anchor 0 element 0 ('x') has op 'placeholder', which split_module does not partition""",
+    ):
+      lcs.largest_common_spanning_subgraph([g0, g1], anchors)
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_anchor_get_attr_node(self):
+    g0, n0 = self._make_graph()
+    g1, n1 = self._make_graph()
+    anchors = [(n0["get_attr"], n1["get_attr"])]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): anchor 0 element 0 ('scale') has op 'get_attr', which split_module does not partition""",
+    ):
+      lcs.largest_common_spanning_subgraph([g0, g1], anchors)
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_anchor_output_node(self):
+    g0, n0 = self._make_graph()
+    g1, n1 = self._make_graph()
+    anchors = [(n0["output"], n1["output"])]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): anchor 0 element 0 ('output') has op 'output', which split_module does not partition""",
+    ):
+      lcs.largest_common_spanning_subgraph([g0, g1], anchors)
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_anchor_shared_node(self):
+    g0, n0 = self._make_graph()
+    g1, n1 = self._make_graph()
+    anchors = [(n0["sin"], n1["sin"]), (n0["sin"], n1["sin"])]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): anchor 1 element 0 ('sin') is also in an earlier anchor; anchors must not share nodes""",
+    ):
+      lcs.largest_common_spanning_subgraph([g0, g1], anchors)
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_anchor_mismatched_nodes(self):
+    g0, n0 = self._make_graph()
+    g1, n1 = self._make_graph()
+    anchors = [(n0["sin"], n1["cos"])]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): anchor 0 nodes ['sin', 'cos'] do not match across graphs""",
+    ):
+      lcs.largest_common_spanning_subgraph([g0, g1], anchors)
+
+  @et.why_tpu_only(
+      "largest_common_spanning_subgraph is a TorchTPU-specific distributed"
+      " helper."
+  )
+  def test_cyclic_graphs(self):
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    sin = graph.call_function(torch.sin, (x,))
+    cos = graph.call_function(torch.cos, (sin,))
+    sin.args = (cos,)
+    graph.output(cos)
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""largest_common_spanning_subgraph(): could not find a valid partition run order""",
+    ):
+      lcs.largest_common_spanning_subgraph([graph], [])
+
+
+class GpuEnvErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests startup validation errors for `_internal.distributed.gpu_env`.
+
+  All tests exercise `RuntimeError` preconditions in `gpu_env.run_in_workers`
+  (worker environment variables and CUDA availability) before process group
+  initialization.
+  """
+
+  @et.why_tpu_only("gpu_env.run_in_workers is a TorchTPU-specific helper.")
+  def test_run_in_workers_missing_rank_or_world_size(self):
+    with mock.patch.object(
+        env,
+        "get_int_env_once",
+        autospec=True,
+        side_effect=lambda name, default_value=None: default_value,
+    ):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""run_in_workers(): expected RANK and WORLD_SIZE to be set to integers when running distributed workers, got RANK=None, WORLD_SIZE=None""",
+      ):
+        gpu_env.run_in_workers(lambda *args: None)
+
+  @et.why_tpu_only(
+      "gpu_env.run_in_workers is a TorchTPU-specific helper and CUDA is"
+      " unavailable on TPU."
+  )
+  def test_run_in_workers_cuda_unavailable(self):
+    values = {"RANK": 0, "WORLD_SIZE": 1, "LOCAL_RANK": 0}
+    with mock.patch.object(
+        env,
+        "get_int_env_once",
+        autospec=True,
+        side_effect=lambda name, default_value=None: values.get(
+            name, default_value
+        ),
+    ):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""run_in_workers(): no CUDA device is available on rank 0""",
+      ):
+        gpu_env.run_in_workers(lambda *args: None)
 
 
 class NativeBatchNormErrorsTest(et.TpuOnlyErrorTestBase):
