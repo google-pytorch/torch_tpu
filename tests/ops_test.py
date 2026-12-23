@@ -2857,21 +2857,30 @@ class TestOps(op_testing.OpInfoTestBase):
 
   @category("foreach")
   def test_foreach_pow(self):
-    self.do_test_op(
-        "_foreach_pow",
-        # TODO(b/589910660): Eager CUDA rejects bool tensor list on
-        # _foreach_pow (TorchTPU matches eager); Inductor widens it.
-        skip_if=lambda variant, op_input: (
-            op_testing.is_tpu_vs_gpu_compiled()
-            and variant == OpVariant.BASE
-            and bool(op_input.input_value)
-            and op_input.input_value[0].dtype == torch.bool
-            and bool(op_input.args)
-            and isinstance(op_input.args[0], (list, tuple))
-            and bool(op_input.args[0])
-            and isinstance(op_input.args[0][0], torch.Tensor)
-        ),
-    )
+
+    def skip_if(variant, op_input):
+      tensors = op_input.input_value
+      if not op_testing.is_tpu_vs_gpu_compiled() or not tensors:
+        return False
+      if tensors[0].dtype == torch.float64:
+        # Most float64 samples take ~30s to compile in fastbuild. To fit in the
+        # shard timeout, skip those that repeat another sample's lowering:
+        # in-place ones (they only add buffer donation, which other dtypes
+        # cover) and 23-tensor lists (same kinds of exponents as the 20-tensor
+        # ones).
+        return variant == OpVariant.INPLACE or len(tensors) > 20
+      # TODO(b/589910660): Eager CUDA rejects bool tensor list on
+      # _foreach_pow (TorchTPU matches eager); Inductor widens it.
+      return (
+          variant == OpVariant.BASE
+          and tensors[0].dtype == torch.bool
+          and bool(op_input.args)
+          and isinstance(op_input.args[0], (list, tuple))
+          and bool(op_input.args[0])
+          and isinstance(op_input.args[0][0], torch.Tensor)
+      )
+
+    self.do_test_op("_foreach_pow", skip_if=skip_if)
 
   @category("foreach")
   def test_foreach_reciprocal(self):
