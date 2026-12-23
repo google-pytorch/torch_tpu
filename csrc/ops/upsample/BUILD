@@ -120,6 +120,7 @@ torch_tpu_cc_library(
     srcs = ["upsample_bilinear2d_aa_aten_kernels.cc"],
     hdrs = ["upsample_bilinear2d_aa_aten_kernels.h"],
     deps = [
+        "//csrc/common:aten_utils",
         "//csrc/common:cache_key",
         "//csrc/common:dimension_types",
         "//csrc/common:dtype",
@@ -132,6 +133,7 @@ torch_tpu_cc_library(
         "//csrc/ops:op_names",
         "//csrc/ops:precision_context",
         "//csrc/ops/einsum:einsum_aten_kernels",
+        "//csrc/ops/index_add",
         "//csrc/ops/macros:kernel",
         "//csrc/ops/reductions",
         "//csrc/ops/reductions:sum",
@@ -143,6 +145,7 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/status:statusor",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
+        "@stablehlo//:stablehlo_broadcast_lowering",
         "@stablehlo//:stablehlo_ops",
         "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
         "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",

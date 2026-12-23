@@ -1948,6 +1948,20 @@ Please use clone() or contiguous() to copy the tensor before writing""",
         torch.nn.functional.glu(x, dim=dim).cpu()
 
   @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
+  def test_upsample_bilinear2d_aa_backward_dynamic_spatial_dim(self):
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      grad_output = torch.ones(1, 2, 4, 4, device=et.device())
+      dynamism.mark_dynamic(grad_output, 2, 2, 8)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""upsample_bilinear2d_aa_backward(): expected spatial dimensions 2 and 3 of grad_output to have static sizes, got dynamic size""",
+      ):
+        # cpu() is needed because the error is triggered inside the op builder.
+        torch.ops.aten._upsample_bilinear2d_aa_backward(
+            grad_output, [4, 4], [1, 2, 8, 8], False, None, None
+        ).cpu()
+
+  @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
   def test_linalg_solve_triangular_mismatched_square_upper_bounds(self):
     with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
       a = torch.eye(4, device=et.device())

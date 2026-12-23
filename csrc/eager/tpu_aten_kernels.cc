@@ -1159,6 +1159,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kUpsampleBicubic2dBackwardGradInput>(
       m, AtenUpsampleBicubic2dBackwardGradInput);
   ImplStable<OpName::kUpsampleBicubic2dOut>(m, AtenUpsampleBicubic2dOut);
+  ImplStable<OpName::kUpsampleBilinear2dAaBackwardGradInput>(
+      m, AtenUpsampleBilinear2dAaBackwardGradInput);
   ImplStable<OpName::kUpsampleBilinear2dAaOut>(m, AtenUpsampleBilinear2dAaOut);
   ImplStable<OpName::kUpsampleBilinear2dBackwardGradInput>(
       m, AtenUpsampleBilinear2dBackwardGradInput);
