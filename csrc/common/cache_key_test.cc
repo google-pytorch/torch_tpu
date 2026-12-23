@@ -576,6 +576,20 @@ TEST(OpParamCacheKeys, SetParamAllreduceOptions) {
   EXPECT_THAT(params, ElementsAre(Pair("foo", Fingerprint("sum"))));
 }
 
+TEST(OpParamCacheKeys, SetParamAllreduceCoalescedOptions) {
+  c10d::AllreduceCoalescedOptions sum_opts;
+  sum_opts.reduceOp = c10d::ReduceOp::SUM;
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto sum_params, *OpParamCacheKeysBuilder().SetParam("opts", sum_opts));
+  EXPECT_THAT(sum_params, ElementsAre(Pair("opts", Fingerprint("sum"))));
+
+  c10d::AllreduceCoalescedOptions avg_opts;
+  avg_opts.reduceOp = c10d::ReduceOp::AVG;
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto avg_params, *OpParamCacheKeysBuilder().SetParam("opts", avg_opts));
+  EXPECT_THAT(avg_params, ElementsAre(Pair("opts", Fingerprint("avg"))));
+}
+
 TEST(OpParamCacheKeys, SetParamReduceScatterOptions) {
   c10d::ReduceScatterOptions options;
   options.reduceOp = c10d::ReduceOp::PRODUCT;

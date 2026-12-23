@@ -32,6 +32,7 @@
 #include "csrc/ops/op_names.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "torch/csrc/distributed/c10d/Types.hpp"
 #include "torch/headeronly/core/Layout.h"
 #include "torch/headeronly/core/MemoryFormat.h"
 #include "torch/headeronly/core/ScalarType.h"
@@ -170,6 +171,20 @@ TEST(LogKernelArgs, LogsIValue) {
   std::ostringstream ss;
   LogKernelArgs(ss, {"group_name"}, group_name);
   EXPECT_EQ(ss.str(), "group_name: pg0\n");
+}
+
+void KernelWithAllreduceCoalescedOptions(
+    const c10d::AllreduceCoalescedOptions& opts) {
+  TT_CHECK_AND_LOG_KERNEL_ARGS_(OpName::kDistributedAllReduce, opts);
+}
+
+TEST(LogKernelArgs, LogsAllreduceCoalescedOptions) {
+  c10d::AllreduceCoalescedOptions opts;
+  opts.reduceOp = c10d::ReduceOp::AVG;
+  KernelWithAllreduceCoalescedOptions(opts);
+  std::ostringstream ss;
+  LogKernelArgs(ss, {"opts"}, opts);
+  EXPECT_EQ(ss.str(), "opts: avg\n");
 }
 
 TEST(LogKernelArgs, LogsVariadicArgs) {

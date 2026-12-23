@@ -42,6 +42,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "torch/csrc/distributed/c10d/Types.hpp"
 #include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
@@ -200,5 +201,14 @@ TEST(ToStringMlirShapeTest, FormatsStaticAndDynamicDimensions) {
             "[dyn, 3, dyn, 5]");
 }
 
+TEST(ToStringAllreduceCoalescedOptionsTest, FormatsReduceOp) {
+  c10d::AllreduceCoalescedOptions sum_opts;
+  sum_opts.reduceOp = c10d::ReduceOp::SUM;
+  EXPECT_EQ(ToString(sum_opts), "sum");
+
+  c10d::AllreduceCoalescedOptions avg_opts;
+  avg_opts.reduceOp = c10d::ReduceOp::AVG;
+  EXPECT_EQ(ToString(avg_opts), "avg");
+}
 }  // namespace
 }  // namespace torch_tpu

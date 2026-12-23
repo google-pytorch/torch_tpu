@@ -135,6 +135,11 @@ template <typename Iterator>
   return ToString(options.reduceOp);
 }
 
+[[nodiscard]] inline std::string ToString(
+    const c10d::AllreduceCoalescedOptions& options) {
+  return ToString(options.reduceOp.op_);
+}
+
 template <typename T>
 [[nodiscard]] std::string ToString(c10::OptionalArrayRef<T> value) {
   return value.has_value() ? absl::StrCat("<", ToString(value.value()), ">")

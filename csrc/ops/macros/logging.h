@@ -430,6 +430,10 @@ void CheckKernelArgType(  // NOLINT: cognitive complexity
     ABSL_CHECK_EQ(  // CRASH_OK
         normalized_arg_type_in_func_sig, "c10d::AllreduceOptions")
         << message();
+  } else if constexpr (std::is_same_v<T, c10d::AllreduceCoalescedOptions>) {
+    ABSL_CHECK_EQ(  // CRASH_OK
+        normalized_arg_type_in_func_sig, "c10d::AllreduceCoalescedOptions")
+        << message();
   } else if constexpr (std::is_same_v<T, c10d::BroadcastOptions>) {
     ABSL_CHECK_EQ(  // CRASH_OK
         normalized_arg_type_in_func_sig, "c10d::BroadcastOptions")

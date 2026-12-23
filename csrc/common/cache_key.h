@@ -491,6 +491,11 @@ FingerprintedKey<T> EncodeParamCacheKey(const c10::List<T>& value) {
 }
 
 [[nodiscard]] inline std::string EncodeParamCacheKey(
+    const c10d::AllreduceCoalescedOptions& value) {
+  return EncodeParamCacheKey(value.reduceOp);
+}
+
+[[nodiscard]] inline std::string EncodeParamCacheKey(
     const c10d::ReduceScatterOptions& value) {
   return EncodeParamCacheKey(value.reduceOp);
 }

@@ -58,6 +58,7 @@ torch_tpu_cc_test(
         "//csrc/common:oss_test_main",
         "//csrc/ops:op_names",
         "//shims/torch:aten_headers",
+        "//shims/torch:torch_headers",
         "//shims/torch/c10/core:base_headers",
         "//shims/torch/c10/util:base_headers",
         "//shims/torch/torch/headeronly:torch_headeronly",
