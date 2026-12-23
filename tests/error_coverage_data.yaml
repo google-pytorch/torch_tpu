@@ -38,7 +38,7 @@ _internal/device/_device_module.py: {not_covered: 21, total: 24, infeasible: 0}
 _internal/device_utils/annotations.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/distributed/_distributed_module.py: {not_covered: 1, total: 1, infeasible: 0}
 _internal/distributed/device_mesh.py: {not_covered: 11, total: 11, infeasible: 0}
-_internal/distributed/device_utils.py: {not_covered: 12, total: 12, infeasible: 0}
+_internal/distributed/device_utils.py: {total: 10, infeasible: 0}
 _internal/distributed/distributed.py: {total: 6, infeasible: 0}
 _internal/distributed/gpu_env.py: {not_covered: 2, total: 2, infeasible: 0}
 _internal/distributed/handshake.py: {not_covered: 15, total: 15, infeasible: 0}

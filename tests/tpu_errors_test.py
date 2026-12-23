@@ -40,6 +40,7 @@ import collections
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import inspect
+import itertools
 import os
 import pickle
 import re
@@ -75,6 +76,7 @@ from torch_tpu._internal.compile import torch_tpu_compiled_executable
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.compiler import StaticCompiler
 from torch_tpu._internal.device import _device_ops_backend
+from torch_tpu._internal.distributed import device_utils
 from torch_tpu._internal.distributed import distributed as internal_distributed
 from torch_tpu._internal.distributed import spmd_util
 from torch_tpu._internal.export import export as torch_tpu_export
@@ -179,6 +181,25 @@ def _call_fused_optimizer(
         is_first_step=False,
         **kwargs,
     )
+
+
+def _make_tpu_devices(
+    shape: tuple[int, int, int],
+) -> list[types.SimpleNamespace]:
+  """Builds synthetic TPU device stubs laid out on a 3D grid of `shape`."""
+  return [
+      types.SimpleNamespace(
+          id=idx,
+          coords=coords,
+          core_on_chip=0,
+          device_kind="TPU v4",
+          platform="tpu",
+          slice_index=0,
+      )
+      for idx, coords in enumerate(
+          itertools.product(range(shape[0]), range(shape[1]), range(shape[2]))
+      )
+  ]
 
 
 class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
@@ -8027,6 +8048,99 @@ module {
         torch.logspace(0, 1, steps=0, out=out)
       else:
         torch.linspace(0, 1, steps=0, out=out)
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_device_mesh_requires_split_physical_axes(self):
+    devices = _make_tpu_devices((4, 1, 1))
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""create_device_mesh(): failed to find assignment for logical axis 1 of size 2 with remaining assignable physical mesh [4, 1, 1]; each logical mesh axis size must equal the product of a subset of the physical mesh axis sizes (e.g. logical mesh (4, 16) is compatible with physical mesh 4x4x4 since 4=4 and 16=4x4), or set allow_split_physical_axes=True to split physical axes""",
+    ):
+      device_utils.create_device_mesh((2, 2), devices=devices)
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_device_mesh_contiguous_submeshes_unsupported_topology(self):
+    devices = _make_tpu_devices((2, 1, 1))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_device_mesh(): cannot create contiguous submeshes for physical mesh topology (2, 1, 1)""",
+    ):
+      device_utils.create_device_mesh(
+          (2,), devices=devices, contiguous_submeshes=True
+      )
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_device_mesh_contiguous_submeshes_unsupported_shape(self):
+    devices = _make_tpu_devices((2, 2, 1))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_device_mesh(): cannot create contiguous submeshes for mesh_shape (4,) and physical mesh topology (2, 2, 1); available mesh_shapes: [(2, 2)]""",
+    ):
+      device_utils.create_device_mesh(
+          (4,), devices=devices, contiguous_submeshes=True
+      )
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_device_mesh_devices_none(self):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_device_mesh(): expected devices to be provided, got None""",
+    ):
+      device_utils.create_device_mesh((2,))
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_device_mesh_non_int_mesh_shape(self):
+    devices = _make_tpu_devices((1, 1, 1))
+    bad_shape: Any = ("bad",)
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_device_mesh(): expected mesh_shape to be a sequence of ints, got ('bad',)""",
+    ):
+      device_utils.create_device_mesh(bad_shape, devices=devices)
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_device_mesh_device_count_mismatch(self):
+    devices = _make_tpu_devices((2, 1, 1))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_device_mesh(): expected number of devices to equal the product of mesh_shape (2, 2), got 2""",
+    ):
+      device_utils.create_device_mesh((2, 2), devices=devices)
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_hybrid_device_mesh_devices_none(self):
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_hybrid_device_mesh(): expected devices to be provided, got None""",
+    ):
+      device_utils.create_hybrid_device_mesh((2,), (1,))
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_hybrid_device_mesh_missing_granule_attribute(self):
+    device = types.SimpleNamespace(id=0)
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_hybrid_device_mesh(): device namespace(id=0) does not have attribute 'slice_index'; see the process_is_granule option""",
+    ):
+      device_utils.create_hybrid_device_mesh((1,), (1,), devices=[device])
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_hybrid_device_mesh_slice_count_mismatch(self):
+    devices = _make_tpu_devices((2, 1, 1))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_hybrid_device_mesh(): expected number of slices to equal the product of dcn_mesh_shape (2,), got 1""",
+    ):
+      device_utils.create_hybrid_device_mesh((2,), (2,), devices=devices)
+
+  @et.why_tpu_only("TPU topology-aware device mesh creation is TPU-specific.")
+  def test_create_device_mesh_non_cuboid_tpu_devices(self):
+    devices = _make_tpu_devices((2, 2, 1))[:-1]
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""create_device_mesh(): expected TPU devices to form a contiguous cuboid of 4 devices (dims (2, 2, 1), cores_per_chip 1), got 3""",
+    ):
+      device_utils.create_device_mesh((3,), devices=devices)
 
 
 class PyBindErrorUtilsErrorsTest(et.TpuOnlyErrorTestBase):

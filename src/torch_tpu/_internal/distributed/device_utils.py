@@ -23,6 +23,7 @@ import math
 from typing import Any
 
 import numpy as np
+from torch_tpu._internal import errors as tt_errors
 
 _TPU_V2 = 'TPU v2'
 _TPU_V3 = 'TPU v3'
@@ -339,15 +340,15 @@ def _create_device_mesh_for_nd_torus(
         if not allow_split_physical_axes:
           # Although this is now implemented, there are downstream tasks
           # counting on this being a NotImplementedError.
-          raise NotImplementedError(
-              'Failed to find assignment for logical_axis_index'
-              f' {logical_axis_index} of size {logical_axis_size} with'
-              f' remaining assignable mesh {assignable_physical_mesh}. The size'
-              ' of each axis in your logical mesh must be equal to the product'
-              ' of some subset of the physical mesh axis sizes. E.g. logical'
-              ' mesh (4, 16) is compatible with physical mesh 4x4x4 since 4=4'
-              ' and 16=4x4. If you want to split physical axes, set '
-              ' allow_split_physical_axes to True.'
+          raise tt_errors.tt_error(
+              NotImplementedError,
+              f"failed to find assignment for logical axis {logical_axis_index}"
+              f" of size {logical_axis_size} with remaining assignable"
+              f" physical mesh {assignable_physical_mesh}; each logical mesh"
+              " axis size must equal the product of a subset of the physical"
+              " mesh axis sizes (e.g. logical mesh (4, 16) is compatible with"
+              " physical mesh 4x4x4 since 4=4 and 16=4x4), or set"
+              " allow_split_physical_axes=True to split physical axes",
           )
         else:
           # We will try finding an assignment, even if that means splitting the
@@ -402,12 +403,13 @@ def _create_device_mesh_for_nd_torus_splitting_axes(
       np.prod(assignment, axis=1) = physical_mesh_shape, and
       np.prod(assignment, axis=0) = mesh_shape.
   """
-  if np.prod(physical_mesh.shape) != np.prod(mesh_shape):
-    raise ValueError(
-        'The number of devices in physical mesh'
-        f' {physical_mesh.shape} does not match the number of devices'
-        f' in logical mesh {mesh_shape}.'
-    )
+  tt_errors.internal_check(
+      bool(np.prod(physical_mesh.shape) == np.prod(mesh_shape)),
+      lambda: (
+          f"The number of devices in physical mesh {physical_mesh.shape} does"
+          f" not match the number of devices in logical mesh {mesh_shape}"
+      ),
+  )
 
   physical_mesh_shape = physical_mesh.shape
   logical_mesh_shape = tuple(mesh_shape)
@@ -453,7 +455,10 @@ def _create_device_mesh_for_nd_torus_splitting_axes(
 
 def _get_prime_factors(x: int) -> Sequence[int]:
   """Returns a sorted list of prime factors for the given number."""
-  assert x > 0
+  tt_errors.internal_check(
+      x > 0,
+      lambda: f"Expected positive integer for prime factorization, got {x}",
+  )
   factors = []
   p = 2
   while p * p <= x:
@@ -693,16 +698,30 @@ def _get_physical_tpu_mesh(jax_devices: Sequence[Any]) -> np.ndarray:
   min_cores_per_chip = min(d.core_on_chip for d in jax_devices)
   cores_per_chip = max_cores_per_chip - min_cores_per_chip + 1
 
-  assert len(dims) == 3, dims
-  assert (
-      len(jax_devices) == np.prod(dims) * cores_per_chip
-  ), f'{jax_devices=} {dims=} {cores_per_chip=}'
+  tt_errors.internal_check(
+      len(dims) == 3,
+      lambda: f"Expected 3D TPU device coordinates, got dims {dims}",
+  )
+  expected_devices = math.prod(dims) * cores_per_chip
+  if len(jax_devices) != expected_devices:
+    raise tt_errors.tt_error(
+        ValueError,
+        "expected TPU devices to form a contiguous cuboid of"
+        f" {expected_devices} devices (dims {dims}, cores_per_chip"
+        f" {cores_per_chip}), got {len(jax_devices)}",
+    )
 
   if device_kind in (_TPU_V2, _TPU_V3):
     out = np.empty(dims[:2] + (cores_per_chip,), dtype=object)
     for d in jax_devices:
       coords = d.coords
-      assert coords[2] == 0, d
+      tt_errors.internal_check(
+          coords[2] == 0,
+          lambda d=d: (
+              f"Expected z-coordinate 0 for {device_kind}, got {d.coords[2]}"
+              f" on device {d}"
+          ),
+      )
       out[
           coords[0] - min_coords[0],
           coords[1] - min_coords[1],
@@ -723,12 +742,14 @@ def _get_physical_tpu_mesh(jax_devices: Sequence[Any]) -> np.ndarray:
     out = np.empty(dims, dtype=object)
     for d in jax_devices:
       coords = d.coords
-      if d.core_on_chip != 0:
-        raise AssertionError(
-            'Creating meshes for TPU >v3 requires one device per chip'
-            f' ("megacore" mode). Got device id {d.core_on_chip} for a device'
-            f' of kind {device_kind}: {d}.'
-        )
+      tt_errors.internal_check(
+          d.core_on_chip == 0,
+          lambda d=d: (
+              "Creating meshes for TPU >v3 requires one device per chip"
+              f' ("megacore" mode). Got device id {d.core_on_chip} for a device'
+              f" of kind {device_kind}: {d}"
+          ),
+      )
       out[
           coords[0] - min_coords[0],
           coords[1] - min_coords[1],
@@ -736,11 +757,13 @@ def _get_physical_tpu_mesh(jax_devices: Sequence[Any]) -> np.ndarray:
       ] = d
 
   # Check there is no "hole" in the mesh we constructed.
-  if (out == None).any():
-    raise AssertionError(
-        'Constructed mesh contains a "hole"; probable cause: coordinates '
-        f'of jax_devices are not a contiguous cuboid: {jax_devices}'
-    )
+  tt_errors.internal_check(
+      not bool((out == None).any()),
+      lambda: (
+          'Constructed mesh contains a "hole"; probable cause: coordinates of'
+          f" jax_devices are not a contiguous cuboid: {jax_devices}"
+      ),
+  )
   return out
 
 
@@ -751,9 +774,10 @@ def _transpose_trick(
   mesh_shape = tuple(mesh_shape)
   topology = physical_mesh.shape
   if topology not in _TRANSPOSE_TRICKS:
-    raise ValueError(
-        'create_device_mesh cannot create contiguous submeshes for '
-        f'physical mesh topology {topology}'
+    raise tt_errors.tt_error(
+        ValueError,
+        "cannot create contiguous submeshes for physical mesh topology"
+        f" {topology}",
     )
 
   mesh_shape_no_trivial_dims: tuple[int, ...] = ()
@@ -762,10 +786,11 @@ def _transpose_trick(
       mesh_shape_no_trivial_dims += (dim_size,)
 
   if mesh_shape_no_trivial_dims not in _TRANSPOSE_TRICKS[topology]:
-    raise ValueError(
-        'create_device_mesh cannot create contiguous submeshes for '
-        f'mesh_shape {mesh_shape} and physical mesh topology {topology}. '
-        f'Available mesh_shapes: {list(_TRANSPOSE_TRICKS[topology].keys())}'
+    raise tt_errors.tt_error(
+        ValueError,
+        f"cannot create contiguous submeshes for mesh_shape {mesh_shape} and"
+        f" physical mesh topology {topology}; available mesh_shapes:"
+        f" {list(_TRANSPOSE_TRICKS[topology].keys())}",
     )
 
   return physical_mesh.transpose(
@@ -796,8 +821,8 @@ def create_device_mesh(
     mesh_shape: shape of logical mesh, ordered by increasing network-intensity
       e.g. [replica, data, mdl] where mdl has the most network communication
       requirements.
-    devices: optionally, the devices to construct a mesh for. Defaults to
-      jax.devices().
+    devices: the devices to construct a mesh for. Must be provided (passing None
+      raises ValueError).
     contiguous_submeshes: if True, this function will attempt to create a mesh
       where each process's local devices form a contiguous submesh. A ValueError
       will be raised if this function can't produce a suitable mesh. This
@@ -816,19 +841,24 @@ def create_device_mesh(
     into jax.sharding.Mesh with good collective performance.
   """
   if devices is None:
-    raise ValueError('`devices` must be provided and cannot be None.')
+    raise tt_errors.tt_error(
+        ValueError, "expected devices to be provided, got None"
+    )
 
   new_mesh_shape = _canonicalize_axis_sizes(mesh_shape)
   if new_mesh_shape is None:
-    raise ValueError(
-        f'`mesh_shape` passed to `create_device_mesh` should be a sequence of'
-        f' ints. Got {mesh_shape}')
+    raise tt_errors.tt_error(
+        ValueError,
+        "expected mesh_shape to be a sequence of ints, got"
+        f" {tt_errors.to_string(mesh_shape)}",
+    )
   del mesh_shape
 
   if math.prod(new_mesh_shape) != len(devices):
-    raise ValueError(
-        f'Number of devices {len(devices)} must equal the product '
-        f'of mesh_shape {new_mesh_shape}'
+    raise tt_errors.tt_error(
+        ValueError,
+        "expected number of devices to equal the product of mesh_shape"
+        f" {new_mesh_shape}, got {len(devices)}",
     )
   last_device = devices[-1]
 
@@ -879,8 +909,8 @@ def create_hybrid_device_mesh(
       the most network communication requirements.
     dcn_mesh_shape: shape of the logical mesh for the slower/outer network, in
       the same order as mesh_shape.
-    devices: optionally, the devices to construct a mesh for. Defaults to
-      jax.devices().
+    devices: the devices to construct a mesh for. Must be provided (passing None
+      raises ValueError).
     process_is_granule: if True, this function will treat processes as the units
       of the slower/outer network. Otherwise it will look for slice_index
       attributes on devices and use slices as the units. Enabling this is meant
@@ -901,12 +931,15 @@ def create_hybrid_device_mesh(
     that can be fed into jax.sharding.Mesh for hybrid parallelism.
   """
   if devices is None:
-    raise ValueError('`devices` must be provided and cannot be None.')
+    raise tt_errors.tt_error(
+        ValueError, "expected devices to be provided, got None"
+    )
   attr = 'process_index' if process_is_granule else 'slice_index'
   if not hasattr(devices[0], attr):
-    raise ValueError(
-        f'Device {devices[0]} does not have attribute {attr}. See'
-        ' `process_is_granule` option.'
+    raise tt_errors.tt_error(
+        ValueError,
+        f"device {devices[0]} does not have attribute"
+        f" {tt_errors.to_string(attr)}; see the process_is_granule option",
     )
   granule_dict = collections.defaultdict(list)
   for dev in devices:
@@ -917,9 +950,10 @@ def create_hybrid_device_mesh(
       else granule_dict.values()
   )
   if np.prod(dcn_mesh_shape) != len(granules):
-    raise ValueError(
-        f'Number of slices {len(granules)} must equal the product of '
-        f'dcn_mesh_shape {dcn_mesh_shape}'
+    raise tt_errors.tt_error(
+        ValueError,
+        "expected number of slices to equal the product of dcn_mesh_shape"
+        f" {dcn_mesh_shape}, got {len(granules)}",
     )
   per_granule_meshes = [
       create_device_mesh(
