@@ -38,8 +38,11 @@
 #include "csrc/experimental/precompiled_kernels/kernel_test_utils.h"
 #include "csrc/internal/mosaic/kiln/kiln.h"
 #include "csrc/internal/mosaic/kiln/mlir/stablehlo_splice.h"
+#include "csrc/ops/binary.h"
+#include "csrc/ops/unary.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -471,6 +474,86 @@ TEST_F(KilnE2eTest, SpliceStablehloRewritesFloatSign) {
   // Equal compares bits, so it tells +0 from -0 and needs NaN to stay NaN.
   RunAndCompare(serialized, {&input}, expected, /*error_spec=*/std::nullopt,
                 /*needs_hlo_passes=*/true);
+}
+
+// Compares bits, so NaN, +-inf, and -0.0 must match exactly.
+TEST_F(KilnE2eTest, SpliceStablehloBuilder) {
+  constexpr int64_t kRows = 8, kCols = 128;
+  const auto check_splice = [&](DType dtype, StablehloBuilderFn tile_builder,
+                                const xla::Literal& lhs,
+                                const xla::Literal& rhs,
+                                const xla::Literal& expected) {
+    TT_ASSERT_OK_AND_ASSIGN(
+        Kernel kernel,
+        CreateKernel(GridSpec{.name = "splice_builder_e2e", .grid = {1}},
+                     InSpec{dtype(kRows, kCols)}, InSpec{dtype(kRows, kCols)},
+                     OutSpec{dtype(kRows, kCols)},
+                     [&](VmemRef lhs_ref, VmemRef rhs_ref, VmemRef output_ref) {
+                       TT_ASSERT_OK_AND_ASSIGN(
+                           Tile result,
+                           SpliceStablehlo(tile_builder,
+                                           {Load(lhs_ref), Load(rhs_ref)}));
+                       EXPECT_EQ(result.dtype(), dtype);
+                       Store(output_ref, result);
+                     }));
+    RunAndCompare(std::move(kernel), {&lhs, &rhs}, expected,
+                  /*error_spec=*/std::nullopt, /*needs_hlo_passes=*/true);
+  };
+
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+  constexpr std::array<float, 8> kAddLhs = {1.5f,  -0.0f, 0.0f,  kInf,
+                                            -kInf, kNan,  -2.5f, 4.0f};
+  constexpr std::array<float, 8> kAddRhs = {2.25f, -0.0f, -0.0f, 1.0f,
+                                            -1.0f, 1.0f,  2.5f,  -1.5f};
+  check_splice(
+      f32,
+      [](absl::Span<mlir::MlirOp> args) {
+        return BuildAddShlo(args[0], args[1]);
+      },
+      Make2dF32(kRows, kCols,
+                [&](int64_t row, int64_t col) { return kAddLhs[col % 8]; }),
+      Make2dF32(kRows, kCols,
+                [&](int64_t row, int64_t col) { return kAddRhs[col % 8]; }),
+      Make2dF32(kRows, kCols, [&](int64_t row, int64_t col) {
+        return kAddLhs[col % 8] + kAddRhs[col % 8];
+      }));
+
+  // The products are exact in bf16.
+  const auto mul_lhs = [](int64_t row) { return (row - 4) * 0.5f; };
+  const auto mul_rhs = [](int64_t col) { return col % 5 - 2.0f; };
+  check_splice(
+      bf16,
+      [](absl::Span<mlir::MlirOp> args) -> absl::StatusOr<mlir::MlirOp> {
+        TT_ASSIGN_OR_RETURN(mlir::MlirOp product,
+                            BuildMulShlo(args[0], args[1]));
+        return BuildReluShlo(product);
+      },
+      xla::LiteralUtil::ConvertF32ToBF16(
+          Make2dF32(kRows, kCols,
+                    [&](int64_t row, int64_t col) { return mul_lhs(row); })),
+      xla::LiteralUtil::ConvertF32ToBF16(
+          Make2dF32(kRows, kCols,
+                    [&](int64_t row, int64_t col) { return mul_rhs(col); })),
+      xla::LiteralUtil::ConvertF32ToBF16(
+          Make2dF32(kRows, kCols, [&](int64_t row, int64_t col) {
+            return mul_lhs(row) * mul_rhs(col) > 0.0f
+                       ? mul_lhs(row) * mul_rhs(col)
+                       : 0.0f;
+          })));
+
+  // The top bit of lhs is set, so a signed shift or minimum differs.
+  const auto full = [&](uint32_t value) {
+    return xla::LiteralUtil::CreateFull<uint32_t>({kRows, kCols}, value);
+  };
+  check_splice(
+      u32,
+      [](absl::Span<mlir::MlirOp> args) -> absl::StatusOr<mlir::MlirOp> {
+        TT_ASSIGN_OR_RETURN(mlir::MlirOp shifted,
+                            BuildBitwiseRightShiftShlo(args[0], args[1]));
+        return BuildMinimumShlo(args[0], shifted);
+      },
+      full(0xF0000000), full(4), full(0x0F000000));
 }
 
 TEST_F(KilnE2eTest, TileAndScalarControlFlowOperations) {

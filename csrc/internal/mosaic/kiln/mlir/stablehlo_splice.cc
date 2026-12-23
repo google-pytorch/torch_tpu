@@ -21,6 +21,7 @@
 
 #include "absl/base/casts.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/internal/mosaic/kiln/core/context.h"
 #include "csrc/internal/mosaic/kiln/core/dtype.h"
@@ -49,6 +50,9 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Transforms/Passes.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "stablehlo/integrations/cpp/builder/FuncBuilder.h"
+#include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
+#include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 #include "stablehlo/transforms/PassUtils.h"
 #include "stablehlo/transforms/Passes.h"
 
@@ -212,6 +216,9 @@ absl::StatusOr<DType> DTypeOf(mlir::Type element_type) {
   if (element_type.isBF16()) return bf16;
   if (element_type.isF16()) return f16;
   if (element_type.isInteger(1)) return bool_;
+  if (element_type.isUnsignedInteger(8)) return u8;
+  if (element_type.isUnsignedInteger(16)) return u16;
+  if (element_type.isUnsignedInteger(32)) return u32;
   if (element_type.isInteger(8)) return i8;
   if (element_type.isInteger(16)) return i16;
   if (element_type.isInteger(32)) return i32;
@@ -221,14 +228,9 @@ absl::StatusOr<DType> DTypeOf(mlir::Type element_type) {
          << "unsupported StableHLO result element type";
 }
 
-}  // namespace
-
-absl::StatusOr<Tile> SpliceStablehlo(std::string_view mlir_text,
-                                     llvm::ArrayRef<Tile> args) {
+absl::StatusOr<Tile> SpliceStablehloModule(
+    mlir::OwningOpRef<mlir::ModuleOp> module, llvm::ArrayRef<Tile> args) {
   mlir::ImplicitLocOpBuilder& b = internal::CurrentBuilder();
-  mlir::OwningOpRef<mlir::ModuleOp> module =
-      mlir::parseSourceString<mlir::ModuleOp>(
-          llvm::StringRef(mlir_text.data(), mlir_text.size()), b.getContext());
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=mod_to_mlir always produces valid MLIR.
       module, error::kInvalidArgument)
       << "failed to parse the StableHLO module";
@@ -296,7 +298,55 @@ absl::StatusOr<Tile> SpliceStablehlo(std::string_view mlir_text,
     CloneOp(b, op, mapping);
   }
   auto result = mlir::cast<TensorValue>(mapping.lookup(ret.getOperand(0)));
+  // The IR of tiles is signless.
+  if (!result.getType().getElementType().isSignlessIntOrFloat()) {
+    result = mlir::cast<TensorValue>(
+        mlir::stablehlo::BitcastConvertOp::create(
+            b, result_type.clone(internal::ToMlirType(dtype)), result)
+            .getResult());
+  }
   return internal::wrap<Tile>(TensorToVector(b, result), dtype);
+}
+
+}  // namespace
+
+absl::StatusOr<Tile> SpliceStablehlo(std::string_view mlir_text,
+                                     llvm::ArrayRef<Tile> args) {
+  return SpliceStablehloModule(
+      mlir::parseSourceString<mlir::ModuleOp>(
+          llvm::StringRef(mlir_text.data(), mlir_text.size()),
+          internal::CurrentBuilder().getContext()),
+      args);
+}
+
+absl::StatusOr<Tile> SpliceStablehlo(StablehloBuilderFn tile_builder,
+                                     llvm::ArrayRef<Tile> args) {
+  mlir::ImplicitLocOpBuilder& kernel_builder = internal::CurrentBuilder();
+  mlir::ModuleBuilder module_builder(*kernel_builder.getContext(),
+                                     kernel_builder.getLoc());
+  mlir::func::FunctionBuilder function_builder(module_builder, "main");
+  llvm::SmallVector<mlir::MlirOp> argument_ops;
+  for (const Tile& arg : args) {
+    auto tile_type =
+        mlir::cast<mlir::VectorType>(internal::unwrap(arg).getType());
+    auto tensor_type = mlir::RankedTensorType::get(tile_type.getShape(),
+                                                   tile_type.getElementType());
+    mlir::MlirOp argument_op =
+        mlir::func::Argument(function_builder, tensor_type);
+    // The IR of unsigned tiles is signless, but op builders read the signedness
+    // from the element type.
+    if (arg.dtype().IsUnsigned()) {
+      argument_op = mlir::stablehlo::BitcastConvert(
+          tensor_type.clone(kernel_builder.getIntegerType(
+              arg.dtype().GetIntOrFloatBitWidth(), /*isSigned=*/false)),
+          argument_op);
+    }
+    argument_ops.push_back(argument_op);
+  }
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp result_op,
+                      tile_builder(absl::MakeSpan(argument_ops)));
+  mlir::func::Return(function_builder, result_op);
+  return SpliceStablehloModule(module_builder.build(), args);
 }
 
 }  // namespace torch_tpu::kiln
