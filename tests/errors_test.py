@@ -7989,6 +7989,24 @@ Supported combinations for non-constant padding:
     ):
       torch.atan2(x, y.to(torch.complex64))
 
+  def test_copysign_complex(self):
+    x = torch.tensor([1.0, 2.0], device=et.device())
+    y = torch.tensor([1.0, 2.0], device=et.device())
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""copysign(): expected the dtype of the first argument not to be complex, got complex64""",
+        gpu=""""copysign_cuda" not implemented for 'ComplexFloat'""",
+    ):
+      torch.copysign(x.to(torch.complex64), y)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""copysign(): expected the dtype of the second argument not to be complex, got complex64""",
+        gpu=""""copysign_cuda" not implemented for 'ComplexFloat'""",
+    ):
+      torch.copysign(x, y.to(torch.complex64))
+
   @parameterized.named_parameters(
       {"testcase_name": "fmax", "op_name": "fmax", "op": torch.fmax},
       {"testcase_name": "fmin", "op_name": "fmin", "op": torch.fmin},

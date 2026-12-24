@@ -154,6 +154,9 @@ at::Tensor& AtenBitwiseXorTensorOut(const at::Tensor& self,
 at::Tensor& AtenComplexOut(const at::Tensor& real, const at::Tensor& imag,
                            at::Tensor& out);
 
+at::Tensor& AtenCopysignOut(const at::Tensor& self, const at::Tensor& other,
+                            at::Tensor& out);
+
 at::Tensor& AtenDivOut(const at::Tensor& self, const at::Tensor& other,
                        at::Tensor& out);
 

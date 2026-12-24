@@ -512,6 +512,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   // TODO: Revisit if we can replace it with _copy_from. // NOLINT
   ImplStable<OpName::kCopyFromAndResize>(m, AtenCopyFromAndResize);
   ImplStable<OpName::kCopy_>(m, AtenCopy_);
+  ImplStable<OpName::kCopysignOut>(m, AtenCopysignOut);
   ImplStable<OpName::kCosOut>(m, AtenCosOut);
   ImplStable<OpName::kCoshOut>(m, AtenCoshOut);
   ImplStable<OpName::kCountNonzeroDimIntList>(m, AtenCountNonzeroDimIntList);

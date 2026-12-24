@@ -1410,6 +1410,77 @@ at::Tensor& AtenComplexOut(const at::Tensor& real, const at::Tensor& imag,
   });
 }
 
+at::Tensor& AtenCopysignOut(const at::Tensor& self, const at::Tensor& other,
+                            at::Tensor& out) {
+  TT_KERNEL(OpName::kCopysignOut, _, (self, other, out), {
+    TT_THROW_IF_ERROR(ValidateInputsNotComplex(self, other));
+    auto op_builder =
+        [](mlir::MlirOp self_op,
+           mlir::MlirOp other_op) -> absl::StatusOr<mlir::MlirOp> {
+      TT_ASSIGN_OR_RETURN((auto [lhs, rhs]),
+                          ApplyBroadcastIfNeeded(self_op, other_op));
+      mlir::RankedTensorType type = GetTensorTypeOrDie(lhs);
+      const mlir::Type elem_type = type.getElementType();
+      if (elem_type.isF64()) {
+        // Older libtpu versions (< 0.0.51) have broken f64 <-> i64
+        // BitcastConvert and split -0.0 into DF64 (-0.0f, +0.0f). Use a single
+        // f64 path across all libtpu versions: bitcast the f32 (hi-limb)
+        // projection to signed i32 instead of using TOTALORDER (avoiding
+        // constant-folding bugs on -0.0, -nan, and -1e-300), and place an
+        // OptimizationBarrier on +0.0 so Neg(+0.0) is not folded to dense<-0.0>
+        // before X64Rewriter splits it into (-0.0f, +0.0f).
+        mlir::MlirOp zero = MakeConstantLike(lhs, 0.0);
+        mlir::MlirOp barrier_zero =
+            stablehlo::OptimizationBarrier(zero.getBuilder(), {zero})[0];
+        mlir::MlirOp lhs_f32 =
+            stablehlo::ConvertElementType(lhs, mlir::ElementType::F32);
+        mlir::MlirOp rhs_f32 =
+            stablehlo::ConvertElementType(rhs, mlir::ElementType::F32);
+        const mlir::RankedTensorType i32_tensor_type =
+            type.clone(lhs.getBuilder().getOpBuilder().getI32Type());
+        mlir::MlirOp lhs_bits =
+            stablehlo::BitcastConvert(i32_tensor_type, lhs_f32);
+        mlir::MlirOp rhs_bits =
+            stablehlo::BitcastConvert(i32_tensor_type, rhs_f32);
+        mlir::MlirOp zero_i32 = MakeConstantLike(lhs_bits, int32_t{0});
+        mlir::MlirOp lhs_neg = stablehlo::Compare(
+            lhs_bits, zero_i32, stablehlo::ComparisonDirection::LT);
+        mlir::MlirOp rhs_neg = stablehlo::Compare(
+            rhs_bits, zero_i32, stablehlo::ComparisonDirection::LT);
+        mlir::MlirOp lhs_is_zero =
+            stablehlo::Compare(lhs, zero, stablehlo::ComparisonDirection::EQ);
+        mlir::MlirOp mag = stablehlo::Select(
+            lhs_is_zero, barrier_zero,
+            stablehlo::Select(lhs_neg, stablehlo::Neg(lhs), lhs));
+        return stablehlo::Select(rhs_neg, stablehlo::Neg(mag), mag);
+      }
+      // Manipulate IEEE-754 sign bits directly to preserve -0.0, NaN sign bits
+      // (for f32), and f16/f32 subnormals without floating-point comparisons.
+      // XLA:TPU canonicalizes f16 NaNs to positive quiet NaN when
+      // packing/unpacking f16, may canonicalize bf16 -NaN inputs/outputs on
+      // multi-chunk stores or subsequent on-device unpacks, and flushes bf16
+      // subnormals to zero.
+      const unsigned bit_width = elem_type.getIntOrFloatBitWidth();
+      const mlir::IntegerType int_type =
+          lhs.getBuilder().getOpBuilder().getIntegerType(bit_width);
+      const mlir::RankedTensorType int_tensor_type = type.clone(int_type);
+      mlir::MlirOp self_bits = stablehlo::BitcastConvert(int_tensor_type, lhs);
+      mlir::MlirOp other_bits = stablehlo::BitcastConvert(int_tensor_type, rhs);
+      mlir::MlirOp sign_mask =
+          MakeConstantLike(self_bits, uint64_t{1} << (bit_width - 1));
+      mlir::MlirOp flip_sign =
+          stablehlo::And(stablehlo::Xor(self_bits, other_bits), sign_mask);
+      mlir::MlirOp result_bits = stablehlo::Xor(self_bits, flip_sign);
+      return stablehlo::BitcastConvert(type, result_bits);
+    };
+    TT_THROW_IF_ERROR(
+        BinaryOpOut(self, other, out, std::move(op_builder),
+                    {.force_float_inputs = true,
+                     .op_param_cache_keys = OpParamCacheKeys::Empty()}));
+    return out;
+  });
+}
+
 at::Tensor& AtenDivOut(const at::Tensor& self, const at::Tensor& other,
                        at::Tensor& out) {
   TT_KERNEL(OpName::kDivOut, _, (self, other, out), {

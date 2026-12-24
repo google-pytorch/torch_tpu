@@ -191,7 +191,6 @@ UNREGISTERED_OPS = frozenset([
     'cholesky_inverse.out',
     'conv_depthwise3d',
     'copy_sparse_to_sparse_',
-    'copysign.out',
     'dequantize.self',
     'dequantize.tensors',
     'empty_quantized',

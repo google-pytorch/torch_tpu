@@ -5258,7 +5258,6 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_contiguous(self):
     self.do_test_op("contiguous")
 
-  @op_testing.unimplemented_on_tpu
   def test_copysign(self):
     self.do_test_op("copysign")
 
