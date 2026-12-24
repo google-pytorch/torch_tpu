@@ -30228,6 +30228,123 @@ Got a.dtype()=Float8_e4m3fn, scale_a.dtype()=Float, scale_a.size()=[1], scale_a.
     ):
       torch.median(bad_inp)
 
+  @parameterized.named_parameters(
+      ("bool", torch.bool, "bool", "Bool"),
+      ("int32", torch.int32, "int32", "Int"),
+      ("int64", torch.int64, "int64", "Long"),
+      ("uint8", torch.uint8, "uint8", "Byte"),
+      ("int8", torch.int8, "int8", "Char"),
+      ("int16", torch.int16, "int16", "Short"),
+      ("complex64", torch.complex64, "complex64", "ComplexFloat"),
+      ("complex128", torch.complex128, "complex128", "ComplexDouble"),
+      ("float8_e4m3fn", torch.float8_e4m3fn, "float8_e4m3fn", "Float8_e4m3fn"),
+      ("float8_e5m2", torch.float8_e5m2, "float8_e5m2", "Float8_e5m2"),
+  )
+  def test_mish_invalid_dtype(
+      self, dtype: torch.dtype, tpu_dtype: str, gpu_dtype: str
+  ):
+    t = torch.empty(5, device=et.device(), dtype=dtype)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""mish(): not implemented for {tpu_dtype}""",
+        gpu=f""""mish_cuda" not implemented for '{gpu_dtype}'""",
+    ):
+      torch.nn.functional.mish(t)
+
+  def test_mish_out_errors(self):
+    x = torch.ones(4, device=et.device(), dtype=torch.float32)
+
+    with self.subTest("out_on_cpu"):
+      out_cpu = torch.empty(4, device="cpu", dtype=torch.float32)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""mish(): expected the output tensor to be on tpu, got cpu""",
+          gpu="""Expected all tensors to be on the same device, but got self is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA_mish_out_out)""",
+      ):
+        torch.ops.aten.mish.out(x, out=out_cpu)
+
+    with self.subTest("out_dtype_bfloat16"):
+      out_bf16 = torch.empty(4, device=et.device(), dtype=torch.bfloat16)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""mish(): expected the output dtype to be float32, got bfloat16""",
+          gpu="""Found dtype BFloat16 but expected Float""",
+      ):
+        torch.ops.aten.mish.out(x, out=out_bf16)
+
+    with self.subTest("out_dtype_float64"):
+      out_f64 = torch.empty(4, device=et.device(), dtype=torch.float64)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""mish(): expected the output dtype to be float32, got float64""",
+          gpu="""Found dtype Double but expected Float""",
+      ):
+        torch.ops.aten.mish.out(x, out=out_f64)
+
+  @parameterized.named_parameters(
+      ("bool", torch.bool, "bool", "Bool"),
+      ("int32", torch.int32, "int32", "Int"),
+      ("int64", torch.int64, "int64", "Long"),
+      ("uint8", torch.uint8, "uint8", "Byte"),
+      ("int8", torch.int8, "int8", "Char"),
+      ("int16", torch.int16, "int16", "Short"),
+      ("complex64", torch.complex64, "complex64", "ComplexFloat"),
+      ("complex128", torch.complex128, "complex128", "ComplexDouble"),
+      ("float8_e4m3fn", torch.float8_e4m3fn, "float8_e4m3fn", "Float8_e4m3fn"),
+      ("float8_e5m2", torch.float8_e5m2, "float8_e5m2", "Float8_e5m2"),
+  )
+  def test_mish_backward_invalid_dtype(
+      self, dtype: torch.dtype, tpu_dtype: str, gpu_dtype: str
+  ):
+    grad = torch.empty(5, device=et.device(), dtype=dtype)
+    self_val = torch.empty(5, device=et.device(), dtype=dtype)
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""mish_backward(): not implemented for {tpu_dtype}""",
+        gpu=f""""mish_backward_cuda" not implemented for '{gpu_dtype}'""",
+    ):
+      torch.ops.aten.mish_backward(grad, self_val)
+
+  def test_mish_backward_float_grad_int_self_cast_error(self):
+    grad_f32 = torch.ones(5, device=et.device(), dtype=torch.float32)
+    self_i32 = torch.ones(5, device=et.device(), dtype=torch.int32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""mish_backward(): result type float32 can't be cast to the desired output type int32""",
+        gpu="""result type Float can't be cast to the desired output type Int""",
+    ):
+      torch.ops.aten.mish_backward(grad_f32, self_i32)
+
+  def test_mish_backward_grad_output_on_cpu(self):
+    grad_cpu = torch.ones(5, device="cpu", dtype=torch.float32)
+    self_dev = torch.ones(5, device=et.device(), dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""mish_backward(): expected grad_output to be on tpu, got cpu""",
+        gpu="""Expected all tensors to be on the same device, but got self is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA__mish_backward)""",
+    ):
+      torch.ops.aten.mish_backward(grad_cpu, self_dev)
+
+  def test_mish_backward_self_on_cpu(self):
+    grad_dev = torch.ones(5, device=et.device(), dtype=torch.float32)
+    self_cpu = torch.ones(5, device="cpu", dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""mish_backward(): expected self to be on tpu, got cpu""",
+        gpu="""Expected all tensors to be on the same device, but got self is on cpu, different from other tensors on cuda:0 (when checking argument in method wrapper_CUDA__mish_backward)""",
+    ):
+      torch.ops.aten.mish_backward(grad_dev, self_cpu)
+
+  def test_mish_backward_non_broadcastable_shapes(self):
+    grad_2x3 = torch.ones(2, 3, device=et.device(), dtype=torch.float32)
+    self_4x5 = torch.ones(4, 5, device=et.device(), dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""mish_backward(): could not infer broadcast shape for shapes [2, 3] and [4, 5] -- PyTorch failed with: The size of tensor a (3) must match the size of tensor b (5) at non-singleton dimension 1""",
+        gpu="""The size of tensor a (3) must match the size of tensor b (5) at non-singleton dimension 1""",
+    ):
+      torch.ops.aten.mish_backward(grad_2x3, self_4x5)
+
 
 class InputPreprocessingErrorTest(et.ErrorTestBase):
 

@@ -4066,6 +4066,16 @@ class TestOps(op_testing.OpInfoTestBase):
         + _if_tpu_vs_gpu_compiled((torch.complex64,), ()),
     )
 
+  def test_nn_functional_mish(self):
+    # TODO(b/589910660): Eager CUDA rejects integral dtypes (TorchTPU matches
+    # eager); compiled CUDA/Inductor widens via decomposition.
+    integral_if_compiled = _if_tpu_vs_gpu_compiled(INTEGRAL_DTYPES, ())
+    self.do_test_op(
+        "nn.functional.mish",
+        exclude_dtypes=integral_if_compiled,
+        exclude_inplace_dtypes=integral_if_compiled,
+    )
+
   def test_nn_functional_silu(self):
     self.do_test_op(
         "nn.functional.silu",
@@ -6093,10 +6103,6 @@ class TestOps(op_testing.OpInfoTestBase):
   @op_testing.unimplemented_on_tpu
   def test_nn_functional_max_unpool3d_grad(self):
     self.do_test_op("nn.functional.max_unpool3d", variant_test_name="grad")
-
-  @op_testing.unimplemented_on_tpu
-  def test_nn_functional_mish(self):
-    self.do_test_op("nn.functional.mish")
 
   @op_testing.unimplemented_on_tpu
   def test_nn_functional_multi_head_attention_forward(self):

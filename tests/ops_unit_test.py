@@ -24587,6 +24587,287 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     res_cpu = torch.ops.aten.silu_backward(grad_out, x)
     utils.assert_close(res_tpu, res_cpu)
 
+  # ============================================================================
+  # aten::mish, aten::mish_, aten::mish.out, and aten::mish_backward tests
+  # ============================================================================
+
+  def test_mish_non_contiguous(self):
+    x = torch.randn(4, 6, dtype=torch.float32)
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.nn.functional.mish(to(x, device).t()[:, ::2]),
+        rtol=1e-4,
+        atol=2e-4,
+    )
+
+  @parameterized.named_parameters(
+      ("float32", torch.float32),
+      ("float64", torch.float64),
+      ("bfloat16", torch.bfloat16),
+      ("float16", torch.float16),
+  )
+  def test_mish_extreme_values(self, dtype):
+    x = torch.tensor(
+        [
+            -100.0,
+            -50.0,
+            -20.0,
+            -10.0,
+            -1.0,
+            0.0,
+            1.0,
+            10.0,
+            20.0,
+            50.0,
+            88.0,
+            89.0,
+            100.0,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+        ],
+        dtype=dtype,
+    )
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.nn.functional.mish(to(x, device)), atol=2e-4
+    )
+
+  def test_mish_out(self):
+    """Tests `out=` pre-allocated, resized from empty, and aliasing `self`."""
+    x = torch.randn(2, 3, dtype=torch.float32)
+
+    def compute(device):
+      inp = to(x, device)
+      out_same = torch.empty_like(inp)
+      torch.ops.aten.mish.out(inp, out=out_same)
+      out_empty = torch.empty(0, dtype=torch.float32, device=device)
+      torch.ops.aten.mish.out(inp, out=out_empty)
+      out_alias = inp.clone()
+      torch.ops.aten.mish.out(out_alias, out=out_alias)
+      return out_same, out_empty, out_alias
+
+    self.assert_close_tpu_vs_cpu(compute, rtol=1e-4, atol=2e-4)
+
+  def test_mish_double_backward(self):
+    """Second-order gradients of `F.mish` through autograd."""
+    x = torch.randn(2, 3, dtype=torch.float32)
+    grad_out = torch.randn(2, 3, dtype=torch.float32)
+
+    def compute(device):
+      inp = to(x, device).detach().requires_grad_(True)
+      g = to(grad_out, device).detach().requires_grad_(True)
+      (dx,) = torch.autograd.grad(
+          torch.nn.functional.mish(inp), inp, g, create_graph=True
+      )
+      ddx, dg = torch.autograd.grad(dx.sum(), (inp, g))
+      return dx.detach(), ddx, dg
+
+    self.assert_close_tpu_vs_cpu(compute, rtol=1e-4, atol=2e-4)
+
+  @parameterized.product(
+      dtype=[torch.float32, torch.float64, torch.bfloat16, torch.float16],
+      shape=[(5,), (2, 3, 4), ()],
+  )
+  def test_mish_backward(self, dtype, shape):
+    grad_out = torch.randn(shape, dtype=dtype)
+    x = torch.randn(shape, dtype=dtype)
+
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.ops.aten.mish_backward(
+            to(grad_out, device), to(x, device)
+        ),
+        atol=2e-4,
+    )
+
+  @parameterized.named_parameters(
+      ("1d", (0,)),
+      ("3d", (2, 0, 3)),
+  )
+  def test_mish_backward_zero_numel(self, shape):
+    grad_out = torch.empty(shape, dtype=torch.float32)
+    x = torch.empty(shape, dtype=torch.float32)
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.ops.aten.mish_backward(
+            to(grad_out, device), to(x, device)
+        )
+    )
+
+  @parameterized.parameters(
+      torch.float32, torch.float64, torch.bfloat16, torch.float16
+  )
+  def test_mish_backward_extreme_values(self, dtype):
+    x = torch.tensor(
+        [
+            -100.0,
+            -50.0,
+            -20.0,
+            -10.0,
+            -1.0,
+            -1e-3,
+            -0.0,
+            0.0,
+            1e-3,
+            1.0,
+            10.0,
+            20.0,
+            50.0,
+            88.0,
+            89.0,
+            100.0,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+        ],
+        dtype=dtype,
+    )
+    grad_out = torch.ones_like(x)
+
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.ops.aten.mish_backward(
+            to(grad_out, device), to(x, device)
+        ),
+        atol=2e-4,
+    )
+
+  @parameterized.parameters(
+      ((2, 3), (3,)),
+      ((1, 4), (3, 1)),
+      ((), (2, 2)),
+      ((2, 0, 3), (1, 0, 1)),
+  )
+  def test_mish_backward_broadcasting(self, grad_shape, self_shape):
+    grad_out = torch.randn(grad_shape, dtype=torch.float32)
+    x = torch.randn(self_shape, dtype=torch.float32)
+
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.ops.aten.mish_backward(
+            to(grad_out, device), to(x, device)
+        ),
+        rtol=1e-4,
+        atol=2e-4,
+    )
+
+  def test_mish_backward_non_contiguous(self):
+    grad_out = torch.randn(4, 6, dtype=torch.float32)
+    x = torch.randn(6, 4, dtype=torch.float32)
+
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.ops.aten.mish_backward(
+            to(grad_out, device)[:, ::2], to(x, device).t()[:, ::2]
+        ),
+        rtol=1e-4,
+        atol=2e-4,
+    )
+
+  def test_mish_backward_fake_tensor(self):
+    with fake_tensor.FakeTensorMode():
+      fg = torch.randn(2, 1, 4, dtype=torch.bfloat16, device="tpu")
+      fx = torch.randn(2, 3, 4, dtype=torch.bfloat16, device="tpu")
+      f_out = torch.ops.aten.mish_backward(fg, fx)
+      self.assertEqual(f_out.shape, (2, 3, 4))
+      self.assertEqual(f_out.dtype, torch.bfloat16)
+
+      f_int = torch.ones(2, 3, dtype=torch.int32, device="tpu")
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing FakeTensorMode dtype validation.
+          (RuntimeError, NotImplementedError), "not implemented for"
+      ):
+        torch.ops.aten.mish_backward(f_int, f_int)
+
+      f_f32 = torch.ones(2, 3, dtype=torch.float32, device="tpu")
+      f_fp8 = torch.zeros(2, 3, dtype=torch.float8_e4m3fn, device="tpu")
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing FakeTensorMode mixed float8 validation.
+          NotImplementedError, "not implemented for float8_e4m3fn"
+      ):
+        torch.ops.aten.mish_backward(f_fp8, f_f32)
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Testing FakeTensorMode mixed float8 validation.
+          NotImplementedError, "not implemented for float8_e4m3fn"
+      ):
+        torch.ops.aten.mish_backward(f_f32, f_fp8)
+
+  @parameterized.named_parameters(
+      (
+          "bfloat16_grad_float32_self",
+          torch.bfloat16,
+          torch.float32,
+          torch.float32,
+      ),
+      (
+          "float32_grad_bfloat16_self",
+          torch.float32,
+          torch.bfloat16,
+          torch.bfloat16,
+      ),
+  )
+  def test_mish_backward_mixed_dtypes(
+      self, grad_dtype, self_dtype, expected_dtype
+  ):
+    grad_out = torch.randn(2, 3, dtype=grad_dtype)
+    x = torch.randn(2, 3, dtype=self_dtype)
+
+    def compute(device):
+      res = torch.ops.aten.mish_backward(to(grad_out, device), to(x, device))
+      self.assertEqual(res.dtype, expected_dtype)
+      return res
+
+    self.assert_close_tpu_vs_cpu(compute, rtol=1e-2, atol=1e-2)
+
+  def test_mish_backward_compile(self):
+    x = torch.randn(3, 4, dtype=torch.bfloat16)
+    grad_out = torch.randn(3, 4, dtype=torch.bfloat16)
+
+    def mish_fwd_bwd(inp, g):
+      out = torch.nn.functional.mish(inp)
+      return torch.autograd.grad(out, inp, g)[0]
+
+    bwd_fx = make_fx(mish_fwd_bwd, tracing_mode="fake")(
+        to(x, "tpu").requires_grad_(True), to(grad_out, "tpu")
+    )
+    bwd_targets = [
+        n.target for n in bwd_fx.graph.nodes if n.op == "call_function"
+    ]
+    self.assertIn(torch.ops.aten.mish_backward.default, bwd_targets)
+
+    @torch.compile(backend="tpu")
+    def compiled_mish_bwd(g, inp):
+      return torch.ops.aten.mish_backward(g, inp)
+
+    res_tpu = compiled_mish_bwd(to(grad_out, "tpu"), to(x, "tpu")).cpu()
+    res_cpu = torch.ops.aten.mish_backward(grad_out, x)
+    utils.assert_close(res_tpu, res_cpu, atol=2e-4)
+
+    # Verify symbolic dynamic dimensions are not specialized by mish_backward.
+    self.assertEmpty(
+        run_with_dynamic_dims(
+            torch.ops.aten.mish_backward,
+            [
+                (torch.randn(3, 4, device="tpu"), [True, True]),
+                (torch.randn(3, 4, device="tpu"), [True, True]),
+            ],
+        )
+    )
+
+  def test_mish_backward_differentiable(self):
+    """Differentiating through `mish_backward` uses the composite fallback.
+
+    PyTorch's CPU backend has no derivative for `aten::mish_backward`, so the
+    reference evaluates the same closed-form expression on CPU.
+    """
+    x = torch.randn(3, 5, dtype=torch.float32)
+    grad_out = torch.randn(3, 5, dtype=torch.float32)
+
+    def compute(device):
+      inp = to(x, device).detach().requires_grad_()
+      g = to(grad_out, device).detach().requires_grad_()
+      if device == "cpu":
+        tsp = torch.tanh(torch.nn.functional.softplus(inp))
+        sig = torch.sigmoid(inp)
+        res = g * (tsp + inp * sig * (1 - tsp * tsp))
+      else:
+        res = torch.ops.aten.mish_backward(g, inp)
+      res.sum().backward()
+      return res.detach(), inp.grad, g.grad
+
+    self.assert_close_tpu_vs_cpu(compute, rtol=1e-4, atol=2e-4)
+
   def test_min_max_rwb_fusion(self):
     # Lowering min/max value outputs to MaxOp/MinOp (instead of SelectOp)
     # ensures XLA DCE simplifies unused-index reductions to kMaximum/kMinimum
