@@ -15082,6 +15082,126 @@ Note: this function is intended to be used with the output produced by torch.lin
           f32, small, f32, 1, grad_input=small
       )
 
+  @parameterized.named_parameters(
+      ("zero", 0.0, "0"),
+      ("negative", -0.5, "-0.5"),
+  )
+  def test_huber_loss_invalid_delta(self, delta, delta_str):
+    x = torch.ones(2, 3, device=et.device(), dtype=torch.float32)
+    target = torch.ones(2, 3, device=et.device(), dtype=torch.float32)
+    out = torch.empty(0, device=et.device(), dtype=torch.float32)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""huber_loss(): expected delta to be positive, got {delta_str}""",
+        gpu="""huber_loss does not support non-positive values for delta.""",
+    ):
+      torch.ops.aten.huber_loss(x, target, 1, delta)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""huber_loss(): expected delta to be positive, got {delta_str}""",
+        gpu="""huber_loss does not support non-positive values for delta.""",
+    ):
+      torch.ops.aten.huber_loss.out(x, target, 1, delta, out=out)
+
+  @parameterized.named_parameters(
+      ("int32", torch.int32, "int32", "Int"),
+      ("bool", torch.bool, "bool", "Bool"),
+      ("complex64", torch.complex64, "complex64", "ComplexFloat"),
+  )
+  def test_huber_loss_invalid_dtypes(self, dtype, tpu_dtype, gpu_dtype):
+    x = torch.ones(2, 3, device=et.device(), dtype=dtype)
+    target = torch.ones(2, 3, device=et.device(), dtype=dtype)
+    out = torch.empty(0, device=et.device(), dtype=dtype)
+
+    with et.assert_raises_message(
+        NotImplementedError if et.is_on_tpu() else RuntimeError,
+        tpu=f"""huber_loss(): not implemented for {tpu_dtype}""",
+        gpu=f""""huber_cuda" not implemented for '{gpu_dtype}'""",
+    ):
+      torch.ops.aten.huber_loss(x, target, 1, 1.0)
+
+    with et.assert_raises_message(
+        NotImplementedError if et.is_on_tpu() else RuntimeError,
+        tpu=f"""huber_loss(): not implemented for {tpu_dtype}""",
+        gpu=f""""huber_cuda" not implemented for '{gpu_dtype}'""",
+    ):
+      torch.ops.aten.huber_loss.out(x, target, 1, 1.0, out=out)
+
+  def test_huber_loss_low_precision_float(self):
+    t_fp8 = torch.ones(2, 3, device=et.device(), dtype=torch.float32).to(
+        torch.float8_e4m3fn
+    )
+    t_f32 = torch.ones(2, 3, device=et.device(), dtype=torch.float32)
+
+    with et.assert_raises_message(
+        NotImplementedError if et.is_on_tpu() else RuntimeError,
+        tpu="""huber_loss(): not implemented for float8_e4m3fn""",
+        gpu=""""huber_cuda" not implemented for 'Float8_e4m3fn'""",
+    ):
+      torch.ops.aten.huber_loss(t_fp8, t_fp8, 1, 1.0)
+
+    with et.assert_raises_message(
+        NotImplementedError if et.is_on_tpu() else RuntimeError,
+        tpu="""huber_loss(): not implemented for float8_e4m3fn""",
+        gpu="""Promotion for Float8 Types is not supported, attempted to promote Float8_e4m3fn and Float""",
+    ):
+      torch.ops.aten.huber_loss(t_fp8, t_f32, 1, 1.0)
+
+    with et.assert_raises_message(
+        NotImplementedError if et.is_on_tpu() else RuntimeError,
+        tpu="""huber_loss(): not implemented for float8_e4m3fn""",
+        gpu="""Promotion for Float8 Types is not supported, attempted to promote Float and Float8_e4m3fn""",
+    ):
+      torch.ops.aten.huber_loss(t_f32, t_fp8, 1, 1.0)
+
+  def test_huber_loss_incompatible_shapes(self):
+    x = torch.ones(2, 3, device=et.device(), dtype=torch.float32)
+    target = torch.ones(2, 4, device=et.device(), dtype=torch.float32)
+    out = torch.empty(0, device=et.device(), dtype=torch.float32)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""huber_loss(): could not infer broadcast shape for shapes [2, 3] and [2, 4] -- PyTorch failed with: The size of tensor a (3) must match the size of tensor b (4) at non-singleton dimension 1""",
+        gpu="""The size of tensor a (3) must match the size of tensor b (4) at non-singleton dimension 1""",
+    ):
+      torch.ops.aten.huber_loss(x, target, 1, 1.0)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""huber_loss(): could not infer broadcast shape for shapes [2, 3] and [2, 4] -- PyTorch failed with: The size of tensor a (3) must match the size of tensor b (4) at non-singleton dimension 1""",
+        gpu="""The size of tensor a (3) must match the size of tensor b (4) at non-singleton dimension 1""",
+    ):
+      torch.ops.aten.huber_loss.out(x, target, 1, 1.0, out=out)
+
+  def test_huber_loss_out_errors(self):
+    f32 = torch.ones(2, 3, device=et.device(), dtype=torch.float32)
+    out_cpu = torch.empty(2, 3, device="cpu", dtype=torch.float32)
+    out_int32 = torch.empty(2, 3, device=et.device(), dtype=torch.int32)
+    small = torch.ones(2, 1, device=et.device(), dtype=torch.float32)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""huber_loss(): expected out tensor to be on tpu, got cpu""",
+        gpu="""Expected all tensors to be on the same device, but found at least two devices, cuda:0 and cpu!""",
+    ):
+      torch.ops.aten.huber_loss.out(f32, f32, 0, 1.0, out=out_cpu)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""huber_loss(): result type float32 can't be cast to the desired output type int32""",
+        gpu="""result type Float can't be cast to the desired output type Int""",
+    ):
+      torch.ops.aten.huber_loss.out(f32, f32, 0, 1.0, out=out_int32)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""huber_loss(): output with shape [2, 1] doesn't match the broadcast shape of the tensor being operated on in-place, which has shape [2, 3]""",
+        gpu="""output with shape [2, 1] doesn't match the broadcast shape [2, 3]""",
+    ):
+      torch.ops.aten.huber_loss.out(small, f32, 0, 1.0, out=small)
+
   def test_embedding_renorm_float(self):
     inp = torch.ones(3, 2, device=et.device(), dtype=torch.int64)
     indices = torch.ones(10, 2, device=et.device(), dtype=torch.int64)

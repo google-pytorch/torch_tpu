@@ -613,6 +613,9 @@ ACCURACY_OVERRIDES_VS_GPU = {
     "nn.functional.group_norm": {
         torch.bfloat16: {"rtol": 3.3e-2, "atol": 8e-2},
     },
+    "nn.functional.huber_loss": {
+        torch.float16: {"rtol": 1.3e-3, "atol": 5.9e-4},
+    },
     "nn.functional.linear": {
         torch.bfloat16: {"atol": 4.7e-3},
         torch.complex64: {"rtol": 2.2e-2, "atol": 3.5e-2},
@@ -5995,9 +5998,17 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_nn_functional_hinge_embedding_loss(self):
     self.do_test_op("nn.functional.hinge_embedding_loss")
 
-  @op_testing.unimplemented_on_tpu
   def test_nn_functional_huber_loss(self):
-    self.do_test_op("nn.functional.huber_loss")
+    self.do_test_op(
+        "nn.functional.huber_loss",
+        # TODO: Enable check_grad=True once huber_loss_backward is implemented.
+        check_grad=False,
+        # Eager CUDA rejects complex and integer dtypes (TorchTPU matches
+        # eager); compiled CUDA/Inductor widens via decomposition.
+        exclude_dtypes=_if_tpu_vs_gpu_compiled(
+            (torch.complex64,) + _INTEGER_DTYPES, ()
+        ),
+    )
 
   @op_testing.unimplemented_on_tpu
   def test_nn_functional_instance_norm(self):
