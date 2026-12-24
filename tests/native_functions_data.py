@@ -470,6 +470,12 @@ REGISTRATION_OVERRIDES = frozenset([
     # gru.input is registered to provide an optimized fused StableHLO kernel
     # on TPU, overriding the default PyTorch decomposition.
     'gru.input',
+    # kaiser_window overloads are registered because PyTorch's default
+    # implementation dispatches through kaiser_window_stub, which has no TPU
+    # kernel.
+    'kaiser_window',
+    'kaiser_window.beta',
+    'kaiser_window.periodic',
     # TODO(b/525550199): Remove ldexp overrides once we upgrade to PyTorch
     # v2.13.
     'ldexp.Tensor',

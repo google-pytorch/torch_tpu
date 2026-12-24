@@ -18,6 +18,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import torch
 import torch_tpu  # pylint: disable=unused-import  # noqa: F401
+from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
 
 
@@ -372,6 +373,93 @@ class TensorFactoriesTest(seed_test_utils.RepeatableTest):
     self.assertTrue(
         torch.equal(new_f_cpu, torch.full((2, 3), 7.0, device="cpu"))
     )
+
+  def test_kaiser_window_overloads_and_options(self):
+    """Tests kaiser_window overloads, out=, requires_grad, and default device."""
+    for args in (
+        (12,),
+        (12, False),
+        (12, False, 4.663800127934911),
+    ):
+      tpu_out = torch.kaiser_window(*args, device=self.device)
+      cpu_out = torch.kaiser_window(*args, device="cpu")
+      self.assertEqual(tpu_out.device.type, "tpu")
+      utils.assert_close(tpu_out.cpu(), cpu_out, rtol=1e-5, atol=1e-6)
+
+    with self.device:
+      ctx_out = torch.kaiser_window(
+          12, beta=4.663800127934911, periodic=False, dtype=torch.float32
+      )
+    self.assertEqual(ctx_out.device.type, "tpu")
+    utils.assert_close(
+        ctx_out.cpu(),
+        torch.kaiser_window(
+            12, beta=4.663800127934911, periodic=False, dtype=torch.float32
+        ),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+    out_buf = torch.empty(0, dtype=torch.float32, device=self.device)
+    returned = torch.ops.aten.kaiser_window.beta_out(8, False, 5.0, out=out_buf)
+    self.assertIs(returned, out_buf)
+    utils.assert_close(
+        out_buf.cpu(),
+        torch.kaiser_window(8, periodic=False, beta=5.0, device="cpu"),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+    grad_out = torch.kaiser_window(5, device=self.device, requires_grad=True)
+    self.assertTrue(grad_out.requires_grad)
+
+  @parameterized.named_parameters(
+      ("len0_f32", 0, True, 12.0, torch.float32),
+      ("len1_periodic_f32", 1, True, 12.0, torch.float32),
+      ("len2_periodic_f32", 2, True, 12.0, torch.float32),
+      ("len2_sym_f32", 2, False, 12.0, torch.float32),
+      ("len12_beta0_f32", 12, False, 0.0, torch.float32),
+      ("len12_neg_beta_f32", 12, False, -5.0, torch.float32),
+      ("len16_sym_f64", 16, False, 12.0, torch.float64),
+      ("len16_sym_f16", 16, False, 12.0, torch.float16),
+      ("len16_sym_bf16", 16, False, 12.0, torch.bfloat16),
+      ("len16_large_beta_f32", 16, False, 100.0, torch.float32),
+  )
+  def test_kaiser_window_values(self, length, periodic, beta, dtype):
+    """Tests kaiser_window accuracy and edge cases against CPU reference."""
+    tpu_out = torch.kaiser_window(
+        length, periodic=periodic, beta=beta, dtype=dtype, device=self.device
+    )
+    self.assertEqual(tpu_out.device.type, "tpu")
+    self.assertEqual(tpu_out.dtype, dtype)
+    self.assertEqual(tpu_out.shape, (length,))
+
+    if length == 0:
+      return
+    # PyTorch CPU overflows i0(100.0f) in float32, so compare against float64.
+    ref_dtype = (
+        torch.float64 if dtype == torch.float32 and abs(beta) > 80.0 else dtype
+    )
+    ref = torch.kaiser_window(
+        length, periodic=periodic, beta=beta, dtype=ref_dtype, device="cpu"
+    ).to(dtype)
+    if dtype == torch.bfloat16:
+      rtol, atol = 2e-2, 1e-2
+    elif dtype == torch.float16:
+      rtol, atol = 1e-3, 1e-3
+    elif dtype == torch.float64:
+      rtol, atol = 1e-12, 1e-12
+    else:
+      rtol, atol = 1e-5, 1e-6
+    utils.assert_close(tpu_out.cpu(), ref, rtol=rtol, atol=atol)
+
+  @parameterized.parameters(float("nan"), float("inf"))
+  def test_kaiser_window_nonfinite_beta(self, beta):
+    """Tests kaiser_window propagates NaN for non-finite beta like CPU."""
+    tpu_out = torch.kaiser_window(
+        5, periodic=False, beta=beta, dtype=torch.float32, device=self.device
+    )
+    self.assertTrue(torch.isnan(tpu_out.cpu()).all())
 
 
 if __name__ == "__main__":
