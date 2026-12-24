@@ -11875,6 +11875,21 @@ class LinearCrossEntropyTpuErrorsTest(et.TpuOnlyErrorTestBase):
     with et.assert_raises_message(RuntimeError, tpu=expected_tpu):
       torch.nn.functional.linear_cross_entropy(x, w, t, options=options)
 
+  @et.why_tpu_only(
+      "PyTorch CUDA smooth_l1_loss_backward accepts int32, while TPU rejects"
+      " non-floating-point inputs."
+  )
+  def test_smooth_l1_loss_backward_int32(self):
+    i32 = torch.ones(2, 2, device=et.device(), dtype=torch.int32)
+    out_i32 = torch.empty(0, device=et.device(), dtype=torch.int32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""smooth_l1_loss_backward(): expected the input dtype to be floating point, got int32""",
+    ):
+      torch.ops.aten.smooth_l1_loss_backward.grad_input(
+          i32, i32, i32, 0, 1.0, grad_input=out_i32
+      )
+
 
 class TorchTpuCompiledExecutableErrorsTest(et.TpuOnlyErrorTestBase):
 

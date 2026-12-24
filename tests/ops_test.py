@@ -6172,7 +6172,6 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_nn_functional_silu_complex(self):
     self.do_test_op("nn.functional.silu", variant_test_name="complex")
 
-  @op_testing.unimplemented_on_tpu
   def test_nn_functional_smooth_l1_loss(self):
     self.do_test_op("nn.functional.smooth_l1_loss")
 
