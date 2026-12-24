@@ -16,6 +16,7 @@
 
 #include "csrc/common/layout_utils.h"
 
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -192,6 +193,29 @@ TEST(LayoutUtilsTest, ResolveTpuLayout_FP4TensorNonContiguous_ReturnsError) {
       at::empty({10, 8}, at::TensorOptions().dtype(at::kFloat4_e2m1fn_x2));
   invalid_unit_stride.as_strided_({1, 4}, {1, 2}, 0);
   EXPECT_EQ(ResolveTpuLayout(invalid_unit_stride).status().code(),
+            error::kInvalidArgument);
+}
+
+TEST(LayoutUtilsTest, ResolveTpuLayout_FP4Overflow_ReturnsError) {
+  const int64_t huge = (int64_t{1} << 62) + 1;
+  const auto opts = at::TensorOptions().dtype(at::kFloat4_e2m1fn_x2);
+
+  // Overflow when doubling packed dimension size.
+  const at::Tensor huge_size =
+      at::empty({0}, opts).as_strided({0, huge}, {1, 1});
+  EXPECT_EQ(ResolveTpuLayout(huge_size).status().code(),
+            error::kInvalidArgument);
+
+  // Overflow when doubling non-packed stride.
+  const at::Tensor huge_stride =
+      at::empty({2}, opts).as_strided({1, 2}, {huge, 1});
+  EXPECT_EQ(ResolveTpuLayout(huge_stride).status().code(),
+            error::kInvalidArgument);
+
+  // Overflow when doubling storage offset.
+  const at::Tensor huge_offset =
+      at::empty({0}, opts).as_strided({0, 2}, {2, 1}, huge);
+  EXPECT_EQ(ResolveTpuLayout(huge_offset).status().code(),
             error::kInvalidArgument);
 }
 

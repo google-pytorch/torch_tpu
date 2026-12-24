@@ -9989,6 +9989,41 @@ Supported combinations for non-constant padding:
     ):
       torch.cat([t_f32], out=out_int32)
 
+  def test_cat_float4_e2m1fn_x2_mixed_dtype_raises(self):
+    """Tests that cat rejects mixing float4_e2m1fn_x2 with another dtype."""
+    t_fp4 = torch.empty(2, device=et.device(), dtype=torch.float4_e2m1fn_x2)
+    t_f32 = torch.ones(2, device=et.device(), dtype=torch.float32)
+    out_fp4 = torch.empty(4, device=et.device(), dtype=torch.float4_e2m1fn_x2)
+    out_f32 = torch.empty(2, device=et.device(), dtype=torch.float32)
+
+    with et.assert_raises_message(
+        NotImplementedError if et.is_on_tpu() else RuntimeError,
+        tpu="""cat(): promoting float4_e2m1fn_x2 and float32 is not supported""",
+        gpu="""Promotion for packed sub-byte float types is not supported, attempted to promote Float4_e2m1fn_x2 and Float""",
+    ):
+      torch.cat([t_fp4, t_f32], out=out_fp4)
+
+    with et.assert_raises_message(
+        NotImplementedError if et.is_on_tpu() else RuntimeError,
+        tpu="""cat(): promoting float32 and float4_e2m1fn_x2 is not supported""",
+        gpu="""Promotion for packed sub-byte float types is not supported, attempted to promote Float and Float4_e2m1fn_x2""",
+    ):
+      torch.cat([t_f32, t_fp4], out=out_fp4)
+
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""cat(): casting from float4_e2m1fn_x2 to float32 is not supported""",
+        gpu="""Casting from Float4_e2m1fn_x2 to Float is not supported. torch.float4_e2m1fn_x2 packs two fp4 values per byte, so there is no elementwise conversion. To decode, use .view(torch.uint8) and unpack the nibbles (low 4 bits are the first element, high 4 bits the second); to encode, pack fp4 codes into torch.uint8 and .view(torch.float4_e2m1fn_x2).""",
+    ):
+      torch.cat([t_fp4], out=out_f32)
+
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""cat(): casting from float32 to float4_e2m1fn_x2 is not supported""",
+        gpu="""Casting from Float to Float4_e2m1fn_x2 is not supported. torch.float4_e2m1fn_x2 packs two fp4 values per byte, so there is no elementwise conversion. To decode, use .view(torch.uint8) and unpack the nibbles (low 4 bits are the first element, high 4 bits the second); to encode, pack fp4 codes into torch.uint8 and .view(torch.float4_e2m1fn_x2).""",
+    ):
+      torch.cat([t_f32], out=out_fp4)
+
   def test_cat_out_cpu_tensor(self):
     """Tests that cat fails when the out tensor is on CPU instead of TPU/GPU."""
     t_f32 = torch.tensor([1.0, 2.0], device=et.device(), dtype=torch.float32)

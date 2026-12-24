@@ -128,13 +128,13 @@ absl::StatusOr<TpuLayout> ResolveTpuLayout(const at::Tensor& tensor) {
         << "expected packed dimension to be contiguous (stride 1) for "
            "float4_e2m1fn_x2 view, got strides "
         << ToString(strides);
-    sizes[packed_dim] *= 2;
+    TT_ASSIGN_OR_RETURN(sizes[packed_dim], SafeMultiply(sizes[packed_dim], 2));
     for (size_t i = 0; i < strides.size(); ++i) {
       if (static_cast<int64_t>(i) != packed_dim) {
-        strides[i] *= 2;
+        TT_ASSIGN_OR_RETURN(strides[i], SafeMultiply(strides[i], 2));
       }
     }
-    offset *= 2;
+    TT_ASSIGN_OR_RETURN(offset, SafeMultiply(offset, 2));
   }
   return TpuLayout{std::move(sizes), std::move(strides), offset, dtype};
 }

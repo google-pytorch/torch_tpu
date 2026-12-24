@@ -8145,6 +8145,53 @@ module {
     ):
       device_utils.create_device_mesh((3,), devices=devices)
 
+  @et.why_tpu_only(
+      "TorchTPU checks int64 overflow in SafeAdd/SafeMultiply when validating"
+      " and 2x-expanding packed float4_e2m1fn_x2 dimensions on device."
+  )
+  def test_cat_float4_zero_sized_packed_dim_overflow(self):
+    half_plus_one = (1 << 61) + 1
+    zero_sized_fp4 = (
+        torch.empty((0,), dtype=torch.uint8, device=et.device())
+        .view(torch.float4_e2m1fn_x2)
+        .as_strided((0, half_plus_one), (1, 1))
+    )
+    out = torch.empty((0,), dtype=torch.float4_e2m1fn_x2, device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""cat(): product of {2 * half_plus_one} and 2 overflows as int64""",
+    ):
+      torch.cat([zero_sized_fp4, zero_sized_fp4], dim=1, out=out)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=f"""cat(): sum of {3 * half_plus_one} and {half_plus_one} overflows as int64""",
+    ):
+      torch.cat([zero_sized_fp4] * 4, dim=1, out=out)
+
+  @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
+  def test_cat_float4_packed_byte_fallback_dynamic_shape(self):
+    base_u8 = torch.zeros(4, 3, dtype=torch.uint8, device=et.device())
+    dynamism.mark_dynamic(base_u8, 0, 2, 6)
+    transposed_fp4 = base_u8.view(torch.float4_e2m1fn_x2).t()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cat(): expected all dimensions of the cat output tensor to be static, got 1 dynamic dimension within shape [3, dyn]""",
+    ):
+      torch.cat([transposed_fp4], dim=0).cpu()
+
+    out_t = (
+        torch.zeros(4, 3, dtype=torch.uint8, device=et.device())
+        .view(torch.float4_e2m1fn_x2)
+        .t()
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""cat(): expected all dimensions of the cat output tensor to be static, got 1 dynamic dimension within shape [3, dyn]""",
+    ):
+      torch.cat([transposed_fp4], dim=0, out=out_t)
+      out_t.cpu()
+
 
 class PyBindErrorUtilsErrorsTest(et.TpuOnlyErrorTestBase):
 
