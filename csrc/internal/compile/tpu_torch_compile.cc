@@ -856,8 +856,13 @@ SharedLoadedExecutableWithMetadata PyCompileMlir(
   // SPMD/Pallas/Mosaic workloads.
   if (HasSparseCoreCustomCall(module->get()) &&
       !HasSpmdShardingInstructions(module->get())) {
-    TT_ASSIGN_OR_THROW(const int num_devices,
-                       PjrtBackend::GetInstance().GetGlobalDeviceCount());
+    const std::vector<int64_t> world_device_ids =  // INT_VEC_OK
+        PjrtBackend::GetInstance().GetDefaultWorldDeviceIds();
+    int num_devices = static_cast<int>(world_device_ids.size());
+    if (world_device_ids.empty()) {
+      TT_ASSIGN_OR_THROW(num_devices,
+                         PjrtBackend::GetInstance().GetGlobalDeviceCount());
+    }
     if (num_devices > 1) {
       xla::ExecutableBuildOptions& options =
           compilation_spec.xla_compile_options->executable_build_options;
@@ -865,7 +870,7 @@ SharedLoadedExecutableWithMetadata PyCompileMlir(
       options.set_num_partitions(1);
       xla::DeviceAssignment da(num_devices, 1);
       for (int idx = 0; idx < num_devices; ++idx) {
-        da(idx, 0) = idx;
+        da(idx, 0) = world_device_ids.empty() ? idx : world_device_ids[idx];
       }
       options.set_device_assignment(da);
       compilation_spec.compile_options_key =
