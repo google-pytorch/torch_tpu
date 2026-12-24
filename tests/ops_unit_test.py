@@ -37968,6 +37968,153 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
     ):
       wrapped(q, k, v, out_dtype=torch.float32)
 
+  @parameterized.named_parameters(
+      ("block_diag_eager", "block_diag_with_garbage", (1, 256, 256), False),
+      ("block_diag_compiled", "block_diag_with_garbage", (1, 256, 256), True),
+      ("compact_anti_diag_eager", "compact_anti_diag", (1, 256, 256), False),
+      ("compact_anti_diag_compiled", "compact_anti_diag", (1, 256, 256), True),
+      ("empty_sentinel", "empty_sentinel", (1, 256, 256), False),
+      ("causal_partial", "causal_partial", (2, 256, 256), False),
+      ("asymmetric_full_doc", "asymmetric_full_doc", (1, 256, 256), False),
+      ("rect_full_blocks", "rect_full_blocks", (1, 100, 200), False),
+  )
+  def test_flex_attention_from_kv_blocks(self, case, shape, compiled):
+    if compiled and (
+        skip_reason := utils.torch_version_skip_reason(
+            (2, 12),
+            reason=(
+                "PyTorch <2.12 assume_constant_result rejects BlockMask"
+                " arguments."
+            ),
+        )
+    ):
+      self.skipTest(skip_reason)
+    torch.manual_seed(0)
+    if compiled:
+      torch._dynamo.reset()
+
+    def i32(data):
+      return torch.tensor(data, dtype=torch.int32, device="tpu")
+
+    batch, q_len, kv_len = shape
+    q = torch.randn(batch, 2, q_len, 64, device="tpu", dtype=torch.bfloat16)
+    k = torch.randn(batch, 2, kv_len, 64, device="tpu", dtype=torch.bfloat16)
+    v = torch.randn(batch, 2, kv_len, 64, device="tpu", dtype=torch.bfloat16)
+    q_i = torch.arange(q_len)[:, None]
+    kv_i = torch.arange(kv_len)[None, :]
+    match case:
+      case "block_diag_with_garbage":
+        # Entries past kv_num_blocks are undefined and must be ignored.
+        bm = flex_attention.BlockMask.from_kv_blocks(
+            i32([[[1, 1]]]), i32([[[[0, 99], [1, -1]]]]), BLOCK_SIZE=128
+        )
+        expected_mask = q_i // 128 == kv_i // 128
+      case "compact_anti_diag":
+        # max_entries (1) is smaller than num_kv_blocks (2).
+        bm = flex_attention.BlockMask.from_kv_blocks(
+            i32([[[1, 1]]]),
+            i32([[[[1], [0]]]]),
+            BLOCK_SIZE=128,
+            seq_lengths=(q_len, kv_len),
+        )
+        expected_mask = q_i // 128 != kv_i // 128
+      case "empty_sentinel":
+        bm = flex_attention._create_empty_block_mask(q, k)  # pylint: disable=protected-access
+        expected_mask = torch.ones((q_len, kv_len), dtype=torch.bool)
+      case "causal_partial":
+        # Dropping off-diagonal block (1, 0) prevents the causal fast path.
+        bm = flex_attention.BlockMask.from_kv_blocks(
+            i32([[[1, 1]]]),
+            i32([[[[0, 0], [1, 0]]]]),
+            BLOCK_SIZE=128,
+            mask_mod=lambda b, h, qi, ki: qi >= ki,
+        )
+        expected_mask = (q_i // 128 == kv_i // 128) & (q_i >= kv_i)
+      case "asymmetric_full_doc":
+        # mask_mod alone is two identical causal docs, while full_kv_indices
+        # makes doc 1 full, so _get_doc_len must not fold them into one
+        # 128-token doc.
+        bm = flex_attention.BlockMask.from_kv_blocks(
+            i32([[[1, 0]]]),
+            i32([[[[0, 0], [0, 0]]]]),
+            full_kv_num_blocks=i32([[[0, 1]]]),
+            full_kv_indices=i32([[[[0, 0], [1, 0]]]]),
+            BLOCK_SIZE=128,
+            mask_mod=lambda b, h, qi, ki: (qi // 128 == ki // 128) & (qi >= ki),
+        )
+        expected_mask = (
+            (q_i // 128 == 0) & (kv_i // 128 == 0) & (q_i >= kv_i)
+        ) | ((q_i // 128 == 1) & (kv_i // 128 == 1))
+      case "rect_full_blocks":
+        # Non-square BLOCK_SIZE, unaligned lengths, and full blocks skipping
+        # mask_mod (row 1 sees full block 1 even though q_idx < kv_idx).
+        bm = flex_attention.BlockMask.from_kv_blocks(
+            i32([[[1, 0]]]),
+            i32([[[[0], [0]]]]),
+            full_kv_num_blocks=i32([[[0, 1]]]),
+            full_kv_indices=i32([[[[0], [1]]]]),
+            BLOCK_SIZE=(64, 128),
+            mask_mod=lambda b, h, qi, ki: qi >= ki,
+            seq_lengths=(q_len, kv_len),
+        )
+        expected_mask = (
+            (q_i // 64 == 0) & (kv_i // 128 == 0) & (q_i >= kv_i)
+        ) | ((q_i // 64 == 1) & (kv_i // 128 == 1))
+      case _:
+        raise ValueError(f"Unknown case: {case!r}")
+
+    fn = (
+        torch.compile(
+            flex_attention.flex_attention, backend="tpu", fullgraph=True
+        )
+        if compiled
+        else flex_attention.flex_attention
+    )
+    out = fn(q, k, v, block_mask=bm)
+    if compiled:
+      # Verify the cached bias path on a second compiled call.
+      out = fn(q, k, v, block_mask=bm)
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q.cpu().float(),
+        k.cpu().float(),
+        v.cpu().float(),
+        attn_mask=expected_mask,
+    )
+    self.assert_close(
+        golden_result=expected,
+        torch_tpu_result=out.cpu().float(),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    if case == "block_diag_with_garbage":
+      self.assertIn(
+          (128, 128, q.dtype, q.device), bm.__dict__["_tpu_sdpa_mask_cache"]
+      )
+
+  @parameterized.named_parameters(
+      ("short_q_blocks", 256, 128, (128, 128)),
+      ("short_q_same_block", 100, 64, (64, 64)),
+      ("short_kv", 128, 256, (128, 128)),
+  )
+  def test_flex_attention_from_kv_blocks_short_mask_raises(
+      self, q_len, kv_len, seq_lengths
+  ):
+    q = torch.randn(1, 2, q_len, 64, device="tpu", dtype=torch.bfloat16)
+    k = torch.randn(1, 2, kv_len, 64, device="tpu", dtype=torch.bfloat16)
+    v = torch.randn(1, 2, kv_len, 64, device="tpu", dtype=torch.bfloat16)
+    bm = flex_attention.BlockMask.from_kv_blocks(
+        torch.tensor([[[1]]], dtype=torch.int32, device="tpu"),
+        torch.tensor([[[[0]]]], dtype=torch.int32, device="tpu"),
+        BLOCK_SIZE=128,
+        seq_lengths=seq_lengths,
+    )
+    # Upstream raises ValueError on older PyTorch (e.g. 2.11) and RuntimeError
+    # on newer versions.
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Delegates shape check to upstream flex_attention.
+        (RuntimeError, ValueError), "smaller length"
+    ):
+      flex_attention.flex_attention(q, k, v, block_mask=bm)
+
   @staticmethod
   def _causal_mask(n: int) -> torch.Tensor:
     return torch.ones(n, n, dtype=torch.bool).tril()
