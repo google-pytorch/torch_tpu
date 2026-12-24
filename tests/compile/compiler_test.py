@@ -131,6 +131,84 @@ class CompilerHelpersTest(seed_test_utils.RepeatableTest):
       self.assertTrue(compiler.is_pinned_host_tensor(fresh_fakes[0]))
       self.assertFalse(compiler.is_pinned_host_tensor(fresh_fakes[1]))
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="tpu_pinned_copies_both",
+          src_device="tpu",
+          src_layout="src_layout",
+          src_pinned=True,
+          dst_layout=None,
+          dst_pinned=False,
+          expected_layout="src_layout",
+          expected_pinned=True,
+      ),
+      dict(
+          testcase_name="tpu_unpinned_leaves_unset",
+          src_device="tpu",
+          src_layout=None,
+          src_pinned=False,
+          dst_layout=None,
+          dst_pinned=False,
+          expected_layout=None,
+          expected_pinned=False,
+      ),
+      dict(
+          testcase_name="cpu_pinned_attr_copied",
+          src_device="cpu",
+          src_layout=None,
+          src_pinned=True,
+          dst_layout=None,
+          dst_pinned=False,
+          expected_layout=None,
+          expected_pinned=True,
+      ),
+      dict(
+          testcase_name="preserves_existing_dst_metadata",
+          src_device="tpu",
+          src_layout="src_layout",
+          src_pinned=False,
+          dst_layout="dst_layout",
+          dst_pinned=True,
+          expected_layout="dst_layout",
+          expected_pinned=True,
+      ),
+  )
+  def test_copy_tpu_tensor_metadata(
+      self,
+      src_device: str,
+      src_layout: str | None,
+      src_pinned: bool,
+      dst_layout: str | None,
+      dst_pinned: bool,
+      expected_layout: str | None,
+      expected_pinned: bool,
+  ):
+    with fake_tensor_mod.FakeTensorMode():
+      src = torch.empty((4,), device=src_device)
+      dst = torch.empty((4,), device="tpu")
+    if src_layout is not None:
+      setattr(src, "_tpu_device_layout", src_layout)
+    if src_pinned:
+      setattr(src, "_is_pinned_host", True)
+    if dst_layout is not None:
+      setattr(dst, "_tpu_device_layout", dst_layout)
+    if dst_pinned:
+      setattr(dst, "_is_pinned_host", True)
+
+    compiler.copy_tpu_tensor_metadata(src, dst)
+
+    self.assertEqual(getattr(dst, "_tpu_device_layout", None), expected_layout)
+    self.assertEqual(compiler.is_pinned_host_tensor(dst), expected_pinned)
+
+  def test_copy_tpu_tensor_metadata_non_tensor_src(self):
+    with fake_tensor_mod.FakeTensorMode():
+      dst = torch.empty((4,), device="tpu")
+
+    compiler.copy_tpu_tensor_metadata(42, dst)
+
+    self.assertFalse(hasattr(dst, "_tpu_device_layout"))
+    self.assertFalse(compiler.is_pinned_host_tensor(dst))
+
 
 if __name__ == "__main__":
   absltest.main()
