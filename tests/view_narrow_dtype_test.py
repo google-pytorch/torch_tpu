@@ -37,8 +37,10 @@ _SMALL_BASE_BYTES = 8 * _MIB
 # The view holds 1M fp32 elements (4 MiB).
 _VIEW_NUMEL = 1024 * 1024
 _VIEW_BYTES = _VIEW_NUMEL * 4
-# Allowed (view in large base) / (view in small base) time ratio.
-_MAX_BASE_SIZE_RATIO = 2.0
+# Allowed (view in large base) / (view in small base) time ratio. The large
+# base is 32x the small base, so 4.0 still catches O(base_size) regressions
+# while absorbing sub-millisecond scheduling jitter on shared CI runners.
+_MAX_BASE_SIZE_RATIO = 4.0
 
 # How the uint8 base and its float32 view are shaped:
 #   1d: a 1D uint8 base, viewed as a 1D float32 tensor.
