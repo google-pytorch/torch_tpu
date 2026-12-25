@@ -48,9 +48,6 @@ spec:
         imagePullPolicy: Always
         securityContext:
           privileged: true
-        env:
-        - name: TORCH_TPU_TOPOLOGY
-          value: "1,1,1,1"
         command:
         - /bin/bash
         - -c
