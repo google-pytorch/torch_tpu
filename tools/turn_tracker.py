@@ -80,7 +80,8 @@ Contract:
       run to fail.
 """
 
-from collections.abc import Callable, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence, Set
+import datetime
 import json
 import os
 from pathlib import Path
@@ -139,6 +140,21 @@ def _logins(users: Sequence[Mapping[str, Any] | None]) -> frozenset[str]:
   return frozenset(u["login"].lower() for u in users if u and u.get("login"))
 
 
+def _body_is_side_talk(
+    body: str,
+    sender_login: str,
+    op_login: str,
+    responders: Set[str],
+) -> bool:
+  """Returns whether `body` @-mentions another responder (unquoted) but not OP."""
+  unquoted = "\n".join(
+      line for line in body.splitlines() if not line.lstrip().startswith(">")
+  )
+  mentioned = {mention.lower() for mention in _MENTION_RE.findall(unquoted)}
+  other_responders = responders - {sender_login, op_login}
+  return bool(mentioned & other_responders) and op_login not in mentioned
+
+
 def _is_responder_side_talk(
     event_name: str,
     payload: Mapping[str, Any],
@@ -153,7 +169,9 @@ def _is_responder_side_talk(
   Before the merge phase (`pull ready`), when a repo-member PR responder posts
   a comment or COMMENTED review that @-mentions another responder (outside
   quoted lines) without @-mentioning the PR author, it is a conversation among
-  responders rather than handing the turn back to the author.
+  responders rather than handing the turn back to the author. For any
+  COMMENTED review, every attached inline comment in
+  `payload["review_comments"]` must also qualify as side talk.
   """
   if not is_pr or PULL_READY_LABEL.lower() in existing_labels:
     return False
@@ -171,14 +189,22 @@ def _is_responder_side_talk(
   if author_association not in _REPO_MEMBER_ASSOCIATIONS:
     return False
 
-  body = "\n".join(
-      line
-      for line in (entry.get("body") or "").splitlines()
-      if not line.lstrip().startswith(">")
-  )
-  mentioned = {mention.lower() for mention in _MENTION_RE.findall(body)}
-  other_responders = responders - {sender_login, op_login}
-  return bool(mentioned & other_responders) and op_login not in mentioned
+  body = entry.get("body") or ""
+  if event_name == "pull_request_review":
+    review_comments = payload.get("review_comments") or []
+    if body.strip() and not _body_is_side_talk(
+        body, sender_login, op_login, responders
+    ):
+      return False
+    if review_comments and not all(
+        _body_is_side_talk(
+            c.get("body") or "", sender_login, op_login, responders
+        )
+        for c in review_comments
+    ):
+      return False
+    return bool(body.strip() or review_comments)
+  return _body_is_side_talk(body, sender_login, op_login, responders)
 
 
 def determine_label_changes(
@@ -303,6 +329,180 @@ def _get_json(
     return json.loads(resp.read().decode("utf-8"))
 
 
+def _parse_iso_timestamp(value: str | None) -> datetime.datetime | None:
+  """Parses an ISO-8601 timestamp string, returning None if absent/invalid."""
+  if not value:
+    return None
+  try:
+    return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+  except ValueError:
+    return None
+
+
+def _get_paginated_json(
+    url: str,
+    token: str,
+    *,
+    timeout: float,
+    opener: Callable[..., Any],
+) -> Sequence[Any]:
+  """Fetches all pages of a GitHub REST list endpoint (`per_page=100`)."""
+  sep = "&" if "?" in url else "?"
+  results: list[Any] = []
+  page = 1
+  while True:
+    page_url = (
+        f"{url}{sep}per_page=100"
+        if page == 1
+        else f"{url}{sep}per_page=100&page={page}"
+    )
+    items = _get_json(page_url, token, timeout=timeout, opener=opener)
+    results.extend(items)
+    if len(items) < 100:
+      return results
+    page += 1
+
+
+def _fetch_pr_reviews(
+    api_url: str,
+    repo: str,
+    token: str,
+    pr_number: int,
+    *,
+    timeout: float,
+    opener: Callable[..., Any],
+) -> Sequence[Mapping[str, Any]]:
+  """Fetches all reviews for a pull request across all pages."""
+  return _get_paginated_json(
+      f"{api_url}/repos/{repo}/pulls/{pr_number}/reviews",
+      token,
+      timeout=timeout,
+      opener=opener,
+  )
+
+
+def _pick_latest_entry(
+    entries: Iterable[Mapping[str, Any]],
+    actor_login: str,
+    *,
+    timestamp_key: str,
+    cutoff: datetime.datetime | None,
+    ignore_pending: bool = False,
+) -> Mapping[str, Any] | None:
+  """Picks the latest entry by `actor_login` at or before `cutoff`.
+
+  Expects `entries` ordered newest-first so ties on 1-second timestamps (or
+  entries without timestamps) prefer the most recent item.
+
+  Args:
+    entries: Review or comment objects ordered newest-first.
+    actor_login: Lowercase GitHub login of the triggering actor.
+    timestamp_key: Key holding the ISO-8601 timestamp (`submitted_at` or
+      `created_at`).
+    cutoff: Upper-bound timestamp (inclusive) from `workflow_run.created_at`.
+      When `None`, no upper-bound time filtering is applied.
+    ignore_pending: If True, skips entries with `state == "PENDING"`.
+
+  Returns:
+    The newest matching entry, or `None` if no entry matches `actor_login`
+    within `cutoff`.
+  """
+  best_entry: Mapping[str, Any] | None = None
+  best_ts: datetime.datetime | None = None
+  for entry in entries:
+    if ignore_pending and (entry.get("state") or "").upper() == "PENDING":
+      continue
+    user_login = ((entry.get("user") or {}).get("login") or "").lower()
+    if user_login != actor_login:
+      continue
+    ts = _parse_iso_timestamp(entry.get(timestamp_key))
+    if cutoff is not None and ts is not None and ts > cutoff:
+      continue
+    if best_entry is None or (
+        ts is not None and (best_ts is None or ts > best_ts)
+    ):
+      best_entry = entry
+      best_ts = ts
+  return best_entry
+
+
+def _fetch_relayed_entry(
+    api_url: str,
+    repo: str,
+    token: str,
+    pr_number: int,
+    event_name: str,
+    actor_login: str,
+    cutoff: datetime.datetime | None,
+    *,
+    timeout: float,
+    opener: Callable[..., Any],
+    reviews_cache: MutableMapping[int, Sequence[Mapping[str, Any]]] | None = (
+        None
+    ),
+) -> tuple[str, Mapping[str, Any]] | None:
+  """Fetches the actor's newest review or review comment at or before `cutoff`.
+
+  Because `workflow_run` does not carry the triggering review/comment ID, this
+  selects the actor's newest entry at or before `workflow_run["created_at"]`
+  (best-effort when multiple inline comments are submitted together). API
+  errors propagate and fail the run rather than silently skipping side-talk
+  detection.
+
+  Args:
+    api_url: Base GitHub REST API URL.
+    repo: Repository in `owner/repo` format.
+    token: GitHub bearer token.
+    pr_number: Pull request number.
+    event_name: Relayed event name (`pull_request_review` or
+      `pull_request_review_comment`).
+    actor_login: Lowercase GitHub login of the triggering actor.
+    cutoff: Upper-bound timestamp from `workflow_run.created_at`, or `None` to
+      disable upper-bound filtering.
+    timeout: Request timeout in seconds.
+    opener: URL opener callable for dependency injection.
+    reviews_cache: Optional per-PR cache populated with the fetched review list
+      for `pull_request_review` so callers can reuse it without a duplicate API
+      request.
+
+  Returns:
+    A `(payload_key, entry)` tuple (`"review"` or `"comment"`), or `None` if no
+    matching entry is found.
+  """
+  base = f"{api_url}/repos/{repo}/pulls/{pr_number}"
+  if event_name == "pull_request_review":
+    reviews = _fetch_pr_reviews(
+        api_url, repo, token, pr_number, timeout=timeout, opener=opener
+    )
+    if reviews_cache is not None:
+      reviews_cache[pr_number] = reviews
+    entry = _pick_latest_entry(
+        reversed(reviews),
+        actor_login,
+        timestamp_key="submitted_at",
+        cutoff=cutoff,
+        ignore_pending=True,
+    )
+    if entry is None:
+      return None
+    return ("review", entry)
+  if event_name == "pull_request_review_comment":
+    comments = _get_json(
+        f"{base}/comments?sort=created&direction=desc&per_page=100",
+        token,
+        timeout=timeout,
+        opener=opener,
+    )
+    entry = _pick_latest_entry(
+        comments,
+        actor_login,
+        timestamp_key="created_at",
+        cutoff=cutoff,
+    )
+    return ("comment", entry) if entry is not None else None
+  return None
+
+
 def resolve_workflow_run(
     api_url: str,
     repo: str,
@@ -311,13 +511,32 @@ def resolve_workflow_run(
     *,
     timeout: float = 30.0,
     opener: Callable[..., Any] = urllib.request.urlopen,
-) -> list[tuple[str, dict[str, Any]]]:
+    reviews_cache: MutableMapping[int, Sequence[Mapping[str, Any]]] | None = (
+        None
+    ),
+) -> Sequence[tuple[str, Mapping[str, Any]]]:
   """Rebuilds relayed review events from a 'workflow_run' payload.
 
   Returns one (event_name, payload) pair per open PR whose head is the
-  relayed run's head SHA, with the run's actor as the sender. Queries the
-  Search API because `/commits/{sha}/pulls` omits unmerged fork commits, then
-  fetches each candidate PR to check its actual head SHA.
+  relayed run's head SHA, with the run's actor as the sender and the actor's
+  newest matching review or review comment at or before
+  `workflow_run.created_at` attached (so side-talk suppression works on
+  relayed events; best-effort for batched inline comments, and any GitHub API
+  failure propagates to abort the run). Queries the Search API because
+  `/commits/{sha}/pulls` omits unmerged fork commits, then fetches each
+  candidate PR to check its actual head SHA.
+
+  Args:
+    api_url: Base GitHub REST API URL.
+    repo: Repository in `owner/repo` format.
+    token: GitHub bearer token.
+    payload: GitHub `workflow_run` event payload.
+    timeout: Request timeout in seconds.
+    opener: URL opener callable for dependency injection.
+    reviews_cache: Optional mapping populated with `pr_number -> reviews` for
+      relayed `pull_request_review` runs so callers can reuse the fetched
+      reviews without a duplicate API call. When `None`, fetched review lists
+      are not cached.
   """
   run = payload.get("workflow_run") or {}
   event_name = run.get("event")
@@ -345,19 +564,55 @@ def resolve_workflow_run(
       for item in search["items"]
   ]
 
-  return [
-      (
-          event_name,
-          {
-              "action": RELAYED_EVENTS[event_name],
-              "pull_request": pr,
-              "sender": actor,
-          },
-      )
-      for pr in pulls
-      if pr.get("state") == "open"
-      and (pr.get("head") or {}).get("sha") == head_sha
-  ]
+  actor_login = (actor.get("login") or "").lower()
+  cutoff = _parse_iso_timestamp(run.get("created_at"))
+  events: list[tuple[str, dict[str, Any]]] = []
+  for pr in pulls:
+    if (
+        pr.get("state") != "open"
+        or (pr.get("head") or {}).get("sha") != head_sha
+    ):
+      continue
+    event_payload: dict[str, Any] = {
+        "action": RELAYED_EVENTS[event_name],
+        "pull_request": pr,
+        "sender": actor,
+    }
+    entry_pair = _fetch_relayed_entry(
+        api_url,
+        repo,
+        token,
+        pr["number"],
+        event_name,
+        actor_login,
+        cutoff,
+        timeout=timeout,
+        opener=opener,
+        reviews_cache=reviews_cache,
+    )
+    if entry_pair is not None:
+      key, entry = entry_pair
+      event_payload[key] = dict(entry)
+      # Fetch inline comments for COMMENTED reviews (both empty-bodied single
+      # comments and reviews with a summary body) so side-talk detection checks
+      # every inline comment alongside the summary.
+      if (
+          key == "review"
+          and (entry.get("state") or "").upper() == "COMMENTED"
+          and entry.get("id") is not None
+      ):
+        review_id = entry["id"]
+        event_payload["review_comments"] = list(
+            _get_paginated_json(
+                f"{api_url}/repos/{repo}/pulls/{pr['number']}"
+                f"/reviews/{review_id}/comments",
+                token,
+                timeout=timeout,
+                opener=opener,
+            )
+        )
+    events.append((event_name, event_payload))
+  return events
 
 
 def fetch_pr_reviewers(
@@ -368,20 +623,23 @@ def fetch_pr_reviewers(
     *,
     timeout: float = 30.0,
     opener: Callable[..., Any] = urllib.request.urlopen,
+    reviews: Iterable[Mapping[str, Any]] | None = None,
 ) -> frozenset[str]:
   """Returns lowercase logins of the PR's reviewers.
 
   Mirrors the "Reviewers" sidebar: pending review requests plus anyone who
   has already submitted a review. GitHub drops a reviewer from the pending
-  list once they submit, so both sources are needed.
+  list once they submit, so both sources are needed. Pass `reviews` to reuse
+  an already-fetched review list; when `None`, all review pages are fetched.
   """
   base = f"{api_url}/repos/{repo}/pulls/{pr_number}"
   requested = _get_json(
       f"{base}/requested_reviewers", token, timeout=timeout, opener=opener
   )
-  reviews = _get_json(
-      f"{base}/reviews?per_page=100", token, timeout=timeout, opener=opener
-  )
+  if reviews is None:
+    reviews = _fetch_pr_reviews(
+        api_url, repo, token, pr_number, timeout=timeout, opener=opener
+    )
   return _logins(requested.get("users") or []) | _logins(
       [r.get("user") for r in reviews if r.get("state") != "PENDING"]
   )
@@ -441,8 +699,16 @@ def main(opener: Callable[..., Any] = urllib.request.urlopen) -> None:
   event_payload_path = Path(event_path)
   payload = json.loads(event_payload_path.read_text(encoding="utf-8"))
 
+  reviews_cache: dict[int, Sequence[Mapping[str, Any]]] = {}
   if event_name == "workflow_run":
-    events = resolve_workflow_run(api_url, repo, token, payload, opener=opener)
+    events = resolve_workflow_run(
+        api_url,
+        repo,
+        token,
+        payload,
+        opener=opener,
+        reviews_cache=reviews_cache,
+    )
   else:
     events = [(event_name, payload)]
 
@@ -462,7 +728,12 @@ def main(opener: Callable[..., Any] = urllib.request.urlopen) -> None:
         "pull_request_review_comment",
     ):
       reviewers = fetch_pr_reviewers(
-          api_url, repo, token, issue_number, opener=opener
+          api_url,
+          repo,
+          token,
+          issue_number,
+          opener=opener,
+          reviews=reviews_cache.get(issue_number),
       )
 
     changes = determine_label_changes(name, event_payload, reviewers)
