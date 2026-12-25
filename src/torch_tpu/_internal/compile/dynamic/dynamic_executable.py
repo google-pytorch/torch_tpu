@@ -25,6 +25,7 @@ from absl import logging
 import sympy
 import torch
 from torch._logging import LazyString
+from torch.utils import _pytree as pytree
 from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.dynamic import sym_utils
@@ -149,6 +150,11 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
     self._default_scalar_tensor_cache = {}
     self._prepare_input_packing_plan()
     self._backend_device = None
+
+  @property
+  def dynamic_output_mask(self) -> Sequence[bool]:
+    """Per-output dynamic-shape mask in pre-dedup flattened FX output order."""
+    return tuple(self._dynamic_outputs)
 
   def _get_backend_device(self) -> torch.device:
     if self._backend_device is None:
@@ -423,19 +429,17 @@ class DynamicTpuCompiledExecutable(compiler.CompiledArtifact):
 
   def _convert_promoted_outputs_to_scalars(self, outputs: Any) -> Any:
     """Converts output tensors at promoted scalar positions back to Python scalars."""
-    if not self._promoted_scalar_output_indices or not isinstance(
-        outputs, (list, tuple)
-    ):
+    if not self._promoted_scalar_output_indices:
       return outputs
 
-    outputs_list = list(outputs)
+    flat_outputs, spec = pytree.tree_flatten(outputs)
     for idx in self._promoted_scalar_output_indices:
-      if idx < len(outputs_list) and isinstance(
-          outputs_list[idx], torch.Tensor
+      if idx < len(flat_outputs) and isinstance(
+          flat_outputs[idx], torch.Tensor
       ):
-        outputs_list[idx] = outputs_list[idx].item()
+        flat_outputs[idx] = flat_outputs[idx].item()
 
-    return tuple(outputs_list) if isinstance(outputs, tuple) else outputs_list
+    return pytree.tree_unflatten(flat_outputs, spec)
 
   def _find_wide_bucket_plane_overflow(
       self,

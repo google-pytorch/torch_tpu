@@ -23,10 +23,30 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import sympy
 import torch
+from torch._dynamo import source
 from torch._dynamo.backends.common import aot_autograd
+from torch._subclasses import fake_tensor
+from torch.fx.experimental import _config as fx_config
+from torch.fx.experimental import symbolic_shapes
 from torch_tpu._internal.compile.dynamic import view_decomposition
 from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
+
+
+def _make_nonneg_backed_symint(
+    shape_env: symbolic_shapes.ShapeEnv, name: str, hint: int
+) -> torch.SymInt:
+  """Creates a backed `SymInt` in `[0, inf)` without `positive=True`."""
+  expr = shape_env.create_unspecified_symbol(
+      hint,
+      source.ConstantSource(name),
+      dynamic_dim=symbolic_shapes.DimDynamic.DYNAMIC,
+  )
+  sym = shape_env.create_symintnode(expr, hint=hint)
+  if not isinstance(sym, torch.SymInt):
+    raise TypeError(f"Expected torch.SymInt for {name!r}, got {type(sym)}")
+  symbolic_shapes.constrain_range(sym, min=0)
+  return sym
 
 
 class ViewDecompositionTest(seed_test_utils.RepeatableTest):
@@ -180,6 +200,219 @@ class ViewDecompositionTest(seed_test_utils.RepeatableTest):
     print(f"  Guards after ({len(self.guards_after)}): {guards_after_exprs}")
     new_guards = guards_after_exprs[len(self.guards_before) :]
     print(f"  New guards added ({len(new_guards)}): {new_guards}")
+
+  @parameterized.named_parameters(
+      ("unclamped_hint_4", False, 4),
+      ("unclamped_hint_0", False, 0),
+      ("clamped_hint_4", True, 4),
+      ("clamped_hint_1", True, 1),
+      ("clamped_hint_0", True, 0),
+  )
+  def test_needs_view_decomposition_symbolic_strides_no_guards(
+      self, clamp_stride: bool, s1_hint: int
+  ):
+    shape_env = symbolic_shapes.ShapeEnv(specialize_zero_one=False)
+    fake_mode = fake_tensor.FakeTensorMode(shape_env=shape_env)
+    with fx_config.patch(backed_size_oblivious=True):
+      s0 = _make_nonneg_backed_symint(shape_env, "s0", 3)
+      s1 = _make_nonneg_backed_symint(shape_env, "s1", s1_hint)
+      clamped_s1 = torch.sym_max(1, s1)
+      self.assertIsInstance(clamped_s1, torch.SymInt)
+      self.assertNotEqual(clamped_s1.node.expr, s1.node.expr)
+      with fake_mode:
+        base = torch.empty((100,))
+        stride_0 = clamped_s1 * 2 if clamp_stride else s1 * 2
+        tensor = base.as_strided((s0, s1, 2), (stride_0, 2, 1))
+    # Evaluate outside `backed_size_oblivious` so `guard_or_false` regressions
+    # cannot hide behind size-oblivious guard suppression.
+    self.assertFalse(symbolic_shapes.statically_known_true(s1 == 0))
+    self.assertFalse(symbolic_shapes.statically_known_true(s1 >= 1))
+    guards_before = list(shape_env.guards)
+
+    self.assertFalse(view_decomposition.needs_view_decomposition(tensor))
+    self.assertIsNone(view_decomposition.decompose_into_view_sequence(tensor))
+    self.assertEqual(shape_env.guards, guards_before)
+
+  def test_needs_view_decomposition_new_empty_unbacked_dim_no_guard_error(self):
+    shape_env = symbolic_shapes.ShapeEnv()
+    fake_mode = fake_tensor.FakeTensorMode(shape_env=shape_env)
+    u0 = shape_env.create_unbacked_symint()
+    u1 = shape_env.create_unbacked_symint()
+    with fake_mode:
+      rebuilt = torch.empty((2, u0, u1)).new_empty((2, u0, u1))
+    guards_before = list(shape_env.guards)
+
+    self.assertFalse(view_decomposition.needs_view_decomposition(rebuilt))
+    self.assertIsNone(view_decomposition.decompose_into_view_sequence(rebuilt))
+    self.assertEqual(shape_env.guards, guards_before)
+
+  @parameterized.named_parameters(
+      ("zero_hint_offset", 0),
+      ("nonzero_hint_offset", 4),
+  )
+  def test_needs_view_decomposition_symbolic_offset_no_guards(self, hint: int):
+    shape_env = symbolic_shapes.ShapeEnv(specialize_zero_one=False)
+    fake_mode = fake_tensor.FakeTensorMode(shape_env=shape_env)
+    with fx_config.patch(backed_size_oblivious=True):
+      offset = _make_nonneg_backed_symint(shape_env, "offset", hint)
+      with fake_mode:
+        base = torch.empty((64,))
+        tensor = base.as_strided((3, 4), (4, 1), storage_offset=offset)
+    is_zero = offset == 0
+    self.assertIsInstance(is_zero, torch.SymBool)
+    self.assertNotIn(is_zero.node.expr, (sympy.true, sympy.false))
+    guards_before = list(shape_env.guards)
+
+    self.assertTrue(view_decomposition.needs_view_decomposition(tensor))
+    self.assertEqual(shape_env.guards, guards_before)
+
+  def test_needs_view_decomposition_unbacked_offset_no_guard_error(self):
+    shape_env = symbolic_shapes.ShapeEnv()
+    fake_mode = fake_tensor.FakeTensorMode(shape_env=shape_env)
+    offset = shape_env.create_unbacked_symint()
+    symbolic_shapes.constrain_range(offset, min=0, max=52)
+    with fake_mode:
+      base = torch.empty((64,))
+      tensor = base.as_strided((3, 4), (4, 1), storage_offset=offset)
+    guards_before = list(shape_env.guards)
+
+    self.assertTrue(view_decomposition.needs_view_decomposition(tensor))
+    self.assertEqual(shape_env.guards, guards_before)
+
+  @parameterized.named_parameters(
+      ("matches_expected_at_hint", 4),
+      ("exceeds_expected_at_hint", 8),
+  )
+  def test_needs_view_decomposition_opaque_symbolic_stride_no_guards(
+      self, stride_hint: int
+  ):
+    shape_env = symbolic_shapes.ShapeEnv()
+    fake_mode = fake_tensor.FakeTensorMode(shape_env=shape_env)
+    sym_stride = _make_nonneg_backed_symint(shape_env, "s_stride", stride_hint)
+    with fake_mode:
+      base = torch.empty((64,))
+      tensor = base.as_strided((3, 4), (sym_stride, 1))
+    guards_before = list(shape_env.guards)
+
+    self.assertFalse(
+        view_decomposition.has_contiguous_strides(tensor.shape, tensor.stride())
+    )
+    self.assertTrue(view_decomposition.needs_view_decomposition(tensor))
+    self.assertEqual(shape_env.guards, guards_before)
+
+  def test_has_contiguous_strides_unbacked_stride_returns_false(self):
+    shape_env = symbolic_shapes.ShapeEnv()
+    unbacked_stride = shape_env.create_unbacked_symint()
+    guards_before = list(shape_env.guards)
+
+    self.assertFalse(
+        view_decomposition.has_contiguous_strides((3, 4), (unbacked_stride, 1))
+    )
+    self.assertEqual(shape_env.guards, guards_before)
+
+  def test_has_contiguous_strides_nested_int(self):
+    nested = torch.nested.nested_tensor(
+        [torch.empty(2, 4), torch.empty(3, 4)], layout=torch.jagged
+    )
+    self.assertTrue(symbolic_shapes.is_nested_int(nested.shape[1]))
+    self.assertTrue(
+        view_decomposition.has_contiguous_strides(nested.shape, nested.stride())
+    )
+
+  # TODO(b/582377587): Remove or update once `_decompose_layout` is guard-free.
+  @parameterized.named_parameters(
+      ("hint_equal_stride", 4, lambda sym: ((3, 4), (sym, 1), 0)),
+      ("hint_zero_offset", 0, lambda sym: ((3, 4), (4, 1), sym)),
+      ("zero_dim_hint_zero_offset", 0, lambda sym: ((), (), sym)),
+      (
+          "unit_dim_wide_stride_hint_equal_stride",
+          4,
+          lambda sym: ((1, 4, 4), (100, sym, 1), 0),
+      ),
+      (
+          "interior_unit_dim_hint_equal_stride",
+          4,
+          lambda sym: ((2, 1, 4), (sym, 99, 1), 0),
+      ),
+  )
+  def test_decompose_hint_contiguous_symbolic_layout_returns_none(
+      self,
+      hint: int,
+      make_layout: Callable[
+          [torch.SymInt],
+          tuple[
+              tuple[int, ...],
+              tuple[int | torch.SymInt, ...],
+              int | torch.SymInt,
+          ],
+      ],
+  ):
+    shape_env = symbolic_shapes.ShapeEnv(specialize_zero_one=False)
+    fake_mode = fake_tensor.FakeTensorMode(shape_env=shape_env)
+    with fx_config.patch(backed_size_oblivious=True):
+      sym = _make_nonneg_backed_symint(shape_env, "s0", hint)
+      shape, strides, offset = make_layout(sym)
+      with fake_mode:
+        base = torch.empty((128,))
+        tensor = base.as_strided(shape, strides, storage_offset=offset)
+    sym_expr = sym.node.expr
+    guards_before = list(shape_env.guards)
+
+    self.assertTrue(view_decomposition.needs_view_decomposition(tensor))
+    self.assertEqual(shape_env.guards, guards_before)
+    self.assertIsNone(view_decomposition.decompose_into_view_sequence(tensor))
+    new_guards = shape_env.guards[len(guards_before) :]
+    self.assertLen(new_guards, 1)
+    self.assertEqual(new_guards[0].expr, sympy.Eq(sym_expr, hint))
+
+  # TODO(b/582377587): Remove or update once `_decompose_layout` is guard-free.
+  @parameterized.named_parameters(
+      ("zero_hint_dim", 0),
+      ("positive_hint_dim", 4),
+  )
+  def test_decompose_hint_zero_offset_with_clamped_stride_no_dim_guard(
+      self, dim_hint: int
+  ):
+    shape_env = symbolic_shapes.ShapeEnv(specialize_zero_one=False)
+    fake_mode = fake_tensor.FakeTensorMode(shape_env=shape_env)
+    with fx_config.patch(backed_size_oblivious=True):
+      offset = _make_nonneg_backed_symint(shape_env, "offset", 0)
+      s1 = _make_nonneg_backed_symint(shape_env, "s1", dim_hint)
+      with fake_mode:
+        base = torch.empty((128,))
+        tensor = base.as_strided(
+            (3, s1, 2),
+            (torch.sym_max(1, s1) * 2, 2, 1),
+            storage_offset=offset,
+        )
+    self.assertFalse(symbolic_shapes.statically_known_true(s1 == 0))
+    self.assertFalse(symbolic_shapes.statically_known_true(s1 >= 1))
+    offset_expr = offset.node.expr
+    s1_expr = s1.node.expr
+    guards_before = list(shape_env.guards)
+
+    self.assertIsNone(view_decomposition.decompose_into_view_sequence(tensor))
+    new_guards = shape_env.guards[len(guards_before) :]
+    self.assertLen(new_guards, 1)
+    self.assertEqual(new_guards[0].expr, sympy.Eq(offset_expr, 0))
+    self.assertNotIn(s1_expr, new_guards[0].expr.free_symbols)
+
+  @parameterized.named_parameters(
+      ("scalar", (), (), True),
+      ("empty_dim", (0, 4), (1, 1), True),
+      ("unit_dim_arbitrary_stride", (1, 4), (99, 1), True),
+      ("interior_unit_dim", (2, 1, 4), (4, 99, 1), True),
+      ("transposed", (3, 4), (1, 3), False),
+      ("row_major", (3, 4), (4, 1), True),
+      ("mismatched_rank_empty", (0, 4), (1,), False),
+      ("mismatched_rank", (2, 3), (1,), False),
+  )
+  def test_has_contiguous_strides(
+      self, shape: tuple[int, ...], strides: tuple[int, ...], expected: bool
+  ):
+    self.assertEqual(
+        view_decomposition.has_contiguous_strides(shape, strides), expected
+    )
 
   def test_decompose_dynamic_shape_and_dynamic_stride_transpose(self):
     """Tests view decomposition when torch.fx.Node has SymInt in both shape and stride."""
