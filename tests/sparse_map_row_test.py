@@ -59,6 +59,10 @@ def _compile_body_and_make_dummy_outputs(
     actual_fn = torch.fx.symbolic_trace(actual_fn)
 
   body_mlir = export.fx_to_mlir(actual_fn, args=sample_body_args)
+  if not isinstance(body_mlir, export.ExportedMlir):
+    raise AssertionError(
+        f"Expected ExportedMlir, got {type(body_mlir).__name__}"
+    )
   serialized_mlir = body_mlir.serialize_text()
 
   ref_row_ptrs = csrs[result_row_pointer_op_index][0]

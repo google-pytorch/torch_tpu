@@ -503,6 +503,19 @@ class ExportTest(seed_test_utils.RepeatableTest):
     self.assertIn(b"ML\xefR", mlir_portable_artifact)
     self.assertIn(b"StableHLO_v1.", mlir_portable_artifact)
 
+  def test_fx_to_mlir_noop_returns_noop_exported_mlir(self):
+    class NoOp(torch.nn.Module):
+
+      def forward(self, x):
+        del x
+        return None
+
+    x = torch.randn(4, 4, device="tpu")
+    gm = torch.fx.symbolic_trace(NoOp())
+    exported = torch_tpu_export.fx_to_mlir(gm, [x])
+    self.assertIsInstance(exported, torch_tpu_export.NoOpExportedMlir)
+    self.assertIsNone(exported.reconstruct_fx_outputs_fn([x], []))
+
 
 if __name__ == "__main__":
   absltest.main()

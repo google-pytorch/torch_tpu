@@ -38,6 +38,7 @@ _fx_to_mlir_lock = threading.RLock()
 
 __all__ = [
     "ExportedMlir",
+    "NoOpExportedMlir",
     "effective_traced_strides",
     "exported_to_mlir",
     "fx_to_mlir",
@@ -97,12 +98,30 @@ def _extract_sample_arguments(exported: torch.export.ExportedProgram):
   return [_to_aval(arg.meta) for arg in args]
 
 
+_ReconstructFxOutputsFn: TypeAlias = Callable[
+    [Sequence[Any], Sequence[torch.Tensor]], Any
+]
+
+
+@dataclasses.dataclass(frozen=True)
+class NoOpExportedMlir:
+  """Result of exporting an FX graph with no computed output tensors.
+
+  Attributes:
+    reconstruct_fx_outputs_fn: A function that takes the original FX inputs and
+      an empty sequence of MLIR outputs and reconstructs the original FX graph's
+      output structure (e.g., `None` values or passthrough inputs).
+  """
+
+  reconstruct_fx_outputs_fn: _ReconstructFxOutputsFn
+
+
 @dataclasses.dataclass(frozen=True)
 class ExportedMlir:
   """The MLIR representation and compiled executable of an FX graph module.
 
   Attributes:
-    module: The ContextedModule instance.
+    module: The ContextedModule instance, or `None` when built without MLIR.
     executable: The compiled PJRT executable.
     mlir_result_tensors: A flattened list of tensors that the MLIR graph will
       actually produce as outputs.
@@ -113,7 +132,6 @@ class ExportedMlir:
       generator state. If so, one additional input tensor as the last argument
       is expected for the generator state tensor, and the one additional tensor
       as the last output is expected for the updated generator state tensor.
-    is_noop: Whether the FX graph is a no-op (i.e. has no output tensors).
     dynamic_outputs: A sequence of booleans indicating whether each output
       tensor is dynamic.
     unique_output_indices: A sequence of original output indices corresponding
@@ -121,13 +139,10 @@ class ExportedMlir:
   """
 
   module: tpu_torch_compile.ContextedModule | None
-  executable: tpu_torch_compile.LoadedExecutableWithMetadata | None
+  executable: tpu_torch_compile.LoadedExecutableWithMetadata
   mlir_result_tensors: list[torch.Tensor]
-  reconstruct_fx_outputs_fn: Callable[
-      [Sequence[Any], Sequence[torch.Tensor]], Any
-  ]
+  reconstruct_fx_outputs_fn: _ReconstructFxOutputsFn
   updates_default_generator_state: bool
-  is_noop: bool = False
   dynamic_outputs: Sequence[bool] | None = None
   unique_output_indices: Sequence[int] | None = None
 
@@ -320,6 +335,9 @@ def exported_to_mlir(
   Returns:
     An `ExportedMlir` object containing the MLIR representation of the graph and
     FX output reconstruction information.
+
+  Raises:
+    ValueError: If the exported program produces no computed output tensors.
   """
 
   sample_args = _extract_sample_arguments(exported)
@@ -338,7 +356,13 @@ def exported_to_mlir(
   args = pytree.tree_map_only(torch.Tensor, to_xla, args)
   module = exported.graph_module.to(device)
 
-  return fx_to_mlir(module, args=args)
+  result = fx_to_mlir(module, args=args)
+  if isinstance(result, NoOpExportedMlir):
+    raise tt_errors.tt_error(
+        ValueError,
+        "cannot export an ExportedProgram with no computed output tensors",
+    )
+  return result
 
 
 @dataclasses.dataclass(frozen=True)
@@ -730,7 +754,7 @@ def fx_to_mlir(
     module_name: str | None = None,
     write_back_mutated_inputs: bool = False,
     arg_strides: Sequence[Sequence[int] | None] | None = None,
-) -> ExportedMlir:
+) -> ExportedMlir | NoOpExportedMlir:
   """Converts an FX graph module to MLIR using TorchTPU's FX-tracing mode.
 
   This function traces the given FX graph module by running it with an
@@ -760,8 +784,9 @@ def fx_to_mlir(
       for placeholder inputs).
 
   Returns:
-    An `ExportedMlir` object containing the MLIR representation of the graph and
-    FX output reconstruction information.
+    An `ExportedMlir` object containing the MLIR representation and compiled
+    executable of the graph, or a `NoOpExportedMlir` when the graph produces no
+    computed output tensors.
   """
   with (
       xprof_adapter.TraceMe("export.fx_to_mlir"),
@@ -890,15 +915,8 @@ def fx_to_mlir(
                 internal_layouts.pop()
             else:
               # No RNG update and nothing to compute: this graph is a no-op.
-              return ExportedMlir(
-                  module=None,
-                  executable=None,
-                  mlir_result_tensors=[],
+              return NoOpExportedMlir(
                   reconstruct_fx_outputs_fn=reconstruct_fx_outputs_fn,
-                  updates_default_generator_state=False,
-                  is_noop=True,
-                  dynamic_outputs=[],
-                  unique_output_indices=[],
               )
         else:
           updates_default_generator_state = False

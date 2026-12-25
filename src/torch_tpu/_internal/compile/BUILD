@@ -134,6 +134,7 @@ torch_tpu_py_library(
     deps = [
         ":tpu_torch_compile",
         "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal:errors",
         "//src/torch_tpu/_internal/compile/fx_passes:mark_embedded_constants",
         "//src/torch_tpu/_internal/export",
         "//src/torch_tpu/_internal/pallas:tpu_torch_pallas",

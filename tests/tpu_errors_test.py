@@ -11944,7 +11944,53 @@ class TorchTpuCompiledExecutableErrorsTest(et.TpuOnlyErrorTestBase):
 class ExportedMlirErrorsTest(et.TpuOnlyErrorTestBase):
 
   @et.why_tpu_only("ExportedMlir is a TPU-specific MLIR export container.")
-  def test_serialize_noop_errors(self):
+  def test_serialize_without_module_errors(self):
+    class AddOne(torch.nn.Module):
+
+      def forward(self, x):
+        return x + 1
+
+    x = tpu_torch_compile.placeholder([4, 4], torch.float32, False)
+    gm = torch.fx.symbolic_trace(AddOne())
+    exported = torch_tpu_export.fx_to_mlir(gm, [x], build_mlir_module=False)
+    self.assertIsInstance(exported, torch_tpu_export.ExportedMlir)
+
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""ExportedMlir.serialize_text(): cannot serialize an ExportedMlir with no MLIR module""",
+    ):
+      exported.serialize_text()
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""ExportedMlir.serialize_bytecode(): cannot serialize an ExportedMlir with no MLIR module""",
+    ):
+      exported.serialize_bytecode()
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""ExportedMlir.serialize_portable_artifact(): cannot serialize an ExportedMlir with no MLIR module""",
+    ):
+      exported.serialize_portable_artifact()
+
+  @et.why_tpu_only("exported_to_mlir is a TPU-specific MLIR export entrypoint.")
+  def test_exported_to_mlir_noop_error(self):
+    class NoOp(torch.nn.Module):
+
+      def forward(self, x):
+        del x
+        return None
+
+    x = torch.randn(4, 4)
+    exported = torch.export.export(NoOp(), (x,))
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""exported_to_mlir(): cannot export an ExportedProgram with no computed output tensors""",
+    ):
+      torch_tpu_export.exported_to_mlir(exported)
+
+  @et.why_tpu_only(
+      "nested_compile_region is a TPU-specific MLIR lowering handler."
+  )
+  def test_nested_compile_region_noop_error(self):
     class NoOp(torch.nn.Module):
 
       def forward(self, x):
@@ -11952,24 +11998,28 @@ class ExportedMlirErrorsTest(et.TpuOnlyErrorTestBase):
         return None
 
     x = torch.randn(4, 4, device=et.device())
-    gm_noop = torch.fx.symbolic_trace(NoOp())
-    exported_noop = torch_tpu_export.fx_to_mlir(gm_noop, [x])
+    gm = torch.fx.symbolic_trace(NoOp())
+    with et.assert_raises_message(
+        ValueError,
+        tpu="""handle_invoke_subgraph(): nested compile region produced no computed output tensors""",
+    ):
+      torch.ops.higher_order.invoke_subgraph(gm, "noop", x)
 
+  @et.why_tpu_only("scan is lowered to MLIR via a TPU-specific handler.")
+  def test_scan_noop_error(self):
+    class NoOp(torch.nn.Module):
+
+      def forward(self, x):
+        del x
+        return ()
+
+    xs = torch.randn(2, 4, device=et.device())
+    gm = torch.fx.symbolic_trace(NoOp())
     with et.assert_raises_message(
         ValueError,
-        tpu="""ExportedMlir.serialize_text(): cannot serialize an ExportedMlir with no MLIR module""",
+        tpu="""torch.ops.higher_order.scan(): scan body produced no computed output tensors""",
     ):
-      exported_noop.serialize_text()
-    with et.assert_raises_message(
-        ValueError,
-        tpu="""ExportedMlir.serialize_bytecode(): cannot serialize an ExportedMlir with no MLIR module""",
-    ):
-      exported_noop.serialize_bytecode()
-    with et.assert_raises_message(
-        ValueError,
-        tpu="""ExportedMlir.serialize_portable_artifact(): cannot serialize an ExportedMlir with no MLIR module""",
-    ):
-      exported_noop.serialize_portable_artifact()
+      torch.ops.higher_order.scan(gm, (), (xs,), ())
 
 
 class CompiledExecutableErrorsTest(et.TpuOnlyErrorTestBase):

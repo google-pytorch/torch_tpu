@@ -2454,6 +2454,7 @@ class CompileApiTest(seed_test_utils.RepeatableTest):
           [tpu_torch_compile.placeholder_like(t) for t in (a, b)],
           write_back_mutated_inputs=write_back,
       )
+      self.assertIsInstance(exported, torch_tpu_export.ExportedMlir)
       self.assertLen(exported.mlir_result_tensors, 2)
       texts.append(exported.serialize_text())
     self.assertEqual(texts[0], texts[1])

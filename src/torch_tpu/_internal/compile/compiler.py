@@ -509,7 +509,7 @@ class StaticCompiler(Compiler):
               write_back_mutated_inputs=self._write_back_mutated_inputs,
           )
 
-      if exported_mlir.is_noop:
+      if isinstance(exported_mlir, torch_tpu_export.NoOpExportedMlir):
         # The FX graph produced no computed output tensors (e.g. a
         # fullgraph=False seam between two graph breaks). There is nothing to
         # compile; return a callable that reconstructs the graph's (all-None /
@@ -517,7 +517,6 @@ class StaticCompiler(Compiler):
         # trivial executable.
         return NoOpCompiledArtifact(exported_mlir.reconstruct_fx_outputs_fn)
 
-      assert exported_mlir.executable is not None
       executable = TorchTpuCompiledExecutable(
           executable=exported_mlir.executable,
           reconstruct_fx_outputs_fn=exported_mlir.reconstruct_fx_outputs_fn,

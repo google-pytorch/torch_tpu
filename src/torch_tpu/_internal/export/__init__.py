@@ -14,11 +14,15 @@
 
 from torch_tpu._internal.export import export as export_lib
 
+ExportedMlir = export_lib.ExportedMlir
+NoOpExportedMlir = export_lib.NoOpExportedMlir
 exported_to_mlir = export_lib.exported_to_mlir
 fx_to_mlir = export_lib.fx_to_mlir
 
 __all__ = [
     # go/keep-sorted start
+    "ExportedMlir",
+    "NoOpExportedMlir",
     "exported_to_mlir",
     "fx_to_mlir",
     # go/keep-sorted end

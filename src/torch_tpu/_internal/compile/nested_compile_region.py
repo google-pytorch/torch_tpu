@@ -21,6 +21,7 @@ import hashlib
 from typing import Any
 import torch
 import torch.utils._pytree as pytree
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile.fx_passes import mark_embedded_constants
 from torch_tpu._internal.export import export
@@ -205,6 +206,11 @@ def handle_invoke_subgraph(
             for op in bound_operands
         ],
     )
+    if isinstance(subgraph_exported_mlir, export.NoOpExportedMlir):
+      raise tt_errors.tt_error(
+          ValueError,
+          "nested compile region produced no computed output tensors",
+      )
     mlir_text = subgraph_exported_mlir.serialize_text()
 
     mlir_fingerprint = hashlib.blake2b(
