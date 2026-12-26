@@ -279,7 +279,8 @@ jobs:
         run: |
           ./requirements/compile_lock.sh \
             --python-version "${PYTHON_VERSION}" \
-            --resolution highest
+            --resolution highest \
+            --upgrade
       - name: Run CPU Bazel test suite
         run: |
           bazel test //... \
