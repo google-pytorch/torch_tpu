@@ -36,12 +36,22 @@ namespace torch_tpu {
 namespace stablehlo = mlir::stablehlo;
 
 namespace {
+// bf16 outputs use tanh, as PyTorch's own kernels do: one transcendental
+// instead of an exp and a divide. f32 and f16 outputs keep the exp form. All
+// three compute in f32, where the tanh form is less accurate on TPU, most of
+// all in the negative tail, where 1 + tanh(z) cancels. It misses the f32 and
+// f16 goldens in ops_test, while bf16 outputs still pass them.
+[[nodiscard]] bool UseTanhForApproximateGelu(
+    const mlir::ElementType output_dtype) {
+  return output_dtype == mlir::ElementType::BF16;
+}
+
 // TODO:(gleasonk) Make builder API allow inline exprs
 // Currently `stablehlo::Abs(stablehlo::Abs(x))` is not allowed since we use
 // non-const references.
-absl::StatusOr<mlir::MlirOp> BuildGeluApproximateShlo(mlir::MlirOp input_op) {
+absl::StatusOr<mlir::MlirOp> BuildGeluApproximateShlo(
+    mlir::MlirOp input_op, const mlir::ElementType output_dtype) {
   auto k_1_0 = MakeConstantLike(input_op, 1.0);
-  auto k_neg_2_0 = MakeConstantLike(input_op, -2.0);
   auto k_sqrt_2_div_pi =
       MakeConstantLike(input_op, std::sqrt(2.0 / std::numbers::pi));
   auto k_0_044715 = MakeConstantLike(input_op, 0.044715);
@@ -52,7 +62,16 @@ absl::StatusOr<mlir::MlirOp> BuildGeluApproximateShlo(mlir::MlirOp input_op) {
   mlir::MlirOp inner_term = stablehlo::Add(input_op, x_mul);
   mlir::MlirOp tanh_arg = stablehlo::Mul(inner_term, k_sqrt_2_div_pi);
 
+  if (UseTanhForApproximateGelu(output_dtype)) {
+    auto k_0_5 = MakeConstantLike(input_op, 0.5);
+    mlir::MlirOp tanh_z = stablehlo::Tanh(tanh_arg);
+    mlir::MlirOp one_plus_tanh = stablehlo::Add(k_1_0, tanh_z);
+    mlir::MlirOp half_x = stablehlo::Mul(k_0_5, input_op);
+    return stablehlo::Mul(half_x, one_plus_tanh);
+  }
+
   // 0.5 * x * (1 + tanh(z)) == x / (1 + exp(-2 * z))
+  auto k_neg_2_0 = MakeConstantLike(input_op, -2.0);
   mlir::MlirOp neg_2_arg = stablehlo::Mul(k_neg_2_0, tanh_arg);
   mlir::MlirOp exp_neg_2_arg = stablehlo::Exp(neg_2_arg);
   mlir::MlirOp denom = stablehlo::Add(k_1_0, exp_neg_2_arg);
@@ -86,11 +105,14 @@ absl::StatusOr<mlir::MlirOp> BuildGeluNoneShlo(
 // Backward Derivative (dy/dx):
 //   dy/dx = s + 2 * x * s * (1 - s) * (dk/dx)
 //   dk/dx = sqrt(2/pi) * (1 + 3 * 0.044715 * x^2)
+//
+// With t = tanh(k), s = 0.5 * (1 + t) and 1 - s = 0.5 * (1 - t); bf16 outputs
+// compute both from one tanh (see UseTanhForApproximateGelu).
 absl::StatusOr<mlir::MlirOp> BuildGeluBackwardGradInputApproximateShlo(
-    mlir::MlirOp grad_output_op, mlir::MlirOp input_op) {
+    mlir::MlirOp grad_output_op, mlir::MlirOp input_op,
+    const mlir::ElementType output_dtype) {
   auto k_1_0 = MakeConstantLike(input_op, 1.0);
   auto k_2_0 = MakeConstantLike(input_op, 2.0);
-  auto k_neg_2_0 = MakeConstantLike(input_op, -2.0);
   auto k_3_0 = MakeConstantLike(input_op, 3.0);
   // kBeta = sqrt(2/pi)
   auto kBeta = MakeConstantLike(input_op, std::sqrt(2.0 / std::numbers::pi));
@@ -103,15 +125,27 @@ absl::StatusOr<mlir::MlirOp> BuildGeluBackwardGradInputApproximateShlo(
   mlir::MlirOp inner_arg = stablehlo::Add(input_op, kKappa_x_cube);
   mlir::MlirOp inner = stablehlo::Mul(kBeta, inner_arg);  // k
 
-  mlir::MlirOp neg_2_inner = stablehlo::Mul(k_neg_2_0, inner);
-  mlir::MlirOp exp_neg_2 = stablehlo::Exp(neg_2_inner);
-  mlir::MlirOp denom_s = stablehlo::Add(k_1_0, exp_neg_2);
-  mlir::MlirOp s = stablehlo::Div(k_1_0, denom_s);
+  mlir::MlirOp s;
+  mlir::MlirOp one_minus_s;
+  if (UseTanhForApproximateGelu(output_dtype)) {
+    auto k_0_5 = MakeConstantLike(input_op, 0.5);
+    mlir::MlirOp tanh_inner = stablehlo::Tanh(inner);
+    mlir::MlirOp one_plus_tanh = stablehlo::Add(k_1_0, tanh_inner);
+    mlir::MlirOp one_minus_tanh = stablehlo::Subtract(k_1_0, tanh_inner);
+    s = stablehlo::Mul(k_0_5, one_plus_tanh);
+    one_minus_s = stablehlo::Mul(k_0_5, one_minus_tanh);
+  } else {
+    auto k_neg_2_0 = MakeConstantLike(input_op, -2.0);
+    mlir::MlirOp neg_2_inner = stablehlo::Mul(k_neg_2_0, inner);
+    mlir::MlirOp exp_neg_2 = stablehlo::Exp(neg_2_inner);
+    mlir::MlirOp denom_s = stablehlo::Add(k_1_0, exp_neg_2);
+    s = stablehlo::Div(k_1_0, denom_s);
 
-  mlir::MlirOp pos_2_inner = stablehlo::Mul(k_2_0, inner);
-  mlir::MlirOp exp_pos_2 = stablehlo::Exp(pos_2_inner);
-  mlir::MlirOp denom_1_minus_s = stablehlo::Add(k_1_0, exp_pos_2);
-  mlir::MlirOp one_minus_s = stablehlo::Div(k_1_0, denom_1_minus_s);
+    mlir::MlirOp pos_2_inner = stablehlo::Mul(k_2_0, inner);
+    mlir::MlirOp exp_pos_2 = stablehlo::Exp(pos_2_inner);
+    mlir::MlirOp denom_1_minus_s = stablehlo::Add(k_1_0, exp_pos_2);
+    one_minus_s = stablehlo::Div(k_1_0, denom_1_minus_s);
+  }
 
   // 2. Term 1: s = 0.5 * (1 + tanh(k))
   mlir::MlirOp left_derivative = s;
@@ -198,7 +232,7 @@ absl::StatusOr<mlir::MlirOp> BuildGeluShlo(mlir::MlirOp input_op,
   if (approximation_type == "none") {
     result_op = BuildGeluNoneShlo(computation_input_op, output_dtype);
   } else {  // approximation_type == "tanh"
-    result_op = BuildGeluApproximateShlo(computation_input_op);
+    result_op = BuildGeluApproximateShlo(computation_input_op, output_dtype);
   }
 
   TT_ASSIGN_OR_RETURN(mlir::MlirOp result, result_op);
@@ -225,9 +259,10 @@ absl::StatusOr<mlir::MlirOp> BuildGeluBackwardGradInputShlo(
                                            computation_grad_output_op,
                                            computation_input_op, output_dtype));
   } else {  // approximation_type == "tanh"
-    TT_ASSIGN_OR_RETURN(result_op_val,
-                        BuildGeluBackwardGradInputApproximateShlo(
-                            computation_grad_output_op, computation_input_op));
+    TT_ASSIGN_OR_RETURN(
+        result_op_val,
+        BuildGeluBackwardGradInputApproximateShlo(
+            computation_grad_output_op, computation_input_op, output_dtype));
   }
 
   return mlir::stablehlo::ConvertElementType(result_op_val, output_dtype);
