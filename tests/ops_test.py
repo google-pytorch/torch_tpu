@@ -5882,7 +5882,6 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_nanquantile(self):
     self.do_test_op("nanquantile")
 
-  @op_testing.unimplemented_on_tpu
   def test_nansum(self):
     self.do_test_op("nansum")
 

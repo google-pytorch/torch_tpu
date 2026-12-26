@@ -42313,6 +42313,40 @@ class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
     self.assertIn("precision = [DEFAULT, DEFAULT]", mlir_text)
     self.assertNotIn("precision = [HIGHEST, HIGHEST]", mlir_text)
 
+  def test_nansum(self):
+    nan = float("nan")
+    inf = float("inf")
+    data = [[1.0, nan, 3.0], [nan, nan, nan], [inf, 2.0, -1.5]]
+
+    def compute(device):
+      x = torch.tensor(data, device=device)
+      out = torch.empty(3, device=device)
+      torch.nansum(x, dim=0, out=out)
+      return (
+          torch.nansum(x),
+          torch.nansum(x, dim=1),
+          torch.nansum(x, dim=(0, 1), keepdim=True),
+          torch.nansum(x, dim=-1, dtype=torch.float64),
+          torch.nansum(x.to(torch.bfloat16), dim=1),
+          out,
+      )
+
+    self.assert_close_tpu_vs_cpu(compute)
+
+  def test_nansum_integral_and_empty(self):
+    def compute(device):
+      ints = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32, device=device)
+      bools = torch.tensor([True, False, True], device=device)
+      empty = torch.empty(0, 3, device=device)
+      return (
+          torch.nansum(ints),
+          torch.nansum(ints, dim=0, dtype=torch.float32),
+          torch.nansum(bools),
+          torch.nansum(empty, dim=0),
+      )
+
+    self.assert_close_tpu_vs_cpu(compute)
+
   def test_sum_unsigned_dtypes(self):
     for dtype in (torch.uint16, torch.uint32, torch.uint64):
       with self.subTest(dtype=dtype):
