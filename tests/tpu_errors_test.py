@@ -1350,6 +1350,100 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       # cpu() is needed because the error is triggered inside the op builder.
       outputs[0].cpu()
 
+  @parameterized.named_parameters(
+      (
+          "non_dict",
+          "malformed_sdy_meshes_key",
+          """
+module @malformed_sdy_meshes attributes {
+  mhlo.frontend_attributes = {xla.sdy.meshes = "42 : i32"}
+} {
+  func.func public @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {
+    return %arg0 : tensor<2xf32>
+  }
+}
+""",
+          """call_custom_kernel(): invalid xla.sdy.meshes frontend attribute: must parse as a dictionary attribute""",
+      ),
+      (
+          "trailing_backslash",
+          "malformed_sdy_meshes_escape_key",
+          """
+module @malformed_sdy_meshes_escape attributes {
+  mhlo.frontend_attributes = {xla.sdy.meshes = "\\\\"}
+} {
+  func.func public @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {
+    return %arg0 : tensor<2xf32>
+  }
+}
+""",
+          r"""call_custom_kernel(): invalid xla.sdy.meshes frontend attribute: failed to unescape attribute (String cannot end with \)""",
+      ),
+      (
+          "overflow_mesh",
+          "overflow_mesh_key",
+          """
+module @overflow_mesh {
+  sdy.mesh @mesh = <["a"=4294967296, "b"=4294967296]>
+  func.func public @main(
+      %arg0: tensor<2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>})
+      -> (tensor<2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {
+    return %arg0 : tensor<2xf32>
+  }
+}
+""",
+          """call_custom_kernel(): mesh axis product overflows int64_t""",
+      ),
+      (
+          "max_device_id_mesh",
+          "max_device_id_mesh_key",
+          """
+module @max_device_id_mesh {
+  sdy.mesh @mesh = <[], device_ids=[9223372036854775807]>
+  func.func public @main(
+      %arg0: tensor<2xf32> {sdy.sharding = #sdy.sharding<@mesh, []>})
+      -> (tensor<2xf32> {sdy.sharding = #sdy.sharding<@mesh, []>}) {
+    return %arg0 : tensor<2xf32>
+  }
+}
+""",
+          """call_custom_kernel(): invalid single-device mesh device id: 9223372036854775807""",
+      ),
+      (
+          "shardy_pass_failure",
+          "shardy_pass_failure_key",
+          """
+module @shardy_pass_failure {
+  func.func public @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {
+    %c = arith.constant 0 : index
+    %0 = sdy.sharding_constraint %c <mesh<[]>, []> : index
+    return %arg0 : tensor<2xf32>
+  }
+}
+""",
+          re.compile(
+              r"call_custom_kernel\(\): failed to run shardy MLIR passes"
+              r" -- the XLA compiler failed with: .*but got 'index'.*",
+              re.DOTALL,
+          ),
+      ),
+  )
+  @et.why_tpu_only("Custom kernel is a TPU-specific feature.")
+  def test_custom_kernel_malformed_sdy_meshes(
+      self, kernel_key, mlir_str, expected_message
+  ):
+    name = "malformed_sdy_meshes_kernel"
+    tpu_torch_pallas.register_custom_kernel(
+        name, kernel_key, serialized_mlir_module=mlir_str
+    )
+    inputs = [torch.ones(2, device=et.device())]
+    output_shapes = [torch.ones(2, device=et.device())]
+    with et.assert_raises_message(RuntimeError, tpu=expected_message):
+      outputs = tpu_torch_pallas.call_custom_kernel(
+          name, kernel_key, inputs=inputs, output_shapes=output_shapes
+      )
+      outputs[0].cpu()
+
   @et.why_tpu_only("Bounded dynamism is a TPU-specific feature.")
   def test_bernoulli_bounded_p_not_broadcastable_to_static_self(self):
     with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):

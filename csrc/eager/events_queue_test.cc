@@ -2464,6 +2464,90 @@ TEST_F(EventsQueueTest, CaptureSkipsGlobalCollectivesOrder) {
   EXPECT_FALSE(ready_c.blocked_after.has_value());
 }
 
+TEST_F(EventsQueueTest,
+       RecordCapturedHostCopyQueuesDuringCaptureAndIgnoresWhenIdle) {
+  ClearAllStreams();
+  constexpr c10::DeviceIndex kDeviceIndex = 0;
+  const c10::StreamId stream_id = NextStreamId(kDeviceIndex);
+  const Shape shape(Dimensions{4}, mlir::ElementType::F32);
+  TT_ASSERT_OK_AND_ASSIGN(
+      DeviceBufferRef placeholder,
+      DeviceBufferList::CreatePendingExecution(shape, kDeviceIndex, stream_id));
+
+  // Recording outside active stream capture is a no-op both before stream state
+  // exists and after capture has ended on an existing stream.
+  EXPECT_FALSE(RecordCapturedHostCopy(kDeviceIndex, stream_id, placeholder));
+  const ReadyWork uninitialized_ready = GetReadyWork(kDeviceIndex, stream_id);
+  EXPECT_TRUE(uninitialized_ready.ready_work_items.empty());
+  EXPECT_FALSE(uninitialized_ready.blocked_after.has_value());
+
+  // Recording during stream capture enqueues a CapturedHostCopy in order.
+  ASSERT_TRUE(TryBeginStreamGraphCapture(kDeviceIndex, stream_id));
+  EXPECT_TRUE(RecordCapturedHostCopy(kDeviceIndex, stream_id, placeholder));
+  const std::vector<StreamWork> drained = DrainCapturedDeviceWork(kDeviceIndex);
+  ASSERT_EQ(drained.size(), 1);
+  EXPECT_EQ(drained[0].stream_id, stream_id);
+  ASSERT_EQ(drained[0].work_items.size(), 1);
+  const auto* host_copy =
+      std::get_if<CapturedHostCopy>(&drained[0].work_items[0]);
+  ASSERT_NE(host_copy, nullptr);
+  EXPECT_EQ(host_copy->placeholder, placeholder);
+
+  EXPECT_FALSE(RecordCapturedHostCopy(kDeviceIndex, stream_id, placeholder));
+  // Recording while idle is ignored so QueryStreamImpl reports idle
+  // immediately.
+  EXPECT_EQ(QueryStreamImpl(kDeviceIndex, stream_id),
+            QueryStreamResult::kSuccess);
+  EXPECT_TRUE(TryBeginStreamGraphCapture(kDeviceIndex, stream_id));
+
+  // Recording a host copy after an un-flushed deferred op must enqueue
+  // CapturedHostCopy without inserting a graph break, leaving deferred ops to
+  // flush behind it at DrainCapturedDeviceWork.
+  {
+    ScopedPythonContextCapturer capturer(OpName::kEmpty);
+    const StreamId prev_stream_id =
+        ExchangeCurrentStreamId(kDeviceIndex, stream_id);
+    const absl::Cleanup restore_stream = [prev_stream_id] {
+      ExchangeCurrentStreamId(kDeviceIndex, prev_stream_id);
+    };
+    TT_ASSERT_OK_AND_ASSIGN(
+        std::vector<DeviceBufferRef> deferred_refs,
+        DeviceBufferList::CreateDeferred(OpName::kAdd, DummyBuilder, {},
+                                         OpParamCacheKeys::Empty(), {shape}));
+    RecordDeferredOpCreated(deferred_refs[0].device_buffer_list());
+    EXPECT_TRUE(RecordCapturedHostCopy(kDeviceIndex, stream_id, placeholder));
+    const std::vector<StreamWork> mixed_drained =
+        DrainCapturedDeviceWork(kDeviceIndex);
+    ASSERT_EQ(mixed_drained.size(), 1);
+    EXPECT_EQ(mixed_drained[0].stream_id, stream_id);
+    ASSERT_EQ(mixed_drained[0].work_items.size(), 2);
+    const auto* queued_host_copy =
+        std::get_if<CapturedHostCopy>(&mixed_drained[0].work_items[0]);
+    ASSERT_NE(queued_host_copy, nullptr);
+    EXPECT_EQ(queued_host_copy->placeholder, placeholder);
+    const auto* flushed_eager =
+        std::get_if<EagerExecution>(&mixed_drained[0].work_items[1]);
+    ASSERT_NE(flushed_eager, nullptr);
+    EXPECT_THAT(flushed_eager->must_execute,
+                testing::ElementsAre(deferred_refs[0].device_buffer_list()));
+    EXPECT_TRUE(flushed_eager->must_materialize.empty());
+  }
+
+  // If stream capture ends directly without draining, leftover capture-only
+  // items are dropped immediately so queries report idle and recapture works
+  // without first calling GetReadyWork().
+  ASSERT_TRUE(TryBeginStreamGraphCapture(kDeviceIndex, stream_id));
+  EXPECT_TRUE(RecordCapturedHostCopy(kDeviceIndex, stream_id, placeholder));
+  EndStreamGraphCapture(kDeviceIndex, stream_id);
+  EXPECT_EQ(QueryStreamImpl(kDeviceIndex, stream_id),
+            QueryStreamResult::kSuccess);
+  EXPECT_TRUE(TryBeginStreamGraphCapture(kDeviceIndex, stream_id));
+  EndStreamGraphCapture(kDeviceIndex, stream_id);
+  const ReadyWork after_undrained_end = GetReadyWork(kDeviceIndex, stream_id);
+  EXPECT_TRUE(after_undrained_end.ready_work_items.empty());
+  EXPECT_FALSE(after_undrained_end.blocked_after.has_value());
+}
+
 }  // namespace
 
 }  // namespace torch_tpu

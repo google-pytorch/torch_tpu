@@ -14,6 +14,8 @@
 
 #include "csrc/ops/custom_kernels.h"
 
+#include <cstdint>
+#include <string>
 #include <string_view>
 
 #include "absl/status/status.h"
@@ -35,7 +37,12 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Types.h"
+#include "mlir/IR/Verifier.h"
+#include "mlir/Parser/Parser.h"
+#include "mlir/Support/LLVM.h"
+#include "mlir/Support/LogicalResult.h"
 #include "re2/re2.h"
+#include "shardy/dialect/sdy/ir/dialect.h"
 #include "stablehlo/dialect/Register.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/FuncBuilder.h"
@@ -122,8 +129,11 @@ module @kernel_sharded_add attributes {
 // Expects that no sharding attributes remain on `module`, or on any of its
 // functions, function arguments, function results, or operations.
 void ExpectNoShardingAttributes(mlir::ModuleOp module) {
+  EXPECT_TRUE(mlir::succeeded(mlir::verify(module)));
   EXPECT_FALSE(module->hasAttr("mhlo.spmd_parameters_shardings"));
   EXPECT_FALSE(module->hasAttr("mhlo.spmd_output_sharding"));
+  EXPECT_FALSE(module->hasAttr("sdy.parameters_shardings"));
+  EXPECT_FALSE(module->hasAttr("sdy.output_shardings"));
   module->walk([](mlir::Operation* op) {
     EXPECT_FALSE(op->hasAttr("mhlo.sharding"));
     EXPECT_FALSE(op->hasAttr("sdy.sharding"));
@@ -172,9 +182,8 @@ TEST_F(CustomKernelRegistryTest, RegisterAndCallMlirKernel) {
       mlir::makeTensorType(fb.getContext(), {10}, mlir::ElementType::F32);
   mlir::MlirOp op1 = mlir::func::Argument(fb, arg_type);
   mlir::MlirOp op2 = mlir::func::Argument(fb, arg_type);
-  auto results_status = CallCustomKernel(fb, {op1, op2}, "kernel_add", "");
-  ASSERT_EQ(results_status.status(), absl::OkStatus());
-  auto results = results_status.value();
+  TT_ASSERT_OK_AND_ASSIGN(auto results,
+                          CallCustomKernel(fb, {op1, op2}, "kernel_add", ""));
   mlir::func::Return(fb, results);
 
   // Finish building the module and stringify it
@@ -394,6 +403,652 @@ TEST_F(CustomKernelRegistryTest,
       status.status().message(),
       HasSubstr(
           "number of refinements must match number of op operands 1 vs 2"));
+}
+
+absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>>
+BuildModuleCallingCustomKernel(mlir::MLIRContext& context,
+                               const std::string_view name,
+                               const std::string_view kwargs,
+                               const int64_t arg_size = 4) {
+  mlir::ModuleBuilder mb(context, mlir::unknownLoc(context));
+  mlir::func::FunctionBuilder fb(mb, "main");
+  const mlir::Type arg_type =
+      mlir::makeTensorType(fb.getContext(), {arg_size}, mlir::ElementType::F32);
+  mlir::MlirOp op = mlir::func::Argument(fb, arg_type);
+  TT_ASSIGN_OR_RETURN(const DynamicMlirOpResults results,
+                      CallCustomKernel(fb, {op}, name, kwargs));
+  mlir::func::Return(fb, results);
+  return mb.build();
+}
+
+void RegisterAllDialects(mlir::MLIRContext& context) {
+  mlir::DialectRegistry registry;
+  mlir::stablehlo::registerAllDialects(registry);
+  mlir::func::registerAllExtensions(registry);
+  registry.insert<mlir::sdy::SdyDialect>();
+  context.appendDialectRegistry(registry);
+  context.loadAllAvailableDialects();
+}
+
+TEST_F(CustomKernelRegistryTest,
+       UnshardedSideEffectingCustomKernelSkipsSpmdPartitioning) {
+  mlir::MLIRContext context;
+  RegisterAllDialects(context);
+
+  constexpr std::string_view kUnshardedSideEffectKernel = R"(
+module @unsharded_side_effect {
+  func.func public @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>) {
+    %0 = stablehlo.custom_call @tpu_custom_call(%arg0) {
+      has_side_effect = true,
+      backend_config = "{\"custom_call_config\": {\"body\": \"\", \"has_side_effect\": true}}"
+    } : (tensor<4xf32>) -> tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+)";
+  RegisterCustomKernel("unsharded_se", "k", kUnshardedSideEffectKernel);
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::OwningOpRef<mlir::ModuleOp> module,
+      BuildModuleCallingCustomKernel(context, "unsharded_se", "k"));
+  ExpectNoShardingAttributes(*module);
+  const std::string mlir_str = DebugString(module.get());
+  EXPECT_THAT(mlir_str, HasSubstr("tpu_custom_call"));
+  EXPECT_THAT(mlir_str, HasSubstr("has_side_effect = true"));
+}
+
+TEST_F(CustomKernelRegistryTest,
+       ShardedMultiPartitionCustomKernelRunsSpmdPartitioning) {
+  mlir::MLIRContext context;
+  RegisterAllDialects(context);
+
+  constexpr std::string_view kMultiDeviceMeshSideEffectKernel = R"(
+module @multi_device_mesh_se {
+  sdy.mesh @mesh = <["x"=2]>
+  func.func public @main(
+      %arg0: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>})
+      -> (tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) {
+    %0 = sdy.manual_computation(%arg0)
+        in_shardings=[<@mesh, [{"x"}]>]
+        out_shardings=[<@mesh, [{"x"}]>]
+        manual_axes={"x"} (%local: tensor<4xf32>) {
+      %1 = stablehlo.custom_call @tpu_custom_call(%local) {
+        has_side_effect = true,
+        backend_config = "{\"custom_call_config\": {\"body\": \"\", \"has_side_effect\": true}}"
+      } : (tensor<4xf32>) -> tensor<4xf32>
+      sdy.return %1 : tensor<4xf32>
+    } : (tensor<8xf32>) -> tensor<8xf32>
+    return %0 : tensor<8xf32>
+  }
+}
+)";
+  RegisterCustomKernel("multi_device_sdy_se", "k",
+                       kMultiDeviceMeshSideEffectKernel);
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::OwningOpRef<mlir::ModuleOp> module,
+      BuildModuleCallingCustomKernel(context, "multi_device_sdy_se", "k"));
+  ExpectNoShardingAttributes(*module);
+  const std::string mlir_str = DebugString(module.get());
+  EXPECT_THAT(mlir_str, HasSubstr("tpu_custom_call"));
+  EXPECT_THAT(mlir_str, HasSubstr("has_side_effect = true"));
+  EXPECT_THAT(mlir_str, testing::Not(HasSubstr("tensor<8xf32>")));
+  EXPECT_THAT(mlir_str, HasSubstr("tensor<4xf32>"));
+}
+
+TEST_F(CustomKernelRegistryTest,
+       BareSdyMeshWithoutShardingAnnotationsSkipsSpmdPartitioning) {
+  mlir::MLIRContext context;
+  RegisterAllDialects(context);
+
+  constexpr std::string_view kMultiDeviceUnannotatedSideEffectKernel = R"(
+module @multi_device_unannotated_se {
+  sdy.mesh @mesh = <["x"=2]>
+  func.func public @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>) {
+    %0 = stablehlo.custom_call @tpu_custom_call(%arg0) {
+      has_side_effect = true,
+      backend_config = "{\"custom_call_config\": {\"body\": \"\", \"has_side_effect\": true}}"
+    } : (tensor<4xf32>) -> tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+)";
+  const auto parsed = mlir::parseSourceString<mlir::ModuleOp>(
+      kMultiDeviceUnannotatedSideEffectKernel, &context);
+  ASSERT_TRUE(parsed);
+  EXPECT_FALSE(internal::HasShardingAnnotations(*parsed));
+  RegisterCustomKernel("multi_device_unannotated_se", "k",
+                       kMultiDeviceUnannotatedSideEffectKernel);
+  TT_ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                          BuildModuleCallingCustomKernel(
+                              context, "multi_device_unannotated_se", "k"));
+  ExpectNoShardingAttributes(*module);
+  const std::string mlir_str = DebugString(module.get());
+  EXPECT_THAT(mlir_str, HasSubstr("tpu_custom_call"));
+  EXPECT_THAT(mlir_str, HasSubstr("has_side_effect = true"));
+}
+
+TEST(HasShardingAnnotationsTest, DetectsModuleFuncAndOpShardings) {
+  mlir::MLIRContext context;
+  RegisterAllDialects(context);
+
+  const auto parse = [&context](const std::string_view mlir_str) {
+    return mlir::parseSourceString<mlir::ModuleOp>(mlir_str, &context);
+  };
+
+  {
+    const auto module = parse(R"(
+module @plain {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_FALSE(internal::HasShardingAnnotations(*module));
+  }
+  {
+    const auto module = parse(R"(
+module @mod_params attributes {
+  mhlo.spmd_parameters_shardings = ["{replicated}"]
+} {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_TRUE(internal::HasShardingAnnotations(*module));
+  }
+  {
+    const auto module = parse(R"(
+module @mod_output attributes {
+  mhlo.spmd_output_sharding = "{replicated}"
+} {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_TRUE(internal::HasShardingAnnotations(*module));
+  }
+  {
+    const auto module = parse(R"(
+module @sdy_mod_params attributes {
+  sdy.parameters_shardings = #sdy.sharding_per_value<[<mesh<["x"=2]>, [{}]>]>
+} {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_TRUE(internal::HasShardingAnnotations(*module));
+  }
+  {
+    const auto module = parse(R"(
+module @sdy_mod_output attributes {
+  sdy.output_shardings = #sdy.sharding_per_value<[<mesh<["x"=2]>, [{}]>]>
+} {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_TRUE(internal::HasShardingAnnotations(*module));
+  }
+  {
+    const auto module = parse(R"(
+module @arg_attr {
+  func.func public @main(
+      %arg0: tensor<4xf32> {mhlo.sharding = "{replicated}"}) -> tensor<4xf32> {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_TRUE(internal::HasShardingAnnotations(*module));
+  }
+  {
+    const auto module = parse(R"(
+module @op_mhlo_sharding {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.add %arg0, %arg0 {mhlo.sharding = "{replicated}"} : tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_TRUE(internal::HasShardingAnnotations(*module));
+  }
+  {
+    const auto module = parse(R"(
+module @op_sdy_sharding {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.add %arg0, %arg0 {
+      sdy.sharding = #sdy.sharding_per_value<[<mesh<["x"=2]>, [{"x"}]>]>
+    } : tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_TRUE(internal::HasShardingAnnotations(*module));
+  }
+  {
+    const auto module = parse(R"(
+module @op_sdy_sharding_rule {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.add %arg0, %arg0 {
+      sdy.sharding_rule = #sdy.op_sharding_rule<([i], [i])->([i]) {i=4}>
+    } : tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_TRUE(internal::HasShardingAnnotations(*module));
+  }
+  {
+    const auto module = parse(R"(
+module @sharding_custom_call {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.custom_call @Sharding(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_TRUE(internal::HasShardingAnnotations(*module));
+  }
+  {
+    const auto module = parse(R"(
+module @mod_frontend_attrs attributes {
+  mhlo.frontend_attributes = {xla.sdy.meshes = "{}"}
+} {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_TRUE(internal::HasShardingAnnotations(*module));
+  }
+  {
+    const auto module = parse(R"(
+module @arg_frontend_attr {
+  func.func public @main(
+      %arg0: tensor<4xf32> {mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@mesh, [{}]>"}}) -> tensor<4xf32> {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_TRUE(internal::HasShardingAnnotations(*module));
+  }
+  {
+    const auto module = parse(R"(
+module @result_frontend_attr {
+  func.func public @main(%arg0: tensor<4xf32>)
+      -> (tensor<4xf32> {mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@mesh, [{}]>"}}) {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_TRUE(internal::HasShardingAnnotations(*module));
+  }
+  {
+    const auto module = parse(R"(
+module @op_frontend_attr {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.add %arg0, %arg0 {
+      mhlo.frontend_attributes = {xla.sdy.sharding_rule = "#sdy.op_sharding_rule<([i], [i])->([i]) {i=4}>"}
+    } : tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_TRUE(internal::HasShardingAnnotations(*module));
+  }
+  {
+    const auto module = parse(R"(
+module @non_sharding_frontend_attr attributes {
+  mhlo.frontend_attributes = {custom_flag = "1"}
+} {
+  func.func public @main(
+      %arg0: tensor<4xf32> {mhlo.frontend_attributes = {custom_flag = "1"}})
+      -> (tensor<4xf32> {mhlo.frontend_attributes = {custom_flag = "1"}}) {
+    %0 = stablehlo.add %arg0, %arg0 {
+      mhlo.frontend_attributes = {custom_flag = "1"}
+    } : tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+)");
+    ASSERT_TRUE(module);
+    EXPECT_FALSE(internal::HasShardingAnnotations(*module));
+  }
+  for (const std::string_view target : {
+           "SPMDFullToShardShape",
+           "SPMDShardToFullShape",
+           "xla.sdy.FuncResultSharding",
+           "xla.sdy.GlobalToLocalShape",
+           "xla.sdy.LocalToGlobalShape",
+           "xla.sdy.ShardingGroup",
+           "xla.sdy.PropagationBarrier",
+       }) {
+    const auto module = parse(
+        absl::StrCat(R"(
+module @round_trip_custom_call {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.custom_call @)",
+                     target, R"( (%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+)"));
+    ASSERT_TRUE(module) << target;
+    EXPECT_TRUE(internal::HasShardingAnnotations(*module)) << target;
+  }
+}
+
+TEST_F(CustomKernelRegistryTest,
+       ShardedNonPowerOfTwoMeshUsesMeshPartitionCount) {
+  mlir::MLIRContext context;
+  RegisterAllDialects(context);
+
+  constexpr std::string_view kThreePartitionMeshKernel = R"(
+module @three_partition_mesh_se {
+  sdy.mesh @mesh = <["x"=3]>
+  func.func public @main(
+      %arg0: tensor<6xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>})
+      -> (tensor<6xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) {
+    %0 = sdy.manual_computation(%arg0)
+        in_shardings=[<@mesh, [{"x"}]>]
+        out_shardings=[<@mesh, [{"x"}]>]
+        manual_axes={"x"} (%local: tensor<2xf32>) {
+      %1 = stablehlo.custom_call @tpu_custom_call(%local) {
+        has_side_effect = true,
+        backend_config = "{\"custom_call_config\": {\"body\": \"\", \"has_side_effect\": true}}"
+      } : (tensor<2xf32>) -> tensor<2xf32>
+      sdy.return %1 : tensor<2xf32>
+    } : (tensor<6xf32>) -> tensor<6xf32>
+    return %0 : tensor<6xf32>
+  }
+}
+)";
+  RegisterCustomKernel("three_part_sdy_se", "k", kThreePartitionMeshKernel);
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::OwningOpRef<mlir::ModuleOp> module,
+      BuildModuleCallingCustomKernel(context, "three_part_sdy_se", "k",
+                                     /*arg_size=*/2));
+  ExpectNoShardingAttributes(*module);
+  const std::string mlir_str = DebugString(module.get());
+  EXPECT_THAT(mlir_str, HasSubstr("tpu_custom_call"));
+  EXPECT_THAT(mlir_str, HasSubstr("tensor<2xf32>"));
+  EXPECT_THAT(mlir_str, testing::Not(HasSubstr("tensor<6xf32>")));
+}
+
+TEST_F(CustomKernelRegistryTest,
+       ShardedExportedSdyMeshesFrontendAttrUsesMeshPartitionCount) {
+  mlir::MLIRContext context;
+  RegisterAllDialects(context);
+
+  constexpr std::string_view kExportedSdyMeshesKernel = R"(
+module @exported_sdy_meshes attributes {
+  mhlo.frontend_attributes = {xla.sdy.meshes = "{mesh = #sdy.mesh<[\"x\"=3]>}"}
+} {
+  func.func public @main(
+      %arg0: tensor<2xf32> {mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@mesh, [{}]>"}, mhlo.sharding = "{replicated}"})
+      -> (tensor<2xf32> {mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@mesh, [{}]>"}, mhlo.sharding = "{replicated}"}) {
+    %iota = stablehlo.iota dim = 0 : tensor<3x2xf32>
+    %sharded = stablehlo.custom_call @Sharding(%iota) {
+      mhlo.frontend_attributes = {
+        xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh, [{\"x\"}, {}]>]>"
+      }
+    } : (tensor<3x2xf32>) -> tensor<3x2xf32>
+    %sum = stablehlo.add %sharded, %sharded : tensor<3x2xf32>
+    %init = stablehlo.constant dense<0.0> : tensor<f32>
+    %reduced = stablehlo.reduce(%sum init: %init) across dimensions = [0] : (tensor<3x2xf32>, tensor<f32>) -> tensor<2xf32>
+      reducer(%lhs: tensor<f32>, %rhs: tensor<f32>) {
+        %acc = stablehlo.add %lhs, %rhs : tensor<f32>
+        stablehlo.return %acc : tensor<f32>
+      }
+    %out = stablehlo.add %arg0, %reduced : tensor<2xf32>
+    return %out : tensor<2xf32>
+  }
+}
+)";
+  RegisterCustomKernel("exported_sdy_meshes", "k", kExportedSdyMeshesKernel);
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::OwningOpRef<mlir::ModuleOp> module,
+      BuildModuleCallingCustomKernel(context, "exported_sdy_meshes", "k",
+                                     /*arg_size=*/2));
+  ExpectNoShardingAttributes(*module);
+  const std::string mlir_str = DebugString(module.get());
+  EXPECT_THAT(mlir_str, HasSubstr("stablehlo.all_reduce"));
+  EXPECT_THAT(mlir_str, HasSubstr("tensor<1x2xf32>"));
+  EXPECT_THAT(mlir_str, testing::Not(HasSubstr("tensor<3x2xf32>")));
+}
+
+TEST_F(CustomKernelRegistryTest, ShardedInlinedMeshUsesMeshPartitionCount) {
+  mlir::MLIRContext context;
+  RegisterAllDialects(context);
+
+  constexpr std::string_view kInlinedMeshKernel = R"(
+module @inlined_mesh_se {
+  func.func public @main(
+      %arg0: tensor<6xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=3]>, [{"x"}]>})
+      -> (tensor<6xf32> {sdy.sharding = #sdy.sharding<mesh<["x"=3]>, [{"x"}]>}) {
+    %0 = sdy.manual_computation(%arg0)
+        in_shardings=[<mesh<["x"=3]>, [{"x"}]>]
+        out_shardings=[<mesh<["x"=3]>, [{"x"}]>]
+        manual_axes={"x"} (%local: tensor<2xf32>) {
+      %1 = stablehlo.custom_call @tpu_custom_call(%local) {
+        has_side_effect = true,
+        backend_config = "{\"custom_call_config\": {\"body\": \"\", \"has_side_effect\": true}}"
+      } : (tensor<2xf32>) -> tensor<2xf32>
+      sdy.return %1 : tensor<2xf32>
+    } : (tensor<6xf32>) -> tensor<6xf32>
+    return %0 : tensor<6xf32>
+  }
+}
+)";
+  RegisterCustomKernel("inlined_mesh_se", "k", kInlinedMeshKernel);
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::OwningOpRef<mlir::ModuleOp> module,
+      BuildModuleCallingCustomKernel(context, "inlined_mesh_se", "k",
+                                     /*arg_size=*/2));
+  ExpectNoShardingAttributes(*module);
+  const std::string mlir_str = DebugString(module.get());
+  EXPECT_THAT(mlir_str, HasSubstr("tpu_custom_call"));
+  EXPECT_THAT(mlir_str, HasSubstr("tensor<2xf32>"));
+  EXPECT_THAT(mlir_str, testing::Not(HasSubstr("tensor<6xf32>")));
+}
+
+TEST_F(CustomKernelRegistryTest,
+       MalformedSdyMeshesFrontendAttrReturnsInvalidArgument) {
+  mlir::MLIRContext context;
+  RegisterAllDialects(context);
+
+  struct MalformedCase {
+    std::string_view kwargs;
+    std::string_view mlir_module;
+    std::string_view expected_detail;
+  };
+  const MalformedCase kMalformedCases[] = {
+      {"non_string", R"(
+module @non_string_meshes attributes {
+  mhlo.frontend_attributes = {xla.sdy.meshes = 123 : i32}
+} {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)",
+       "must be a string attribute"},
+      {"bad_escape", R"(
+module @bad_escape_meshes attributes {
+  mhlo.frontend_attributes = {xla.sdy.meshes = "\\x"}
+} {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)",
+       "failed to unescape attribute"},
+      {"trailing_backslash", R"(
+module @trailing_backslash_meshes attributes {
+  mhlo.frontend_attributes = {xla.sdy.meshes = "\\"}
+} {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)",
+       R"(failed to unescape attribute (String cannot end with \))"},
+      {"invalid_syntax", R"(
+module @invalid_syntax_meshes attributes {
+  mhlo.frontend_attributes = {xla.sdy.meshes = "{invalid"}
+} {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)",
+       "failed to parse attribute"},
+      {"non_dict", R"(
+module @non_dict_meshes attributes {
+  mhlo.frontend_attributes = {xla.sdy.meshes = "42 : i32"}
+} {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)",
+       "must parse as a dictionary attribute"},
+      {"non_mesh_value", R"(
+module @non_mesh_value_meshes attributes {
+  mhlo.frontend_attributes = {xla.sdy.meshes = "{mesh = 42 : i32}"}
+} {
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)",
+       "must contain only mesh attributes"},
+  };
+
+  for (const MalformedCase& tc : kMalformedCases) {
+    RegisterCustomKernel("malformed_sdy_meshes", tc.kwargs, tc.mlir_module);
+    const absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> module =
+        BuildModuleCallingCustomKernel(context, "malformed_sdy_meshes",
+                                       tc.kwargs);
+    EXPECT_THAT(module, StatusIs(error::kInvalidArgument)) << tc.kwargs;
+    EXPECT_THAT(module.status().message(),
+                HasSubstr("invalid xla.sdy.meshes frontend attribute"))
+        << tc.kwargs;
+    EXPECT_THAT(module.status().message(), HasSubstr(tc.expected_detail))
+        << tc.kwargs;
+  }
+}
+
+TEST_F(CustomKernelRegistryTest, MeshAxisOverflowReturnsInvalidArgument) {
+  mlir::MLIRContext context;
+  RegisterAllDialects(context);
+
+  constexpr std::string_view kOverflowMeshKernel = R"(
+module @overflow_mesh {
+  sdy.mesh @mesh = <["a"=4294967296, "b"=4294967296]>
+  func.func public @main(
+      %arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>})
+      -> (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)";
+  RegisterCustomKernel("overflow_mesh", "k", kOverflowMeshKernel);
+  const absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> module =
+      BuildModuleCallingCustomKernel(context, "overflow_mesh", "k");
+  EXPECT_THAT(module, StatusIs(error::kInvalidArgument));
+  EXPECT_THAT(module.status().message(),
+              HasSubstr("mesh axis product overflows int64_t"));
+}
+
+TEST_F(CustomKernelRegistryTest,
+       SingleDeviceMeshDeviceIdOverflowReturnsInvalidArgument) {
+  mlir::MLIRContext context;
+  RegisterAllDialects(context);
+
+  constexpr std::string_view kMaxDeviceIdMeshKernel = R"(
+module @max_device_id_mesh {
+  sdy.mesh @mesh = <[], device_ids=[9223372036854775807]>
+  func.func public @main(
+      %arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, []>})
+      -> (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, []>}) {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)";
+  RegisterCustomKernel("max_device_id_mesh", "k", kMaxDeviceIdMeshKernel);
+  const absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> module =
+      BuildModuleCallingCustomKernel(context, "max_device_id_mesh", "k");
+  EXPECT_THAT(module, StatusIs(error::kInvalidArgument));
+  EXPECT_THAT(module.status().message(),
+              HasSubstr("invalid single-device mesh device id"));
+}
+
+TEST_F(CustomKernelRegistryTest,
+       InlinedMeshAxisOverflowReturnsInvalidArgument) {
+  mlir::MLIRContext context;
+  RegisterAllDialects(context);
+
+  constexpr std::string_view kInlinedOverflowMeshKernel = R"(
+module @inlined_overflow_mesh {
+  func.func public @main(
+      %arg0: tensor<4xf32> {
+        sdy.sharding = #sdy.sharding<mesh<["a"=4294967296, "b"=4294967296]>, [{}]>
+      })
+      -> (tensor<4xf32> {
+        sdy.sharding = #sdy.sharding<mesh<["a"=4294967296, "b"=4294967296]>, [{}]>
+      }) {
+    return %arg0 : tensor<4xf32>
+  }
+}
+)";
+  RegisterCustomKernel("inlined_overflow_mesh", "k",
+                       kInlinedOverflowMeshKernel);
+  const absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> module =
+      BuildModuleCallingCustomKernel(context, "inlined_overflow_mesh", "k");
+  EXPECT_THAT(module, StatusIs(error::kInvalidArgument));
+  EXPECT_THAT(module.status().message(),
+              HasSubstr("mesh axis product overflows int64_t"));
+}
+
+TEST_F(CustomKernelRegistryTest, SingleDeviceMeshUsesDeviceIdForNumPartitions) {
+  mlir::MLIRContext context;
+  RegisterAllDialects(context);
+
+  constexpr std::string_view kSingleDeviceMeshKernel = R"(
+module @single_device_mesh {
+  sdy.mesh @mesh = <[], device_ids=[2]>
+  func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.add %arg0, %arg0 {
+      sdy.sharding = #sdy.sharding_per_value<[<@mesh, []>]>
+    } : tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+)";
+  RegisterCustomKernel("single_device_mesh", "k", kSingleDeviceMeshKernel);
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::OwningOpRef<mlir::ModuleOp> module,
+      BuildModuleCallingCustomKernel(context, "single_device_mesh", "k"));
+  ExpectNoShardingAttributes(*module);
+  EXPECT_THAT(DebugString(module.get()), HasSubstr("stablehlo.add"));
 }
 
 }  // namespace

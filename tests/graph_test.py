@@ -2188,6 +2188,140 @@ class GraphTest(seed_test_utils.RepeatableTest):
     for idx, tensor in enumerate(replay2):
       self.assertFalse(torch.equal(tensor, replay1[idx]))
 
+  def test_single_stream_pinned_host_copy_after_compiled_stage(self):
+    @torch.compile(backend="tpu", fullgraph=True)
+    def stage_fn(tensor, scale):
+      return tensor * scale
+
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    pinned = torch.tensor([3.0, 4.0]).pin_memory()
+    staged = torch.zeros(2, device=self.device)
+    overwrite_src = torch.full((2,), 9.0, device=self.device)
+    scale_a = torch.tensor([2.0, 2.0], device=self.device)
+    scale_b = torch.tensor([10.0, 10.0], device=self.device)
+
+    # Warm up compiled stages prior to capture.
+    _ = stage_fn(x, scale_a)
+    torch.accelerator.synchronize()
+
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, graph:
+      stage0_out = stage_fn(x, scale_a)
+      staged.copy_(pinned, non_blocking=True)
+      # Read the host copy directly inside a precompiled stage, and reuse the
+      # same host copy in a second stage without emitting a duplicate copy.
+      stage1_out = stage_fn(staged, scale_b)
+      stage2_out = stage_fn(stage0_out, staged)
+      # Overwrite `staged` so compiled-stage arguments are the only liveness
+      # root retaining the host copy.
+      staged.copy_(overwrite_src)
+
+    dump_text = self._debug_dump(graph)
+    self.assertIn("// Precompiled executable:", dump_text)
+    self.assertIn("\n// -----\n// Stage 1 of 3\n", dump_text)
+    self.assertIn("\n// -----\n// Stage 2 of 3\n", dump_text)
+    self.assertEqual(dump_text.count("// Host copy: input "), 1)
+    self.assertLess(
+        dump_text.index("// Stage 0 of 3\n"),
+        dump_text.index("// Host copy: input "),
+    )
+    self.assertLess(
+        dump_text.index("// Host copy: input "),
+        dump_text.index("\n// -----\n// Stage 1 of 3\n"),
+    )
+
+    graph.replay()
+    utils.assert_close(stage1_out.cpu(), torch.tensor([30.0, 40.0]))
+    utils.assert_close(stage2_out.cpu(), torch.tensor([6.0, 16.0]))
+    utils.assert_close(staged.cpu(), torch.tensor([9.0, 9.0]))
+    pinned.copy_(torch.tensor([5.0, 6.0]))
+    x.copy_(torch.tensor([4.0, 5.0]))
+    overwrite_src.fill_(11.0)
+    graph.replay()
+    utils.assert_close(stage1_out.cpu(), torch.tensor([50.0, 60.0]))
+    utils.assert_close(stage2_out.cpu(), torch.tensor([40.0, 60.0]))
+    utils.assert_close(staged.cpu(), torch.tensor([11.0, 11.0]))
+
+  def test_single_stream_pinned_host_copy_preserves_eager_fusion(self):
+    # A pinned host copy between eager ops on a single stream must not insert a
+    # graph break, keeping surrounding eager ops fused in a single stage. Also
+    # verify a dead host copy overwritten inside the same capture is skipped on
+    # replay.
+    x = torch.tensor([1.0, 2.0], device=self.device)
+    pinned = torch.tensor([3.0, 4.0]).pin_memory()
+    dst = torch.zeros(2, device=self.device)
+    dead_pinned = torch.tensor([99.0, 100.0]).pin_memory()
+    overwritten = torch.zeros(2, device=self.device)
+
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, graph:
+      a = x + 1.0
+      dst.copy_(pinned, non_blocking=True)
+      overwritten.copy_(dead_pinned, non_blocking=True)
+      overwritten.fill_(7.0)
+      out = a + dst
+
+    dump_text = self._debug_dump(graph)
+    self.assertNotIn("// -----", dump_text)
+    self.assertNotIn("// Stage ", dump_text)
+    self.assertEqual(dump_text.count("// Host copy: input "), 1)
+
+    # Unpinning `dead_pinned` would fail `ValidateHostInput` on replay if the
+    # skipped dead host copy were still emitted in `inputs_`.
+    dead_pinned.share_memory_()
+
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([5.0, 7.0]))
+    utils.assert_close(overwritten.cpu(), torch.tensor([7.0, 7.0]))
+    pinned.copy_(torch.tensor([10.0, 20.0]))
+    graph.replay()
+    utils.assert_close(out.cpu(), torch.tensor([12.0, 23.0]))
+
+  def test_copy_only_graph_debug_dump_and_replay(self):
+    pinned = torch.tensor([3.0, 4.0]).pin_memory()
+    dst = torch.zeros(2, device=self.device)
+
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, graph:
+      dst.copy_(pinned, non_blocking=True)
+
+    self.assertEqual(self._debug_dump(graph), "// Host copy: input 0\n")
+
+    graph.replay()
+    utils.assert_close(dst.cpu(), torch.tensor([3.0, 4.0]))
+    pinned.copy_(torch.tensor([7.0, 8.0]))
+    graph.replay()
+    utils.assert_close(dst.cpu(), torch.tensor([7.0, 8.0]))
+
+  def test_leading_host_copy_with_retained_constant_stays_single_stage(self):
+    pinned = torch.tensor([3.0, 4.0]).pin_memory()
+    dst = torch.zeros(2, device=self.device)
+    zero_out = torch.ones(2, device=self.device)
+
+    graph = torch.accelerator.Graph(keep_graph=True)
+    with self.stream, graph:
+      dst.copy_(pinned, non_blocking=True)
+      retained = torch.zeros(2, device=self.device)
+      zero_out.zero_()
+      y = dst + 1.0
+
+    dump_text = self._debug_dump(graph)
+    self.assertNotIn("// -----", dump_text)
+    self.assertNotIn("// Stage ", dump_text)
+    self.assertEqual(dump_text.count("// Host copy: input "), 1)
+
+    graph.replay()
+    utils.assert_close(retained.cpu(), torch.tensor([0.0, 0.0]))
+    utils.assert_close(zero_out.cpu(), torch.tensor([0.0, 0.0]))
+    utils.assert_close(y.cpu(), torch.tensor([4.0, 5.0]))
+    retained.fill_(9.0)
+    pinned.copy_(torch.tensor([10.0, 20.0]))
+    zero_out.fill_(5.0)
+    graph.replay()
+    utils.assert_close(retained.cpu(), torch.tensor([0.0, 0.0]))
+    utils.assert_close(zero_out.cpu(), torch.tensor([0.0, 0.0]))
+    utils.assert_close(y.cpu(), torch.tensor([11.0, 21.0]))
+
 
 if __name__ == "__main__":
   absltest.main()
