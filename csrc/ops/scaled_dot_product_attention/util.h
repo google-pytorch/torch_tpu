@@ -98,28 +98,37 @@ enum class QueryTailMasking {
   kSkip,
 };
 
+// Whether `ApplyStructuredMask` applies the causal mask of a causal config.
+enum class CausalMasking {
+  kMask,
+  // For sub-blocks strictly below the diagonal, where it is all true.
+  kSkip,
+};
+
 // Masks out logits above the diagonal (causal) and in the padded tail of
 // either sequence for the sub-block starting at (row_offset, col_offset)
 // within the (row_block, col_block) grid tile. Returns `s` untouched when no
 // masking is required.
 kiln::Tile ApplyStructuredMask(
     kiln::Tile s, kiln::Scalar row_block, kiln::Scalar col_block,
-    const FlashAttnConfig& config, const Tiling& tiling, int64_t row_offset = 0,
-    int64_t col_offset = 0,
-    QueryTailMasking query_tail_masking = QueryTailMasking::kMask);
+    const FlashAttnConfig& config, const Tiling& tiling, int64_t row_offset,
+    int64_t col_offset, QueryTailMasking query_tail_masking,
+    CausalMasking causal_masking = CausalMasking::kMask);
 
-// log2-scaled logits for one (q, k) tile pair:
+// log2-scaled logits for the (q, k) sub-block at (row_offset, col_offset) of
+// the (row_block, col_block) tile pair:
 //   s = (q @ k^T) * scale * log2(e) [+ bias * log2(e)]
-// with causal / sequence-padding masking applied. Returns an f32 (qt, kt) tile.
+// with causal / sequence-padding masking applied. Returns an f32 tile.
 kiln::Tile ComputeLogits(kiln::Tile q, kiln::Tile k,
                          std::optional<kiln::VmemRef> bias_ref,
                          kiln::Scalar row_block, kiln::Scalar col_block,
-                         const FlashAttnConfig& config, const Tiling& tiling);
+                         const FlashAttnConfig& config, const Tiling& tiling,
+                         int64_t row_offset, int64_t col_offset,
+                         CausalMasking causal_masking);
 
 // Builds a stateless, tile-size-invariant dropout keep mask: an i1 (rows, cols)
 // tile (true = keep, false = drop) for the sub-block starting at
-// (row_offset, col_offset) within the [qt, kt] tile. When `rows` or `cols` are
-// <= 0 they default to `qt` and `kt` respectively.
+// (row_offset, col_offset) within the [qt, kt] tile.
 //
 // The mask is a pure function of (batch, q_head, absolute q, absolute kv),
 // `config.kv_sequence_length`, `config.dropout_rate` and the Philox
@@ -133,9 +142,8 @@ kiln::Tile ComputeLogits(kiln::Tile q, kiln::Tile k,
 kiln::Tile DropoutKeepMask(const FlashAttnConfig& config, const Tiling& tiling,
                            kiln::Scalar batch, kiln::Scalar q_head,
                            kiln::Scalar row_block, kiln::Scalar col_block,
-                           kiln::SmemRef seed_ref, int64_t row_offset = 0,
-                           int64_t col_offset = 0, int64_t rows = 0,
-                           int64_t cols = 0);
+                           kiln::SmemRef seed_ref, int64_t row_offset,
+                           int64_t col_offset, int64_t rows, int64_t cols);
 
 // Inverted dropout: kept entries of `t` are rescaled by 1 / (1 - p), dropped
 // entries are zeroed.
