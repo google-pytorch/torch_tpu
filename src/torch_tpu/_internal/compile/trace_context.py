@@ -254,10 +254,11 @@ class TraceContext:
   `is_compiling()` is process-wide while any `trace_context` block is active, so
   avoid running `trace_context` concurrently with `torch.compile` or
   `torch.export` on another thread). Entering yields this `TraceContext`, whose
-  `prepare_inputs()`, `compile()`, and `compile_async()` methods must be called
-  while this context is active on the current thread. Nesting on the same thread
-  is not supported. Each thread should create its own `trace_context()`
-  instance; do not share a single instance concurrently across threads.
+  `prepare_inputs()`, `export_mlir_text()`, `used_input_indices()`, `compile()`,
+  and `compile_async()` methods must be called while this context is active on
+  the current thread. Nesting on the same thread is not supported. Each thread
+  should create its own `trace_context()` instance; do not share a single
+  instance concurrently across threads.
   """
 
   def __init__(self) -> None:
@@ -369,6 +370,86 @@ class TraceContext:
             donated_inputs, len(actual_inputs)
         ),
         module_name=_sanitize_module_name(module_name),
+    )
+
+  @annotations.forbid_in_torch_compile(_FORBID_IN_TORCH_COMPILE_REASON)
+  @annotations.experimental(
+      "Low-level StableHLO MLIR text export from traced TPU tensors."
+  )
+  @_require_active
+  def export_mlir_text(
+      self,
+      outputs: Sequence[torch.Tensor],
+      inputs: Sequence[torch.Tensor],
+      *,
+      donated_inputs: Sequence[int] | None = None,
+      module_name: str | None = None,
+      debug_info: bool = False,
+  ) -> str:
+    """Lowers traced outputs and inputs to human-readable StableHLO MLIR text.
+
+    Applies the same layout, donation, and module-name annotations as
+    `compile()`.
+
+    Args:
+      outputs: Traced TPU output tensors.
+      inputs: Unmutated symbolic input tensors from `ctx.prepare_inputs()`.
+        Duplicate or aliased input buffers are not supported.
+      donated_inputs: Optional 0-based `inputs` indices eligible for donation.
+        Pass `None` to donate no inputs.
+      module_name: Optional MLIR module name for profiling and compiler dumps.
+        Pass `None` to use the default generated module name.
+      debug_info: If `True`, includes source location debug info in the returned
+        MLIR text.
+
+    Returns:
+      Human-readable StableHLO MLIR text (`str`).
+    """
+    args = self._prepare_compile_args(
+        outputs, inputs, donated_inputs, module_name
+    )
+    mlir_module = tpu_torch_compile.build_mlir(
+        result_tensors=args.result_tensors,
+        argument_tensors=args.argument_tensors,
+        argument_layouts=args.argument_layouts,
+        donated_inputs=args.donated_inputs,
+        module_name=args.module_name,
+    )
+    return tpu_torch_compile.serialize_mlir_text(
+        mlir_module, enable_debug_info=debug_info
+    )
+
+  @annotations.forbid_in_torch_compile(_FORBID_IN_TORCH_COMPILE_REASON)
+  @annotations.experimental(
+      "Low-level liveness query for traced TPU graph inputs."
+  )
+  @_require_active
+  def used_input_indices(
+      self,
+      outputs: Sequence[torch.Tensor],
+      inputs: Sequence[torch.Tensor],
+  ) -> tuple[int, ...]:
+    """Returns sorted 0-based indices of `inputs` reachable from `outputs`.
+
+    Traverses the deferred computation graph without lowering to MLIR or
+    compiling. `inputs` may be a subset (e.g. only model weights) or a
+    superset of the graph's inputs: graph inputs omitted from `inputs` are
+    ignored.
+
+    Args:
+      outputs: Traced TPU output tensors.
+      inputs: Unmutated symbolic input tensors from `ctx.prepare_inputs()`.
+
+    Returns:
+      Sorted tuple of 0-based indices into `inputs` referenced by the deferred
+      graph rooted at `outputs`.
+    """
+    actual_outputs = _as_tensor_list(outputs)
+    actual_inputs = _as_tensor_list(inputs)
+    return tuple(
+        tpu_torch_compile.find_used_input_indices(
+            actual_outputs, actual_inputs, self._prepared_inputs
+        )
     )
 
   @annotations.forbid_in_torch_compile(_FORBID_IN_TORCH_COMPILE_REASON)

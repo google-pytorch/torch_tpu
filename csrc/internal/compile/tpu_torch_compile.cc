@@ -533,6 +533,23 @@ bool PyHasDynamicShape(const at::Tensor& tensor) {
   return tensor.storage().data_ptr().get();
 }
 
+void ValidateTraceOutputs(const std::vector<at::Tensor>& outputs) {
+  if (outputs.empty()) {
+    throw py::value_error(  // TT errors cannot raise Python ValueError.
+        "expected `outputs` to contain at least one tensor, got 0");
+  }
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    TT_ASSIGN_OR_THROW(const DeviceBufferRef buffer,
+                       PeekBaseBuffer(outputs[i]));
+    if (buffer.is_materializing()) {
+      throw py::value_error(  // TT errors cannot raise Python ValueError.
+          absl::StrCat("expected `outputs[", i,
+                       "]` to be a traced symbolic tensor, got an "
+                       "already-materializing tensor"));
+    }
+  }
+}
+
 // Registry of placeholders prepared in an active `trace_context`, keyed by
 // storage data pointer so COW clones collide on the same entry.
 class PreparedInputs {
@@ -548,6 +565,13 @@ class PreparedInputs {
   [[nodiscard]] std::vector<std::optional<PyLayout>> ValidateAndResolveLayouts(
       const std::vector<at::Tensor>& inputs) const;
 
+  // Validates `outputs` and `inputs`, traverses the deferred graph rooted at
+  // `outputs`, and returns the sorted 0-based indices of `inputs` reachable
+  // from `outputs` without lowering to MLIR or compiling.
+  [[nodiscard]] std::vector<size_t> FindUsedInputIndices(
+      const std::vector<at::Tensor>& outputs,
+      const std::vector<at::Tensor>& inputs) const;
+
  private:
   struct Entry {
     c10::Storage storage ABSL_REQUIRE_EXPLICIT_INIT;  // Keeps data ptr alive.
@@ -559,13 +583,14 @@ class PreparedInputs {
     std::optional<PyLayout> recorded_layout = std::nullopt;
   };
 
-  // Compares buffer identity (catching all in-place mutations, including under
-  // `torch.inference_mode()`, `.data`, and `copy_` aliasing) and view metadata
-  // (rejecting derived views). Placeholders are never conj/neg, so those flags
-  // are checked directly without storing them in `Entry`.
-  static void ValidateEntry(size_t index, const at::Tensor& input,
-                            const Entry& entry,
-                            absl::flat_hash_set<const Entry*>& seen_entries);
+  // Looks up `input` in `entries_`, checks view metadata and buffer identity
+  // (catching derived views and all in-place mutations, including under
+  // `torch.inference_mode()`, `.data`, and `copy_` aliasing), and rejects
+  // duplicates. Placeholders are never conj/neg, so those flags are checked
+  // directly without storing them in `Entry`.
+  const Entry& FindAndValidateEntry(
+      size_t index, const at::Tensor& input,
+      absl::flat_hash_set<const Entry*>& seen_entries) const;
 
   absl::flat_hash_map<const void*, Entry> entries_;
 };
@@ -607,17 +632,7 @@ std::vector<std::optional<PyLayout>> PreparedInputs::ValidateAndResolveLayouts(
   absl::flat_hash_set<const Entry*> seen_entries;
   seen_entries.reserve(inputs.size());
   for (size_t i = 0; i < inputs.size(); ++i) {
-    const at::Tensor& input = inputs[i];
-    const auto it = entries_.find(StoragePtr(input));
-    if (it == entries_.end()) {
-      throw py::value_error(  // TT errors cannot raise Python ValueError.
-          absl::StrCat("expected `inputs[", i,
-                       "]` to be a symbolic tensor returned by "
-                       "`ctx.prepare_inputs()` in the active trace_context, "
-                       "got an unrecognized tensor"));
-    }
-    const Entry& entry = it->second;
-    ValidateEntry(i, input, entry, seen_entries);
+    const Entry& entry = FindAndValidateEntry(i, inputs[i], seen_entries);
     if (!entry.recorded_layout.has_value()) {
       continue;
     }
@@ -629,9 +644,46 @@ std::vector<std::optional<PyLayout>> PreparedInputs::ValidateAndResolveLayouts(
   return resolved_layouts;
 }
 
-void PreparedInputs::ValidateEntry(
-    const size_t index, const at::Tensor& input, const Entry& entry,
-    absl::flat_hash_set<const Entry*>& seen_entries) {
+std::vector<size_t> PreparedInputs::FindUsedInputIndices(
+    const std::vector<at::Tensor>& outputs,
+    const std::vector<at::Tensor>& inputs) const {
+  ValidateTraceOutputs(outputs);
+  std::vector<DeviceBufferRef> result_refs;
+  result_refs.reserve(outputs.size());
+  for (const at::Tensor& output : outputs) {
+    TT_ASSIGN_OR_THROW(DeviceBufferRef buffer, GetBuffer(output));
+    result_refs.push_back(std::move(buffer));
+  }
+  TT_ASSIGN_OR_THROW(const auto traversal,
+                     Traversal::Create(std::move(result_refs)));
+  const absl::flat_hash_set<DeviceBufferRef> live_args(
+      traversal->arguments().begin(), traversal->arguments().end());
+
+  std::vector<size_t> used_indices;
+  used_indices.reserve(std::min(inputs.size(), live_args.size()));
+  absl::flat_hash_set<const Entry*> seen_entries;
+  seen_entries.reserve(inputs.size());
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const Entry& entry = FindAndValidateEntry(i, inputs[i], seen_entries);
+    if (live_args.contains(entry.buffer)) {
+      used_indices.push_back(i);
+    }
+  }
+  return used_indices;
+}
+
+const PreparedInputs::Entry& PreparedInputs::FindAndValidateEntry(
+    const size_t index, const at::Tensor& input,
+    absl::flat_hash_set<const Entry*>& seen_entries) const {
+  const auto it = entries_.find(StoragePtr(input));
+  if (it == entries_.end()) {
+    throw py::value_error(  // TT errors cannot raise Python ValueError.
+        absl::StrCat("expected `inputs[", index,
+                     "]` to be a symbolic tensor returned by "
+                     "`ctx.prepare_inputs()` in the active trace_context, "
+                     "got an unrecognized tensor"));
+  }
+  const Entry& entry = it->second;
   if (StridedLayout::FromTensor(input) != entry.layout ||
       input.scalar_type() != entry.scalar_type || input.is_conj() ||
       input.is_neg()) {
@@ -655,6 +707,7 @@ void PreparedInputs::ValidateEntry(
                      "got duplicate tensor at `inputs[",
                      index, "]`"));
   }
+  return entry;
 }
 
 std::vector<at::Tensor> PyPrepareInputs(const std::vector<at::Tensor>& inputs,
@@ -671,23 +724,15 @@ std::vector<std::optional<PyLayout>> PyValidateTraceIo(
     const std::vector<at::Tensor>& outputs,
     const std::vector<at::Tensor>& inputs,
     const PreparedInputs& prepared_inputs) {
-  if (outputs.empty()) {
-    throw py::value_error(  // TT errors cannot raise Python ValueError.
-        "expected `outputs` to contain at least one tensor, got 0");
-  }
-  std::vector<std::optional<PyLayout>> resolved_layouts =
-      prepared_inputs.ValidateAndResolveLayouts(inputs);
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    TT_ASSIGN_OR_THROW(const DeviceBufferRef buffer,
-                       PeekBaseBuffer(outputs[i]));
-    if (buffer.is_materializing()) {
-      throw py::value_error(  // TT errors cannot raise Python ValueError.
-          absl::StrCat("expected `outputs[", i,
-                       "]` to be a traced symbolic tensor, got an "
-                       "already-materializing tensor"));
-    }
-  }
-  return resolved_layouts;
+  ValidateTraceOutputs(outputs);
+  return prepared_inputs.ValidateAndResolveLayouts(inputs);
+}
+
+std::vector<size_t> PyFindUsedInputIndices(
+    const std::vector<at::Tensor>& outputs,
+    const std::vector<at::Tensor>& inputs,
+    const PreparedInputs& prepared_inputs) {
+  return prepared_inputs.FindUsedInputIndices(outputs, inputs);
 }
 
 std::vector<std::optional<PyLayout>> PyGetParameterLayouts(
@@ -716,15 +761,49 @@ std::vector<std::optional<PyLayout>> PyGetOutputLayoutsFromMetadata(
   return PyGetOutputLayouts(*executable);
 }
 
+std::vector<CustomLayout> ConvertArgumentLayouts(
+    const std::vector<at::Tensor>& argument_tensors,
+    std::optional<std::vector<py::object>> argument_layouts_opt) {
+  if (!argument_layouts_opt.has_value() || argument_layouts_opt->empty()) {
+    return {};
+  }
+  const std::vector<py::object>& argument_layouts = *argument_layouts_opt;
+  TT_CHECK_THROW(argument_layouts.size() == argument_tensors.size(),
+                 error::kInvalidArgument)
+      << "expected number of argument_layouts to match the number of "
+         "argument_tensors, got number of argument_layouts "
+      << argument_layouts.size() << " and number of argument_tensors "
+      << argument_tensors.size();
+
+  std::vector<CustomLayout> converted_layouts;
+  converted_layouts.reserve(argument_layouts.size());
+  const int64_t num_layouts = static_cast<int64_t>(argument_layouts.size());
+  for (int64_t i = 0; i < num_layouts; ++i) {
+    CustomLayout layout = ParseCustomLayout(argument_layouts[i]);
+    ValidateCustomLayout(layout, argument_tensors[i], i);
+    converted_layouts.push_back(std::move(layout));
+  }
+  return converted_layouts;
+}
+
 // Returns a ContextedModule corresponding to the graph terminating at
 // result_tensors and taking argument_tensors as inputs.
 std::shared_ptr<ContextedModule> PyBuildMlir(
     const std::vector<at::Tensor>& result_tensors,
     const std::vector<at::Tensor>& argument_tensors,
-    bool use_stablehlo_bounds) {  // INT_VEC_OK
+    const bool use_stablehlo_bounds = false,
+    std::optional<std::vector<py::object>> argument_layouts_opt = std::nullopt,
+    const std::vector<int64_t>& donated_inputs = {},  // INT_VEC_OK
+    const std::optional<std::string>& module_name = std::nullopt) {
+  const std::vector<CustomLayout> argument_layouts =
+      ConvertArgumentLayouts(argument_tensors, std::move(argument_layouts_opt));
+  const std::optional<std::string_view> module_name_view =
+      module_name.has_value() ? std::optional<std::string_view>(*module_name)
+                              : std::nullopt;
   TT_ASSIGN_OR_THROW(ContextedModule module,
-                     ExtractMlirFromGraph(argument_tensors, result_tensors,
-                                          use_stablehlo_bounds));
+                     ExtractMlirFromGraph(
+                         argument_tensors, result_tensors, use_stablehlo_bounds,
+                         argument_layouts, donated_inputs, module_name_view));
 
   mlir::BaseScopedDiagnosticHandler diag_handler(&module.context());
   if (failed(mlir::verify(module.get()))) {
@@ -929,31 +1008,6 @@ SharedLoadedExecutableWithMetadata PyCompileMlir(
   TT_ASSIGN_OR_THROW(SharedLoadedExecutableWithMetadata result,
                      std::move(executable));
   return result;
-}
-
-std::vector<CustomLayout> ConvertArgumentLayouts(
-    const std::vector<at::Tensor>& argument_tensors,
-    std::optional<std::vector<py::object>> argument_layouts_opt) {
-  if (!argument_layouts_opt.has_value() || argument_layouts_opt->empty()) {
-    return {};
-  }
-  const std::vector<py::object>& argument_layouts = *argument_layouts_opt;
-  TT_CHECK_THROW(argument_layouts.size() == argument_tensors.size(),
-                 error::kInvalidArgument)
-      << "expected number of argument_layouts to match the number of "
-         "argument_tensors, got number of argument_layouts "
-      << argument_layouts.size() << " and number of argument_tensors "
-      << argument_tensors.size();
-
-  std::vector<CustomLayout> converted_layouts;
-  converted_layouts.reserve(argument_layouts.size());
-  const int64_t num_layouts = static_cast<int64_t>(argument_layouts.size());
-  for (int64_t i = 0; i < num_layouts; ++i) {
-    CustomLayout layout = ParseCustomLayout(argument_layouts[i]);
-    ValidateCustomLayout(layout, argument_tensors[i], i);
-    converted_layouts.push_back(std::move(layout));
-  }
-  return converted_layouts;
 }
 
 TraverseAndCompileOptions ConvertTraverseAndCompileOptions(
@@ -3073,6 +3127,8 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
         py::arg("prepared_inputs"), py::arg("record_layouts") = true);
   m.def("validate_trace_io", &PyValidateTraceIo, py::arg("outputs"),
         py::arg("inputs"), py::arg("prepared_inputs"));
+  m.def("find_used_input_indices", &PyFindUsedInputIndices, py::arg("outputs"),
+        py::arg("inputs"), py::arg("prepared_inputs"));
   m.def("placeholder", PyMakePlaceholder, py::arg("sizes"), py::arg("dtype"),
         py::arg("requires_grad") = false, py::arg("is_pinned_host") = false);
   m.def("placeholder_like", PyMakePlaceholderLike, py::arg("arg_tensor"),
@@ -3146,6 +3202,9 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
 
   m.def("build_mlir", PyBuildMlir, py::arg("result_tensors"),
         py::arg("argument_tensors"), py::arg("use_stablehlo_bounds") = false,
+        py::arg("argument_layouts") = py::none(),
+        py::arg("donated_inputs") = std::vector<int64_t>{},  // INT_VEC_OK
+        py::arg("module_name") = py::none(),
         "Builds an MLIR module from the graph.");
   // Returns: PjRtLoadedExecutable
   m.def("compile_mlir", PyCompileMlir, py::arg("module").none(false),
