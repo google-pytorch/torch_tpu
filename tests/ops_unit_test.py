@@ -6153,9 +6153,9 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
           tpu_torch_compile.TensorBounds(([0], [16])),
       )
       mat2_ph = tpu_torch_compile.dynamic_placeholder(
-          [0, 16],
+          [0, 8],
           torch.float4_e2m1fn_x2,
-          tpu_torch_compile.TensorBounds(([1], [32])),
+          tpu_torch_compile.TensorBounds(([1], [16])),
       )
       bias_ph = tpu_torch_compile.dynamic_placeholder(
           [8],

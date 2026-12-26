@@ -9483,6 +9483,36 @@ class InternalApiTpuErrorsTest(et.TpuOnlyErrorTestBase):
     ):
       tpu_torch_compile.placeholder([], torch.float4_e2m1fn_x2, False)
 
+  @et.why_tpu_only(
+      "tpu_torch_compile.dynamic_placeholder is a TPU-only compile API."
+  )
+  def test_dynamic_placeholder_0d_fp4(self):
+    bounds = tpu_torch_compile.TensorBounds(([], []))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""dynamic_placeholder(): expected tensors of float4_e2m1fn_x2 dtype to have at least 1 dimension, got 0""",
+    ):
+      tpu_torch_compile.dynamic_placeholder(
+          [],
+          torch.float4_e2m1fn_x2,
+          bounds,
+      )
+
+  @et.why_tpu_only(
+      "tpu_torch_compile.dynamic_placeholder is a TPU-only compile API."
+  )
+  def test_dynamic_placeholder_mismatched_bounds_size(self):
+    bounds = tpu_torch_compile.TensorBounds(([0, 1], [8]))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""dynamic_placeholder(): expected dimension indices and upper bounds to have the same size, got 2 and 1""",
+    ):
+      tpu_torch_compile.dynamic_placeholder(
+          [4, 4],
+          torch.float32,
+          bounds,
+      )
+
   @et.why_tpu_only("tpu_torch_compile.build_mlir is a TPU-only compile API.")
   def test_build_mlir_empty_results(self):
     with et.assert_raises_message(
