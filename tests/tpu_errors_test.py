@@ -725,6 +725,64 @@ Please use clone() or contiguous() to copy the tensor before writing""",
     ):
       x[:, ::2].cpu()
 
+  @et.why_tpu_only(
+      "FP4 packed-dimension layout validation for _scaled_mm is TPU-specific."
+  )
+  def test_scaled_mm_fp4_non_row_major_self(self):
+    """Tests that _scaled_mm rejects column-major float4_e2m1fn_x2 self."""
+    dev = et.device()
+    a = torch.empty((32, 32), dtype=torch.float4_e2m1fn_x2, device=dev).t()
+    b = torch.empty((32, 32), dtype=torch.float4_e2m1fn_x2, device=dev).t()
+    scale = torch.ones((1,), dtype=torch.float32, device=dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected float4_e2m1fn_x2 self to be packed along contraction dimension 1 (unpacked shape [32, 64]), got [64, 32]""",
+    ):
+      torch._scaled_mm(a, b, scale, scale, out_dtype=torch.bfloat16)
+
+  @et.why_tpu_only(
+      "FP4 packed-dimension layout validation for _scaled_mm is TPU-specific."
+  )
+  def test_scaled_mm_fp4_non_col_major_mat2(self):
+    """Tests that _scaled_mm rejects row-major float4_e2m1fn_x2 mat2."""
+    dev = et.device()
+    a = torch.empty((32, 32), dtype=torch.float4_e2m1fn_x2, device=dev)
+    b = torch.empty((32, 32), dtype=torch.float4_e2m1fn_x2, device=dev)
+    scale = torch.ones((1,), dtype=torch.float32, device=dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected float4_e2m1fn_x2 mat2 to be packed along contraction dimension 0 (unpacked shape [64, 32]), got [32, 64]""",
+    ):
+      torch._scaled_mm(a, b, scale, scale, out_dtype=torch.bfloat16)
+
+  @et.why_tpu_only(
+      "FP4 packed-dimension layout validation for _scaled_mm is TPU-specific."
+  )
+  def test_scaled_mm_fp4_empty_non_col_major_mat2(self):
+    """Tests that _scaled_mm rejects empty row-major float4_e2m1fn_x2 mat2."""
+    dev = et.device()
+    a = torch.empty((4, 16), dtype=torch.float4_e2m1fn_x2, device=dev)
+    b = torch.empty((16, 0), dtype=torch.float4_e2m1fn_x2, device=dev)
+    scale = torch.ones((1,), dtype=torch.float32, device=dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected float4_e2m1fn_x2 mat2 to be packed along contraction dimension 0 (unpacked shape [32, 0]), got [16, 0]""",
+    ):
+      torch._scaled_mm(a, b, scale, scale, out_dtype=torch.bfloat16)
+
+  @et.why_tpu_only("float4_e2m1fn_x2 output packing requires even N on TPU.")
+  def test_scaled_mm_fp4_odd_output_cols(self):
+    """Tests that _scaled_mm rejects odd N when out_dtype is float4_e2m1fn_x2."""
+    dev = et.device()
+    a = torch.empty((32, 32), dtype=torch.float4_e2m1fn_x2, device=dev)
+    b = torch.empty((15, 32), dtype=torch.float4_e2m1fn_x2, device=dev).t()
+    scale = torch.ones((1,), dtype=torch.float32, device=dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_mm(): expected even column size for float4_e2m1fn_x2 output, got 15""",
+    ):
+      torch._scaled_mm(a, b, scale, scale, out_dtype=torch.float4_e2m1fn_x2)
+
   @parameterized.named_parameters(
       ("bool_bool", False, True, "bool", "bool"),
       ("int_bool", 0, True, "int64", "bool"),
@@ -6774,6 +6832,123 @@ module {
       torch._scaled_grouped_mm(
           a, b, scale_a, scale_b, scale_result=scale_result, offs=offs
       )
+
+  @et.why_tpu_only(
+      "FP4 packed-dimension layout validation for _scaled_grouped_mm is"
+      " TPU-specific."
+  )
+  def test_scaled_grouped_mm_3d_3d_fp4_non_k_packed_self(self):
+    """Tests that 3D x 3D _scaled_grouped_mm rejects non-K-packed FP4 self."""
+    dev = et.device()
+    a = torch.empty((2, 16, 16), dtype=torch.float4_e2m1fn_x2, device=dev)
+    a = a.transpose(-1, -2)
+    b = torch.empty((2, 24, 16), dtype=torch.float4_e2m1fn_x2, device=dev)
+    b = b.transpose(-1, -2)
+    scale_a = torch.ones((2, 16), dtype=torch.float32, device=dev)
+    scale_b = torch.ones((2, 24), dtype=torch.float32, device=dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_grouped_mm(): expected float4_e2m1fn_x2 self to be packed along contraction dimension 2 (unpacked shape [2, 16, 32]), got [2, 32, 16]""",
+    ):
+      torch._scaled_grouped_mm(
+          a, b, scale_a, scale_b, offs=None, out_dtype=torch.bfloat16
+      )
+
+  @et.why_tpu_only(
+      "FP4 packed-dimension layout validation for _scaled_grouped_mm is"
+      " TPU-specific."
+  )
+  def test_scaled_grouped_mm_3d_3d_fp4_non_k_packed_mat2(self):
+    """Tests that 3D x 3D _scaled_grouped_mm rejects non-K-packed FP4 mat2."""
+    dev = et.device()
+    a = torch.empty((2, 16, 16), dtype=torch.float4_e2m1fn_x2, device=dev)
+    b = torch.empty((2, 16, 24), dtype=torch.float4_e2m1fn_x2, device=dev)
+    scale_a = torch.ones((2, 16), dtype=torch.float32, device=dev)
+    scale_b = torch.ones((2, 24), dtype=torch.float32, device=dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_grouped_mm(): expected float4_e2m1fn_x2 mat2 to be packed along contraction dimension 1 (unpacked shape [2, 32, 24]), got [2, 16, 48]""",
+    ):
+      torch._scaled_grouped_mm(
+          a, b, scale_a, scale_b, offs=None, out_dtype=torch.bfloat16
+      )
+
+  @et.why_tpu_only(
+      "FP4 packed-dimension layout validation for _scaled_grouped_mm is"
+      " TPU-specific."
+  )
+  def test_scaled_grouped_mm_3d_3d_fp4_empty_non_k_packed_mat2(self):
+    """Tests that 3D x 3D _scaled_grouped_mm rejects empty non-K-packed FP4 mat2."""
+    dev = et.device()
+    a = torch.empty((2, 4, 16), dtype=torch.float4_e2m1fn_x2, device=dev)
+    b = torch.empty((2, 16, 0), dtype=torch.float4_e2m1fn_x2, device=dev)
+    scale_a = torch.ones((2, 4), dtype=torch.float32, device=dev)
+    scale_b = torch.ones((2, 0), dtype=torch.float32, device=dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_grouped_mm(): expected float4_e2m1fn_x2 mat2 to be packed along contraction dimension 1 (unpacked shape [2, 32, 0]), got [2, 16, 0]""",
+    ):
+      torch._scaled_grouped_mm(
+          a, b, scale_a, scale_b, offs=None, out_dtype=torch.bfloat16
+      )
+
+  @et.why_tpu_only(
+      "FP4 packed-dimension layout validation for _scaled_grouped_mm is"
+      " TPU-specific."
+  )
+  def test_scaled_grouped_mm_2d_3d_fp4_non_k_packed_self(self):
+    """Tests that 2D x 3D _scaled_grouped_mm rejects non-K-packed FP4 self."""
+    dev = et.device()
+    a = torch.empty((4, 16), dtype=torch.float4_e2m1fn_x2, device=dev).t()
+    b = torch.empty((2, 8, 8), dtype=torch.float8_e4m3fn, device=dev)
+    offs = torch.tensor([8, 16], dtype=torch.int32, device=dev)
+    scale = torch.ones((1,), dtype=torch.float32, device=dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_grouped_mm(): expected float4_e2m1fn_x2 self to be packed along contraction dimension 1 (unpacked shape [16, 8]), got [32, 4]""",
+    ):
+      torch._scaled_grouped_mm(
+          a, b, scale, scale, offs=offs, out_dtype=torch.bfloat16
+      )
+
+  @et.why_tpu_only(
+      "FP4 unpacked contracting-dimension validation for _scaled_grouped_mm is"
+      " TPU-specific."
+  )
+  def test_scaled_grouped_mm_3d_3d_mixed_fp4_fp8_contracting_mismatch(self):
+    """Tests that _scaled_grouped_mm eager and meta check unpacked K for FP4."""
+    dev = et.device()
+    a = torch.empty((2, 16, 16), dtype=torch.float4_e2m1fn_x2, device=dev)
+    b = torch.empty((2, 16, 24), dtype=torch.float8_e4m3fn, device=dev)
+    scale_a = torch.ones((2, 16), dtype=torch.float32, device=dev)
+    scale_b = torch.ones((2, 24), dtype=torch.float32, device=dev)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""scaled_grouped_mm(): expected the contraction dimension of self and mat2 to match, got 32 and 16""",
+    ):
+      torch._scaled_grouped_mm(
+          a, b, scale_a, scale_b, offs=None, out_dtype=torch.bfloat16
+      )
+
+    with fake_tensor.FakeTensorMode():
+      a_fake = torch.empty(
+          (2, 16, 16), dtype=torch.float4_e2m1fn_x2, device=dev
+      )
+      b_fake = torch.empty((2, 16, 24), dtype=torch.float8_e4m3fn, device=dev)
+      sa_fake = torch.empty((2, 16), dtype=torch.float32, device=dev)
+      sb_fake = torch.empty((2, 24), dtype=torch.float32, device=dev)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""scaled_grouped_mm(): expected the contraction dimension of self and mat2 to match, got 32 and 16""",
+      ):
+        torch._scaled_grouped_mm(
+            a_fake,
+            b_fake,
+            sa_fake,
+            sb_fake,
+            offs=None,
+            out_dtype=torch.bfloat16,
+        )
 
   @et.why_tpu_only(
       "GPU supports BlockWise1x32 (3) and BlockWise1x16 (2) scaling recipes."
