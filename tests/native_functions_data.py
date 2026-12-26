@@ -235,7 +235,6 @@ UNREGISTERED_OPS = frozenset([
     'linalg_matrix_sqrth',
     'linalg_polar.out',
     'log_normal_',
-    'logaddexp2.out',
     'lstm_mps_backward',
     'matmul_backward',  # No need to register as matmul is an optional op
     'max_pool2d_backward',
