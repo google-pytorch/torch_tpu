@@ -10805,16 +10805,16 @@ Supported combinations for non-constant padding:
       torch._grouped_mm(a, b, offs=offs)
 
   def test_grouped_mm_out_dtype_mismatch(self):
-    # 16-byte aligned bf16 strides so CUDA reaches its out_dtype check.
-    a = torch.randn(3, 8, device=et.device(), dtype=torch.bfloat16)
-    b = torch.randn(3, 8, 8, device=et.device(), dtype=torch.bfloat16)
+    # 32-byte aligned float32 strides so CUDA reaches its out_dtype check.
+    a = torch.randn(3, 8, device=et.device(), dtype=torch.float32)
+    b = torch.randn(3, 8, 8, device=et.device(), dtype=torch.float32)
     offs = torch.tensor([1, 2, 3], dtype=torch.int32, device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""grouped_mm(): expected out_dtype to match self dtype bfloat16, got float32""",
+        tpu="""grouped_mm(): expected out_dtype to match self dtype float32 or be float32 for float16/bfloat16 inputs, got bfloat16""",
         gpu="""Grouped gemm output dtype must match `mat_a` dtype""",
     ):
-      torch._grouped_mm(a, b, offs=offs, out_dtype=torch.float32)
+      torch._grouped_mm(a, b, offs=offs, out_dtype=torch.bfloat16)
 
   def test_grouped_mm_unsupported_dtype(self):
     a = torch.randn(3, 4, device=et.device(), dtype=torch.float64)
