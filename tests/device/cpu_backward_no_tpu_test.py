@@ -148,6 +148,18 @@ class CpuBackwardNoTpuTest(
   def test_tpu_runtime_init_fails_fast(self):
     self.assert_scenario_passes(self._tpu_runtime_init_scenario)
 
+  def _pinned_stream_no_tpu_scenario(self):
+    torch.tpu.Stream(device=0, pinned="dense")
+    self.assertFalse(tt_testing.pjrt_init_attempted())
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Needs a host without a TPU.
+        RuntimeError,
+        r"_set_core_pinning_mode\(\): no TPU device found: no TPU device node",
+    ):
+      torch.tpu.Stream(device=0, pinned="sparse")
+
+  def test_only_sparse_pinned_stream_needs_tpu_runtime(self):
+    self.assert_scenario_passes(self._pinned_stream_no_tpu_scenario)
+
   def _assert_tpu_runtime_unavailable(self):
     self.assertIn("no TPU device found: ", _get_tpu_runtime_error())
 
