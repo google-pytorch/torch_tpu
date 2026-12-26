@@ -176,6 +176,9 @@ torch_tpu_py_test(
         "nomsan",  # TODO(b/497035517): fix the test in msan mode.
         "notsan",  # TODO(b/497035517): fix the test in tsan mode.
         "ok-to-wait-for-v7x-in-presubmit",
+        # Needs TPU v7x's non-identity rank-to-device mapping
+        # ([0, 1, 4, 5, 6, 7, 2, 3]) so dropping a scan body's DeviceAssignment
+        # fails world and column all_gather order (single-core TPU v5e is identity).
         "requires-tpu-v7x:4",
     ],
     deps = [
@@ -239,6 +242,8 @@ torch_tpu_py_test(
         "nomsan",  # TODO(b/497035517): fix the test in msan mode.
         "notsan",  # TODO(b/497035517): fix the test in tsan mode.
         "ok-to-wait-for-v7x-in-presubmit",
+        # Needs TPU v7x SparseCore (simd_width=16, 2 SparseCores/device, 8 devices)
+        # and non-identity rank-to-device order to catch sharded lookup misordering.
         "requires-tpu-v7x:4",
     ],
     deps = [
@@ -651,6 +656,8 @@ torch_tpu_py_test(
         "nomsan",  # TODO(b/497035517): fix the test in msan mode.
         "notsan",  # TODO(b/497035517): fix the test in tsan mode.
         "ok-to-wait-for-v7x-in-presubmit",
+        # Needs TPU v7x's non-identity rank-to-device order to catch eager subgroup
+        # and unsorted-subgroup device-order bugs.
         "requires-tpu-v7x:4",
     ],
     deps = [
@@ -683,6 +690,8 @@ torch_tpu_py_test(
         "nomsan",  # TODO(b/497035517): fix the test in msan mode.
         "notsan",  # TODO(b/497035517): fix the test in tsan mode.
         "ok-to-wait-for-v7x-in-presubmit",
+        # Needs TPU v7x's non-identity rank-to-device order to verify compiled
+        # mixed-group DeviceAssignment resolution over distinct per-rank inputs.
         "requires-tpu-v7x:4",
     ],
     deps = [
@@ -739,6 +748,8 @@ torch_tpu_py_test(
         "nomsan",  # TODO(b/497035517): fix the test in msan mode.
         "notsan",  # TODO(b/497035517): fix the test in tsan mode.
         "ok-to-wait-for-v7x-in-presubmit",
+        # Needs 2-core-per-chip TPU v7x subslice vs non-subslice topology geometry
+        # and SparseCore (both absent on single-core TPU v5e).
         "requires-tpu-v7x:4",
     ],
     deps = [

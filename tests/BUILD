@@ -685,6 +685,7 @@ torch_tpu_py_test(
     ),
     data = _GPU_GOLDENS_GRAD_DATA,
     main = "ops_test.py",
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -725,6 +726,7 @@ torch_tpu_py_test(
     ),
     data = _GPU_GOLDENS_GRAD_DATA,
     main = "ops_test.py",
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -765,6 +767,7 @@ torch_tpu_py_test(
     ),
     data = _GPU_GOLDENS_GRAD_DATA,
     main = "ops_test.py",
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -804,6 +807,7 @@ torch_tpu_py_test(
     data = _GPU_GOLDENS_COMPILED_DATA,
     main = "ops_test.py",
     nopresubmit_oss = "This slow test is enabled in postsubmit and nightly.",
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -843,6 +847,7 @@ torch_tpu_py_test(
     ),
     data = _GPU_GOLDENS_DATA,
     main = "ops_test.py",
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -885,6 +890,7 @@ torch_tpu_py_test(
     main = "ops_test.py",
     # Skip this in OSS presubmit when it's overloaded.
     nopresubmit_oss = _WHEN_OSS_PRESUBMIT_OVERLOADED,
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -892,7 +898,6 @@ torch_tpu_py_test(
     shard_count = 35,
     tags = [
         "nosan",  # Rely on ops_test_grad for *san coverage.
-        "ok-to-wait-for-v6e-in-presubmit",
         "ops-test",  # Heavy ops test: see run_bazel_diff.py for details.
     ] + _OSS_GOLDEN_TAGS,
     deps = [
@@ -925,6 +930,7 @@ torch_tpu_py_test(
     main = "ops_test.py",
     # Skip this in OSS presubmit when it's overloaded.
     nopresubmit_oss = _WHEN_OSS_PRESUBMIT_OVERLOADED,
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -963,6 +969,7 @@ torch_tpu_py_test(
     main = "ops_test.py",
     # Skip this in OSS presubmit when it's overloaded.
     nopresubmit_oss = _WHEN_OSS_PRESUBMIT_OVERLOADED,
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -1001,6 +1008,7 @@ torch_tpu_py_test(
     main = "ops_test.py",
     # Skip this in OSS presubmit when it's overloaded.
     nopresubmit_oss = _WHEN_OSS_PRESUBMIT_OVERLOADED,
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -1038,6 +1046,7 @@ torch_tpu_py_test(
     env = {"TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS": "none"},
     main = "ops_test.py",
     nopresubmit_oss = _WHEN_OSS_PRESUBMIT_OVERLOADED,
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -1076,6 +1085,7 @@ torch_tpu_py_test(
     main = "ops_test.py",
     # Skip this in OSS presubmit when it's overloaded.
     nopresubmit_oss = _WHEN_OSS_PRESUBMIT_OVERLOADED,
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -1163,6 +1173,7 @@ torch_tpu_py_test(
     ],
     data = _GPU_GOLDENS_DATA,
     main = "ops_test.py",
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -1200,6 +1211,7 @@ torch_tpu_py_test(
     data = _GPU_GOLDENS_COMPILED_DATA,
     main = "ops_test.py",
     nopresubmit = "Dynamic compile tests are run in postsubmit to avoid overloading the presubmit.",
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -1241,6 +1253,7 @@ torch_tpu_py_test(
     data = _GPU_GOLDENS_GRAD_DATA,
     main = "ops_test.py",
     nopresubmit = "Dynamic compile grad tests are run in postsubmit to avoid overloading the presubmit.",
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -1789,6 +1802,7 @@ torch_tpu_py_test(
     timeout = "long",  # Needed for asan.
     srcs = ["ops_unit_test.py"],
     main = "ops_unit_test.py",
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -2892,6 +2906,7 @@ torch_tpu_py_test(
     srcs = ["dynamic_ops_test.py"],
     env = {"TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS": "all"},
     main = "dynamic_ops_test.py",
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -2918,6 +2933,7 @@ torch_tpu_py_test(
     srcs = ["ops_unit_test_static.py"],
     env = {"TORCH_TPU_INTERNAL_USE_UNBOUNDED_DYNAMIC_KERNELS": "none"},
     main = "ops_unit_test_static.py",
+    # Postsubmit TPU v6e hardware coverage alongside presubmit TPU v5e.
     run_on_accelerators = [
         "requires-tpu-v6e",
         "requires-tpu-v5lite",
@@ -3489,9 +3505,15 @@ torch_tpu_py_test(
     size = "medium",
     srcs = ["view_narrow_dtype_test.py"],
     main = "view_narrow_dtype_test.py",
-    run_on_accelerators = ["requires-tpu-v6e"],
+    run_on_accelerators = if_oss(
+        ["requires-tpu-v6e"],
+        None,
+    ),
     shard_count = 2,
-    tags = ["nofastbuild"],
+    tags = if_oss(
+        [],
+        ["requires-tpu-v5lite"],
+    ) + ["nofastbuild"],
     deps = [
         ":seed_test_utils",
         "//shims/absl_py/testing:absltest",
@@ -3709,6 +3731,8 @@ torch_tpu_py_test(
     name = "flash_attention_vmem_test",
     srcs = ["flash_attention_vmem_test.py"],
     main = "flash_attention_vmem_test.py",
+    # Run on both TPU v5e (128 MiB VMEM) and TPU v7x (64 MiB VMEM, 32 MiB scoped
+    # limit) to catch TPU v7x-specific Mosaic VMEM spills.
     run_on_accelerators = [
         "requires-tpu-v5lite",
         "requires-tpu-v7x",
