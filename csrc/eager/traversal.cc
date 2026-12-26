@@ -341,6 +341,12 @@ GraphKey Traversal::BuildGraphKey() const {
   // representation of the Traversal graph for the purposes of hashing.
   GraphSignature graph;
 
+  size_t execution_width = 0;
+  for (const SharedDeviceBufferList& node : execution_order()) {
+    execution_width = std::max(execution_width,
+                               node->deferred_op()->device_assignment().size());
+  }
+
   graph.SetCorePinningMode(core_pinning_mode_);
 
   absl::flat_hash_map<DeviceBufferRef, int> tensor_index_map;
@@ -381,9 +387,28 @@ GraphKey Traversal::BuildGraphKey() const {
           [](const auto& param) { return param.first == "device_assignment"; });
       if (!has_da) {
         cloned_param_keys = orig_param_keys.Clone();
+        absl::Span<const int64_t> device_assignment =
+            deferred_op.device_assignment();
+        const absl::Span<const int64_t> global_da =
+            deferred_op.global_device_assignment();
+        if (device_assignment.size() < execution_width &&
+            global_da.size() == execution_width &&
+            global_da.size() % device_assignment.size() == 0) {
+          // Tiled collectives emit every group of their global layout;
+          // the representative subgroup does not change that program.
+          for (size_t start = 0; start < global_da.size();
+               start += device_assignment.size()) {
+            if (std::equal(device_assignment.begin(), device_assignment.end(),
+                           global_da.begin() + start)) {
+              device_assignment =
+                  global_da.subspan(0, device_assignment.size());
+              break;
+            }
+          }
+        }
         ABSL_CHECK_OK(  // CRASH_OK
             cloned_param_keys->SetParam("device_assignment",
-                                        deferred_op.device_assignment()));
+                                        device_assignment));
         // A program that combines process groups tiles the op's collectives
         // over the groups of its layout.
         if (deferred_op.global_device_assignment() !=

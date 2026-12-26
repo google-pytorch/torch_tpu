@@ -66,6 +66,7 @@
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/FuncBuilder.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
+#include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 #include "xla/pjrt/pjrt_executable.h"
 
 namespace torch_tpu {
@@ -606,6 +607,99 @@ TEST_F(TraversalTest, DifferentDeviceAssignmentChangesCacheKey) {
   EXPECT_NE(key_a, key_b);
   EXPECT_NE(key_a, key_c);
   EXPECT_NE(key_b, key_c);
+}
+
+// Subgroups of a tiled layout produce the same executable and cache entry.
+TEST_F(TraversalTest, TiledGroupsShareCacheForIdenticalLoweredPrograms) {
+  const std::vector<int64_t> world = {0, 1, 2, 3};  // INT_VEC_OK
+  std::vector<CompilationCacheKey> keys;
+  std::vector<CompilationCacheKey> standalone_keys;
+  std::vector<std::vector<int64_t>> layouts;  // INT_VEC_OK
+  for (const auto& assignment :
+       {DeviceAssignment({0, 1}, world), DeviceAssignment({2, 3}, world),
+        DeviceAssignment({0, 2}, {0, 2, 1, 3}),
+        DeviceAssignment({1, 3}, {0, 2, 1, 3})}) {
+    TT_ASSERT_OK_AND_ASSIGN(
+        const DeviceBufferRef input,
+        DeviceBufferList::CreatePlaceholder({4}, mlir::ElementType::F32));
+    auto gather_builder = [](mlir::MlirBuilder& builder,
+                             absl::Span<mlir::MlirOp> inputs)
+        -> absl::StatusOr<DynamicMlirOpResults> {
+      auto group_type = mlir::RankedTensorType::get(
+          {1, 2}, mlir::IntegerType::get(&builder.getContext(), 64));
+      auto groups = mlir::DenseIntElementsAttr::get(
+          group_type, llvm::ArrayRef<int64_t>({0, 1}));
+      auto output_type = mlir::RankedTensorType::get(
+          {8}, mlir::Float32Type::get(&builder.getContext()));
+      auto results = mlir::stablehlo::AllGather(
+          builder, output_type, inputs[0], /*all_gather_dim=*/0, groups,
+          mlir::stablehlo::ChannelHandleAttr::get(&builder.getContext(), 1, 0),
+          /*use_global_device_ids=*/true);
+      return DynamicMlirOpResults(results.begin(), results.end());
+    };
+    TT_ASSERT_OK_AND_ASSIGN(auto gathered,
+                            DeviceBufferList::CreateDeferred(
+                                OpName::kDistributedAllGather, gather_builder,
+                                {input}, OpParamCacheKeys::Empty(), {shape_},
+                                OpSplitMode::kNone, {}, assignment));
+    TT_ASSERT_OK_AND_ASSIGN(
+        auto standalone,
+        Traversal::Create(gathered, {input.device_buffer_list().get()}));
+    standalone_keys.push_back(
+        standalone->GetCacheKey(compile_options_key_, {}, {}));
+    auto negate_builder = [](mlir::MlirBuilder& builder,
+                             absl::Span<mlir::MlirOp> inputs)
+        -> absl::StatusOr<DynamicMlirOpResults> {
+      return DynamicMlirOpResults{mlir::stablehlo::Neg(inputs[0])};
+    };
+    TT_ASSERT_OK_AND_ASSIGN(auto output,
+                            DeviceBufferList::CreateDeferred(
+                                OpName::kCustomKernel, negate_builder, gathered,
+                                OpParamCacheKeys::Empty(), {shape_},
+                                OpSplitMode::kNone, {}, world));
+    TT_ASSERT_OK_AND_ASSIGN(
+        auto traversal,
+        Traversal::Create(output, {input.device_buffer_list().get()}));
+    keys.push_back(traversal->GetCacheKey(compile_options_key_, {}, {}));
+    mlir::MLIRContext context;
+    mlir::DialectRegistry registry;
+    mlir::stablehlo::registerAllDialects(registry);
+    context.appendDialectRegistry(registry);
+    context.loadAllAvailableDialects();
+    TT_ASSERT_OK_AND_ASSIGN(auto module, traversal->BuildMlirModule(context));
+    CompilationSpec spec(std::make_unique<xla::CompileOptions>(),
+                         compile_options_key_);
+    const auto status = traversal->ApplyDeviceAssignmentToCompileSpec(spec);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto& exec_options =
+        spec.xla_compile_options->executable_build_options;
+    ASSERT_TRUE(exec_options.has_device_assignment());
+    ASSERT_EQ(exec_options.num_replicas(), 1);
+    ASSERT_EQ(exec_options.num_partitions(), world.size());
+    const auto& device_assignment = exec_options.device_assignment();
+    std::vector<int64_t> layout;  // INT_VEC_OK
+    module->walk([&](mlir::stablehlo::AllGatherOp op) {
+      auto groups =
+          mlir::cast<mlir::DenseIntElementsAttr>(op.getReplicaGroups());
+      for (const auto& value : groups.getValues<llvm::APInt>()) {
+        // Replica groups contain partition ordinals, not physical device IDs.
+        const int64_t partition = value.getSExtValue();
+        ASSERT_GE(partition, 0);
+        ASSERT_LT(partition, exec_options.num_partitions());
+        layout.push_back(device_assignment(0, partition));
+      }
+    });
+    layouts.push_back(std::move(layout));
+  }
+  EXPECT_THAT(layouts[0], testing::ElementsAre(0, 1, 2, 3));
+  EXPECT_EQ(layouts[0], layouts[1]);
+  EXPECT_THAT(layouts[2], testing::ElementsAre(0, 2, 1, 3));
+  EXPECT_EQ(layouts[2], layouts[3]);
+  EXPECT_EQ(keys[0], keys[1]);
+  EXPECT_EQ(keys[2], keys[3]);
+  EXPECT_NE(keys[0], keys[2]);
+  EXPECT_NE(standalone_keys[0], standalone_keys[1]);
+  EXPECT_NE(standalone_keys[2], standalone_keys[3]);
 }
 
 TEST_F(TraversalTest, ApplyDeviceAssignmentToCompileSpecUpdatesSpec) {
