@@ -1427,6 +1427,7 @@ oss_target(
     deps = [
         ":env_vars",
         ":environment",
+        ":error_utils",
         "//csrc/common:oss_test_main",
         "//csrc/distributed/slicebuilder:discovery",
         "@com_google_absl//absl/log:absl_check",

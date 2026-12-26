@@ -28,7 +28,6 @@
 #include "ATen/detail/PrivateUse1HooksInterface.h"
 #include "ATen/ops/empty.h"
 #include "absl/base/no_destructor.h"
-#include "absl/base/nullability.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/time/time.h"
@@ -67,7 +66,6 @@
 #include "torch/headeronly/core/DeviceType.h"
 #include "torch/headeronly/core/ScalarType.h"
 #include "torch/headeronly/macros/Export.h"
-#include "xla/pjrt/pjrt_client.h"
 
 namespace torch_tpu {
 namespace {
@@ -94,28 +92,26 @@ void ValidateDeviceIndex(c10::DeviceIndex device_index) {
       << "device index " << static_cast<int>(device_index)
       << " is out of bounds of the maximum device count " << kMaxDevices;
 
-  const absl::StatusOr<xla::PjRtClient* absl_nonnull> pjrt_client_or =
-      PjrtBackend::GetInstance().GetClient();
-  if (!pjrt_client_or.ok()) {
+  const absl::StatusOr<int> addressable_device_count =
+      PjrtBackend::GetInstance().GetAddressableDeviceCount();
+  if (!addressable_device_count.ok()) {
     // Stay quiet on hosts without TPU device nodes, where this is expected,
     // e.g. when tracing with fake TPU tensors.
     if (PjrtBackend::GetInstance().IsTpuReachable()) {
       TT_WARN(WarningCategory::kTorchTpu,
               "PJRT client not available, using TPU device index ",
               static_cast<int>(device_index),
-              " unchecked: ", pjrt_client_or.status().ToString());
+              " unchecked: ", addressable_device_count.status().ToString());
     }
     return;
   }
 
-  const int addressable_device_count =
-      (*pjrt_client_or)->addressable_device_count();
   TT_CHECK_THROW(
-      device_index < static_cast<c10::DeviceIndex>(addressable_device_count),
+      device_index < static_cast<c10::DeviceIndex>(*addressable_device_count),
       error::kInvalidArgument)
       << "device index " << static_cast<int>(device_index)
       << " is out of bounds of the number of addressable devices "
-      << addressable_device_count
+      << *addressable_device_count
       << (IsVisibleDeviceIndex(device_index)
               ? ". Using a visible TPU device other than the ones this process "
                 "uses is not supported yet"
@@ -351,19 +347,18 @@ c10::DeviceIndex TpuDeviceGuardImpl::deviceCount() const noexcept {
   // - Before initialization, Python's device_count() counts TPUs by PCI device
   //   ID, so it can disagree with this for TPUs whose IDs are not yet listed.
   // This method is noexcept, so initialization errors cannot be thrown.
-  const absl::StatusOr<xla::PjRtClient* absl_nonnull> pjrt_client_or =
-      PjrtBackend::GetInstance().GetClient();
-  if (!pjrt_client_or.ok()) {
+  const absl::StatusOr<int> addressable_device_count =
+      PjrtBackend::GetInstance().GetAddressableDeviceCount();
+  if (!addressable_device_count.ok()) {
     // Stay quiet on hosts without TPU device nodes, where this is expected.
     if (PjrtBackend::GetInstance().IsTpuReachable()) {
       ABSL_LOG_FIRST_N(WARNING, 1)
           << "TpuDeviceGuardImpl::deviceCount: PjRt backend unavailable: "
-          << pjrt_client_or.status();
+          << addressable_device_count.status();
     }
     return 0;
   }
-  return static_cast<c10::DeviceIndex>(
-      (*pjrt_client_or)->addressable_device_count());
+  return static_cast<c10::DeviceIndex>(*addressable_device_count);
 }
 
 c10::Stream TpuDeviceGuardImpl::GetDefaultStream(c10::Device d) const {

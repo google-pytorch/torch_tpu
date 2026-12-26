@@ -90,7 +90,7 @@ csrc/common/const_tensor.cc: {total: 10, infeasible: 10}
 csrc/common/discovery.cc: {total: 1, infeasible: 1}
 csrc/common/dtype.cc: {total: 6, infeasible: 4}
 csrc/common/dynamism_utils.cc: {total: 1, infeasible: 1}
-csrc/common/environment.cc: {total: 2, infeasible: 2}
+csrc/common/environment.cc: {total: 3, infeasible: 3}
 csrc/common/error_utils.cc: {total: 9, infeasible: 4}
 csrc/common/error_utils.h: {total: 2, infeasible: 2}
 csrc/common/excess_precision.cc: {total: 1, infeasible: 0}

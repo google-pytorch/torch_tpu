@@ -28,8 +28,10 @@
 
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "csrc/common/env_vars.h"
+#include "csrc/common/error_utils.h"
 #include "csrc/distributed/slicebuilder/discovery.h"
 #include "gtest/gtest.h"
 
@@ -658,12 +660,16 @@ TEST(EnvironmentDeathTest,
 }
 
 TEST(EnvironmentDeathTest, InitSingleDevEnv_SetsBoundsForAllSupportedTpuSpecs) {
-  for (std::string_view device_id : {"0x0062", "0x0063", "0x006f", "0x007c"}) {
+  for (std::string_view device_id :
+       {"0x0062", "0x0063", "0x006f", "0x007c", "0x0076", "0x0083"}) {
     ScopedFakePciDir pci;
     pci.AddTpuDevice("0000:00:04.0", device_id);
     EXPECT_EXIT(
         {
+          unsetenv(kTpuVisibleDevicesEnvVar);
           ABSL_CHECK_OK(InitializeSingleDeviceEnvironment(pci.path()));
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleDevicesEnvVar), "0");
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleChipsEnvVar), "0");
           ABSL_CHECK_STREQ(std::getenv(kTpuHostBoundsEnvVar), "1,1,1");
           ABSL_CHECK_STREQ(std::getenv(kTpuChipsPerHostBoundsEnvVar), "1,1,1");
           ABSL_CHECK_STREQ(std::getenv(kTpuProcessBoundsEnvVar), "1,1,1");
@@ -674,18 +680,156 @@ TEST(EnvironmentDeathTest, InitSingleDevEnv_SetsBoundsForAllSupportedTpuSpecs) {
         ExitedWithCode(0), "")
         << device_id;
   }
-  for (std::string_view device_id : {"0x0076", "0x0083"}) {
+}
+
+TEST(EnvironmentDeathTest,
+     InitSingleDevEnv_MapsEvenDevicesToChipIndicesOnMultiDeviceChips) {
+  ScopedFakePciDir pci;
+  pci.AddTpuDevice("0000:00:04.0", "0x0076");
+  struct Case {
+    const char* input_device;
+    const char* expected_device;
+    const char* expected_chip;
+  };
+  for (const Case& tc :
+       {Case{nullptr, "0", "0"}, Case{"0", "0", "0"}, Case{"2", "2", "1"},
+        Case{"4", "4", "2"}, Case{"6", "6", "3"}}) {
+    EXPECT_EXIT(
+        {
+          setenv(kTpuVisibleChipsEnvVar, "99", 1);
+          if (tc.input_device == nullptr) {
+            unsetenv(kTpuVisibleDevicesEnvVar);
+          } else {
+            setenv(kTpuVisibleDevicesEnvVar, tc.input_device, 1);
+          }
+          ABSL_CHECK_OK(InitializeSingleDeviceEnvironment(pci.path()));
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleDevicesEnvVar),
+                           tc.expected_device);
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleChipsEnvVar),
+                           tc.expected_chip);
+          ABSL_CHECK_STREQ(std::getenv(kTpuHostBoundsEnvVar), "1,1,1");
+          ABSL_CHECK_STREQ(std::getenv(kTpuChipsPerHostBoundsEnvVar), "1,1,1");
+          ABSL_CHECK_STREQ(std::getenv(kTpuProcessBoundsEnvVar), "1,1,1");
+          ABSL_CHECK_STREQ(std::getenv(kTpuChipsPerProcessBoundsEnvVar),
+                           "1,1,1");
+          _exit(0);
+        },
+        ExitedWithCode(0), "")
+        << (tc.input_device != nullptr ? tc.input_device : "<unset>");
+  }
+}
+
+TEST(EnvironmentDeathTest,
+     InitSingleDevEnv_IsIdempotentAcrossRepeatedInitOnMultiDeviceChips) {
+  ScopedFakePciDir pci;
+  pci.AddTpuDevice("0000:00:04.0", "0x0076");
+  struct Case {
+    const char* input_device;
+    const char* expected_chip;
+  };
+  for (const Case& tc : {Case{"2", "1"}, Case{"4", "2"}}) {
+    EXPECT_EXIT(
+        {
+          setenv(kTpuVisibleDevicesEnvVar, tc.input_device, 1);
+          setenv(kTpuVisibleChipsEnvVar, "99", 1);
+          ABSL_CHECK_OK(InitializeSingleDeviceEnvironment(pci.path()));
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleDevicesEnvVar),
+                           tc.input_device);
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleChipsEnvVar),
+                           tc.expected_chip);
+          ABSL_CHECK_OK(InitializeSingleDeviceEnvironment(pci.path()));
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleDevicesEnvVar),
+                           tc.input_device);
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleChipsEnvVar),
+                           tc.expected_chip);
+          _exit(0);
+        },
+        ExitedWithCode(0), "")
+        << tc.input_device;
+  }
+}
+
+TEST(EnvironmentDeathTest,
+     InitSingleDevEnv_RejectsOddDeviceIndexOnMultiDeviceChips) {
+  ScopedFakePciDir pci;
+  pci.AddTpuDevice("0000:00:04.0", "0x0076");
+  for (const char* const odd_device : {"1", "3"}) {
+    EXPECT_EXIT(
+        {
+          setenv(kTpuVisibleDevicesEnvVar, odd_device, 1);
+          setenv(kTpuVisibleChipsEnvVar, "99", 1);
+          setenv(kTpuHostBoundsEnvVar, "2,2,1", 1);
+          setenv(kTpuChipsPerHostBoundsEnvVar, "2,2,1", 1);
+          setenv(kTpuProcessBoundsEnvVar, "2,2,1", 1);
+          setenv(kTpuChipsPerProcessBoundsEnvVar, "2,2,1", 1);
+          unsetenv(kAllowMultipleLibtpuLoadEnvVar);
+          setenv(kTorchTpuInternalCheckErrorFormatEnvVar, "1", 1);
+          const absl::Status status =
+              InitializeSingleDeviceEnvironment(pci.path());
+          ABSL_CHECK(absl::IsInvalidArgument(status)) << status;
+          MaybeCheckErrorMessageFormatOrDie(status.message(), __FILE__,
+                                            __LINE__, __func__);
+          ABSL_CHECK(absl::StrContains(status.message(), "multiple of 2"))
+              << status.message();
+          ABSL_CHECK(absl::StrContains(status.message(), "1,1,1,2"))
+              << status.message();
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleDevicesEnvVar), odd_device);
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleChipsEnvVar), "99");
+          ABSL_CHECK_STREQ(std::getenv(kTpuHostBoundsEnvVar), "2,2,1");
+          ABSL_CHECK_STREQ(std::getenv(kTpuChipsPerHostBoundsEnvVar), "2,2,1");
+          ABSL_CHECK_STREQ(std::getenv(kTpuProcessBoundsEnvVar), "2,2,1");
+          ABSL_CHECK_STREQ(std::getenv(kTpuChipsPerProcessBoundsEnvVar),
+                           "2,2,1");
+          ABSL_CHECK_EQ(std::getenv(kAllowMultipleLibtpuLoadEnvVar), nullptr);
+          _exit(0);
+        },
+        ExitedWithCode(0), "")
+        << odd_device;
+  }
+}
+
+TEST(
+    EnvironmentDeathTest,
+    InitSingleDevEnv_FallsBackOnMalformedOrMultiDeviceInputOnMultiDeviceChips) {
+  ScopedFakePciDir pci;
+  pci.AddTpuDevice("0000:00:04.0", "0x0076");
+  for (const char* const bad_input : {"-1", "1,2", "abc", "2147483648"}) {
+    EXPECT_EXIT(
+        {
+          setenv(kTpuVisibleDevicesEnvVar, bad_input, 1);
+          setenv(kTpuVisibleChipsEnvVar, "99", 1);
+          ABSL_CHECK_OK(InitializeSingleDeviceEnvironment(pci.path()));
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleDevicesEnvVar), "0");
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleChipsEnvVar), "0");
+          ABSL_CHECK_STREQ(std::getenv(kTpuHostBoundsEnvVar), "1,1,1");
+          ABSL_CHECK_STREQ(std::getenv(kTpuChipsPerHostBoundsEnvVar), "1,1,1");
+          ABSL_CHECK_STREQ(std::getenv(kTpuProcessBoundsEnvVar), "1,1,1");
+          ABSL_CHECK_STREQ(std::getenv(kTpuChipsPerProcessBoundsEnvVar),
+                           "1,1,1");
+          _exit(0);
+        },
+        ExitedWithCode(0), "")
+        << bad_input;
+  }
+}
+
+TEST(EnvironmentDeathTest,
+     InitSingleDevEnv_KeepsOddDeviceIndexOnSingleCoreChips) {
+  for (std::string_view device_id : {"0x0063", "0x006f"}) {
     ScopedFakePciDir pci;
     pci.AddTpuDevice("0000:00:04.0", device_id);
     EXPECT_EXIT(
         {
+          setenv(kTpuVisibleDevicesEnvVar, "3", 1);
+          setenv(kTpuVisibleChipsEnvVar, "99", 1);
           ABSL_CHECK_OK(InitializeSingleDeviceEnvironment(pci.path()));
-          ABSL_CHECK_STREQ(std::getenv(kTpuHostBoundsEnvVar), "1,1,1,1");
-          ABSL_CHECK_STREQ(std::getenv(kTpuChipsPerHostBoundsEnvVar),
-                           "1,1,1,1");
-          ABSL_CHECK_STREQ(std::getenv(kTpuProcessBoundsEnvVar), "1,1,1,1");
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleDevicesEnvVar), "3");
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleChipsEnvVar), "3");
+          ABSL_CHECK_STREQ(std::getenv(kTpuHostBoundsEnvVar), "1,1,1");
+          ABSL_CHECK_STREQ(std::getenv(kTpuChipsPerHostBoundsEnvVar), "1,1,1");
+          ABSL_CHECK_STREQ(std::getenv(kTpuProcessBoundsEnvVar), "1,1,1");
           ABSL_CHECK_STREQ(std::getenv(kTpuChipsPerProcessBoundsEnvVar),
-                           "1,1,1,1");
+                           "1,1,1");
           _exit(0);
         },
         ExitedWithCode(0), "")
