@@ -4231,7 +4231,13 @@ class TestOps(op_testing.OpInfoTestBase):
     self.do_test_op("resolve_neg")
 
   def test_roll(self):
-    self.do_test_op("roll")
+    self.do_test_op(
+        "roll",
+        # Bounded dynamism tests one sample, so skip the ones that don't shift.
+        skip_if=lambda _, op_input: (
+            op_testing._CHECK_DYNAMISM.value and op_input.args[0] == 0
+        ),
+    )
 
   def test_round(self):
     self.do_test_op(
