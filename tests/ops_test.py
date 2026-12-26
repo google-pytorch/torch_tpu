@@ -2438,6 +2438,9 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_erf(self):
     self.do_test_op("erf")
 
+  def test_erfc(self):
+    self.do_test_op("erfc")
+
   def test_erfinv(self):
     self.do_test_op("erfinv")
 
@@ -5325,10 +5328,6 @@ class TestOps(op_testing.OpInfoTestBase):
   @op_testing.unimplemented_on_tpu
   def test_empty_permuted(self):
     self.do_test_op("empty_permuted")
-
-  @op_testing.unimplemented_on_tpu
-  def test_erfc(self):
-    self.do_test_op("erfc")
 
   @op_testing.unimplemented_on_tpu
   def test_expand_as(self):

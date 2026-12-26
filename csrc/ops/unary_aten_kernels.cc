@@ -302,6 +302,26 @@ at::Tensor& AtenErfInvOut(const at::Tensor& self, at::Tensor& out) {
   });
 }
 
+at::Tensor& AtenErfcOut(const at::Tensor& self, at::Tensor& out) {
+  TT_KERNEL(OpName::kErfcOut, param_keys, (self, out), {
+    TT_THROW_IF_ERROR(ValidateNotComplex(self, /*arg_name=*/"self"));
+    const c10::ScalarType out_scalar_type = InferOutputDtype(self);
+    if (!IsFloatingPoint(self)) {
+      TT_THROW_IF_ERROR(param_keys.SetParam("default_dtype", out_scalar_type));
+    }
+    TT_ASSIGN_OR_THROW(const mlir::ElementType out_dtype,
+                       ConvertTo<mlir::ElementType>(out_scalar_type));
+    MlirUnaryOpBuilder op_builder =
+        [out_dtype](mlir::MlirOp input) -> absl::StatusOr<mlir::MlirOp> {
+      return BuildErfcShlo(input, out_dtype);
+    };
+    TT_THROW_IF_ERROR(UnaryOpOut(self, out, std::move(op_builder),
+                                 {.op_param_cache_keys = std::move(param_keys),
+                                  .out_dtype = out_dtype}));
+    return out;
+  });
+}
+
 at::Tensor& AtenLgammaOut(const at::Tensor& self, at::Tensor& out) {
   TT_KERNEL(OpName::kLgammaOut, param_keys, (self, out), {
     TT_THROW_IF_ERROR(ValidateNotComplex(self, /*arg_name=*/"self"));

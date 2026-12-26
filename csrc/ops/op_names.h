@@ -225,6 +225,7 @@ enum class OpName {
   kEqual,
   kErfInvOut,
   kErfOut,
+  kErfcOut,
   kExp2Out,
   kExpM1Out,
   kExpOut,
@@ -1354,6 +1355,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "erfinv.out";
     case OpName::kErfOut:
       return "erf.out";
+    case OpName::kErfcOut:
+      return "erfc.out";
     case OpName::kExp2Out:
       return "exp2.out";
     case OpName::kExpM1Out:
