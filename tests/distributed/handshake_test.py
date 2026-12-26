@@ -15,12 +15,9 @@
 """Tests for distributed handshake protocol using PyZMQ and asyncio."""
 
 import asyncio
-from collections.abc import Callable
 import os
 import select
 import threading
-import time
-from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
@@ -28,7 +25,6 @@ from absl.testing import parameterized
 import portpicker
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from torch.testing._internal.distributed import fake_pg
 from torch_tpu._internal import env
 from torch_tpu._internal.distributed import handshake
 from torch_tpu._internal.distributed import handshake_messages
@@ -40,7 +36,6 @@ import zmq.utils.monitor
 
 _LoopRunner = handshake._LoopRunner
 
-_CollectiveHandshakeConsensus = handshake._CollectiveHandshakeConsensus
 _CollectiveHandshakeRequestZMQEnvelope = (
     handshake._CollectiveHandshakeRequestZMQEnvelope
 )
@@ -632,95 +627,6 @@ class GetHandshakeTimeoutMsTest(seed_test_utils.RepeatableTest):
       self.assertEqual(_get_handshake_timeout_s(), 5)
 
 
-class CollectiveHandshakeConsensusTest(seed_test_utils.RepeatableTest):
-  """Unit tests for _CollectiveHandshakeConsensus request queuing and gathering."""
-
-  def test_put_and_get_first_request(self) -> None:
-    async def _test() -> None:
-      consensus = _CollectiveHandshakeConsensus(num_queues=4)
-      msg = _make_request(rank=2)
-      envelope = _CollectiveHandshakeRequestZMQEnvelope(
-          client_id=b"client_2", request=msg
-      )
-      await consensus.put_request(2, envelope)
-      result = await consensus.get_first_request()
-      self.assertEqual(result, envelope)
-
-    asyncio.run(_test())
-
-  def test_get_from_ranks(self) -> None:
-    async def _test() -> None:
-      consensus = _CollectiveHandshakeConsensus(num_queues=4)
-      msg1 = _make_request(rank=1, fingerprint="fp1")
-      msg3 = _make_request(rank=3, fingerprint="fp3")
-      env1 = _CollectiveHandshakeRequestZMQEnvelope(
-          client_id=b"c1", request=msg1
-      )
-      env3 = _CollectiveHandshakeRequestZMQEnvelope(
-          client_id=b"c3", request=msg3
-      )
-
-      await consensus.put_request(1, env1)
-      await consensus.put_request(3, env3)
-
-      results = await consensus.get_from_ranks([1, 3])
-      self.assertEqual(results, [env1, env3])
-
-    asyncio.run(_test())
-
-  def test_get_from_ranks_order(self) -> None:
-    async def _test() -> None:
-      consensus = _CollectiveHandshakeConsensus(num_queues=4)
-      env0 = _CollectiveHandshakeRequestZMQEnvelope(
-          client_id=b"c0", request=_make_request(rank=0)
-      )
-      env1 = _CollectiveHandshakeRequestZMQEnvelope(
-          client_id=b"c1", request=_make_request(rank=1)
-      )
-      env2 = _CollectiveHandshakeRequestZMQEnvelope(
-          client_id=b"c2", request=_make_request(rank=2)
-      )
-      env3 = _CollectiveHandshakeRequestZMQEnvelope(
-          client_id=b"c3", request=_make_request(rank=3)
-      )
-      await consensus.put_request(0, env0)
-      await consensus.put_request(1, env1)
-      await consensus.put_request(2, env2)
-      await consensus.put_request(3, env3)
-
-      results = await consensus.get_from_ranks([3, 1, 0])
-      self.assertEqual(results, [env3, env1, env0])
-
-    asyncio.run(_test())
-
-  def test_get_from_ranks_empty(self) -> None:
-    async def _test() -> None:
-      consensus = _CollectiveHandshakeConsensus(num_queues=4)
-      results = await consensus.get_from_ranks([])
-      self.assertEqual(results, [])
-
-    asyncio.run(_test())
-
-  def test_concurrent_put_and_get(self) -> None:
-    async def _test() -> None:
-      consensus = _CollectiveHandshakeConsensus(num_queues=4)
-      msg = _make_request(rank=1, fingerprint="fp_delayed")
-      env = _CollectiveHandshakeRequestZMQEnvelope(
-          client_id=b"c_delayed", request=msg
-      )
-
-      async def _delayed_put() -> None:
-        await asyncio.sleep(0.01)
-        await consensus.put_request(1, env)
-
-      task = asyncio.create_task(_delayed_put())
-      result = await consensus.get_first_request()
-      self.assertEqual(result, env)
-      await task
-
-    asyncio.run(_test())
-
-
 class GetValidatedHandshakePortTest(seed_test_utils.RepeatableTest):
   """Unit tests for _get_validated_port."""
 
@@ -1064,6 +970,29 @@ class HandshakeServerClientBackendTest(seed_test_utils.RepeatableTest):
       server.close()
       loop.close()
 
+  def test_pending_group_does_not_block_another_group(self) -> None:
+    port = portpicker.pick_unused_port()
+    server = _HandshakeServer(current_rank=0, port=port, world_size=4)
+    clients = {}
+    for rank in (1, 2, 3):
+      client = _ZMQClient(
+          port=port, routing_id=f"client-{rank}".encode(), recv_timeout_s=5
+      )
+      self.addCleanup(client.close)
+      clients[rank] = client
+
+    server.send(_make_request(rank=0, participating_ranks=[0, 1]))
+    for rank in (2, 3):
+      clients[rank].send(_make_request(rank=rank, participating_ranks=[2, 3]))
+    self.assertTrue(clients[2].recv().success)
+    self.assertTrue(clients[3].recv().success)
+
+    clients[1].send(
+        _make_request(rank=1, participating_ranks=[0, 1], fingerprint="other")
+    )
+    self.assertFalse(clients[1].recv().success)
+    self.assertFalse(server.recv().success)
+
   def test_handshake_server_replies_to_remote_ranks_before_coordinator(
       self,
   ) -> None:
@@ -1087,8 +1016,6 @@ class HandshakeServerClientBackendTest(seed_test_utils.RepeatableTest):
           server, "_reply_to_rank", side_effect=record_reply_to_rank
       ):
         participating_ranks = [0, 1, 2]
-        # Coordinator rank submits first so self._current_rank is the first key
-        # in received_msgs.
         server.send(
             _make_request(rank=0, participating_ranks=participating_ranks)
         )
@@ -1103,40 +1030,12 @@ class HandshakeServerClientBackendTest(seed_test_utils.RepeatableTest):
         self.assertTrue(client1.recv().success)
         self.assertTrue(client2.recv().success)
 
-      self.assertEqual(replied_ranks, [1, 2, 0])
+      self.assertCountEqual(replied_ranks[:-1], [1, 2])
+      self.assertEqual(replied_ranks[-1], 0)
     finally:
       client1.close()
       client2.close()
       server.close()
-
-
-def test_wrapper(
-    target_fn: Callable[..., Any], *args: Any, **kwargs: Any
-) -> Any:
-  """Wrapper for distributed test worker functions.
-
-  Initializes the PyTorch process group before invoking target_fn and tears it
-  down afterwards.
-
-  Args:
-    target_fn: Target worker function to invoke.
-    *args: Positional arguments for `target_fn`.
-    **kwargs: Keyword arguments for `target_fn`.
-
-  Returns:
-    Result of calling `target_fn(*args, **kwargs)`.
-  """
-  dist.init_process_group(
-      backend="fake",
-      store=fake_pg.FakeStore(),
-      rank=int(os.environ.get("RANK", "0")),
-      world_size=int(os.environ.get("WORLD_SIZE", "1")),
-  )
-  try:
-    return target_fn(*args, **kwargs)
-  finally:
-    if dist.is_initialized():
-      dist.destroy_process_group()
 
 
 def _run_handshake_request_matching(coordinator_rank: int) -> None:
@@ -1192,7 +1091,7 @@ def _run_multiple_consecutive_submissions(coordinator_rank: int) -> None:
         participating_ranks=list(range(world_size)),
         fingerprint=f"step_{step}_match",
         num_collectives_in_graph=2,
-        collective_count_before=step * 2,
+        collective_count_before=step * 3,
     )
     assert hs.submit(msg_match)
 
@@ -1202,7 +1101,7 @@ def _run_multiple_consecutive_submissions(coordinator_rank: int) -> None:
         participating_ranks=list(range(world_size)),
         fingerprint=f"step_{step}_rank_{rank}",
         num_collectives_in_graph=1,
-        collective_count_before=(step + 1) * 2,
+        collective_count_before=step * 3 + 2,
     )
     assert not hs.submit(msg_mismatch)
 
@@ -1225,30 +1124,11 @@ def _run_handshake_with_initialized_process_group(
 
 
 def _run_subset_handshake_without_coordinator(coordinator_rank: int) -> None:
-  """Worker function testing subset handshake raises RuntimeError."""
-  rank = int(os.environ["RANK"])
-  Handshake._reset_instances()
-
+  """Runs a subgroup handshake while the coordinator only serves requests."""
+  rank = dist.get_rank()
   hs = Handshake(coordinator_rank=coordinator_rank)
-  # Ranks 1, 2, 3 participate (subset of world_size 4), coordinator rank 0 does
-  # not call submit().
   if rank != coordinator_rank:
-    msg = _make_request(
-        rank=rank,
-        participating_ranks=[1, 2, 3],
-        fingerprint="subset_fingerprint_456",
-        num_collectives_in_graph=2,
-        collective_count_before=0,
-    )
-    try:
-      hs.submit(msg)
-      assert (
-          False
-      ), f"Rank {rank} expected RuntimeError for subgroup communication"
-    except RuntimeError as e:
-      assert "do not support subgroup communication" in str(e)
-  else:
-    time.sleep(2)
+    assert hs.submit(_make_request(rank=rank, participating_ranks=[1, 2, 3]))
 
 
 def _run_mismatched_frame_count() -> None:
@@ -1456,8 +1336,8 @@ class HandshakeTest(seed_test_utils.RepeatableTest):
             ),
         },
     ):
-      distributed_utils.dist_run(
-          4, test_wrapper, _run_handshake_request_matching, coordinator_rank
+      distributed_utils.gloo_run(
+          4, _run_handshake_request_matching, coordinator_rank
       )
 
   @parameterized.parameters(0, 1)
@@ -1472,8 +1352,8 @@ class HandshakeTest(seed_test_utils.RepeatableTest):
             ),
         },
     ):
-      distributed_utils.dist_run(
-          4, test_wrapper, _run_handshake_request_mismatching, coordinator_rank
+      distributed_utils.gloo_run(
+          4, _run_handshake_request_mismatching, coordinator_rank
       )
 
   def test_multiple_consecutive_submissions(self) -> None:
@@ -1487,9 +1367,7 @@ class HandshakeTest(seed_test_utils.RepeatableTest):
             ),
         },
     ):
-      distributed_utils.dist_run(
-          3, test_wrapper, _run_multiple_consecutive_submissions, 0
-      )
+      distributed_utils.gloo_run(3, _run_multiple_consecutive_submissions, 0)
 
   def test_handshake_with_initialized_process_group(self) -> None:
     with mock.patch.dict(
@@ -1502,8 +1380,8 @@ class HandshakeTest(seed_test_utils.RepeatableTest):
             ),
         },
     ):
-      distributed_utils.dist_run(
-          3, test_wrapper, _run_handshake_with_initialized_process_group, 0
+      distributed_utils.gloo_run(
+          3, _run_handshake_with_initialized_process_group, 0
       )
 
   def test_subset_handshake_without_coordinator(self) -> None:
@@ -1517,8 +1395,8 @@ class HandshakeTest(seed_test_utils.RepeatableTest):
             ),
         },
     ):
-      distributed_utils.dist_run(
-          4, test_wrapper, _run_subset_handshake_without_coordinator, 0
+      distributed_utils.gloo_run(
+          4, _run_subset_handshake_without_coordinator, 0
       )
 
   def test_mismatched_frame_count(self) -> None:
@@ -1533,7 +1411,7 @@ class HandshakeTest(seed_test_utils.RepeatableTest):
             ),
         },
     ):
-      distributed_utils.dist_run(8, test_wrapper, _run_mismatched_frame_count)
+      distributed_utils.gloo_run(8, _run_mismatched_frame_count)
 
   def test_mismatched_multi_frame_count_exhaustion(self) -> None:
     """Tests that multi-frame count mismatch across ranks is exhausted cleanly before a subsequent matching step."""
@@ -1547,8 +1425,8 @@ class HandshakeTest(seed_test_utils.RepeatableTest):
             ),
         },
     ):
-      distributed_utils.dist_run(
-          8, test_wrapper, _run_mismatched_multi_frame_count_exhaustion
+      distributed_utils.gloo_run(
+          8, _run_mismatched_multi_frame_count_exhaustion
       )
 
   def test_target_count_increases_during_exhaustion(self) -> None:
@@ -1563,8 +1441,8 @@ class HandshakeTest(seed_test_utils.RepeatableTest):
             ),
         },
     ):
-      distributed_utils.dist_run(
-          4, test_wrapper, _run_target_count_increases_during_exhaustion
+      distributed_utils.gloo_run(
+          4, _run_target_count_increases_during_exhaustion
       )
 
 

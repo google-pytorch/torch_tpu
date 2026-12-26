@@ -36,10 +36,6 @@ import zmq
 _ExpectedHandshakeClaim = handshake_consensus._ExpectedHandshakeClaim
 _PendingClusterPart = handshake_consensus._PendingClusterPart
 _ProcessGroupState = handshake_consensus._ProcessGroupState
-_CollectiveHandshakeConsensus = handshake._CollectiveHandshakeConsensus
-_CollectiveHandshakeRequestZMQEnvelope = (
-    handshake._CollectiveHandshakeRequestZMQEnvelope
-)
 _ZMQClient = handshake._ZMQClient
 _ZMQServer = handshake._ZMQServer
 Handshake = handshake.Handshake
@@ -242,50 +238,6 @@ class GetHandshakeTimeoutMsTest(seed_test_utils.RepeatableTest):
           "TORCH_TPU_INTERNAL_HANDSHAKE_TIMEOUT_S must be non-negative",
       ):
         _get_handshake_timeout_s()
-
-
-class CollectiveHandshakeConsensusTest(seed_test_utils.RepeatableTest):
-  """Unit tests for _CollectiveHandshakeConsensus error handling."""
-
-  def test_invalid_num_queues(self) -> None:
-    with self.assertRaisesRegex(
-        ValueError, "num_queues must be strictly positive"
-    ):
-      _CollectiveHandshakeConsensus(num_queues=0)
-    with self.assertRaisesRegex(
-        ValueError, "num_queues must be strictly positive"
-    ):
-      _CollectiveHandshakeConsensus(num_queues=-1)
-
-  def test_invalid_put_request_rank(self) -> None:
-    async def _test() -> None:
-      consensus = _CollectiveHandshakeConsensus(num_queues=4)
-      msg = _make_request(rank=0)
-      env = _CollectiveHandshakeRequestZMQEnvelope(client_id=b"c", request=msg)
-      with self.assertRaisesRegex(ValueError, r"rank \(-1\) must be in range"):
-        await consensus.put_request(-1, env)
-      with self.assertRaisesRegex(ValueError, r"rank \(4\) must be in range"):
-        await consensus.put_request(4, env)
-
-    asyncio.run(_test())
-
-  def test_invalid_get_from_ranks(self) -> None:
-    async def _test() -> None:
-      consensus = _CollectiveHandshakeConsensus(num_queues=4)
-      with self.assertRaisesRegex(
-          ValueError, "ranks must not contain duplicates"
-      ):
-        await consensus.get_from_ranks([0, 1, 0])
-      with self.assertRaisesRegex(
-          ValueError, r"rank \(-1\) in ranks must be in range"
-      ):
-        await consensus.get_from_ranks([-1, 0])
-      with self.assertRaisesRegex(
-          ValueError, r"rank \(4\) in ranks must be in range"
-      ):
-        await consensus.get_from_ranks([0, 4])
-
-    asyncio.run(_test())
 
 
 class HandshakeConsensusSubmitTest(seed_test_utils.RepeatableTest):
@@ -528,7 +480,15 @@ class HandshakeServerTest(seed_test_utils.RepeatableTest):
   def test_drops_invalid_request_and_keeps_serving(
       self, payload: bytes
   ) -> None:
-    """Tests that an invalid request is dropped without killing server loops."""
+    """Tests that the server drops invalid requests in debug mode."""
+    self.enter_context(
+        mock.patch.object(
+            handshake_messages,
+            "is_torch_tpu_debug_mode",
+            autospec=True,
+            return_value=True,
+        )
+    )
     port = portpicker.pick_unused_port()
     server = handshake._HandshakeServer(current_rank=0, port=port, world_size=2)
     # A raw DEALER socket lets us send arbitrary bytes. All requests, including
@@ -585,28 +545,6 @@ class HandshakeTest(seed_test_utils.RepeatableTest):
         hs = Handshake(current_rank=0, coordinator_rank=0)
         with self.assertRaises(TypeError):
           hs.submit("invalid_string")  # pyrefly: ignore[bad-argument-type]
-
-  def test_submit_subgroup_not_supported(self) -> None:
-    """Tests that submitting participating_ranks != world_size raises RuntimeError."""
-    port = portpicker.pick_unused_port()
-    with mock.patch.object(dist, "get_world_size", return_value=4):
-      with mock.patch.object(
-          env,
-          "get_int_env_once",
-          return_value=port,
-      ):
-        hs = Handshake(current_rank=0, coordinator_rank=0)
-        msg = _make_request(
-            rank=0,
-            participating_ranks=[0, 1],  # len 2 != world_size 4
-            fingerprint="fp",
-            num_collectives_in_graph=2,
-            collective_count_before=0,
-        )
-        with self.assertRaisesRegex(
-            RuntimeError, "do not support subgroup communication"
-        ):
-          hs.submit(msg)
 
 
 if __name__ == "__main__":
