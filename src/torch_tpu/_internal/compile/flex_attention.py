@@ -191,22 +191,39 @@ def _tile_and_mask_mod(
     value: torch.Tensor,
     block_mask: fa.BlockMask,
     backward: bool,
+    kv_len: int | None,
 ) -> tuple[tuple[int, int], Callable[..., torch.Tensor] | None]:
-  """Returns the kernel tile and the mask_mod to splice (None for noop)."""
-  q_len, kv_len = query.shape[-2], key.shape[-2]
+  """Returns the kernel tile and the mask_mod to splice (or None).
+
+  Keys from `kv_len` on are padding (None: no padding).
+  """
+  q_len, padded_kv_len = query.shape[-2], key.shape[-2]
   mask_q_block, mask_kv_block = block_mask.BLOCK_SIZE
   qt, kc = _flash_tile(
       q_len,
-      kv_len,
+      padded_kv_len,
       max(query.shape[-1], value.shape[-1]),
       query.dtype == torch.float32,
       backward,
   )
-  tile = (_fit(qt, mask_q_block, q_len), _fit(kc, mask_kv_block, kv_len))
+  tile = (
+      _fit(qt, mask_q_block, q_len),
+      _fit(kc, mask_kv_block, padded_kv_len),
+  )
   # A noop mask_mod masks nothing; skip it.
   mask_mod = block_mask.mask_mod
   if mask_mod is fa.noop_mask:
     mask_mod = None
+  if kv_len is not None and kv_len < padded_kv_len:
+    user_mask_mod = mask_mod
+
+    def mask_padded_keys(b, h, q_idx, kv_idx):
+      keep = kv_idx < kv_len
+      if user_mask_mod is None:
+        return keep
+      return keep & user_mask_mod(b, h, q_idx, kv_idx)
+
+    mask_mod = mask_padded_keys
   return tile, mask_mod
 
 
@@ -227,15 +244,20 @@ def kernel_args(
     *,
     scale: float | None = None,
     score_mod: Callable[..., torch.Tensor] | None = None,
+    kv_len: int | None = None,
 ) -> tuple[object, ...]:
-  """Returns the arguments of `_flex_attention_fwd` after query, key, value."""
+  """Returns the arguments of `_flex_attention_fwd` after query, key, value.
+
+  Keys from `kv_len` on are padding (None: no padding).
+  """
   if scale is None:
     scale = 1.0 / math.sqrt(query.shape[-1])
   tile, mask_mod = _tile_and_mask_mod(
-      query, key, value, block_mask, backward=False
+      query, key, value, block_mask, backward=False, kv_len=kv_len
   )
+  # Merge by the user's mask_mod, not the padding mask.
   merged, (q_block, kv_block) = _merge_blocks(
-      block_mask, mask_mod is not None, tile
+      block_mask, block_mask.mask_mod is not fa.noop_mask, tile
   )
   kv_num_blocks, kv_indices = _block_tables(merged)
   mask_batch, mask_heads, _ = kv_num_blocks.shape
@@ -270,7 +292,30 @@ def _is_dense(
   num_blocks = block_mask.kv_num_blocks
   if block_mask.full_kv_num_blocks is not None:
     num_blocks = num_blocks + block_mask.full_kv_num_blocks
-  return bool(torch.all(num_blocks.eq(kv_len // block_mask.BLOCK_SIZE[1])))
+  # Count a partial last block.
+  kv_block = block_mask.BLOCK_SIZE[1]
+  return bool(torch.all(num_blocks.eq((kv_len + kv_block - 1) // kv_block)))
+
+
+def _pad_to_blocks(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    block_mask: fa.BlockMask,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Pads T and S to multiples of the block sizes.
+
+  The caller masks the padded keys and drops the padded queries.
+  """
+  q_block, kv_block = block_mask.BLOCK_SIZE
+  q_pad = -query.shape[-2] % q_block
+  kv_pad = -key.shape[-2] % kv_block
+  if q_pad:
+    query = torch.nn.functional.pad(query, (0, 0, 0, q_pad))
+  if kv_pad:
+    key = torch.nn.functional.pad(key, (0, 0, 0, kv_pad))
+    value = torch.nn.functional.pad(value, (0, 0, 0, kv_pad))
+  return query, key, value
 
 
 def flex_attention_fwd(
@@ -288,8 +333,8 @@ def flex_attention_fwd(
     query: [B, Hq, T, D] bf16 or f32 TPU tensor.
     key: [B, Hkv, S, D], with Hkv dividing Hq.
     value: [B, Hkv, S, Dv].
-    block_mask: BlockMask whose block sizes divide T and S. Its mask_mod is
-      applied to every listed block, as in flex_attention.
+    block_mask: BlockMask for T and S. Its mask_mod is applied to every listed
+      block, as in flex_attention.
     scale: Softmax scale; defaults to 1 / sqrt(D).
     score_mod: `(score, b, h, q_idx, kv_idx) -> score`, as in flex_attention.
 
@@ -303,6 +348,8 @@ def flex_attention_fwd(
         query, key, value, None, True, scale=scale
     )[:2]
     return out, lse.reshape(query.shape[:3])
+  q_len, kv_len = query.shape[-2], key.shape[-2]
+  query, key, value = _pad_to_blocks(query, key, value, block_mask)
   out, lse = torch.ops.tpu._flex_attention_fwd(
       query,
       key,
@@ -314,9 +361,10 @@ def flex_attention_fwd(
           block_mask,
           scale=scale,
           score_mod=score_mod,
+          kv_len=kv_len,
       ),
   )
-  return out, lse.reshape(query.shape[:3])
+  return out[:, :, :q_len], lse.reshape(query.shape[:3])[:, :, :q_len]
 
 
 def _bwd_kernel_args(
@@ -327,22 +375,27 @@ def _bwd_kernel_args(
     *,
     scale: float | None = None,
     score_mod: Callable[..., torch.Tensor] | None = None,
+    kv_len: int | None = None,
 ) -> tuple[tuple[object, ...], tuple[object, ...]]:
   """Returns the arguments after di of `_flex_attention_bwd_dq` and `_dkv`.
 
   Both kernels use the same tile and the same MLIR for the mods. dQ walks the
   KV blocks of each query block, which are the tables of the forward. dK / dV
   walk the query blocks of each KV block, which are the transposed tables.
+
+  Keys from `kv_len` on are padding (None: no padding).
   """
   if scale is None:
     scale = 1.0 / math.sqrt(query.shape[-1])
   tile, mask_mod = _tile_and_mask_mod(
-      query, key, value, block_mask, backward=True
+      query, key, value, block_mask, backward=True, kv_len=kv_len
   )
-  has_mask_mod = mask_mod is not None
-  merged, (q_block, kv_block) = _merge_blocks(block_mask, has_mask_mod, tile)
+  # As in kernel_args.
+  merged, (q_block, kv_block) = _merge_blocks(
+      block_mask, block_mask.mask_mod is not fa.noop_mask, tile
+  )
   mask_mlir = score_mlir = score_vjp_mlir = ""
-  if has_mask_mod:
+  if mask_mod is not None:
     mask_mlir = mod_to_mlir(
         mask_mod, q_block=q_block, kv_block=kv_block, has_score=False
     )
@@ -399,14 +452,28 @@ def flex_attention_bwd(
     `(dq, dk, dv)`: [B, Hq, T, D], [B, Hkv, S, D] and [B, Hkv, S, Dv] in
     query's dtype.
   """
-  rows = (*query.shape[:2], 1, query.shape[2])
+  q_len, kv_len = query.shape[-2], key.shape[-2]
+  rows = (*query.shape[:2], 1, q_len)
   lse = lse.reshape(rows)
   # di = rowsum(dO * O), the softmax backward's per-row term.
   di = (grad_out.float() * out.float()).sum(-1).reshape(rows)
+  query, key, value = _pad_to_blocks(query, key, value, block_mask)
+  q_pad = query.shape[-2] - q_len
+  if q_pad:
+    # Padded queries: lse = -inf gives P = 0, and dO = 0 gives dS = 0.
+    grad_out = torch.nn.functional.pad(grad_out, (0, 0, 0, q_pad))
+    lse = torch.nn.functional.pad(lse, (0, q_pad), value=-math.inf)
+    di = torch.nn.functional.pad(di, (0, q_pad))
   inputs = (query, key, value, grad_out, lse, di)
   dq_args, dkv_args = _bwd_kernel_args(
-      query, key, value, block_mask, scale=scale, score_mod=score_mod
+      query,
+      key,
+      value,
+      block_mask,
+      scale=scale,
+      score_mod=score_mod,
+      kv_len=kv_len,
   )
   dq = torch.ops.tpu._flex_attention_bwd_dq(*inputs, *dq_args)
   dk, dv = torch.ops.tpu._flex_attention_bwd_dkv(*inputs, *dkv_args)
-  return dq, dk, dv
+  return dq[:, :, :q_len], dk[:, :, :kv_len], dv[:, :, :kv_len]
