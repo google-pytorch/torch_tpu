@@ -815,37 +815,42 @@ def _guard_input_storage_offsets(graph_module: torch.fx.GraphModule) -> None:
 
 
 def _guard_matmul_precision() -> None:
-  """Installs a Dynamo guard on the TPU matmul precision.
+  """Installs a Dynamo guard on the TPU matmul precision state.
 
-  Lowering reads the precision from TorchTPU's own state (`torch.tpu.precision`,
-  then `at::NoTF32Guard`, then `torch.set_float32_matmul_precision`), which
-  Dynamo's global state guard does not see. Without this guard, a frame
-  compiled under one precision keeps running after another one is selected.
+  Lowering reads precision from TorchTPU's own state (`torch.tpu.precision`,
+  `at::NoTF32Guard`, and `torch.set_float32_matmul_precision`), which Dynamo's
+  global state guard does not see. Guarding on the combined key also
+  distinguishes unscoped global precision from an explicit
+  `torch.tpu.precision(...)` context, which lower differently for ops using
+  `GetAndAddPrecisionWithDefaultTo` or internal `at::NoTF32Guard`.
   """
   # Ensure we're within a tracing context to install guards
   if torch._guards.TracingContext.try_get() is None:
     return
   source = dynamo_source.ImportSource("torch_tpu")
-  for member in ("_internal", "precision", "precision_impl", "_get_precision"):
+  for member in (
+      "_internal",
+      "precision",
+      "precision_impl",
+      "_get_precision_guard_key",
+  ):
     source = dynamo_source.AttrSource(source, member)
-  value_source = dynamo_source.AttrSource(
-      dynamo_source.CallFunctionNoArgsSource(source), "value"
-  )
+  key_source = dynamo_source.CallFunctionNoArgsSource(source)
   dynamo_guards.install_guard(
-      value_source.make_guard(dynamo_guards.GuardBuilder.EQUALS_MATCH)
+      key_source.make_guard(dynamo_guards.GuardBuilder.EQUALS_MATCH)
   )
 
 
 @contextlib.contextmanager
 def _matmul_precision_cache_key_tag() -> Iterator[None]:
-  """Adds the TPU matmul precision programs lower with to the cache key tag.
+  """Adds the TPU matmul precision state to the AOTAutograd cache key tag.
 
   AOTAutogradCache keys hash `torch.backends.cuda.matmul.fp32_precision`, which
   the TPU precision setters do not change, so programs compiled under different
-  TPU precisions would otherwise share an on-disk entry.
+  TPU precision states would otherwise share an on-disk entry.
   """
-  precision = precision_impl._get_precision()
-  precision_tag = f"tpu_matmul_precision={precision.name}"
+  guard_key = precision_impl._get_precision_guard_key()
+  precision_tag = f"tpu_matmul_precision={guard_key}"
   tag = compiler_config.cache_key_tag
   with compiler_config.patch(  # pyrefly: ignore[missing-attribute]
       cache_key_tag=f"{tag}:{precision_tag}" if tag else precision_tag

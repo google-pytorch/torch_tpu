@@ -41,6 +41,11 @@ void PyPushPrecision(mlir::stablehlo::Precision precision);
 // Pops the current precision context state from the stack.
 void PyPopPrecision();
 
+// Returns a key for `torch.compile` guards and cache keys that encodes both the
+// effective precision and whether an explicit `torch.tpu.precision` context is
+// active, as `static_cast<int>(precision) << 1 | has_explicit_context`.
+[[nodiscard]] int PyGetPrecisionGuardKey();
+
 // Returns the current python thread's precision and adds it to the param_keys
 // with the given parameter name. Precedence order:
 // 1. Thread-local `PrecisionContextState` (from `torch.tpu.precision` context

@@ -580,9 +580,18 @@ class AsyncCompileTest(seed_test_utils.RepeatableTest):
         cm.exception.resolve()
         self.assertEqual(compiled(a)[0, 0].item(), expected_default)
 
-        # Switching global precision to highest matches the first frame's
-        # HIGHEST guard and produces exact f32 math.
+        # Re-entering the explicit HIGHEST context reuses the first frame.
+        with torch.tpu.precision(torch.tpu.Precision.HIGHEST):
+          self.assertEqual(compiled(a)[0, 0].item(), expected_highest)
+
+        # Switching unscoped global precision to highest compiles a distinct
+        # frame and produces exact f32 math.
         torch.set_float32_matmul_precision("highest")
+        with self.assertRaises(  # ASSERT_RAISES_OK=AsyncCompilationSubmitted warmup signal.
+            tpu_compile.AsyncCompilationSubmitted
+        ) as cm:
+          compiled(a)
+        cm.exception.resolve()
         self.assertEqual(compiled(a)[0, 0].item(), expected_highest)
       finally:
         torch.set_float32_matmul_precision(saved)
