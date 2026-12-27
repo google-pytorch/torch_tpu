@@ -250,14 +250,23 @@ absl::Status CopyCpuToTpu(const at::Tensor& src, const at::Tensor& dest,
   // kEagerNonBlocking mode, but only block if kEagerBlocking.
   TT_ASSIGN_OR_RETURN(DeviceBufferRef tpu_buf,
                       ScheduleHostToDeviceTransfer(std::move(transfer)));
-  TT_RETURN_IF_ERROR(AssignBufferToAtTensor(std::move(tpu_buf), dest));
-
-  if (transfer_sync_mode == TransferSyncMode::kEagerBlocking) {
-    TT_ASSIGN_OR_RETURN(
-        EventSnapshot snapshot,
-        MaterializeCurrentStream(MaterializationReason::kCpuTransfer));
-    TT_RETURN_IF_ERROR(snapshot.Synchronize());
+  if (transfer_sync_mode != TransferSyncMode::kEagerBlocking) {
+    return AssignBufferToAtTensor(std::move(tpu_buf), dest);
   }
+
+  // `effective_src` is not pinned in kEagerBlocking mode, so the scheduled
+  // transfer reads directly from its host buffer. Ensure the transfer finishes
+  // before `effective_src` is destroyed even if assignment or synchronization
+  // fails.
+  absl::Cleanup sync_transfer = [tpu_buf] {
+    tpu_buf.Synchronize().IgnoreError();  // IGNORE_ERROR_OK=cleanup on error
+  };
+  TT_RETURN_IF_ERROR(AssignBufferToAtTensor(std::move(tpu_buf), dest));
+  TT_ASSIGN_OR_RETURN(
+      EventSnapshot snapshot,
+      MaterializeCurrentStream(MaterializationReason::kCpuTransfer));
+  TT_RETURN_IF_ERROR(snapshot.Synchronize());
+  std::move(sync_transfer).Cancel();
   return absl::OkStatus();
 }
 
