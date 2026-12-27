@@ -156,7 +156,6 @@ UNREGISTERED_OPS = frozenset([
     '_triton_scaled_dot_attention',
     '_unique',
     '_upsample_bicubic2d_aa_backward.grad_input',
-    '_upsample_bilinear2d_aa_backward.grad_input',
     '_upsample_inter_area2d.out',
     '_upsample_lanczos2d_aa.out',
     '_upsample_lanczos2d_aa_backward.grad_input',
