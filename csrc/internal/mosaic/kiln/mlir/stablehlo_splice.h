@@ -19,11 +19,17 @@
 
 #include <string_view>
 
+#include "absl/functional/function_ref.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "csrc/internal/mosaic/kiln/core/tile.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 
 namespace torch_tpu::kiln {
+
+using StablehloBuilderFn =
+    absl::FunctionRef<absl::StatusOr<mlir::MlirOp>(absl::Span<mlir::MlirOp>)>;
 
 // Inlines the StableHLO/CHLO module `mlir_text` into the kernel at the current
 // point and returns its result as a Tile.
@@ -35,6 +41,11 @@ namespace torch_tpu::kiln {
 // The kernel must be wrapped with `CreateKilnCustomCallOp(...,
 // needs_hlo_passes=true)` so that Mosaic legalizes the spliced StableHLO.
 absl::StatusOr<Tile> SpliceStablehlo(std::string_view mlir_text,
+                                     llvm::ArrayRef<Tile> args);
+
+// Same, but `tile_builder` emits the body of `@main` in process (e.g. with
+// `BuildAddShlo`), given one ranked-tensor `MlirOp` per entry of `args`.
+absl::StatusOr<Tile> SpliceStablehlo(StablehloBuilderFn tile_builder,
                                      llvm::ArrayRef<Tile> args);
 
 }  // namespace torch_tpu::kiln

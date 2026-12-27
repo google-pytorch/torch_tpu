@@ -31,7 +31,9 @@ torch_tpu_cc_library(
         "//csrc/internal/mosaic/kiln/core:dtype",
         "//csrc/internal/mosaic/kiln/core:tile",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:FuncDialect",
@@ -44,6 +46,9 @@ torch_tpu_cc_library(
         "@llvm-project//mlir:VectorDialect",
         "@stablehlo//:stablehlo_ops",
         "@stablehlo//:stablehlo_passes",
+        "@stablehlo//stablehlo/integrations/cpp/builder:func_builder",
+        "@stablehlo//stablehlo/integrations/cpp/builder:mlir_builder",
+        "@stablehlo//stablehlo/integrations/cpp/builder:stablehlo_builder",
     ],
 )
 
