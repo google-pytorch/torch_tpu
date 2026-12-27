@@ -330,9 +330,14 @@ void ProcessEagerExecution(
                          eager_execution.settings.compilation_mode,
                          eager_execution.settings.reason);
 
+  // Always verify `must_materialize` so unmaterialized nodes are marked as
+  // errors even when `MakeExecutionTasks` already failed; otherwise futures
+  // waiting on them (such as D2H transfers joined by ProcessSnapshotRequest)
+  // would never settle.
+  const absl::Status verify_error =
+      VerifyMustMaterialize(eager_execution.must_materialize);
   if (tasks_result.first_error.ok()) {
-    tasks_result.first_error =
-        VerifyMustMaterialize(eager_execution.must_materialize);
+    tasks_result.first_error = verify_error;
   }
   if (!tasks_result.first_error.ok() && materialization_error.ok()) {
     materialization_error = tasks_result.first_error;
@@ -374,21 +379,37 @@ void ProcessSnapshotRequest(
   const std::optional<DeviceBufferRef>& latest_output =
       last_device_output.has_value() ? last_device_output
                                      : snapshot_request.last_device_output;
-  if (materialization_error.ok()) {
-    if (latest_output.has_value()) {
-      snapshot_request.futures.push_back(
-          GetSnapshotDeviceReadyFuture(*latest_output));
-    }
-    snapshot_request.futures.insert(
-        snapshot_request.futures.end(),
-        std::make_move_iterator(materialization_futures.begin()),
-        std::make_move_iterator(materialization_futures.end()));
-    snapshot_request.snapshot_to_start.Start(
-        xla::JoinFutures(snapshot_request.futures));
-  } else {
-    snapshot_request.snapshot_to_start.Start(materialization_error);
-    materialization_error = absl::OkStatus();
+  if (latest_output.has_value()) {
+    snapshot_request.futures.push_back(
+        GetSnapshotDeviceReadyFuture(*latest_output));
   }
+  snapshot_request.futures.insert(
+      snapshot_request.futures.end(),
+      std::make_move_iterator(materialization_futures.begin()),
+      std::make_move_iterator(materialization_futures.end()));
+  // Always join in-flight futures even on materialization_error so blocking
+  // D2H/H2D transfers finish before Synchronize() returns and frees unpinned
+  // host buffers. Every stream-future producer settles even when a batch fails:
+  // D2H callers (tpu_to_cpu.cc, assertion_aten_kernels.cc) put deferred sources
+  // in `must_materialize` (settled by VerifyMustMaterialize), H2D transfers
+  // only wait on prior InsertStreamWait OkCallback() futures and still start if
+  // those fail, stream waits / MarkStreamActive wrappers (process_group_tpu.cc,
+  // tpu_hooks.cc) depend on EventSnapshot completion (whose OkCallback() always
+  // settles with OK), and `materialization_futures` / `latest_output` belong to
+  // already-created ExecutionTasks that are still enqueued.
+  xla::Future<void> joined = xla::JoinFutures(snapshot_request.futures);
+  if (!materialization_error.ok()) {
+    // Wait for `joined` to settle, then report `materialization_error` rather
+    // than letting JoinFutures pick an earlier-ready derived error (such as a
+    // D2H failure on a node just marked as an error by VerifyMustMaterialize).
+    auto [promise, future] = xla::MakePromise<void>();
+    joined.OnReady(
+        [promise = std::move(promise),
+         error = std::exchange(materialization_error, absl::OkStatus())](
+            const absl::Status&) mutable { promise.Set(std::move(error)); });
+    joined = std::move(future);
+  }
+  snapshot_request.snapshot_to_start.Start(std::move(joined));
   last_device_output.reset();
   snapshot_request.futures.clear();
   materialization_futures.clear();

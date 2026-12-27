@@ -17,6 +17,7 @@
 #ifndef TORCH_TPU_CSRC_PJRT_PJRT_TRANSFER_H_
 #define TORCH_TPU_CSRC_PJRT_PJRT_TRANSFER_H_
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -146,7 +147,36 @@ class HostToDeviceTransfer {
 
 // A device-to-host transfer.
 class DeviceToHostTransfer {
+ private:
+  struct CancelState;
+
  public:
+  // Handle to cancel an unstarted DeviceToHostTransfer or await it if DMA has
+  // already started.
+  class Handle {
+   public:
+    Handle() = default;
+    Handle(const Handle&) = default;
+    Handle& operator=(const Handle&) = default;
+    Handle(Handle&&) = default;
+    Handle& operator=(Handle&&) = default;
+
+    // Atomically cancels the transfer before DMA starts (resolving the
+    // transfer future immediately without writing to `dst_ptr`), or blocks
+    // until the in-flight DMA finishes if it has already started.
+    void CancelOrAwait() const;
+
+    [[nodiscard]] xla::Future<void> future() const { return future_; }
+
+   private:
+    friend class DeviceToHostTransfer;
+    Handle(xla::Future<void> future, std::shared_ptr<CancelState> cancel_state)
+        : future_(std::move(future)), cancel_state_(std::move(cancel_state)) {}
+
+    xla::Future<void> future_;
+    std::shared_ptr<CancelState> cancel_state_;
+  };
+
   // Defines a device-to-host transfer into a tensor. The bytes will be written
   // into tensor_data_ptr (which may include an offset); storage_data_ptr is
   // used to identify pinned memory and keep it alive until the transfer
@@ -176,7 +206,24 @@ class DeviceToHostTransfer {
   // RunAfter with an empty span) are idempotent and return the same future.
   xla::Future<> RunAfter(absl::Span<const xla::Future<void>> wait_for);
 
+  // Returns a handle that can cancel this transfer before DMA starts or await
+  // completion once DMA has started.
+  [[nodiscard]] Handle GetHandle() const {
+    return Handle(future_, cancel_state_);
+  }
+
  private:
+  struct CancelState {
+    enum class State { kPending, kStarted, kCancelled };
+    CancelState(State initial_state, xla::Promise<void> transfer_promise)
+        : state(initial_state), promise(std::move(transfer_promise)) {}
+
+    std::atomic<State> state;
+    // Exclusively owned by whichever side wins the kPending -> {kStarted,
+    // kCancelled} transition.
+    xla::Promise<void> promise;
+  };
+
   // Private constructor. Use static methods to create DeviceToHostTransfer
   // objects. dst_ptr is the final write destination; dst_pinned_ptr is the
   // storage pointer if one is provided through IntoTensor.
@@ -197,8 +244,8 @@ class DeviceToHostTransfer {
     void* dst_ptr = nullptr;
     // The pinned memory pointer if one is provided through IntoTensor.
     const void* dst_pinned_ptr = nullptr;
-    // The promise to be set when the transfer completes (or fails).
-    xla::Promise<void> promise;
+    // Shared cancellation state and completion promise for the transfer.
+    absl_nonnull std::shared_ptr<CancelState> cancel_state;
   };
 
   // Verifies that the materialization of the buffer_ref succeeded.
@@ -231,6 +278,10 @@ class DeviceToHostTransfer {
 
   // The future that will be set when the transfer completes.
   xla::Future<void> future_;
+
+  // Shared cancellation state used to disarm an unstarted transfer or await
+  // completion if DMA has already started.
+  std::shared_ptr<CancelState> cancel_state_;
 };
 
 // Owns a prepared PJRT raw buffer alias and its underlying DeviceBufferRef for

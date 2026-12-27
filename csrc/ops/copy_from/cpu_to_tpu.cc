@@ -250,6 +250,17 @@ absl::Status CopyCpuToTpu(const at::Tensor& src, const at::Tensor& dest,
   // kEagerNonBlocking mode, but only block if kEagerBlocking.
   TT_ASSIGN_OR_RETURN(DeviceBufferRef tpu_buf,
                       ScheduleHostToDeviceTransfer(std::move(transfer)));
+  // On the blocking path, `effective_src` may be an unpinned stack-local copy;
+  // ensure the H2D transfer completes before unwinding if a later step fails.
+  absl::Cleanup await_blocking_transfer =
+      [tpu_buf = transfer_sync_mode == TransferSyncMode::kEagerBlocking
+                     ? std::optional<DeviceBufferRef>(tpu_buf)
+                     : std::nullopt] {
+        if (tpu_buf.has_value()) {
+          tpu_buf->Synchronize()
+              .IgnoreError();  // IGNORE_ERROR_OK=returning prior error
+        }
+      };
   TT_RETURN_IF_ERROR(AssignBufferToAtTensor(std::move(tpu_buf), dest));
 
   if (transfer_sync_mode == TransferSyncMode::kEagerBlocking) {
@@ -257,6 +268,7 @@ absl::Status CopyCpuToTpu(const at::Tensor& src, const at::Tensor& dest,
         EventSnapshot snapshot,
         MaterializeCurrentStream(MaterializationReason::kCpuTransfer));
     TT_RETURN_IF_ERROR(snapshot.Synchronize());
+    std::move(await_blocking_transfer).Cancel();
   }
   return absl::OkStatus();
 }
