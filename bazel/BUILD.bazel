@@ -14,6 +14,7 @@
 
 load("@bazel_skylib//:bzl_library.bzl", "bzl_library")
 load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
 
 bzl_library(
     name = "pytorch_test_repo_bzl",
@@ -42,7 +43,17 @@ py_binary(
     visibility = ["//:__subpackages__"],
 )
 
+py_library(
+    # PY_LIBRARY_OK=OSS helper in //bazel; avoids loading //build_files:build_defs.bzl which loads //bazel/*.bzl
+    name = "pytorch_versions",
+    srcs = ["pytorch_versions.py"],
+    data = ["pytorch_versions.bzl"],
+    visibility = ["//:__subpackages__"],
+)
+
 exports_files([
     "link_libraries.sh",
+    "pytorch_versions.bzl",
+    "supported_python_versions.bzl",
     "torch_local_defs.bzl",
 ])

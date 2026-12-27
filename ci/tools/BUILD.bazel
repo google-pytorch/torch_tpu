@@ -61,6 +61,36 @@ py_test(
 )
 
 py_binary(
+    name = "check_release_torch_pin",
+    srcs = ["check_release_torch_pin.py"],
+    data = [
+        "//:pyproject.toml",
+        "//bazel:pytorch_versions.bzl",
+        "//bazel:supported_python_versions.bzl",
+    ],
+    deps = [
+        "//bazel:pytorch_versions",
+        "@pypi//packaging",
+    ],
+)
+
+py_test(
+    name = "check_release_torch_pin_test",
+    size = "small",
+    srcs = ["check_release_torch_pin_test.py"],
+    data = [
+        "//:pyproject.toml",
+        "//bazel:pytorch_versions.bzl",
+        "//bazel:supported_python_versions.bzl",
+    ],
+    deps = [
+        ":check_release_torch_pin",
+        "@pypi//packaging",
+        "@pypi//pytest",
+    ],
+)
+
+py_binary(
     name = "check_dependency_caveats",
     srcs = ["check_dependency_caveats.py"],
 )

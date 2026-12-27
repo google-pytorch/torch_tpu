@@ -26,6 +26,7 @@ line), which is convenient for a shell `for` loop.
 """
 
 import argparse
+import ast
 from collections.abc import Mapping, Sequence, Set
 import pathlib
 from typing import Final
@@ -38,10 +39,69 @@ _KNOWN_NAMES: Final[Set[str]] = frozenset({
     "DEFAULT_TORCH_VERSION",
     "EXTRA_PYTORCH_VERSIONS",
     "GLUE_TORCH_VERSIONS",
+    "INTERMEDIATE_PATCH_VERSIONS",
     "NIGHTLY_TORCH_VERSION",
     "SENTINEL_TORCH_VERSION",
     "WHEEL_TORCH_VERSIONS",
 })
+
+
+def _eval_data_node(node: ast.expr, env: Mapping[str, object]) -> object:
+  """Evaluates a data-only Starlark expression (literals, names, and `+`)."""
+  if isinstance(node, ast.Constant) and isinstance(node.value, str):
+    return node.value
+  if isinstance(node, ast.Name):
+    if node.id not in env:
+      raise ValueError(f"Unknown name in data-only .bzl file: {node.id!r}")
+    return env[node.id]
+  if isinstance(node, ast.List):
+    return [_eval_data_node(elt, env) for elt in node.elts]
+  if isinstance(node, ast.Tuple):
+    return tuple(_eval_data_node(elt, env) for elt in node.elts)
+  if isinstance(node, ast.Dict):
+    result: dict[object, object] = {}
+    for k, v in zip(node.keys, node.values, strict=True):
+      if k is None:
+        raise ValueError("Dict unpacking is not supported in data-only .bzl")
+      result[_eval_data_node(k, env)] = _eval_data_node(v, env)
+    return result
+  if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+    left = _eval_data_node(node.left, env)
+    right = _eval_data_node(node.right, env)
+    if isinstance(left, list) and isinstance(right, list):
+      return left + right
+    if isinstance(left, str) and isinstance(right, str):
+      return left + right
+    raise ValueError(
+        f"Unsupported '+' operands in data-only .bzl: {left!r} + {right!r}"
+    )
+  raise ValueError(
+      f"Unsupported expression {type(node).__name__} in data-only .bzl"
+  )
+
+
+def _load_bzl_assignments(bzl_path: pathlib.Path) -> Mapping[str, object]:
+  """Parses top-level assignments from a data-only `.bzl` file without `exec`."""
+  tree = ast.parse(bzl_path.read_text(encoding="utf-8"), filename=str(bzl_path))
+  namespace: dict[str, object] = {}
+  for idx, node in enumerate(tree.body):
+    if (
+        idx == 0
+        and isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    ):
+      continue
+    if not isinstance(node, ast.Assign):
+      raise ValueError(
+          f"Unsupported top-level statement {type(node).__name__} in {bzl_path}"
+      )
+    value = _eval_data_node(node.value, namespace)
+    for target in node.targets:
+      if not isinstance(target, ast.Name):
+        raise ValueError(f"Unsupported assignment target in {bzl_path}")
+      namespace[target.id] = value
+  return namespace
 
 
 def read_value(
@@ -66,24 +126,41 @@ def read_value(
   Raises:
     TypeError: if the value bound to `name` is not a string or a list.
   """
-  namespace: dict[str, object] = {}
-  exec(compile(bzl_path.read_text(), str(bzl_path), "exec"), namespace)
+  namespace = _load_bzl_assignments(bzl_path)
   if python_version is not None:
     py_key = python_version.removesuffix("t")
     by_python = namespace.get("WHEEL_TORCH_VERSIONS_BY_PYTHON", {})
-    if isinstance(by_python, Mapping) and py_key in by_python:
+    if not isinstance(by_python, Mapping):
+      raise TypeError(
+          f"WHEEL_TORCH_VERSIONS_BY_PYTHON in {bzl_path} is not a mapping:"
+          f" {by_python!r}"
+      )
+    if py_key in by_python:
       py_versions = by_python[py_key]
-      if isinstance(py_versions, list) and py_versions:
-        if name == "WHEEL_TORCH_VERSIONS":
-          return tuple(py_versions)
-        if name == "DEFAULT_TORCH_VERSION":
-          return (str(py_versions[0]),)
+      if not isinstance(py_versions, list) or not all(
+          isinstance(v, str) for v in py_versions
+      ):
+        raise TypeError(
+            f"WHEEL_TORCH_VERSIONS_BY_PYTHON[{py_key!r}] in {bzl_path} is not a"
+            f" list of strings: {py_versions!r}"
+        )
+      if name == "WHEEL_TORCH_VERSIONS":
+        return tuple(py_versions)
+      if name == "DEFAULT_TORCH_VERSION":
+        if not py_versions:
+          raise ValueError(
+              f"WHEEL_TORCH_VERSIONS_BY_PYTHON[{py_key!r}] in {bzl_path} is"
+              " empty"
+          )
+        return (py_versions[0],)
   value = namespace[name]
   if isinstance(value, str):
     return (value,)
-  if isinstance(value, list):
+  if isinstance(value, list) and all(isinstance(v, str) for v in value):
     return tuple(value)
-  raise TypeError(f"{name} in {bzl_path} is not a string or list: {value!r}")
+  raise TypeError(
+      f"{name} in {bzl_path} is not a string or list of strings: {value!r}"
+  )
 
 
 def main() -> None:
