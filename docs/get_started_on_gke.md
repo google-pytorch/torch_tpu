@@ -74,14 +74,9 @@ and its slice topology is `2x2x1`:
 ```
 
 The example runs a single process on a single TPU device (one TensorCore) and
-leaves the other 7 devices on the host idle. This is expressed as a `1x1x1x1`
-TorchTPU topology, where the fourth number is the number of TensorCores per chip
-that the job uses:
-
-```yaml
-    - name: TORCH_TPU_TOPOLOGY
-      value: "1,1,1,1"
-```
+leaves the other 7 devices on the host idle. Because the manifest doesn't set
+`WORLD_SIZE`, TorchTPU runs in single-device mode and configures the TPU
+topology itself, so the manifest doesn't set `TORCH_TPU_TOPOLOGY`.
 
 The container runs `simple_pytorch.py`, which ships in the image under
 `/workspace/examples/`:
@@ -305,14 +300,14 @@ manifest template matching your target topology:
 <!-- mdformat off(reason: standard GFM table rendering in Critique and Code Search) -->
 | Workload Type | Manifest Path | TPU Topology (`gke-tpu-topology`) | `TORCH_TPU_TOPOLOGY` | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| **Single-Device** (1 TensorCore on a 4-chip host) | `examples/simple_pytorch/torchtpu_singledevice_slice_job.yaml` | `2x2x1` | `"1,1,1,1"` | Runs a single Python process on 1 TPU device. |
+| **Single-Device** (1 TensorCore on a 4-chip host) | `examples/simple_pytorch/torchtpu_singledevice_slice_job.yaml` | `2x2x1` | Not set | Runs a single Python process on 1 TPU device. |
 | **Single-Host Distributed** (4 chips / 8 cores) | `examples/tensor_parallel/torchtpu_singlehost_slice_job.yaml` | `2x2x1` | `"2,2,1,2"` | Runs 8 distributed ranks (`WORLD_SIZE=8`) on a single 4-chip host via `torchrun`. |
 | **Multi-Host Distributed** (64 chips / 128 cores) | `examples/tensor_parallel/torchtpu_multihost_slice_jobset.yaml` | `4x4x4` | `"4,4,4,2"` | Kubernetes `JobSet` coordinating 16 worker pods across a 64-chip slice. |
 <!-- mdformat on -->
 
 To target other TPU slice topologies, update
 `cloud.google.com/gke-tpu-slice-topology`, `cloud.google.com/gke-tpu-topology`,
-and `TORCH_TPU_TOPOLOGY` in the manifest (see
+and (for distributed manifests) `TORCH_TPU_TOPOLOGY` in the manifest (see
 [TPU VM system architecture](https://docs.cloud.google.com/tpu/docs/system-architecture-tpu-vm)
 and
 [TPU machine types and topologies](https://docs.cloud.google.com/compute/docs/tpus/tpu-machines)).
