@@ -65,6 +65,11 @@ def _causal(b, h, q_idx, kv_idx):
   return q_idx >= kv_idx
 
 
+def _no_keys(b, h, q_idx, kv_idx):
+  del b, h, q_idx
+  return kv_idx < 0
+
+
 def _causal_without_row_0(b, h, q_idx, kv_idx):
   del b, h
   return (q_idx >= kv_idx) & (q_idx > 0)
@@ -139,6 +144,19 @@ def _infinite_slope_where_not_causal(score, b, h, q_idx, kv_idx):
   return score * torch.where(q_idx >= kv_idx, 1.0, torch.inf)
 
 
+# (q_len, kv_len, mask_mod, score_mod, tables_only). tables_only uses a noop
+# mask_mod.
+_UNALIGNED_LENGTHS = (
+    (1000, 1000, _causal, None, False),
+    (64, 64, _causal, _softcap, False),
+    (1, 2048, _prefix_lm, None, False),
+    (2000, 3000, fa.noop_mask, _rel_pos, False),
+    (1000, 1024, fa.noop_mask, _alibi, False),
+    (4000, 4000, _block_causal, None, True),
+    (64, 64, _no_keys, None, True),
+)
+
+
 def _block_mask(mask_mod, batch, seq, kv_seq=None):
   return fa.create_block_mask(
       mask_mod, batch, 1, seq, kv_seq or seq, device="cpu", BLOCK_SIZE=_BLOCK
@@ -191,12 +209,13 @@ class FlexAttentionKilnTest(seed_test_utils.RepeatableTest):
   ):
     """Runs the kernel and compares (out, lse) with the CPU reference.
 
-    `kiln` calls the Kiln op directly, also where flex_attention_fwd would use
+    The reference uses `mask_mod`, the kernel `block_mask` if set. `kiln` skips
     flash attention.
     """
     scale = q.shape[-1] ** -0.5
+    reference_mask = _block_mask(mask_mod, mask_batch, q.shape[-2], k.shape[-2])
     if block_mask is None:
-      block_mask = _block_mask(mask_mod, mask_batch, q.shape[-2], k.shape[-2])
+      block_mask = reference_mask
     if kiln:
       out, lse = torch.ops.tpu._flex_attention_fwd(
           q,
@@ -219,7 +238,7 @@ class FlexAttentionKilnTest(seed_test_utils.RepeatableTest):
     self.assertEqual(out.dtype, q.dtype)
     self.assertEqual(lse.dtype, torch.float32)
     ref_out, ref_lse = _reference(
-        q, k, v, block_mask, scale, score_mod or _identity
+        q, k, v, reference_mask, scale, score_mod or _identity
     )
     out, lse = out.cpu().float(), lse.cpu()
     test_utils.assert_close(
@@ -371,13 +390,17 @@ class FlexAttentionKilnTest(seed_test_utils.RepeatableTest):
       mask_batch=1,
       score_mod=None,
       reference_score_mod=None,
+      block_mask=None,
   ):
     """Compares dq, dk and dv of the kernels with a CPU reference.
 
     The reference uses `reference_score_mod` if it is set, else `score_mod`.
+    It masks with `mask_mod`, the kernels with `block_mask` if set.
     """
     scale = q.shape[-1] ** -0.5
-    block_mask = _block_mask(mask_mod, mask_batch, q.shape[-2], k.shape[-2])
+    reference_mask = _block_mask(mask_mod, mask_batch, q.shape[-2], k.shape[-2])
+    if block_mask is None:
+      block_mask = reference_mask
     out, lse = flex_attention.flex_attention_fwd(
         q, k, v, block_mask, scale=scale, score_mod=score_mod
     )
@@ -400,7 +423,7 @@ class FlexAttentionKilnTest(seed_test_utils.RepeatableTest):
         k,
         v,
         grad_out,
-        block_mask,
+        reference_mask,
         scale,
         reference_score_mod or score_mod or _identity,
     )
@@ -510,6 +533,20 @@ class FlexAttentionKilnTest(seed_test_utils.RepeatableTest):
   def test_rel_pos_score_mod(self):
     q, k, v = self._inputs(1, 2, 2, 1024, 128, torch.float32)
     self._check(q, k, v, _causal, score_mod=_rel_pos)
+
+  @parameterized.parameters(*_UNALIGNED_LENGTHS)
+  def test_unaligned_lengths(
+      self, q_len, kv_len, mask_mod, score_mod, tables_only
+  ):
+    q, _, _ = self._inputs(1, 2, 2, q_len, 128, torch.float32)
+    _, k, v = self._inputs(1, 2, 2, kv_len, 128, torch.float32)
+    block_mask = _block_mask(mask_mod, 1, q_len, kv_len)
+    if tables_only:
+      block_mask.mask_mod = fa.noop_mask
+    self._check(q, k, v, mask_mod, score_mod=score_mod, block_mask=block_mask)
+    self._check_grads(
+        q, k, v, mask_mod, score_mod=score_mod, block_mask=block_mask
+    )
 
   def test_rectangular(self):
     q, _, _ = self._inputs(1, 2, 2, 3072, 128, torch.float32)
