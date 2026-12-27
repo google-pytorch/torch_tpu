@@ -226,7 +226,7 @@ class ExtensionProxyLoader(importlib.abc.Loader):
       # here.
       if not _is_undefined_symbol(e):
         raise
-      raise self._describe_version_mismatch(e) from e
+      raise self._describe_version_mismatch(e) from e  # RAW_RAISE_OK=CPython import protocol requires ImportError; ERROR_COV_INFEASIBLE=needs a glue built against another PyTorch version.
     finally:
       spec.name = original_name
 
