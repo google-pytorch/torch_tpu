@@ -115,11 +115,89 @@ def _is_unit_dim(size: Any) -> bool:
   return symbolic_shapes.statically_known_true(size == 1)
 
 
-def _is_contiguous_tensor(val: Any) -> bool:
-  """Checks if a tensor or FakeTensor metadata represents a standard contiguous layout.
+def has_contiguous_strides(
+    shape: Sequence[int | torch.SymInt],
+    strides: Sequence[int | torch.SymInt],
+) -> bool:
+  """Returns True if `(shape, strides)` is statically row-major contiguous.
 
-  Mirrors c10 `_compute_contiguous`: empty tensors are contiguous and strides of
-  size-1 dimensions are ignored. Additionally requires a zero storage offset.
+  Mirrors `c10::_compute_contiguous` and `c10::_is_contiguous_or_false`:
+  zero-sized shapes are contiguous and strides of size-1 dimensions are ignored.
+  FakeTensor factory ops (such as `new_empty`) clamp possibly-zero symbolic
+  strides with `sym_max(1, dim)`. Checking both clamped and unclamped forms with
+  `statically_known_true` recognizes those strides (for unbacked, unspecified,
+  or derived dimensions) without emitting guards; this is sound because any zero
+  dimension is empty and otherwise `max(1, dim) == dim`.
+
+  Intentionally omits `storage_offset` so stride-only callers (such as
+  `torch.contiguous_format` metadata checks) can reuse it.
+
+  Args:
+    shape: Non-negative tensor dimensions as Python ints or `torch.SymInt`s.
+    strides: Tensor strides as Python ints or `torch.SymInt`s.
+
+  Returns:
+    True if `(shape, strides)` is statically proven row-major contiguous; False
+    when `shape` and `strides` differ in length or when contiguity cannot be
+    proven statically.
+  """
+  if len(shape) != len(strides):
+    return False
+  if any(symbolic_shapes.statically_known_true(dim == 0) for dim in shape):
+    return True
+
+  expected_stride: int | torch.SymInt = 1
+  expected_clamped_stride: int | torch.SymInt = 1
+  for dim, stride in zip(reversed(shape), reversed(strides), strict=True):
+    if _is_unit_dim(dim):
+      continue
+    if not (
+        symbolic_shapes.statically_known_true(stride == expected_clamped_stride)
+        or symbolic_shapes.statically_known_true(stride == expected_stride)
+    ):
+      return False
+    expected_stride = expected_stride * dim
+    # Nested ints do not support `sym_max` (mirrors c10 Contiguity.h); concrete
+    # non-negative ints reaching here are already >= 2.
+    if isinstance(dim, torch.SymInt) and not symbolic_shapes.is_nested_int(dim):
+      clamped_dim = torch.sym_max(1, dim)
+    else:
+      clamped_dim = dim
+    expected_clamped_stride = expected_clamped_stride * clamped_dim
+
+  return True
+
+
+# TODO(b/582377587): Remove with the fallback in `decompose_into_view_sequence`.
+def _has_contiguous_strides_guarded(
+    shape: Sequence[int | torch.SymInt],
+    strides: Sequence[int | torch.SymInt],
+) -> bool:
+  """Returns True if strides match row-major order, guarding on stride hints.
+
+  Does not check for zero-sized dimensions and skips only statically size-1
+  dimensions (raw `dim == 0` or `dim == 1` guards ignore
+  `backed_size_oblivious` and raise `ConstraintViolationError` on dimensions
+  derived from `mark_dynamic` ranges crossing 0 or 1).
+
+  Raises:
+    ValueError: If `shape` and `strides` differ in length.
+  """
+  expected_stride: int | torch.SymInt = 1
+  for dim, stride in zip(reversed(shape), reversed(strides), strict=True):
+    if _is_unit_dim(dim):
+      continue
+    if stride != expected_stride:
+      return False
+    expected_stride = expected_stride * dim
+  return True
+
+
+def _is_contiguous_tensor(val: Any) -> bool:
+  """Returns True if tensor metadata is statically standard contiguous.
+
+  Statically empty tensors are contiguous; otherwise requires a statically zero
+  storage offset and `has_contiguous_strides`, without emitting guards.
   """
   assert (
       val is not None and hasattr(val, "shape") and hasattr(val, "stride")
@@ -132,26 +210,23 @@ def _is_contiguous_tensor(val: Any) -> bool:
   if any(symbolic_shapes.statically_known_true(d == 0) for d in shape):
     return True
 
-  # Non-zero storage offset is not standard contiguous
-  if storage_offset != 0:
+  # Non-zero or potentially non-zero symbolic storage offset is not contiguous.
+  if not symbolic_shapes.statically_known_true(storage_offset == 0):
     return False
 
-  # Check if standard contiguous row-major strides match current strides
-  expected_st = 1
-  for d, st in zip(reversed(shape), reversed(strides)):
-    if _is_unit_dim(d):
-      continue
-    if st != expected_st:
-      return False
-    expected_st = expected_st * d
-
-  return True
+  return has_contiguous_strides(shape, strides)
 
 
 def needs_view_decomposition(
     node_or_tensor: torch.fx.Node | torch.Tensor,
 ) -> bool:
-  """Checks if an FX node or runtime tensor requires view decomposition."""
+  """Returns True if a tensor or tensor FX node is not statically contiguous.
+
+  Returns False for FX nodes without a tensor `meta["val"]` (or `stride`).
+  Evaluates contiguity without emitting guards, so symbolic offsets or strides
+  that only match at their traced hint return True even when
+  `decompose_into_view_sequence` returns None via its guarded fallback.
+  """
   if isinstance(node_or_tensor, torch.fx.Node):
     val = node_or_tensor.meta.get("val")
   else:
@@ -714,6 +789,26 @@ def decompose_into_view_sequence(
   if _is_contiguous_tensor(val):
     return None
 
+  shape = list(val.shape)
+  strides = list(val.stride())
+  storage_offset = val.storage_offset()
+
+  # TODO(b/582377587): Remove once `_decompose_layout` is guard-free and
+  # runtime materializes the compile-time `base_shape`. Until then,
+  # `_decompose_layout` guards symbolic offsets and strides on hints while
+  # `get_base_tensor` returns concrete-contiguous tensors unchanged; returning
+  # None here (before `val.ndim == 0` so 0-d hint-zero symbolic offsets keep
+  # their `storage_offset == 0` guard) preserves parity for statically size-1
+  # dimensions with non-standard strides and avoids returning
+  # `(base_shape, [])`. Unspecialized 0/1-sized symbolic dimensions remain
+  # unguarded here and are resolved once runtime materializes the compile-time
+  # `base_shape`.
+  if storage_offset == 0 and (
+      has_contiguous_strides(shape, strides)
+      or _has_contiguous_strides_guarded(shape, strides)
+  ):
+    return None
+
   if val.ndim == 0:
     # TODO: lizliang - Decompose 0-d views once `select` is supported.
     # A scalar carries no layout to decompose, and slice/permute ops
@@ -726,10 +821,6 @@ def decompose_into_view_sequence(
         _fmt_sym(val.storage_offset()),
     )
     return None
-
-  shape = list(val.shape)
-  strides = list(val.stride())
-  storage_offset = val.storage_offset()
 
   logging.debug(
       "decompose_into_view_sequence: shape=[%s], strides=[%s],"
