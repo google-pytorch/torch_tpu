@@ -170,6 +170,16 @@ class AsyncCompiledArtifactTest(seed_test_utils.RepeatableTest):
     artifact.set_triton_bundle(triton_bundle=None)
     self.assertFalse(artifact.is_resolved)
 
+  def test_dynamic_output_mask_does_not_resolve(self):
+    future = concurrent.futures.Future()
+    # Pre-populate the future so a regression triggering `__getattr__` fails
+    # immediately instead of blocking until timeout.
+    future.set_result(DummyConcreteArtifact(value=1))
+    artifact = AsyncCompiledArtifact(future)
+
+    self.assertIsNone(artifact.dynamic_output_mask)
+    self.assertFalse(artifact.is_resolved)
+
   def test_magic_attributes_do_not_resolve_and_raise_attribute_error(self):
     future = concurrent.futures.Future()
     artifact = AsyncCompiledArtifact(future)

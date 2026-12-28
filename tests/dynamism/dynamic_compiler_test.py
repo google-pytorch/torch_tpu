@@ -26,6 +26,7 @@ from unittest import mock
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
+from torch._dynamo import source
 from torch._dynamo.backends import common as dynamo_common
 from torch._subclasses import fake_tensor
 from torch.fx.experimental import symbolic_shapes
@@ -830,6 +831,162 @@ class DynamicCompilerTest(seed_test_utils.RepeatableTest):
               schema.name, schema.overload_name
           )
     # pylint: enable=protected-access
+
+  def test_dynamic_output_mask_tracks_concretized_and_folded_outputs(self):
+    shape_env = symbolic_shapes.ShapeEnv()
+    s0 = shape_env.create_symintnode(
+        shape_env.create_symbol(
+            8,
+            source.ConstantSource("s0"),
+            dynamic_dim=symbolic_shapes.DimDynamic.DYNAMIC,
+        ),
+        hint=8,
+    )
+    s1 = shape_env.create_symintnode(
+        shape_env.create_symbol(
+            6,
+            source.ConstantSource("s1"),
+            dynamic_dim=symbolic_shapes.DimDynamic.DYNAMIC,
+        ),
+        hint=6,
+    )
+    fake_mode = fake_tensor.FakeTensorMode(shape_env=shape_env)
+    with fake_mode:
+      x_dyn = torch.empty((s0, 4))
+      x_conc = torch.empty((s1, 4))
+      x_static = torch.empty((4, 3))
+      y_dyn = x_dyn.transpose(0, 1)
+      y_conc = x_conc.transpose(0, 1)
+    # Concretize `s1` while keeping `torch.SymInt` on existing tensor shapes.
+    self.assertTrue(bool(s1 == 6))
+    self.assertIsInstance(y_conc.shape[1], torch.SymInt)
+    self.assertFalse(symbolic_shapes.has_free_symbols(y_conc.shape))
+
+    graph = torch.fx.Graph()
+    p_s0 = graph.placeholder("s0")
+    p_s0.meta["val"] = s0
+    p_dyn = graph.placeholder("x_dyn")
+    p_dyn.meta["val"] = x_dyn
+    p_conc = graph.placeholder("x_conc")
+    p_conc.meta["val"] = x_conc
+    p_static = graph.placeholder("x_static")
+    p_static.meta["val"] = x_static
+    n_dyn = graph.call_function(torch.ops.aten.transpose.int, (p_dyn, 0, 1))
+    n_dyn.meta["val"] = y_dyn
+    n_conc = graph.call_function(torch.ops.aten.transpose.int, (p_conc, 0, 1))
+    n_conc.meta["val"] = y_conc
+    graph.output((n_dyn, n_conc, p_conc, p_static))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    executable = dynamic_compiler.DynamicCompiler()(
+        gm, [s0, x_dyn, x_conc, x_static]
+    )
+
+    # `y_conc` stays dynamic (intermediate `SymInt`), while passthrough `x_conc`
+    # is folded to static by `ConvertConstantSymIntsPass`.
+    self.assertEqual(executable.dynamic_output_mask, (True, True, False, False))
+
+  def test_dynamic_output_mask_flattens_container_output_node(self):
+    shape_env = symbolic_shapes.ShapeEnv()
+    s0 = shape_env.create_symintnode(
+        shape_env.create_symbol(
+            8,
+            source.ConstantSource("s0"),
+            dynamic_dim=symbolic_shapes.DimDynamic.DYNAMIC,
+        ),
+        hint=8,
+    )
+    fake_mode = fake_tensor.FakeTensorMode(shape_env=shape_env)
+    with fake_mode:
+      x_dyn = torch.empty((s0, 4))
+      x_empty = torch.empty((0, 4))
+      split_vals = torch.ops.aten.split.Tensor(x_dyn, 2, 1)
+      unbind_vals = torch.ops.aten.unbind.int(x_empty, 0)
+
+    graph = torch.fx.Graph()
+    p_s0 = graph.placeholder("s0")
+    p_s0.meta["val"] = s0
+    p_dyn = graph.placeholder("x_dyn")
+    p_dyn.meta["val"] = x_dyn
+    p_empty = graph.placeholder("x_empty")
+    p_empty.meta["val"] = x_empty
+    n_split = graph.call_function(torch.ops.aten.split.Tensor, (p_dyn, 2, 1))
+    n_split.meta["val"] = split_vals
+    n_unbind = graph.call_function(torch.ops.aten.unbind.int, (p_empty, 0))
+    n_unbind.meta["val"] = unbind_vals
+    graph.output((n_split, p_s0, n_unbind))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    with fake_mode:
+      executable = dynamic_compiler.DynamicCompiler()(gm, [s0, x_dyn, x_empty])
+
+    self.assertEqual(executable.dynamic_output_mask, (True, True, False))
+    t0 = torch.zeros((2, 2))
+    t1 = torch.ones((2, 2))
+    converted = executable._convert_promoted_outputs_to_scalars(  # pylint: disable=protected-access
+        ((t0, t1), torch.tensor(8), ())
+    )
+    self.assertIs(converted[0][0], t0)
+    self.assertIs(converted[0][1], t1)
+    self.assertIsInstance(converted[1], int)
+    self.assertEqual(converted[1], 8)
+    self.assertEqual(converted[2], ())
+
+  @parameterized.named_parameters(
+      ("dict_container", True),
+      ("single_tensor", False),
+  )
+  def test_convert_promoted_outputs_to_scalars_non_sequence_outputs(
+      self, use_dict: bool
+  ):
+    out_shapes = (
+        [
+            dynamic_executable.OutputSymShape([], is_tensor=True),
+            dynamic_executable.OutputSymShape([], is_tensor=True),
+            dynamic_executable.OutputSymShape(
+                [], is_tensor=True, is_promoted_scalar=True
+            ),
+        ]
+        if use_dict
+        else [
+            dynamic_executable.OutputSymShape(
+                [], is_tensor=True, is_promoted_scalar=True
+            )
+        ]
+    )
+    executable = dynamic_executable.DynamicTpuCompiledExecutable(
+        static_compiler=_FakeStaticCompiler(),
+        example_inputs=[],
+        bucket_specs=[],
+        output_sym_shapes=out_shapes,
+        is_fwd=True,
+        view_arg_indices=set(),
+    )
+
+    if use_dict:
+      t0 = torch.zeros((2, 2))
+      t1 = torch.ones((2, 2))
+      converted = executable._convert_promoted_outputs_to_scalars(  # pylint: disable=protected-access
+          {"a": (t0, t1), "b": torch.tensor(8), "c": ()}
+      )
+      self.assertIs(converted["a"][0], t0)
+      self.assertIs(converted["a"][1], t1)
+      self.assertIsInstance(converted["b"], int)
+      self.assertEqual(converted["b"], 8)
+      self.assertEqual(converted["c"], ())
+    else:
+      converted = executable._convert_promoted_outputs_to_scalars(  # pylint: disable=protected-access
+          torch.tensor(8)
+      )
+      self.assertIsInstance(converted, int)
+      self.assertEqual(converted, 8)
+      self.assertEqual(
+          executable._convert_promoted_outputs_to_scalars(8),  # pylint: disable=protected-access
+          8,
+      )
+      self.assertIsNone(
+          executable._convert_promoted_outputs_to_scalars(None)  # pylint: disable=protected-access
+      )
 
 
 if __name__ == "__main__":

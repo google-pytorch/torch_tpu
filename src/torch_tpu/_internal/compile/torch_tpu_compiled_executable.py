@@ -131,6 +131,19 @@ class CompiledArtifact(abc.ABC, OutputCode):
     """Returns True if the compilation is complete and resolved."""
     return True
 
+  @property
+  def dynamic_output_mask(self) -> Sequence[bool] | None:
+    """Per-output dynamic-shape mask for flattened FX outputs, or `None`.
+
+    Indexed in pre-deduplication `pytree.tree_flatten` output order (distinct
+    from `TorchTpuCompiledExecutable`'s post-deduplication mask). `None` when
+    the artifact does not expose a pre-deduplication mask (such as
+    `TorchTpuCompiledExecutable`, `NoOpCompiledArtifact`, split executables, or
+    unresolved `AsyncCompiledArtifact` instances; defined here so reading it
+    does not trigger `AsyncCompiledArtifact` resolution).
+    """
+    return None
+
   def updates_default_generator_state(self) -> bool:
     """Returns whether the executable updates the default generator state."""
     return False

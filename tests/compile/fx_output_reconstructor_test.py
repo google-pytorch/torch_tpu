@@ -183,6 +183,76 @@ class FxOutputReconstructorTest(seed_test_utils.RepeatableTest):
     self.assertEqual(dynamic_out.stride(), base.stride())
     self.assertEqual(dynamic_out.storage_offset(), base.storage_offset())
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="static_then_dynamic",
+          dynamic_outputs=(False, True),
+          expected_dynamic_outputs=[False, True],
+          expected_unique_indices=[0, 1],
+          expected_strides=((1, 4), (4, 1)),
+      ),
+      dict(
+          testcase_name="dynamic_then_static",
+          dynamic_outputs=(True, False),
+          expected_dynamic_outputs=[True, False],
+          expected_unique_indices=[0, 1],
+          expected_strides=((4, 1), (1, 4)),
+      ),
+      dict(
+          testcase_name="both_dynamic_deduped",
+          dynamic_outputs=(True, True),
+          expected_dynamic_outputs=[True],
+          expected_unique_indices=[0],
+          expected_strides=((4, 1), (4, 1)),
+      ),
+  )
+  def test_fx_to_mlir_dedup_respects_dynamic_output_flags(
+      self,
+      dynamic_outputs: Sequence[bool],
+      expected_dynamic_outputs: Sequence[bool],
+      expected_unique_indices: Sequence[int],
+      expected_strides: tuple[tuple[int, ...], tuple[int, ...]],
+  ):
+    graph = torch.fx.Graph()
+    inp = graph.placeholder("x")
+    transposed = graph.call_function(torch.ops.aten.transpose.int, (inp, 0, 1))
+    expanded = graph.call_function(
+        torch.ops.aten.expand.default, (transposed, [4, 4])
+    )
+    graph.output((expanded, transposed))
+    gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+    x = torch.arange(16, dtype=torch.float32).reshape(4, 4).to("tpu")
+    exported = torch_tpu_export.fx_to_mlir(
+        gm,
+        [tpu_torch_compile.placeholder_like(x)],
+        build_mlir_module=False,
+        dynamic_outputs=dynamic_outputs,
+    )
+
+    self.assertEqual(exported.dynamic_outputs, list(expected_dynamic_outputs))
+    self.assertEqual(
+        exported.unique_output_indices, list(expected_unique_indices)
+    )
+    output_shapes = [
+        tpu_torch_compile.OutputShape(dimensions=[4, 4], is_dynamic=is_dyn)
+        for is_dyn in expected_dynamic_outputs
+    ]
+    runner = tpu_torch_compile.make_compiled_runner(
+        exported.executable,
+        output_shapes,
+        exported.reconstruct_fx_outputs_fn,
+    )
+    out0, out1 = runner([x])
+
+    expected = x.cpu().transpose(0, 1)
+    self.assertEqual((out0.stride(), out1.stride()), expected_strides)
+    self.assertEqual((out0.storage_offset(), out1.storage_offset()), (0, 0))
+    self.assertTrue(torch.equal(out0.cpu(), expected))
+    self.assertTrue(torch.equal(out1.cpu(), expected))
+    out1.add_(10.0)
+    self.assertTrue(torch.equal(out0.cpu(), expected))
+
   def test_size_one_dimension_stride_fast_path(self):
     # Shape (1, 4, 8) where standard contiguous strides are (32, 8, 1),
     # but FX graph expects stride (8, 8, 1) along the leading size-1 dimension.

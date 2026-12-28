@@ -61,7 +61,21 @@ class CompilationContext:
   This class is used to pass information and state between different
   stages of the compilation process, including across the forward and
   backward pass compilations.
+
+  Attributes:
+    fw_output_is_dynamic_tpu: Per-forward-output mask indicating which forward
+      outputs are dynamic-shaped tensors produced by compiled TPU submodules
+      (materialized as contiguous offset-0 buffers by PJRT), used to align saved
+      activations when compiling the corresponding backward graph. `None` before
+      the forward graph is compiled.
+    fw_num_lifted_tokens: Number of leading lifted effect-token entries in
+      `fw_output_is_dynamic_tpu`, captured at forward compile time so lazy
+      backward compilation stays aligned if `unlift_effect_tokens` changes. Set
+      to 0 when `fw_output_is_dynamic_tpu` has no `True` entries.
   """
+
+  fw_output_is_dynamic_tpu: Sequence[bool] | None = None
+  fw_num_lifted_tokens: int = 0
 
 
 class Compiler(abc.ABC, AOTDispatchCompiler):
@@ -257,6 +271,22 @@ def get_non_default_device_layout(t: Any) -> Any | None:
     return tpu_torch_compile.get_non_default_device_layout(t)
   except (RuntimeError, TypeError):
     return None
+
+
+def copy_tpu_tensor_metadata(src: object, dst: torch.Tensor) -> None:
+  """Copies unset TorchTPU layout and pinned-host markers to `dst`."""
+  if getattr(dst, "_tpu_device_layout", None) is None:
+    device_layout = getattr(src, "_tpu_device_layout", None)
+    if device_layout is not None:
+      setattr(dst, "_tpu_device_layout", device_layout)
+  # Check `has_is_pinned_host_attr` alongside `is_pinned_host_tensor` because
+  # `is_pinned_host_tensor` returns False for CPU-device FakeTensors (e.g. from
+  # `torch.ops.ao.offload`).
+  if not getattr(dst, "_is_pinned_host", False) and (
+      is_pinned_host_tensor(src)
+      or (isinstance(src, torch.Tensor) and has_is_pinned_host_attr(src))
+  ):
+    setattr(dst, "_is_pinned_host", True)
 
 
 # TODO: b/576283069 - Remove once minimum OSS PyTorch is >= 2.12.0 (pytorch/pytorch#182421).

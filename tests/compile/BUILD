@@ -655,6 +655,44 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "split_compiler_layout_test",
+    srcs = ["split_compiler_layout_test.py"],
+    # Restrict HWASan pointer tags on Arm to 5 bits (bits 56..60) so they do
+    # not collide with PyTorch c10::SymInt's 3-bit tag packing in bits 61..63.
+    env = {"HWASAN_OPTIONS": "tag_bits=5"},
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu:_loader",
+        "//src/torch_tpu/_internal/compile:compiler",
+        "//src/torch_tpu/_internal/compile:split_compiler",
+        "//src/torch_tpu/_internal/compile:torch_tpu_compiled_executable",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/compile/dynamic:dynamic_compiler",
+        "//src/torch_tpu/_internal/distributed:collective_ops",
+        "//src/torch_tpu/_internal/distributed:handshake",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "rewrite_views_to_reshape_test",
+    srcs = ["rewrite_views_to_reshape_test.py"],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile/fx_passes:rewrite_views_to_reshape",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
+torch_tpu_py_test(
     name = "propagate_symints_test",
     srcs = ["propagate_symints_test.py"],
     deps = [
