@@ -24,6 +24,7 @@ torch_tpu_cc_library(
     srcs = ["fill_aten_kernels.cc"],
     hdrs = ["fill_aten_kernels.h"],
     deps = [
+        "//csrc/common:aten_utils",
         "//csrc/common:cache_key",
         "//csrc/common:dtype",
         "//csrc/common:error_utils",
@@ -36,6 +37,8 @@ torch_tpu_cc_library(
         "//csrc/ops:op_builder_utils",
         "//csrc/ops:op_names",
         "//csrc/ops:unary_aten_kernels",
+        "//csrc/ops/copy_from:copy_common",
+        "//csrc/ops/copy_from:tpu_to_cpu",
         "//csrc/ops/macros:kernel",
         "//shims/torch:aten_headers",
         "//shims/torch:torch_headers",
