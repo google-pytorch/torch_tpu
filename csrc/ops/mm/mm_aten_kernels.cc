@@ -52,8 +52,9 @@ namespace {
 
 namespace stablehlo = mlir::stablehlo;
 
-absl::StatusOr<mlir::MlirOp> BuildMmShlo(mlir::MlirOp lhs, mlir::MlirOp rhs,
-                                         mlir::stablehlo::Precision precision) {
+absl::StatusOr<mlir::MlirOp> BuildMmShlo(
+    mlir::MlirOp lhs, mlir::MlirOp rhs, const mlir::ElementType out_dtype,
+    const mlir::stablehlo::Precision precision) {
   mlir::MlirBuilder& builder = lhs.getBuilder();
   mlir::MLIRContext& ctx = builder.getContext();
   const mlir::RankedTensorType lhs_tensor_type = GetTensorTypeOrDie(lhs);
@@ -113,11 +114,11 @@ absl::StatusOr<mlir::MlirOp> BuildMmShlo(mlir::MlirOp lhs, mlir::MlirOp rhs,
 
   // NB: deliberately using DotGeneral instead of Dot because Dot is scheduled
   // for removal from StableHLO.
-  auto dot_result =
-      stablehlo::DotGeneral(lhs, rhs, dot_dimension_numbers,
-                            /*precision_config=*/precision_config_attr);
-  return is_any_i64 ? stablehlo::ConvertElementType(dot_result,
-                                                    dot_general_element_type)
+  mlir::MlirOp dot_result = stablehlo::DotGeneral(
+      lhs, rhs, dot_dimension_numbers,
+      /*precision_config=*/precision_config_attr,
+      is_any_i64 ? std::nullopt : std::optional<mlir::ElementType>(out_dtype));
+  return is_any_i64 ? stablehlo::ConvertElementType(dot_result, out_dtype)
                     : dot_result;
 }
 
@@ -191,7 +192,10 @@ absl::Status Mm(const at::Tensor& lhs, const at::Tensor& rhs, at::Tensor& out,
                       ConvertTo<mlir::ElementType>(target_scalar_type));
 
   const auto current_precision = GetAndAddPrecisionTo(param_keys);
-  bool needs_conversion = (lhs.scalar_type() != target_scalar_type);
+  // Keep pre-dot conversion for FP8 inputs (including fnuz variants);
+  // bf16/fp16 -> f32 widening lowers natively via DotGeneral's preferred
+  // element type to avoid multi-pass f32 MXU emulation.
+  const bool needs_conversion = c10::isFloat8Type(lhs.scalar_type());
 
   auto op_builder = [current_precision, target_elem_dtype,
                      needs_conversion](FixedSizeSpan<mlir::MlirOp, 2> inputs)
@@ -204,7 +208,7 @@ absl::Status Mm(const at::Tensor& lhs, const at::Tensor& rhs, at::Tensor& out,
       rhs_op = mlir::stablehlo::ConvertElementType(rhs_op, target_elem_dtype);
     }
 
-    return BuildMmShlo(lhs_op, rhs_op, current_precision);
+    return BuildMmShlo(lhs_op, rhs_op, target_elem_dtype, current_precision);
   };
 
   return DispatchOpOut<2>(std::move(op_builder), {lhs, rhs}, out,
