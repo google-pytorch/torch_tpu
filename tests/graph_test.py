@@ -2188,6 +2188,28 @@ class GraphTest(seed_test_utils.RepeatableTest):
     for idx, tensor in enumerate(replay2):
       self.assertFalse(torch.equal(tensor, replay1[idx]))
 
+  def test_empty_batch_rms_norm_backward_capture_and_replay(self):
+    x = torch.empty((0, 4), device=self.device, requires_grad=True)
+    w = torch.ones((4,), device=self.device, requires_grad=True)
+    grad_out = torch.empty((0, 4), device=self.device)
+
+    graph = torch.accelerator.Graph()
+    with self.stream, graph:
+      y = torch.nn.functional.rms_norm(x, (4,), weight=w)
+      y.backward(grad_out)
+
+    graph.replay()
+    self.assertIsNotNone(x.grad)
+    self.assertEqual(tuple(x.grad.shape), (0, 4))
+    self.assertEqual(x.grad.dtype, torch.float32)
+    self.assertIsNotNone(w.grad)
+    utils.assert_close(w.grad.cpu(), torch.zeros((4,), dtype=torch.float32))
+
+    # Overwrite w.grad before replaying again to confirm replay writes zeros.
+    w.grad.fill_(5.0)
+    graph.replay()
+    utils.assert_close(w.grad.cpu(), torch.zeros((4,), dtype=torch.float32))
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -8336,6 +8336,24 @@ class PyBindErrorUtilsErrorsTest(et.TpuOnlyErrorTestBase):
       torch.nn.functional.rms_norm(x_empty, (8,), weight=w_int, eps=1e-5)
 
   @et.why_tpu_only(
+      "TPU stores float4_e2m1fn_x2 with its last dimension unpacked."
+  )
+  def test_rms_norm_empty_input_backward_float4(self):
+    x = torch.empty((0, 3), dtype=torch.float4_e2m1fn_x2, device=et.device())
+    w = torch.empty((3,), dtype=torch.float4_e2m1fn_x2, device=et.device())
+    grad_out = torch.empty(
+        (0, 3), dtype=torch.float4_e2m1fn_x2, device=et.device()
+    )
+    rstd = torch.empty((0, 1), dtype=torch.float32, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""fused_rms_norm_backward(): not implemented for float4_e2m1fn_x2""",
+    ):
+      torch.ops.aten._fused_rms_norm_backward(
+          grad_out, x, (3,), rstd, w, [False, True]
+      )
+
+  @et.why_tpu_only(
       "Upstream CUDA _fused_rms_norm_backward only checks rstd.numel() == M and"
       " accepts flattened 1D rstd."
   )
