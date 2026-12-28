@@ -159,6 +159,9 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
         "FunctionTestsDevice": [
             "test_capture_triton_handled_during_tracing",
             "test_device_manual_seed",
+            # TODO(b/601272709): pytorch/pytorch#199431; fill_() rejects the
+            # CPU 0-dim fill_value tensor.
+            "test_full_with_tensor_fill_value_default_device",
             "test_wrap_triton_handled_during_tracing",
         ],
     },
@@ -680,6 +683,16 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_clip_grad_norm_error_if_nonfinite": "*",
             "test_cross_entropy_label_smoothing_errors": "*",
             "test_ctc_loss_error": "*",
+            # TODO(b/601273542): grid_sampler_2d backward mismatches on TPU
+            # (grad_input produced for input_requires_grad=False; accumulation,
+            # oob and masked-taps cases) and aborts (zero-size gather in
+            # rocm_grad_input_memory_format, BuildBatchChannelLinearBaseOffset
+            # for the 32769x65536 large_spatial_offset input).
+            "test_grid_sample_2d_backward_bicubic_channel_cancellation": "*",
+            "test_grid_sample_2d_backward_channel_accumulation": "*",
+            "test_grid_sample_2d_backward_channel_oob": "*",
+            "test_grid_sample_2d_backward_channel_stall": "*",
+            "test_grid_sample_2d_backward_fp16_tap_overflow": "*",
             # TODO(https://github.com/pytorch/pytorch/issues/211574): remove
             # once https://github.com/pytorch/pytorch/pull/211577 lands.
             "test_grid_sample_2d_backward_rejects_wrong_rank": "*",
@@ -689,7 +702,11 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_grid_sample_2d_backward_rocm_channel_lane_override": "*",
             "test_grid_sample_2d_backward_rocm_channel_lane_policy": "*",
             "test_grid_sample_2d_backward_rocm_grad_input_memory_format": "*",
+            "test_grid_sample_2d_backward_rocm_masked_taps": "*",
+            "test_grid_sample_2d_backward_rocm_nearest_zero_grid_grad": "*",
+            "test_grid_sample_2d_backward_rocm_reference_values": "*",
             "test_grid_sample_2d_backward_rocm_routes": "*",
+            "test_grid_sample_2d_large_spatial_offset": "*",
             "test_grid_sample_3d": "*",
             "test_grid_sample_3d_bicubic_double_backward_low_precision": "*",
             "test_grid_sample_3d_bicubic_far_coordinates": "*",
@@ -978,6 +995,9 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_diff_noncontig": {"dtypes": [torch.complex128]},
             "test_dim_function_empty": "*",
             "test_exponential_no_zero": "*",
+            # TODO(b/601273124): exponential_ never samples below the
+            # small-value threshold (0 of >20 expected).
+            "test_exponential_tails": "*",
             "test_fill_barebones_unsigned": {"dtypes": [torch.uint64]},
             "test_gather_backward_deterministic_path": "*",
             "test_geometric": "*",
@@ -1057,6 +1077,9 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_tensor_set_errors_multigpu": "*",
             "test_tensor_storage_type": "*",
             "test_ternary_op_mem_overlap": "*",
+            # TODO(b/601276171): now device-generic; the sparse CSR round trip
+            # needs aten::_validate_compressed_sparse_indices on TPU.
+            "test_to": "*",
             "test_to_with_tensor": "*",
             "test_uniform_unique_values": "*",
             "test_where_scalar_handcrafted_values": "*",
