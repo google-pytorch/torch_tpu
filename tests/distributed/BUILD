@@ -1073,23 +1073,6 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
-    name = "device_mesh_errors_test",
-    srcs = ["device_mesh_errors_test.py"],
-    tags = [
-        "nosan",  # *san builds are low-value for error tests.
-    ],
-    deps = [
-        ":device_mesh_test_utils",
-        "//shims/absl_py/testing:absltest",
-        "//shims/torch:pytorch",
-        "//src/torch_tpu",
-        "//src/torch_tpu:_loader",
-        "//src/torch_tpu/_internal/distributed:device_mesh",
-        "//tests:seed_test_utils",
-    ],
-)
-
-torch_tpu_py_test(
     name = "device_mesh_test",
     srcs = ["device_mesh_test.py"],
     deps = [
@@ -1149,6 +1132,10 @@ torch_tpu_py_test(
 torch_tpu_py_test(
     name = "handshake_errors_test",
     srcs = ["handshake_errors_test.py"],
+    args = [
+        "--test_mode=tpu",
+    ],
+    env = {"TORCH_SHOW_CPP_STACKTRACES": "0"},
     tags = [
         "nosan",  # *san builds are low-value for error tests.
     ],
@@ -1161,6 +1148,35 @@ torch_tpu_py_test(
         "//src/torch_tpu/_internal/distributed:handshake",
         "//src/torch_tpu/_internal/distributed:handshake_consensus",
         "//src/torch_tpu/_internal/distributed:handshake_messages",
+        "//tests:error_testing",
+        "//tests:seed_test_utils",
+        "@pypi//portpicker",
+        "@pypi//pyzmq",
+    ],
+)
+
+torch_tpu_py_test(
+    name = "handshake_errors_test_cov",
+    srcs = ["handshake_errors_test.py"],
+    args = [
+        "--test_mode=cov",
+    ],
+    env = TEST_COV_ENV,
+    main = "handshake_errors_test.py",
+    notap = "Run as a data dep by //tests:error_coverage_test.",
+    tags = [
+        "nosan",  # *san builds are low-value for error tests.
+    ],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal:env",
+        "//src/torch_tpu/_internal/distributed:handshake",
+        "//src/torch_tpu/_internal/distributed:handshake_consensus",
+        "//src/torch_tpu/_internal/distributed:handshake_messages",
+        "//tests:error_testing",
         "//tests:seed_test_utils",
         "@pypi//portpicker",
         "@pypi//pyzmq",

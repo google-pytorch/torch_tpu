@@ -25,6 +25,7 @@ import json
 from typing import Any, ClassVar
 
 from torch_tpu._internal import env
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal.distributed import process_group_utils
 
 ProcessGroupId = process_group_utils.ProcessGroupId
@@ -69,15 +70,17 @@ class ProcessGroupCollectiveCount:
       ValueError: If either count is negative.
     """
     if collective_count_before < 0:
-      raise ValueError(
-          "collective_count_before must be non-negative, got"
-          f" {collective_count_before}."
+      raise tt_errors.tt_error(
+          ValueError,
+          "expected collective_count_before to be >= 0, got"
+          f" {collective_count_before}",
       )
 
     if num_collectives_in_graph < 0:
-      raise ValueError(
-          "num_collectives_in_graph must be non-negative, got"
-          f" {num_collectives_in_graph}."
+      raise tt_errors.tt_error(
+          ValueError,
+          "expected num_collectives_in_graph to be >= 0, got"
+          f" {num_collectives_in_graph}",
       )
 
     self.collective_count_before = collective_count_before
@@ -104,9 +107,10 @@ class ProcessGroupCollectiveCount:
       ValueError: If number_of_collectives < 0.
     """
     if number_of_collectives < 0:
-      raise ValueError(
-          "number_of_collectives must be greater or equal to 0, got"
-          f" {number_of_collectives}."
+      raise tt_errors.tt_error(
+          ValueError,
+          "expected number_of_collectives to be >= 0, got"
+          f" {number_of_collectives}",
       )
     self.collective_count_before += self.num_collectives_in_graph
     self.num_collectives_in_graph = number_of_collectives
@@ -368,7 +372,9 @@ class CollectiveHandshakeRequest:
     # TODO(b/542976786): We currently Handshake only on global process
     # groups.
     if rank < 0:
-      raise ValueError(f"rank must be non-negative, got {rank}.")
+      raise tt_errors.tt_error(
+          ValueError, f"expected rank to be >= 0, got {rank}"
+      )
 
     self.pg_collective_counts = pg_collective_counts
     self.executable_unique_identifier = executable_unique_identifier
@@ -382,12 +388,15 @@ class CollectiveHandshakeRequest:
     # run them when debugging.
     if is_torch_tpu_debug_mode():
       if not self.participating_ranks:
-        raise ValueError("participating_ranks cannot be empty.")
+        raise tt_errors.tt_error(
+            ValueError, "participating_ranks cannot be empty"
+        )
 
       if rank not in self.participating_ranks:
-        raise ValueError(
-            f"rank ({rank}) must be present in participating_ranks"
-            f" ({self.participating_ranks})."
+        raise tt_errors.tt_error(
+            ValueError,
+            "expected rank to be in participating_ranks"
+            f" {self.participating_ranks}, got {rank}",
         )
 
   @functools.cached_property
@@ -516,15 +525,18 @@ class CollectiveHandshakeResponse:
       A deserialized CollectiveHandshakeResponse instance.
 
     Raises:
-      ValueError: If data is not valid CollectiveHandshakeResponse bytes.
+      AssertionError: If data is not valid CollectiveHandshakeResponse bytes.
     """
-    if data not in [
-        CollectiveHandshakeResponse._TRUE_BYTES,
-        CollectiveHandshakeResponse._FALSE_BYTES,
-    ]:
-      raise ValueError(
-          f"Invalid CollectiveHandshakeResponse bytes: {data} (expected"
-          f" {CollectiveHandshakeResponse._TRUE_BYTES} or"
-          f" {CollectiveHandshakeResponse._FALSE_BYTES})."
-      )
+    tt_errors.internal_check(
+        data in (
+            CollectiveHandshakeResponse._TRUE_BYTES,
+            CollectiveHandshakeResponse._FALSE_BYTES,
+        ),
+        lambda: (
+            "Invalid CollectiveHandshakeResponse bytes:"
+            f" {data[:16]!r} (length {len(data)}); expected"
+            f" {CollectiveHandshakeResponse._TRUE_BYTES!r} or"
+            f" {CollectiveHandshakeResponse._FALSE_BYTES!r}"
+        ),
+    )
     return cls(success=(data == CollectiveHandshakeResponse._TRUE_BYTES))

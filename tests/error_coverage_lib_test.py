@@ -603,21 +603,27 @@ echo "filter=${TESTBRIDGE_TEST_ONLY-unset}" \\
       )
 
     lines = output.splitlines()
-    self.assertLen(lines, 5)
+    self.assertLen(lines, 6)
     self.assertEqual(
         lines[0],
         "tests/distributed/collective_errors_test_cov:dev=0,1,2,3,4,5,6,7:"
         f"chips=unset:shards=unset:idx=unset:tmp={parent_tmpdir}:"
         "tmpdir=unset:inductor=unset",
     )
+    self.assertEqual(
+        lines[1],
+        "tests/distributed/handshake_errors_test_cov:dev=0,1,2,3,4,5,6,7:"
+        f"chips=unset:shards=unset:idx=unset:tmp={parent_tmpdir}:"
+        "tmpdir=unset:inductor=unset",
+    )
     single_records = [
         dict(kv.split("=", 1) for kv in line.split(":")[1:])
-        for line in lines[1:]
+        for line in lines[2:]
     ]
-    self.assertStartsWith(lines[1], "tests/errors_test_cov:")
     self.assertStartsWith(lines[2], "tests/errors_test_cov:")
-    self.assertStartsWith(lines[3], "tests/tpu_errors_test_cov:")
+    self.assertStartsWith(lines[3], "tests/errors_test_cov:")
     self.assertStartsWith(lines[4], "tests/tpu_errors_test_cov:")
+    self.assertStartsWith(lines[5], "tests/tpu_errors_test_cov:")
     self.assertEqual(
         [record["dev"] for record in single_records], ["0", "1", "2", "3"]
     )
@@ -668,6 +674,7 @@ echo "filter=${TESTBRIDGE_TEST_ONLY-unset}" \\
         output.splitlines(),
         [
             "tests/distributed/collective_errors_test_cov:dev=unset:shards=unset",
+            "tests/distributed/handshake_errors_test_cov:dev=unset:shards=unset",
             "tests/errors_test_cov:dev=2:shards=unset",
             "tests/tpu_errors_test_cov:dev=5:shards=unset",
         ],
@@ -676,18 +683,15 @@ echo "filter=${TESTBRIDGE_TEST_ONLY-unset}" \\
 
   def test_raises_if_sharded_single_chip_binary_fails(self):
     repo_root = self.create_tempdir().full_path
-    self._write_cov_binaries(
-        repo_root,
-        {
-            "tests/distributed/collective_errors_test_cov": (
-                "#!/bin/sh\necho ok\n"
-            ),
-            "tests/errors_test_cov": "#!/bin/sh\nsleep 30\n",
-            "tests/tpu_errors_test_cov": (
-                "#!/bin/sh\necho shard_boom >&2\nexit 2\n"
-            ),
-        },
+    scripts = {
+        binary: "#!/bin/sh\necho ok\n"
+        for binary in error_coverage_lib.COV_TEST_BINARIES
+    }
+    scripts["tests/errors_test_cov"] = "#!/bin/sh\nsleep 30\n"
+    scripts["tests/tpu_errors_test_cov"] = (
+        "#!/bin/sh\necho shard_boom >&2\nexit 2\n"
     )
+    self._write_cov_binaries(repo_root, scripts)
 
     start = time.monotonic()
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Tests the tool's own errors.

@@ -45,6 +45,7 @@ from absl import logging
 import numpy as np
 import torch
 import torch.distributed as dist
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal.distributed import tpu_distributed
 
 
@@ -118,22 +119,24 @@ def _infer_dcn_mesh_shape(
   """
   axis = next((i for i, extent in enumerate(mesh_shape) if extent > 1), None)
   if axis is None:
-    raise ValueError(
-        f"Cannot spread mesh_shape={tuple(mesh_shape)} over {num_slices} "
-        "slices: every axis has extent 1. Pass dcn_mesh_shape explicitly to "
-        "choose the split yourself."
+    raise tt_errors.tt_error(
+        ValueError,
+        f"cannot spread mesh_shape={tuple(mesh_shape)} over {num_slices} "
+        "slices: every axis has extent 1; pass dcn_mesh_shape explicitly to "
+        "choose the split yourself",
     )
 
   extent = mesh_shape[axis]
   if extent % num_slices:
-    raise ValueError(
-        f"Cannot spread mesh_shape={tuple(mesh_shape)} over {num_slices} "
+    raise tt_errors.tt_error(
+        ValueError,
+        f"cannot spread mesh_shape={tuple(mesh_shape)} over {num_slices} "
         f"slices: the outermost non-trivial axis (axis {axis}, extent "
         f"{extent}) is not divisible by {num_slices}. Refusing to fall back "
         "to an inner axis, which would split shard groups across the slower "
         "inter-slice network. Reshape the mesh so the outermost axis absorbs "
         "the slice count, or pass dcn_mesh_shape explicitly to choose the "
-        "split yourself."
+        "split yourself",
     )
 
   logging.info(
@@ -166,11 +169,12 @@ def _validate_multi_slice(
       observed slice layout.
   """
   if len(dcn_mesh_shape) != len(mesh_shape):
-    raise ValueError(
-        "mesh_shape and dcn_mesh_shape must have the same number of "
+    raise tt_errors.tt_error(
+        ValueError,
+        "expected mesh_shape and dcn_mesh_shape to have the same number of "
         f"dimensions, got mesh_shape={tuple(mesh_shape)} "
         f"({len(mesh_shape)}D) and dcn_mesh_shape={tuple(dcn_mesh_shape)} "
-        f"({len(dcn_mesh_shape)}D)."
+        f"({len(dcn_mesh_shape)}D)",
     )
 
   world_size = len(infos)
@@ -178,10 +182,12 @@ def _validate_multi_slice(
   num_slices = len(per_slice_counts)
 
   if math.prod(dcn_mesh_shape) != num_slices:
-    raise ValueError(
-        f"dcn_mesh_shape={tuple(dcn_mesh_shape)} covers "
-        f"{math.prod(dcn_mesh_shape)} slices, but the job has {num_slices} "
-        f"(slice_index values {sorted(per_slice_counts)})."
+    raise tt_errors.tt_error(
+        ValueError,
+        f"expected dcn_mesh_shape product to match slice count {num_slices} "
+        f"(slice_index values {sorted(per_slice_counts)}), got "
+        f"dcn_mesh_shape={tuple(dcn_mesh_shape)} with product "
+        f"{math.prod(dcn_mesh_shape)}",
     )
 
   indivisible = {
@@ -192,29 +198,32 @@ def _validate_multi_slice(
       if extent % dcn_extent
   }
   if indivisible:
-    raise ValueError(
-        f"dcn_mesh_shape={tuple(dcn_mesh_shape)} must divide "
-        f"mesh_shape={tuple(mesh_shape)} elementwise, since mesh_shape spans "
-        "every slice and the per-slice shape is their elementwise quotient. "
-        "These axes do not divide evenly, as axis: (mesh, dcn): "
-        f"{indivisible}."
+    raise tt_errors.tt_error(
+        ValueError,
+        f"expected dcn_mesh_shape={tuple(dcn_mesh_shape)} to divide "
+        f"mesh_shape={tuple(mesh_shape)} elementwise (since mesh_shape spans "
+        "every slice and the per-slice shape is their elementwise quotient), "
+        f"got indivisible axes (axis: (mesh, dcn)): {indivisible}",
     )
 
   if math.prod(mesh_shape) != world_size:
-    raise ValueError(
-        f"mesh_shape={tuple(mesh_shape)} has {math.prod(mesh_shape)} elements "
-        f"but the job has {world_size} devices across {num_slices} slices. "
-        "mesh_shape describes the full mesh, so pass a shape whose product is "
-        f"{world_size} and let dcn_mesh_shape carve out the slices."
+    raise tt_errors.tt_error(
+        ValueError,
+        f"expected mesh_shape to have {world_size} elements across "
+        f"{num_slices} slices (mesh_shape describes the full mesh; let "
+        "dcn_mesh_shape carve out the slices), got "
+        f"mesh_shape={tuple(mesh_shape)} with {math.prod(mesh_shape)} "
+        "elements",
     )
 
   devices_per_slice = world_size // num_slices
   ragged = {s: n for s, n in per_slice_counts.items() if n != devices_per_slice}
   if ragged:
-    raise ValueError(
-        "Every slice must contribute the same number of devices "
-        f"({devices_per_slice}), but these do not: {ragged}. This usually "
-        "means a slice lost tasks or the launcher assigned ranks unevenly."
+    raise tt_errors.tt_error(
+        ValueError,
+        "expected every slice to contribute the same number of devices "
+        f"({devices_per_slice}), got mismatched counts {ragged}; this usually "
+        "means a slice lost tasks or the launcher assigned ranks unevenly",
     )
 
 
@@ -274,9 +283,9 @@ def topology_aware_mesh(
       other or with the observed topology.
   """
   if not dist.is_initialized():
-    raise RuntimeError(
-        "PyTorch distributed process group must be initialized before calling "
-        "topology_aware_mesh."
+    raise tt_errors.tt_error(
+        RuntimeError,
+        "PyTorch distributed process group must be initialized",
     )
 
   return _rank_mesh_from_infos(
@@ -319,13 +328,16 @@ def _rank_mesh_from_infos(
 
   from torch_tpu._internal.distributed import device_utils as mesh_utils  # pylint: disable=g-import-not-at-top
 
-  if len({i.id for i in infos}) != world_size:
-    raise RuntimeError(
-        "Duplicate pjrt device ids across torch ranks — expected exactly one "
-        "torch process per TPU device (chip in megacore mode). This usually "
-        "means multiple processes resolved the same local device, or that a "
+  num_unique_ids = len({i.id for i in infos})
+  if num_unique_ids != world_size:
+    raise tt_errors.tt_error(
+        RuntimeError,
+        f"expected {world_size} unique PJRT device IDs across torch ranks "
+        "(one torch process per TPU device, or chip in megacore mode), got "
+        f"{num_unique_ids} (duplicate PJRT device IDs); this usually means "
+        "multiple processes resolved the same local device, or that a "
         "multi-slice job is running without the MegaScale PJRT client, which "
-        "leaves every slice numbering its devices from zero."
+        "leaves every slice numbering its devices from zero",
     )
 
   # infos is indexed by torch rank; invert to map PJRT device id -> torch rank.
@@ -341,13 +353,14 @@ def _rank_mesh_from_infos(
   # process sees a single slice.
   ranks_reporting_slice_index = sum(i.has_slice_index for i in infos)
   if ranks_reporting_slice_index not in (0, world_size):
-    raise RuntimeError(
+    raise tt_errors.tt_error(
+        RuntimeError,
         f"{ranks_reporting_slice_index} of {world_size} torch ranks report a "
         "'slice_index' attribute, so the job mixes the MegaScale PJRT client "
         "with the plain one. The ranks that stay silent cannot be placed, "
         "since their slice is unknowable, so every rank has to agree. Check "
         "that every task gets the same MegaScale settings (the MEGASCALE_* "
-        "environment variables, or --megascale_port)."
+        "environment variables, or --megascale_port)",
     )
   has_slice_index = ranks_reporting_slice_index == world_size
   num_slices = len({i.slice_index for i in infos}) if has_slice_index else 1
@@ -363,8 +376,9 @@ def _rank_mesh_from_infos(
     # Only reachable through requested_dcn_split, since num_slices > 1 means
     # the devices did report a slice index; the None test is for the checker.
     if dcn_mesh_shape is not None and not has_slice_index:
-      raise RuntimeError(
-          "A multi-slice layout was requested "
+      raise tt_errors.tt_error(
+          RuntimeError,
+          "a multi-slice layout was requested "
           f"(dcn_mesh_shape={tuple(dcn_mesh_shape)}), but the PJRT devices do "
           "not expose a 'slice_index' attribute. That attribute is published "
           "only by the MegaScale PJRT client, which TorchTPU skips when the "
@@ -377,7 +391,7 @@ def _rank_mesh_from_infos(
           "MEGASCALE_COORDINATOR_ADDRESS, MEGASCALE_SLICE_ID and "
           "MEGASCALE_NUM_SLICES are set. Give the coordinator address a port, "
           "e.g. <MASTER_ADDR>:8080, since libtpu otherwise appends each "
-          "process's own MEGASCALE_PORT."
+          "process's own MEGASCALE_PORT",
       )
     if dcn_mesh_shape is None:
       dcn_mesh_shape = _infer_dcn_mesh_shape(mesh_shape, num_slices)

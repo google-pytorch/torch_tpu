@@ -39,6 +39,7 @@ Tests that don't belong in this file:
 import collections
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
+import dataclasses
 import inspect
 import itertools
 import os
@@ -77,6 +78,7 @@ from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile import trace_context
 from torch_tpu._internal.compile.compiler import StaticCompiler
 from torch_tpu._internal.device import _device_ops_backend
+from torch_tpu._internal.distributed import device_mesh
 from torch_tpu._internal.distributed import device_utils
 from torch_tpu._internal.distributed import distributed as internal_distributed
 from torch_tpu._internal.distributed import gpu_env
@@ -89,6 +91,7 @@ from torch_tpu._internal.utils import hardware
 from torch_tpu._internal.utils import test_utils as utils
 from torch_tpu._internal.distributed import multiprocessing
 from tests import error_testing as et
+from tests.distributed import device_mesh_test_utils
 from tests.distributed import distributed_utils
 
 EagerMode: TypeAlias = execution_mode.EagerMode
@@ -12287,6 +12290,215 @@ class TraceContextErrorsTest(et.TpuOnlyErrorTestBase):
           tpu="""`donated_inputs` contains duplicate indices: [0, 0]""",
       ):
         ctx.compile([out], [ph], donated_inputs=[0, 0])
+
+
+@contextlib.contextmanager
+def _mock_device_mesh_infos(
+    infos: Sequence[device_mesh._DeviceStub],  # pylint: disable=protected-access
+):
+  """Stands in for an initialized process group and PJRT device gather."""
+  with (
+      mock.patch.object(
+          dist, "is_initialized", autospec=True, return_value=True
+      ),
+      mock.patch.object(
+          device_mesh,
+          "_gather_global_device_info",
+          autospec=True,
+          return_value=infos,
+      ),
+  ):
+    yield
+
+
+class DeviceMeshErrorsTest(et.TpuOnlyErrorTestBase):
+  """Tests for topology-aware device mesh error handling."""
+
+  @et.why_tpu_only(
+      "torch.tpu.distributed.topology_aware_mesh is a TPU-only distributed API"
+      " with no GPU counterpart."
+  )
+  def test_pre_initialization_errors(self):
+    # This process never initializes a process group, so topology_aware_mesh
+    # should raise a RuntimeError.
+    self.assertFalse(dist.is_initialized())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""topology_aware_mesh(): PyTorch distributed process group must be initialized""",
+    ):
+      torch.tpu.distributed.topology_aware_mesh(mesh_shape=(8, 8))
+
+  @et.why_tpu_only(
+      "TPU multi-slice DCN mesh placement and PJRT device table validation in"
+      " device_mesh have no GPU counterpart."
+  )
+  def test_multi_slice_rejects_mismatched_dcn_mesh_shape_ndim(self):
+    infos = device_mesh_test_utils.v7x_multislice_infos(num_slices=2)
+
+    with _mock_device_mesh_infos(infos):
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""topology_aware_mesh(): expected mesh_shape and dcn_mesh_shape to have the same number of dimensions, got mesh_shape=(2, 8) (2D) and dcn_mesh_shape=(2, 1, 1) (3D)""",
+      ):
+        torch.tpu.distributed.topology_aware_mesh(
+            mesh_shape=(2, 8),
+            dcn_mesh_shape=(2, 1, 1),
+        )
+
+  @et.why_tpu_only(
+      "TPU multi-slice DCN mesh placement and PJRT device table validation in"
+      " device_mesh have no GPU counterpart."
+  )
+  def test_multi_slice_rejects_per_slice_mesh_shape(self):
+    infos = device_mesh_test_utils.v7x_multislice_infos(num_slices=2)
+
+    with _mock_device_mesh_infos(infos):
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""topology_aware_mesh(): expected dcn_mesh_shape=(2, 1) to divide mesh_shape=(1, 8) elementwise (since mesh_shape spans every slice and the per-slice shape is their elementwise quotient), got indivisible axes (axis: (mesh, dcn)): {0: (1, 2)}""",
+      ):
+        torch.tpu.distributed.topology_aware_mesh(
+            mesh_shape=(1, 8),
+            dcn_mesh_shape=(2, 1),
+        )
+
+  @et.why_tpu_only(
+      "TPU multi-slice DCN mesh placement and PJRT device table validation in"
+      " device_mesh have no GPU counterpart."
+  )
+  def test_multi_slice_rejects_mesh_shape_smaller_than_world(self):
+    infos = device_mesh_test_utils.v7x_multislice_infos(num_slices=2)
+
+    with _mock_device_mesh_infos(infos):
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""topology_aware_mesh(): expected mesh_shape to have 16 elements across 2 slices (mesh_shape describes the full mesh; let dcn_mesh_shape carve out the slices), got mesh_shape=(2, 4) with 8 elements""",
+      ):
+        torch.tpu.distributed.topology_aware_mesh(
+            mesh_shape=(2, 4),
+            dcn_mesh_shape=(2, 1),
+        )
+
+  @et.why_tpu_only(
+      "TPU multi-slice DCN mesh placement and PJRT device table validation in"
+      " device_mesh have no GPU counterpart."
+  )
+  def test_multi_slice_rejects_all_ones_dcn_mesh_shape(self):
+    # (1, 1) asks for no DCN split, which two slices cannot satisfy. It has to
+    # be rejected rather than falling through to the single-slice path.
+    infos = device_mesh_test_utils.v7x_multislice_infos(num_slices=2)
+
+    with _mock_device_mesh_infos(infos):
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""topology_aware_mesh(): expected dcn_mesh_shape product to match slice count 2 (slice_index values [0, 1]), got dcn_mesh_shape=(1, 1) with product 1""",
+      ):
+        torch.tpu.distributed.topology_aware_mesh(
+            mesh_shape=(2, 8),
+            dcn_mesh_shape=(1, 1),
+        )
+
+  @et.why_tpu_only(
+      "TPU multi-slice DCN mesh placement and PJRT device table validation in"
+      " device_mesh have no GPU counterpart."
+  )
+  def test_rejects_duplicate_device_ids(self):
+    infos = device_mesh_test_utils.v7x_multislice_infos(num_slices=2)
+    infos[1] = dataclasses.replace(infos[1], id=infos[0].id)
+
+    with _mock_device_mesh_infos(infos):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""topology_aware_mesh(): expected 16 unique PJRT device IDs across torch ranks (one torch process per TPU device, or chip in megacore mode), got 15 (duplicate PJRT device IDs); this usually means multiple processes resolved the same local device, or that a multi-slice job is running without the MegaScale PJRT client, which leaves every slice numbering its devices from zero""",
+      ):
+        torch.tpu.distributed.topology_aware_mesh(mesh_shape=(2, 8))
+
+  @et.why_tpu_only(
+      "TPU multi-slice DCN mesh placement and PJRT device table validation in"
+      " device_mesh have no GPU counterpart."
+  )
+  def test_multi_slice_requires_megascale(self):
+    infos = device_mesh_test_utils.v7x_multislice_infos(
+        num_slices=2, has_slice_index=False
+    )
+
+    with _mock_device_mesh_infos(infos):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""topology_aware_mesh(): a multi-slice layout was requested (dcn_mesh_shape=(2, 1)), but the PJRT devices do not expose a 'slice_index' attribute. That attribute is published only by the MegaScale PJRT client, which TorchTPU skips when the world is a single slice, i.e. when WORLD_SIZE is no larger than the number of addresses in TORCH_TPU_SLICEBUILDER_ADDRESSES. Otherwise the TPU plugin installs it when --megascale_port >= 0 and SKIP_MEGASCALE_PJRT_CLIENT is unset; do not set it at launch, TorchTPU sets it itself after creating its client. libtpu sets --megascale_port to MEGASCALE_PORT once MEGASCALE_COORDINATOR_ADDRESS, MEGASCALE_SLICE_ID and MEGASCALE_NUM_SLICES are set. Give the coordinator address a port, e.g. <MASTER_ADDR>:8080, since libtpu otherwise appends each process's own MEGASCALE_PORT""",
+      ):
+        torch.tpu.distributed.topology_aware_mesh(
+            mesh_shape=(2, 8),
+            dcn_mesh_shape=(2, 1),
+        )
+
+  @et.why_tpu_only(
+      "TPU multi-slice DCN mesh placement and PJRT device table validation in"
+      " device_mesh have no GPU counterpart."
+  )
+  def test_rejects_partial_slice_index_reporting(self):
+    infos = device_mesh_test_utils.v7x_multislice_infos(num_slices=2)
+    # One rank came up without the MegaScale client, so it cannot say which
+    # slice it is on and the job's layout is only partly observable.
+    infos[3] = dataclasses.replace(infos[3], has_slice_index=False)
+
+    with _mock_device_mesh_infos(infos):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""topology_aware_mesh(): 15 of 16 torch ranks report a 'slice_index' attribute, so the job mixes the MegaScale PJRT client with the plain one. The ranks that stay silent cannot be placed, since their slice is unknowable, so every rank has to agree. Check that every task gets the same MegaScale settings (the MEGASCALE_* environment variables, or --megascale_port)""",
+      ):
+        torch.tpu.distributed.topology_aware_mesh(mesh_shape=(2, 8))
+
+  @et.why_tpu_only(
+      "TPU multi-slice DCN mesh placement and PJRT device table validation in"
+      " device_mesh have no GPU counterpart."
+  )
+  def test_multi_slice_rejects_ragged_slices(self):
+    infos = device_mesh_test_utils.v7x_multislice_infos(num_slices=2)
+    # Drop one device from slice 1 and pad slice 0 to keep the world size, so
+    # only the per-slice balance check can catch it.
+    infos = infos[:9] + infos[10:] + [infos[9]]
+    infos[-1] = dataclasses.replace(infos[-1], slice_index=0, id=100099)
+
+    with _mock_device_mesh_infos(infos):
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""topology_aware_mesh(): expected every slice to contribute the same number of devices (8), got mismatched counts {0: 9, 1: 7}; this usually means a slice lost tasks or the launcher assigned ranks unevenly""",
+      ):
+        torch.tpu.distributed.topology_aware_mesh(
+            mesh_shape=(2, 8),
+            dcn_mesh_shape=(2, 1),
+        )
+
+  @et.why_tpu_only(
+      "TPU multi-slice DCN mesh placement and PJRT device table validation in"
+      " device_mesh have no GPU counterpart."
+  )
+  def test_infer_dcn_mesh_shape_refuses_to_split_shard_axis(self):
+    # dp_replicate=2 cannot absorb 4 slices. Falling through to dp_shard would
+    # split shard groups across DCN, so this has to be refused instead.
+    infos = device_mesh_test_utils.v7x_multislice_infos(num_slices=4)
+
+    with _mock_device_mesh_infos(infos):
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""topology_aware_mesh(): cannot spread mesh_shape=(1, 2, 64, 1, 1) over 4 slices: the outermost non-trivial axis (axis 1, extent 2) is not divisible by 4. Refusing to fall back to an inner axis, which would split shard groups across the slower inter-slice network. Reshape the mesh so the outermost axis absorbs the slice count, or pass dcn_mesh_shape explicitly to choose the split yourself""",
+      ):
+        torch.tpu.distributed.topology_aware_mesh(mesh_shape=(1, 2, 64, 1, 1))
+
+  @et.why_tpu_only(
+      "TPU multi-slice DCN mesh placement and PJRT device table validation in"
+      " device_mesh have no GPU counterpart."
+  )
+  def test_infer_dcn_mesh_shape_rejects_all_trivial_mesh(self):
+    infos = device_mesh_test_utils.v7x_multislice_infos(num_slices=4)
+
+    with _mock_device_mesh_infos(infos):
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""topology_aware_mesh(): cannot spread mesh_shape=(1, 1, 1) over 4 slices: every axis has extent 1; pass dcn_mesh_shape explicitly to choose the split yourself""",
+      ):
+        torch.tpu.distributed.topology_aware_mesh(mesh_shape=(1, 1, 1))
 
 
 if __name__ == "__main__":
