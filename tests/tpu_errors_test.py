@@ -12289,5 +12289,28 @@ class TraceContextErrorsTest(et.TpuOnlyErrorTestBase):
         ctx.compile([out], [ph], donated_inputs=[0, 0])
 
 
+@absltest.skipIf(
+    utils.get_torch_version() < (2, 12),
+    "Custom AOTInductor runners require PyTorch >= 2.12.",
+)
+class AotRunnerTpuErrorsTest(et.TpuOnlyErrorTestBase):
+
+  @et.why_tpu_only("The TPU AOTInductor runner has no GPU counterpart.")
+  def test_aot_runner_missing_executable(self):
+    package_dir = self.create_tempdir().full_path
+    model_dir = os.path.join(package_dir, "data", "aotinductor", "model")
+    os.makedirs(model_dir)
+    with open(os.path.join(model_dir, "model.wrapper.so"), "wb"):
+      pass
+    with open(os.path.join(model_dir, "model.wrapper_metadata.json"), "w") as f:
+      f.write('{"AOTI_DEVICE_KEY": "tpu"}')
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(r"failed to read TPU executable '.*model\.pjrt'"),
+    ):
+      torch._inductor.aoti_load_package(package_dir)
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)
