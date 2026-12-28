@@ -171,6 +171,7 @@ def test_ci_tools(session: nox.Session) -> None:
       "ci/tools/testing/fakes_test.py",
       "tools/assign_quality_champion_test.py",
       "tools/enforce_pr_assignee_test.py",
+      "tools/turn_tracker_test.py",
   )
   session.run(
       "python",

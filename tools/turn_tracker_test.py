@@ -25,7 +25,7 @@ from unittest import mock
 import urllib.error
 import urllib.parse
 
-from turn_tracker import (
+from tools.turn_tracker import (
     ASSIGNEE_LABEL,
     REQUESTER_LABEL,
     REVIEWERS_LABEL,
@@ -955,11 +955,21 @@ class WorkflowRunRelayTest(unittest.TestCase):  # UNITTEST_OK=standalone
 
   HEAD_SHA = "abc123"
 
-  def _make_opener(self, pulls):
+  def _make_opener(self, pulls, entries=None):
     self.requests = []
+    matching_open_prs = [
+        pr
+        for pr in pulls
+        if pr.get("state") == "open"
+        and (pr.get("head") or {}).get("sha") == self.HEAD_SHA
+    ]
+    entry_responses = (
+        entries if entries is not None else [[] for _ in matching_open_prs]
+    )
     responses = iter([
         {"items": [{"number": pr["number"]} for pr in pulls]},
         *pulls,
+        *entry_responses,
     ])
 
     def opener(req, timeout=None):
@@ -969,14 +979,22 @@ class WorkflowRunRelayTest(unittest.TestCase):  # UNITTEST_OK=standalone
 
     return opener
 
-  def _make_run_payload(self, event="pull_request_review", actor="bob"):
+  def _make_run_payload(
+      self,
+      event="pull_request_review",
+      actor="bob",
+      created_at=None,
+  ):
+    workflow_run = {
+        "event": event,
+        "head_sha": self.HEAD_SHA,
+        "actor": {"login": actor, "type": "User"},
+    }
+    if created_at is not None:
+      workflow_run["created_at"] = created_at
     return {
         "action": "completed",
-        "workflow_run": {
-            "event": event,
-            "head_sha": self.HEAD_SHA,
-            "actor": {"login": actor, "type": "User"},
-        },
+        "workflow_run": workflow_run,
     }
 
   def _make_pr(self, number=7, state="open", sha=HEAD_SHA):
@@ -1000,7 +1018,7 @@ class WorkflowRunRelayTest(unittest.TestCase):  # UNITTEST_OK=standalone
         opener=opener,
     )
 
-    self.assertEqual(len(self.requests), 2)
+    self.assertEqual(len(self.requests), 3)
     self.assertEqual(self.requests[0].get_method(), "GET")
     self.assertEqual(
         self.requests[0].full_url,
@@ -1011,6 +1029,11 @@ class WorkflowRunRelayTest(unittest.TestCase):  # UNITTEST_OK=standalone
     self.assertEqual(
         self.requests[1].full_url,
         "https://api.github.com/repos/google-pytorch/torch_tpu/pulls/7",
+    )
+    self.assertEqual(
+        self.requests[2].full_url,
+        "https://api.github.com/repos/google-pytorch/torch_tpu/pulls/7"
+        "/reviews?per_page=100",
     )
     self.assertEqual(len(events), 1)
     event_name, payload = events[0]
@@ -1081,6 +1104,268 @@ class WorkflowRunRelayTest(unittest.TestCase):  # UNITTEST_OK=standalone
         opener=self._make_opener([self._make_pr()]),
     )[0]
     changes = determine_label_changes("pull_request_review", payload)
+    self.assertEqual(changes.add, (REQUESTER_LABEL,))
+    self.assertEqual(changes.remove, (REVIEWERS_LABEL,))
+
+  def test_relayed_commented_review_suppresses_side_talk(self):
+    reviews = [
+        {
+            "user": {"login": "bob"},
+            "state": "CHANGES_REQUESTED",
+            "author_association": "MEMBER",
+            "body": "Earlier review",
+            "submitted_at": "2026-12-10T18:00:00Z",
+        },
+        # Same-second tie with the COMMENTED review below: newest-first
+        # ordering must prefer the later entry in GitHub's ascending response.
+        {
+            "user": {"login": "bob"},
+            "state": "CHANGES_REQUESTED",
+            "author_association": "MEMBER",
+            "body": "Earlier same-second review",
+            "submitted_at": "2026-12-10T19:00:00Z",
+        },
+        {
+            "user": {"login": "bob"},
+            "state": "COMMENTED",
+            "author_association": "MEMBER",
+            "body": "@carol what do you think?",
+            "submitted_at": "2026-12-10T19:00:00Z",
+        },
+        {
+            "user": {"login": "bob"},
+            "state": "PENDING",
+            "author_association": "MEMBER",
+            "body": "Draft review",
+            "submitted_at": "2026-12-10T19:00:05Z",
+        },
+        {
+            "user": {"login": "bob"},
+            "state": "APPROVED",
+            "author_association": "MEMBER",
+            "body": "Later review after workflow_run",
+            "submitted_at": "2026-12-10T19:05:00Z",
+        },
+        {
+            "user": {"login": "carol"},
+            "state": "CHANGES_REQUESTED",
+            "author_association": "MEMBER",
+            "body": "Other reviewer",
+            "submitted_at": "2026-12-10T19:00:01Z",
+        },
+    ]
+    event_name, payload = resolve_workflow_run(
+        "https://api.github.com",
+        "o/r",
+        "tok",
+        self._make_run_payload(
+            event="pull_request_review",
+            actor="bob",
+            created_at="2026-12-10T19:00:10Z",
+        ),
+        opener=self._make_opener([self._make_pr()], entries=[reviews]),
+    )[0]
+    self.assertEqual(payload["review"]["body"], "@carol what do you think?")
+    changes = determine_label_changes(
+        event_name, payload, reviewers=frozenset({"bob", "carol"})
+    )
+    self.assertEqual(changes.add, ())
+    self.assertEqual(changes.remove, ())
+
+  def test_relayed_review_paginates_past_first_100_reviews(self):
+    page1 = [
+        {
+            "user": {"login": "bob"},
+            "state": "CHANGES_REQUESTED",
+            "author_association": "MEMBER",
+            "body": f"Old review {i}",
+            "submitted_at": "2026-12-10T18:00:00Z",
+        }
+        for i in range(100)
+    ]
+    page2 = [
+        {
+            "user": {"login": "bob"},
+            "state": "COMMENTED",
+            "author_association": "MEMBER",
+            "body": "@carol page 2 side talk",
+            "submitted_at": "2026-12-10T19:00:00Z",
+        },
+    ]
+    opener = self._make_opener([self._make_pr()], entries=[page1, page2])
+    event_name, payload = resolve_workflow_run(
+        "https://api.github.com",
+        "o/r",
+        "tok",
+        self._make_run_payload(
+            event="pull_request_review",
+            actor="bob",
+            created_at="2026-12-10T19:00:10Z",
+        ),
+        opener=opener,
+    )[0]
+    self.assertEqual(
+        self.requests[3].full_url,
+        "https://api.github.com/repos/o/r/pulls/7/reviews?per_page=100&page=2",
+    )
+    self.assertEqual(payload["review"]["body"], "@carol page 2 side talk")
+    changes = determine_label_changes(
+        event_name, payload, reviewers=frozenset({"bob", "carol"})
+    )
+    self.assertEqual(changes.add, ())
+    self.assertEqual(changes.remove, ())
+
+  def test_relayed_review_comment_suppresses_side_talk(self):
+    # GitHub returns comments newest-first with sort=created&direction=desc.
+    comments = [
+        {
+            "user": {"login": "bob"},
+            "author_association": "MEMBER",
+            "body": "Later comment after workflow_run",
+            "created_at": "2026-12-10T19:05:00Z",
+        },
+        {
+            "user": {"login": "carol"},
+            "author_association": "MEMBER",
+            "body": "Other reviewer comment",
+            "created_at": "2026-12-10T19:00:05Z",
+        },
+        {
+            "user": {"login": "Bob"},
+            "author_association": "MEMBER",
+            "body": "@carol can you double-check this?",
+            "created_at": "2026-12-10T19:00:00Z",
+        },
+        {
+            "user": {"login": "bob"},
+            "author_association": "MEMBER",
+            "body": "Earlier comment",
+            "created_at": "2026-12-10T18:00:00Z",
+        },
+    ]
+    opener = self._make_opener([self._make_pr()], entries=[comments])
+    event_name, payload = resolve_workflow_run(
+        "https://api.github.com",
+        "o/r",
+        "tok",
+        self._make_run_payload(
+            event="pull_request_review_comment",
+            actor="bob",
+            created_at="2026-12-10T19:00:10Z",
+        ),
+        opener=opener,
+    )[0]
+    self.assertEqual(
+        self.requests[2].full_url,
+        "https://api.github.com/repos/o/r/pulls/7/comments"
+        "?sort=created&direction=desc&per_page=100",
+    )
+    self.assertEqual(
+        payload["comment"]["body"], "@carol can you double-check this?"
+    )
+    changes = determine_label_changes(
+        event_name, payload, reviewers=frozenset({"bob", "carol"})
+    )
+    self.assertEqual(changes.add, ())
+    self.assertEqual(changes.remove, ())
+
+  def test_relayed_empty_body_commented_review_uses_inline_comments(self):
+    # GitHub pairs a single inline diff comment with an empty-bodied COMMENTED
+    # review; side-talk suppression should hold when all inline comments are
+    # side-talk, and flip when any inline comment addresses the PR author.
+    reviews = [{
+        "id": 999,
+        "user": {"login": "bob"},
+        "state": "COMMENTED",
+        "author_association": "MEMBER",
+        "body": "",
+        "submitted_at": "2026-12-10T19:00:00Z",
+    }]
+    side_talk_comments = [
+        {"body": "@carol does this match the spec?"},
+        {"body": "@carol also check line 42"},
+    ]
+    opener = self._make_opener(
+        [self._make_pr()], entries=[reviews, side_talk_comments]
+    )
+    event_name, payload = resolve_workflow_run(
+        "https://api.github.com",
+        "o/r",
+        "tok",
+        self._make_run_payload(
+            event="pull_request_review",
+            actor="bob",
+            created_at="2026-12-10T19:00:10Z",
+        ),
+        opener=opener,
+    )[0]
+    self.assertEqual(
+        self.requests[3].full_url,
+        "https://api.github.com/repos/o/r/pulls/7/reviews/999/comments"
+        "?per_page=100",
+    )
+    changes = determine_label_changes(
+        event_name, payload, reviewers=frozenset({"bob", "carol"})
+    )
+    self.assertEqual(changes.add, ())
+    self.assertEqual(changes.remove, ())
+
+    mixed_comments = [
+        {"body": "@carol does this match the spec?"},
+        {"body": "@alice please rename this variable"},
+    ]
+    opener_mixed = self._make_opener(
+        [self._make_pr()], entries=[reviews, mixed_comments]
+    )
+    event_name, payload_mixed = resolve_workflow_run(
+        "https://api.github.com",
+        "o/r",
+        "tok",
+        self._make_run_payload(
+            event="pull_request_review",
+            actor="bob",
+            created_at="2026-12-10T19:00:10Z",
+        ),
+        opener=opener_mixed,
+    )[0]
+    changes_mixed = determine_label_changes(
+        event_name, payload_mixed, reviewers=frozenset({"bob", "carol"})
+    )
+    self.assertEqual(changes_mixed.add, (REQUESTER_LABEL,))
+    self.assertEqual(changes_mixed.remove, (REVIEWERS_LABEL,))
+
+  def test_relayed_commented_review_with_summary_and_author_inline_flips(self):
+    # A side-talk review summary with an author-facing inline comment must
+    # still flip the turn to the PR author.
+    reviews = [{
+        "id": 1000,
+        "user": {"login": "bob"},
+        "state": "COMMENTED",
+        "author_association": "MEMBER",
+        "body": "@carol PTAL",
+        "submitted_at": "2026-12-10T19:00:00Z",
+    }]
+    inline_comments = [
+        {"body": "Please rename this helper"},
+        {"body": "@carol thoughts on this part?"},
+    ]
+    opener = self._make_opener(
+        [self._make_pr()], entries=[reviews, inline_comments]
+    )
+    event_name, payload = resolve_workflow_run(
+        "https://api.github.com",
+        "o/r",
+        "tok",
+        self._make_run_payload(
+            event="pull_request_review",
+            actor="bob",
+            created_at="2026-12-10T19:00:10Z",
+        ),
+        opener=opener,
+    )[0]
+    changes = determine_label_changes(
+        event_name, payload, reviewers=frozenset({"bob", "carol"})
+    )
     self.assertEqual(changes.add, (REQUESTER_LABEL,))
     self.assertEqual(changes.remove, (REVIEWERS_LABEL,))
 
@@ -1271,7 +1556,61 @@ class MainEntryPointTest(unittest.TestCase):  # UNITTEST_OK=standalone
         "state": "open",
         "head": {"sha": head_sha},
         "user": {"login": "alice"},
-        "assignees": [{"login": "bob"}],
+        "assignees": [],
+        "labels": [{"name": REVIEWERS_LABEL}],
+    }
+    query = urllib.parse.urlencode(
+        {"q": f"repo:google-pytorch/torch_tpu type:pr state:open {head_sha}"}
+    )
+    # bob is a responder only according to the submitted review returned by
+    # /reviews, so flipping the label proves fetch_pr_reviewers consumed the
+    # cached review list without re-fetching /reviews.
+    responses = {
+        f"https://api.github.com/search/issues?{query}": {
+            "items": [{"number": 789}]
+        },
+        f"{self._API}/pulls/789": pr,
+        f"{self._API}/pulls/789/requested_reviewers": {"users": []},
+        f"{self._API}/pulls/789/reviews?per_page=100": [{
+            "user": {"login": "bob"},
+            "state": "CHANGES_REQUESTED",
+            "author_association": "MEMBER",
+            "body": "Please fix",
+        }],
+    }
+    opener = _FakeOpener(responses=responses)
+
+    self._run_main("workflow_run", payload, opener)
+
+    # /reviews is fetched once in resolve_workflow_run and reused by
+    # fetch_pr_reviewers.
+    self.assertEqual(
+        opener.requests("GET").count(
+            f"{self._API}/pulls/789/reviews?per_page=100"
+        ),
+        1,
+    )
+    self._assert_labels_flipped(
+        opener, 789, added=[REQUESTER_LABEL], removed=[REVIEWERS_LABEL]
+    )
+
+  def test_main_workflow_run_suppresses_relayed_side_talk(self):
+    head_sha = "abc123"
+    payload = {
+        "action": "completed",
+        "workflow_run": {
+            "event": "pull_request_review_comment",
+            "head_sha": head_sha,
+            "created_at": "2026-12-10T19:00:10Z",
+            "actor": {"login": "bob", "type": "User"},
+        },
+    }
+    pr = {
+        "number": 790,
+        "state": "open",
+        "head": {"sha": head_sha},
+        "user": {"login": "alice"},
+        "assignees": [],
         "labels": [{"name": REVIEWERS_LABEL}],
     }
     query = urllib.parse.urlencode(
@@ -1279,19 +1618,23 @@ class MainEntryPointTest(unittest.TestCase):  # UNITTEST_OK=standalone
     )
     responses = {
         f"https://api.github.com/search/issues?{query}": {
-            "items": [{"number": 789}]
+            "items": [{"number": 790}]
         },
-        f"{self._API}/pulls/789": pr,
-        **self._reviewer_responses(789),
+        f"{self._API}/pulls/790": pr,
+        f"{self._API}/pulls/790/comments?sort=created&direction=desc&per_page=100": [{
+            "user": {"login": "bob"},
+            "author_association": "MEMBER",
+            "body": "@carol PTAL",
+            "created_at": "2026-12-10T19:00:00Z",
+        }],
+        **self._reviewer_responses(790, requested=["bob", "carol"]),
     }
     opener = _FakeOpener(responses=responses)
 
     self._run_main("workflow_run", payload, opener)
 
-    self.assertEqual(opener.requests("GET"), list(responses))
-    self._assert_labels_flipped(
-        opener, 789, added=[REQUESTER_LABEL], removed=[REVIEWERS_LABEL]
-    )
+    self.assertEqual(opener.requests("POST"), [])
+    self.assertEqual(opener.requests("DELETE"), [])
 
 
 if __name__ == "__main__":
