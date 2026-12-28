@@ -655,6 +655,20 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "rewrite_views_to_reshape_test",
+    srcs = ["rewrite_views_to_reshape_test.py"],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile/fx_passes:rewrite_views_to_reshape",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
+torch_tpu_py_test(
     name = "propagate_symints_test",
     srcs = ["propagate_symints_test.py"],
     deps = [

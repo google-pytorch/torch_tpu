@@ -50,6 +50,17 @@ torch_tpu_py_library(
 )
 
 torch_tpu_py_library(
+    name = "layout_utils",
+    srcs = ["layout_utils.py"],
+    deps = [
+        ":view_decomposition",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal/compile:compiler",
+        "//src/torch_tpu/_internal/compile/fx_passes:rewrite_views_to_reshape",
+    ],
+)
+
+torch_tpu_py_library(
     name = "output_sym_shape",
     srcs = [
         "output_sym_shape.py",
