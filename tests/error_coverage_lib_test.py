@@ -997,7 +997,9 @@ class UpdateCommandTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
     self.assertIn("--test_arg=--print_coverage_data", command)
 
 
-class PythonErrorCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
+class PythonErrorCoverageTest(
+    parameterized.TestCase  # ABSLTEST_OK=No RNG used.
+):
 
   def test_canonicalizes_oss_python_overlay_path(self):
     self.assertEqual(
@@ -1222,6 +1224,178 @@ class PythonErrorCoverageTest(absltest.TestCase):  # ABSLTEST_OK=No RNG used.
     self.assertEmpty(res_py.regressions)
     self.assertLen(res_py.warnings, 1)
     self.assertIn("not_covered improved from 2 to 1", res_py.warnings[0])
+
+  @parameterized.named_parameters(
+      ("older_2_14", (2, 14), [(3, 3, True)]),
+      ("older_2_16_3tuple", (2, 16, 9), [(3, 3, True)]),
+      (
+          "exact_2_17",
+          (2, 17),
+          [(3, 3, True), (5, 5, True), (7, 9, True), (11, 11, False)],
+      ),
+      (
+          "newer_2_17_3tuple",
+          (2, 17, 0),
+          [(3, 3, True), (5, 5, True), (7, 9, True), (11, 11, False)],
+      ),
+      (
+          "unfiltered",
+          None,
+          [(3, 3, True), (5, 5, True), (7, 9, True), (11, 11, False)],
+      ),
+  )
+  def test_get_py_error_locs_filters_min_torch_version(
+      self, torch_version, expected
+  ):
+    py_path = self.create_tempfile(
+        "versioned.py",
+        content=(
+            "def f(x):\n"
+            "  if x == 0:\n"
+            "    raise ValueError('always')\n"
+            "  if x == 1:\n"
+            "    raise NotImplementedError('v17')  #"
+            " ERROR_COV_MIN_TORCH_VERSION=2.17\n"
+            "  if x == 2:\n"
+            "    raise NotImplementedError(\n"
+            "        'multiline'\n"
+            "    )  # ERROR_COV_MIN_TORCH_VERSION=2.17\n"
+            "  if x == 3:\n"
+            "    raise RuntimeError('inf')  # ERROR_COV_MIN_TORCH_VERSION=2.17;"
+            " ERROR_COV_INFEASIBLE=defensive\n"
+        ),
+    ).full_path
+    locs = error_coverage_lib.get_py_error_locs(
+        py_path, torch_version=torch_version
+    )
+    self.assertEqual(
+        [(loc.line_num, loc.end_line_num, loc.cov_feasible) for loc in locs],
+        expected,
+    )
+
+  def test_scan_repo_tracks_version_gated_python_files(self):
+    repo_root = self.create_tempdir().full_path
+    files = {
+        "_internal/all_gated.py": (
+            "def f():\n"
+            "  raise NotImplementedError('v17')  #"
+            " ERROR_COV_MIN_TORCH_VERSION=2.17\n"
+        ),
+        "_internal/mixed.py": (
+            "def f(x):\n"
+            "  if x:\n"
+            "    raise ValueError('always')\n"
+            "  raise NotImplementedError('v17')  #"
+            " ERROR_COV_MIN_TORCH_VERSION=2.17\n"
+        ),
+        "_internal/unversioned.py": "def f():\n  raise ValueError('always')\n",
+        "google/internal_gated.py": (
+            "def f():\n"
+            "  raise NotImplementedError('v17')  #"
+            " ERROR_COV_MIN_TORCH_VERSION=2.17\n"
+        ),
+    }
+    for rel, content in files.items():
+      full_path = os.path.join(repo_root, rel)
+      os.makedirs(os.path.dirname(full_path), exist_ok=True)
+      with open(full_path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+    scan_old = error_coverage_lib.scan_repo_error_macros(
+        repo_root, torch_version=(2, 14)
+    )
+    self.assertCountEqual(
+        scan_old.file_to_locs.keys(),
+        ["_internal/mixed.py", "_internal/unversioned.py"],
+    )
+    self.assertEqual(
+        [loc.line_num for loc in scan_old.file_to_locs["_internal/mixed.py"]],
+        [3],
+    )
+    self.assertCountEqual(
+        scan_old.version_gated_files,
+        ["_internal/all_gated.py", "_internal/mixed.py"],
+    )
+
+    scan_new = error_coverage_lib.scan_repo_error_macros(
+        repo_root, torch_version=(2, 17)
+    )
+    self.assertCountEqual(
+        scan_new.file_to_locs.keys(),
+        [
+            "_internal/all_gated.py",
+            "_internal/mixed.py",
+            "_internal/unversioned.py",
+        ],
+    )
+    self.assertEqual(
+        [loc.line_num for loc in scan_new.file_to_locs["_internal/mixed.py"]],
+        [3, 4],
+    )
+    self.assertEmpty(scan_new.version_gated_files)
+
+  @parameterized.named_parameters(
+      (
+          "missing_minor",
+          (
+              "def f():\n  raise ValueError('x')  #"
+              " ERROR_COV_MIN_TORCH_VERSION=2\n"
+          ),
+      ),
+      (
+          "patch_version",
+          (
+              "def f():\n"
+              "  raise ValueError('x')  # ERROR_COV_MIN_TORCH_VERSION=2.17.0\n"
+          ),
+      ),
+      (
+          "non_numeric",
+          (
+              "def f():\n"
+              "  raise ValueError('x')  # ERROR_COV_MIN_TORCH_VERSION=abc\n"
+          ),
+      ),
+      (
+          "conflicting_multiline",
+          (
+              "def f():\n"
+              "  raise ValueError(  # ERROR_COV_MIN_TORCH_VERSION=2.16\n"
+              "      'x'\n"
+              "  )  # ERROR_COV_MIN_TORCH_VERSION=2.17\n"
+          ),
+      ),
+      (
+          "conflicting_same_line",
+          (
+              "def f():\n"
+              "  raise ValueError('x')  # ERROR_COV_MIN_TORCH_VERSION=2.16"
+              " ERROR_COV_MIN_TORCH_VERSION=2.17\n"
+          ),
+      ),
+      (
+          "valid_then_malformed_same_line",
+          (
+              "def f():\n"
+              "  raise ValueError('x')  # ERROR_COV_MIN_TORCH_VERSION=2.17"
+              " ERROR_COV_MIN_TORCH_VERSION=abc\n"
+          ),
+      ),
+      (
+          "malformed_then_valid_same_line",
+          (
+              "def f():\n"
+              "  raise ValueError('x')  # ERROR_COV_MIN_TORCH_VERSION=abc"
+              " ERROR_COV_MIN_TORCH_VERSION=2.17\n"
+          ),
+      ),
+  )
+  def test_get_py_error_locs_rejects_malformed_min_torch_version(self, content):
+    py_path = self.create_tempfile("bad_marker.py", content=content).full_path
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Tests the tool's own errors.
+        ValueError, "ERROR_COV_MIN_TORCH_VERSION"
+    ):
+      error_coverage_lib.get_py_error_locs(py_path, torch_version=(2, 14))
 
 
 if __name__ == "__main__":

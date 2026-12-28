@@ -278,14 +278,67 @@ def is_generated_pywrap_shim(source: str) -> bool:
   )
 
 
-def get_py_error_locs(py_file: str) -> Sequence[ErrorMacroLine]:
-  """Scans a Python library file for non-bare `raise` statements via AST."""
+def _parse_min_torch_version(
+    py_file: str,
+    comments: Mapping[int, str],
+    start: int,
+    end: int,
+) -> tuple[int, int] | None:
+  """Extracts `ERROR_COV_MIN_TORCH_VERSION=<major>.<minor>` from raise lines.
+
+  Returns:
+    A `(major, minor)` version tuple, or `None` if no marker appears on lines
+    `start` through `end`.
+
+  Raises:
+    ValueError: If any marker on lines `start` through `end` is malformed or
+      conflicts with another marker on the same `raise` statement.
+  """
+  min_version: tuple[int, int] | None = None
+  for ln in range(start, end + 1):
+    comment = comments.get(ln, "")
+    for key_match in _COV_MIN_TORCH_VERSION_KEY_RE.finditer(comment):
+      match = _COV_MIN_TORCH_VERSION_RE.match(comment, key_match.start())
+      if match is None:
+        raise ValueError(
+            f"Malformed ERROR_COV_MIN_TORCH_VERSION comment in {py_file}:{ln}:"
+            f" {comment!r}. Expected"
+            " ERROR_COV_MIN_TORCH_VERSION=<major>.<minor>."
+        )
+      parsed = (int(match.group(1)), int(match.group(2)))
+      if min_version is not None and parsed != min_version:
+        raise ValueError(
+            "Conflicting ERROR_COV_MIN_TORCH_VERSION markers in"
+            f" {py_file}:{start}-{end}: {min_version} vs {parsed}."
+        )
+      min_version = parsed
+  return min_version
+
+
+def _scan_py_error_locs(
+    py_file: str,
+    *,
+    torch_version: tuple[int, ...] | None = None,
+) -> tuple[list[ErrorMacroLine], bool]:
+  """Scans a Python library file for non-bare `raise` statements via AST.
+
+  Args:
+    py_file: The Python file path to scan.
+    torch_version: Optional PyTorch version tuple (e.g. `(2, 17, 0)`). When
+      provided, raises annotated with `# ERROR_COV_MIN_TORCH_VERSION=<M>.<m>`
+      where `torch_version < (M, m)` are skipped.
+
+  Returns:
+    A tuple `(locs, has_skipped_coverable)` where `locs` lists active error
+    sites sorted by line number and `has_skipped_coverable` is True if any
+    raise was skipped due to `ERROR_COV_MIN_TORCH_VERSION`.
+  """
   if py_file.endswith(("_test.py", "_test_utils.py")):
-    return []
+    return [], False
   with open(py_file, "r", encoding="utf-8") as f:
     source = f.read()
   if is_generated_pywrap_shim(source):
-    return []
+    return [], False
   tree = ast.parse(source, filename=py_file)
   except_vars = collect_except_handler_vars(tree)
   comments: dict[int, str] = {}
@@ -294,6 +347,7 @@ def get_py_error_locs(py_file: str) -> Sequence[ErrorMacroLine]:
       comments[tok.start[0]] = tok.string
 
   locs: list[ErrorMacroLine] = []
+  has_skipped_coverable = False
   for node in ast.walk(tree):
     if not isinstance(node, ast.Raise) or node.exc is None:
       continue
@@ -303,13 +357,42 @@ def get_py_error_locs(py_file: str) -> Sequence[ErrorMacroLine]:
       continue
     start = node.lineno
     end = node.end_lineno or start
+    min_version = _parse_min_torch_version(py_file, comments, start, end)
+    if (
+        torch_version is not None
+        and min_version is not None
+        and torch_version < min_version
+    ):
+      has_skipped_coverable = True
+      continue
     cov_feasible = not any(
         _COV_INFEASIBLE_RE.match(comments.get(ln, ""))
         for ln in range(start, end + 1)
     )
     locs.append(ErrorMacroLine(start, cov_feasible, "PY_RAISE", end))
   locs.sort(key=lambda loc: loc.line_num)
-  return locs
+  return locs, has_skipped_coverable
+
+
+def get_py_error_locs(
+    py_file: str,
+    *,
+    torch_version: tuple[int, ...] | None = None,
+) -> Sequence[ErrorMacroLine]:
+  """Scans a Python library file for non-bare `raise` statements via AST.
+
+  Args:
+    py_file: The Python filepath to scan.
+    torch_version: Optional PyTorch version tuple (e.g. `(2, 17, 0)`). When
+      provided, `raise` statements annotated with `#
+      ERROR_COV_MIN_TORCH_VERSION=<major>.<minor>` above `torch_version` are
+      excluded. When `None`, no version filtering is applied.
+
+  Returns:
+    Active `ErrorMacroLine` entries sorted by 1-based line number, or an empty
+    sequence if `py_file` is a test file or generated pywrap shim.
+  """
+  return _scan_py_error_locs(py_file, torch_version=torch_version)[0]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -317,9 +400,9 @@ class RepoErrorMacros:
   """Error macro scan results across a torch_tpu repository.
 
   Attributes:
-    file_to_locs: Active error macros per canonical C++ file path.
+    file_to_locs: Active error sites per canonical C++ or Python file path.
     version_gated_files: Canonical paths of existing files that had at least one
-      coverable error macro excluded for the requested PyTorch version that is
+      coverable error site excluded for the requested PyTorch version that is
       active on newer PyTorch versions.
   """
 
@@ -338,13 +421,15 @@ def scan_repo_error_macros(
     repo_root: The repository root, e.g. from
       `repo_paths.get_repo_root_in_runfiles()`.
     torch_version: Optional PyTorch version tuple (e.g. `(2, 16, 0)`). When
-      provided, error macros inside inactive `TT_TORCH_VERSION_GE(...)`
-      preprocessor branches in C++ files are excluded, and files with any
-      skipped coverable macros are recorded in `version_gated_files`.
+      provided, error sites inside inactive `TT_TORCH_VERSION_GE(...)`
+      preprocessor branches in C++ files or annotated with `#
+      ERROR_COV_MIN_TORCH_VERSION=<major>.<minor>` above `torch_version` in
+      Python files are excluded, and files with any skipped coverable sites are
+      recorded in `version_gated_files`.
 
   Returns:
     A `RepoErrorMacros` containing active error sites per canonical path and the
-    canonical paths of files with version-gated coverable macros.
+    canonical paths of files with version-gated coverable sites.
 
   Raises:
     ValueError: If two files have the same canonical path.
@@ -366,7 +451,10 @@ def scan_repo_error_macros(
     )
     py_results = list(
         executor.map(
-            lambda f: (f, (get_py_error_locs(f), False)),
+            lambda f: (
+                f,
+                _scan_py_error_locs(f, torch_version=torch_version),
+            ),
             py_files,
         )
     )
@@ -450,6 +538,12 @@ _TT_ERROR_API_RE = re.compile(
 
 # Matches an ERROR_COV_INFEASIBLE comment.
 _COV_INFEASIBLE_RE = re.compile(r".*\bERROR_COV_INFEASIBLE\s*=.+")
+
+# Matches an ERROR_COV_MIN_TORCH_VERSION marker on a Python `raise` statement.
+_COV_MIN_TORCH_VERSION_KEY_RE = re.compile(r"\bERROR_COV_MIN_TORCH_VERSION\b")
+_COV_MIN_TORCH_VERSION_RE = re.compile(
+    r"\bERROR_COV_MIN_TORCH_VERSION\s*=\s*(\d+)\.(\d+)(?![.\w])"
+)
 
 # Matches C++ string/char literals and single-line or multiline comments.
 _CPP_COMMENT_OR_LITERAL_RE = re.compile(
