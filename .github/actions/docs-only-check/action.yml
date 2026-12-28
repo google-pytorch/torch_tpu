@@ -16,7 +16,7 @@ name: 'Docs-only change check'
 description: >-
   Reports whether a pull request changes anything beyond documentation or
   repository metadata. Gate every build and test job of a pull-request workflow
-  on its `should_build` output.
+  on its `should_build` output; ci/tools/check_docs_only_gating.py enforces it.
   It diffs `github.sha` against its base, and the `ci:disable-bazel-diff` and
   `ci:force-wheel-build` PR labels force a build. The caller must check out
   the repository with `fetch-depth: 2` first.
