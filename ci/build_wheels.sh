@@ -106,7 +106,9 @@ for py_ver in "${PY_VERSIONS[@]}"; do
     --define PYTHON_VERSION="${py_ver}" \
     --@rules_python//python/config_settings:py_freethreaded="${freethreaded}" \
     ${EXTRA_BAZEL_ARGS[@]+"${EXTRA_BAZEL_ARGS[@]}"}
-  cp bazel-bin/ci/wheel/*.whl "${OUTPUT_DIR}/"
+  # Bazel outputs are read-only; force overwrite and make copied wheels writable.
+  cp -f bazel-bin/ci/wheel/*.whl "${OUTPUT_DIR}/"
+  chmod 644 "${OUTPUT_DIR}"/*.whl
 done
 
 echo "===> Built wheels:"
