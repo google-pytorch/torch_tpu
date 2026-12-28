@@ -30,6 +30,7 @@ import plistlib
 import re
 import threading
 import time
+import types
 import typing
 from typing import Any
 import unittest
@@ -38116,11 +38117,32 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
       self.assertIn("dense<[2, 3, 1, 0]>", mlir_text)
 
   @parameterized.named_parameters(
-      ("causal", lambda b, h, q_i, kv_i: q_i >= kv_i, True),
-      ("unmasked", flex_attention.noop_mask, False),
-      ("prefix", lambda b, h, q_i, kv_i: (kv_i < 128) | (q_i >= kv_i), False),
+      ("causal", lambda b, h, q_i, kv_i: q_i >= kv_i, 1, True),
+      ("unmasked", flex_attention.noop_mask, 1, False),
+      (
+          "prefix",
+          lambda b, h, q_i, kv_i: (kv_i < 128) | (q_i >= kv_i),
+          1,
+          False,
+      ),
+      (
+          "packed_causal",
+          lambda b, h, q_i, kv_i: (q_i // 256 == kv_i // 256) & (q_i >= kv_i),
+          2,
+          True,
+      ),
+      (
+          "packed_window",
+          lambda b, h, q_i, kv_i: (
+              (q_i // 256 == kv_i // 256) & (q_i >= kv_i) & (q_i - kv_i < 128)
+          ),
+          2,
+          False,
+      ),
   )
-  def test_flex_attention_causal(self, mask_mod, is_causal: bool):
+  def test_flex_attention_causal(
+      self, mask_mod, expected_docs: int, is_causal: bool
+  ):
     q, k, v = (
         torch.randn(1, 2, 512, 128, device="tpu", dtype=torch.bfloat16)
         for _ in range(3)
@@ -38129,25 +38151,46 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         mask_mod, None, None, 512, 512, device="tpu"
     )
 
-    with mock.patch.object(
-        torch.nn.functional,
-        "scaled_dot_product_attention",
-        wraps=torch.nn.functional.scaled_dot_product_attention,
-    ) as sdpa_mock:
+    with (
+        mock.patch.object(
+            flex_attention,
+            "create_mask",
+            autospec=True,
+            wraps=flex_attention.create_mask,
+        ) as create_mask_mock,
+        mock.patch.object(
+            torch.nn.functional,
+            "scaled_dot_product_attention",
+            autospec=True,
+            wraps=torch.nn.functional.scaled_dot_product_attention,
+        ) as sdpa_mock,
+    ):
+      expected_create_mask_calls = (
+          0 if bm.mask_mod is flex_attention.noop_mask else 1
+      )
       out = flex_attention.flex_attention(q, k, v, block_mask=bm)
+      self.assertEqual(create_mask_mock.call_count, expected_create_mask_calls)
+      self.assertEqual(sdpa_mock.call_args.args[0].shape[0], expected_docs)
       self.assertEqual(sdpa_mock.call_args.kwargs["is_causal"], is_causal)
       if is_causal:
         self.assertIsNone(sdpa_mock.call_args.kwargs["attn_mask"])
       else:
+        doc_len = 512 // expected_docs
         self.assertEqual(
-            sdpa_mock.call_args.kwargs["attn_mask"].shape, (1, 1, 512, 512)
+            sdpa_mock.call_args.kwargs["attn_mask"].shape,
+            (1, 1, doc_len, doc_len),
         )
+      out2 = flex_attention.flex_attention(q, k, v, block_mask=bm)
+      self.assertEqual(create_mask_mock.call_count, expected_create_mask_calls)
 
     mask_2d = flex_attention.create_mask(mask_mod, 1, 1, 512, 512, device="tpu")
     expected = torch.nn.functional.scaled_dot_product_attention(
         q, k, v, attn_mask=mask_2d
     )
-    utils.assert_close(out, expected)
+    # Folded (256) and unfolded (512) SDPA dispatch to different bf16 kernels.
+    tol = {"atol": 2e-2, "rtol": 2e-2} if expected_docs > 1 else {}
+    utils.assert_close(out, expected, **tol)
+    utils.assert_close(out2, expected, **tol)
 
   def test_flex_attention_packed_documents(self):
     # Equal-length packed documents are folded into the batch dimension and
@@ -38472,6 +38515,653 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
     mask = torch.block_diag(*[self._causal_mask(4)] * 4)
     mask[5, 2] = True
     self.assertIsNone(flex_attention_redirect.equal_square_tile_size(mask))
+
+  def test_equal_square_tile_size_edge_sizes(self):
+    self.assertIsNone(
+        flex_attention_redirect.equal_square_tile_size(
+            torch.ones(1, 1, dtype=torch.bool)
+        )
+    )
+    self.assertEqual(
+        flex_attention_redirect.equal_square_tile_size(
+            torch.eye(4, dtype=torch.bool)
+        ),
+        1,
+    )
+
+  @parameterized.named_parameters(
+      ("eager_direct", False, False, False, False),
+      ("eager_nested_and_masks", False, True, False, False),
+      ("eager_non_causal", False, False, True, False),
+      ("compiled_direct", True, False, False, False),
+      ("compiled_nested_and_masks", True, True, False, False),
+      ("compiled_non_causal", True, False, True, False),
+      ("compiled_in_graph", True, False, False, True),
+  )
+  def test_flex_attention_mutated_captured_doc_ids(
+      self, compiled: bool, nested: bool, non_causal: bool, in_graph: bool
+  ):
+    if compiled:
+      torch._dynamo.reset()
+      self.addCleanup(torch._dynamo.reset)
+    seq = 256
+    q, k, v = (
+        torch.randn(1, 2, seq, 64, device="tpu", dtype=torch.float32)
+        for _ in range(3)
+    )
+    # Use 128-token and 64-token docs so default 128x128 BlockMask block
+    # sparsity stays valid after mutating doc_ids in place.
+    ids_initial = (torch.arange(seq) // 128).to(torch.int32)
+    ids_updated = (torch.arange(seq) // 64).to(torch.int32)
+    doc_ids = ids_initial.to("tpu")
+
+    def same_doc(b, h, q_i, kv_i):
+      del b, h
+      return doc_ids[q_i] == doc_ids[kv_i]
+
+    def causal(b, h, q_i, kv_i):
+      del b, h
+      return q_i >= kv_i
+
+    if non_causal:
+
+      def mask_mod(b, h, q_i, kv_i):
+        return same_doc(b, h, q_i, kv_i) & (q_i - kv_i < 32) & (q_i >= kv_i)
+
+    elif nested:
+      mask_mod = flex_attention.and_masks(causal, same_doc)
+    else:
+
+      def mask_mod(b, h, q_i, kv_i):
+        return same_doc(b, h, q_i, kv_i) & (q_i >= kv_i)
+
+    bm = flex_attention.create_block_mask(
+        mask_mod, 1, 1, seq, seq, device="tpu"
+    )
+
+    def run(q_in, k_in, v_in, new_ids=None):
+      if new_ids is not None:
+        doc_ids.copy_(new_ids)
+      return flex_attention.flex_attention(q_in, k_in, v_in, block_mask=bm)
+
+    fn = torch.compile(run, backend="tpu", fullgraph=True) if compiled else run
+
+    def reference(ids_cpu):
+      pos = torch.arange(seq)
+      mask = (ids_cpu[:, None] == ids_cpu[None, :]) & (
+          pos[:, None] >= pos[None, :]
+      )
+      if non_causal:
+        mask = mask & (pos[:, None] - pos[None, :] < 32)
+      return torch.nn.functional.scaled_dot_product_attention(
+          q.cpu(), k.cpu(), v.cpu(), attn_mask=mask
+      )
+
+    out1 = (
+        fn(q, k, v, ids_initial.to("tpu")) if in_graph else fn(q, k, v)
+    ).cpu()
+    self.assert_close(
+        golden_result=reference(ids_initial),
+        torch_tpu_result=out1,
+        atol=5e-2,
+        rtol=5e-2,
+    )
+    if not compiled and not non_causal:
+      # Unmutated captured tensors keep folding in eager mode.
+      with mock.patch.object(
+          torch.nn.functional,
+          "scaled_dot_product_attention",
+          autospec=True,
+          wraps=torch.nn.functional.scaled_dot_product_attention,
+      ) as sdpa_mock:
+        fn(q, k, v)
+        self.assertEqual(sdpa_mock.call_args.args[0].shape[0], 2)
+        self.assertTrue(sdpa_mock.call_args.kwargs["is_causal"])
+
+    if in_graph:
+      out2 = fn(q, k, v, ids_updated.to("tpu")).cpu()
+    else:
+      doc_ids.copy_(ids_updated.to("tpu"))
+      out2 = fn(q, k, v).cpu()
+    self.assert_close(
+        golden_result=reference(ids_updated),
+        torch_tpu_result=out2,
+        atol=5e-2,
+        rtol=5e-2,
+    )
+
+  def test_flex_attention_compiled_pure_mask_reassignment(self):
+    torch._dynamo.reset()
+    self.addCleanup(torch._dynamo.reset)
+    seq = 256
+    q, k, v = (
+        torch.randn(1, 2, seq, 64, device="tpu", dtype=torch.float32)
+        for _ in range(3)
+    )
+
+    def pure_packed(b, h, q_i, kv_i):
+      del b, h
+      return (q_i // 128 == kv_i // 128) & (q_i >= kv_i)
+
+    def prefix_mod(b, h, q_i, kv_i):
+      del b, h
+      return (q_i // 128 == kv_i // 128) & ((kv_i % 128 < 64) | (q_i >= kv_i))
+
+    bm_prefix = flex_attention.create_block_mask(
+        prefix_mod, 1, 1, seq, seq, device="tpu"
+    )
+    fn_prefix = torch.compile(
+        lambda q_in, k_in, v_in: flex_attention.flex_attention(
+            q_in, k_in, v_in, block_mask=bm_prefix
+        ),
+        backend="tpu",
+        fullgraph=True,
+    )
+    out_prefix1 = fn_prefix(q, k, v).cpu()
+    out_prefix2 = fn_prefix(q, k, v).cpu()
+    expected_prefix = torch.nn.functional.scaled_dot_product_attention(
+        q.cpu(),
+        k.cpu(),
+        v.cpu(),
+        attn_mask=flex_attention.create_mask(
+            prefix_mod, 1, 1, seq, seq, device="cpu"
+        ),
+    )
+    expected_pure = torch.nn.functional.scaled_dot_product_attention(
+        q.cpu(),
+        k.cpu(),
+        v.cpu(),
+        attn_mask=flex_attention.create_mask(
+            pure_packed, 1, 1, seq, seq, device="cpu"
+        ),
+    )
+    self.assert_close(
+        golden_result=expected_prefix,
+        torch_tpu_result=out_prefix1,
+        atol=5e-2,
+        rtol=5e-2,
+    )
+    self.assert_close(
+        golden_result=expected_prefix,
+        torch_tpu_result=out_prefix2,
+        atol=5e-2,
+        rtol=5e-2,
+    )
+    bm_prefix.mask_mod = pure_packed
+    out_reassigned = fn_prefix(q, k, v).cpu()
+    self.assert_close(
+        golden_result=expected_pure,
+        torch_tpu_result=out_reassigned,
+        atol=5e-2,
+        rtol=5e-2,
+    )
+
+  @parameterized.named_parameters(
+      ("causal_fast_path", 128, False),
+      ("prewarmed_bias_cache", 96, True),
+  )
+  def test_flex_attention_compiled_same_factory_mask_reassignment(
+      self, initial_window: int, prewarm_eager: bool
+  ):
+    torch._dynamo.reset()
+    self.addCleanup(torch._dynamo.reset)
+    seq = 128
+    q, k, v = (
+        torch.randn(1, 2, seq, 64, device="tpu", dtype=torch.float32)
+        for _ in range(3)
+    )
+
+    def make_window(window: int):
+      def window_mod(b, h, q_i, kv_i):
+        del b, h
+        return (q_i >= kv_i) & (q_i - kv_i < window)
+
+      return window_mod
+
+    bm = flex_attention.create_block_mask(
+        make_window(initial_window), 1, 1, seq, seq, device="tpu"
+    )
+    if prewarm_eager:
+      _ = flex_attention.flex_attention(q, k, v, block_mask=bm)
+    fn = torch.compile(
+        lambda q_in, k_in, v_in: flex_attention.flex_attention(
+            q_in, k_in, v_in, block_mask=bm
+        ),
+        backend="tpu",
+        fullgraph=True,
+    )
+    _ = fn(q, k, v).cpu()
+    bm.mask_mod = make_window(32)
+    out_narrow = fn(q, k, v).cpu()
+    expected_narrow = torch.nn.functional.scaled_dot_product_attention(
+        q.cpu(),
+        k.cpu(),
+        v.cpu(),
+        attn_mask=flex_attention.create_mask(
+            make_window(32), 1, 1, seq, seq, device="cpu"
+        ),
+    )
+    self.assert_close(
+        golden_result=expected_narrow,
+        torch_tpu_result=out_narrow,
+        atol=5e-2,
+        rtol=5e-2,
+    )
+
+  def test_flex_attention_compiled_in_graph_closure_mask_mod(self):
+    torch._dynamo.reset()
+    self.addCleanup(torch._dynamo.reset)
+    seq = 256
+    q, k, v = (
+        torch.randn(1, 2, seq, 64, device="tpu", dtype=torch.float32)
+        for _ in range(3)
+    )
+    ids_initial = (torch.arange(seq) // 128).to(torch.int32)
+    ids_updated = (torch.arange(seq) // 64).to(torch.int32)
+    bm = flex_attention.create_block_mask(
+        lambda b, h, q_i, kv_i: (ids_initial[q_i] == ids_initial[kv_i])
+        & (q_i >= kv_i),
+        1,
+        1,
+        seq,
+        seq,
+        device="cpu",
+    )
+    kv_num_blocks = bm.kv_num_blocks.to("tpu")
+    kv_indices = bm.kv_indices.to("tpu")
+    full_kv_num_blocks = bm.full_kv_num_blocks.to("tpu")
+    full_kv_indices = bm.full_kv_indices.to("tpu")
+
+    def run(q_in, k_in, v_in, doc_ids):
+      def inner_mod(b, h, q_i, kv_i):
+        del b, h
+        return (doc_ids[q_i] == doc_ids[kv_i]) & (q_i >= kv_i)
+
+      bm_local = flex_attention.BlockMask.from_kv_blocks(
+          kv_num_blocks,
+          kv_indices,
+          full_kv_num_blocks,
+          full_kv_indices,
+          bm.BLOCK_SIZE,
+          mask_mod=inner_mod,
+      )
+      return flex_attention.flex_attention(
+          q_in, k_in, v_in, block_mask=bm_local
+      )
+
+    fn = torch.compile(run, backend="tpu", fullgraph=True)
+    for ids_cpu in (ids_initial, ids_updated):
+      out = fn(q, k, v, ids_cpu.to("tpu")).cpu()
+      pos = torch.arange(seq)
+      mask = (ids_cpu[:, None] == ids_cpu[None, :]) & (
+          pos[:, None] >= pos[None, :]
+      )
+      expected = torch.nn.functional.scaled_dot_product_attention(
+          q.cpu(), k.cpu(), v.cpu(), attn_mask=mask
+      )
+      self.assert_close(
+          golden_result=expected,
+          torch_tpu_result=out,
+          atol=5e-2,
+          rtol=5e-2,
+      )
+
+  def test_flex_attention_mask_mod_version_fails_closed(self):
+    tensor = torch.zeros(4, dtype=torch.int32)
+
+    class _SlottedHolder:
+      __slots__ = ("t",)
+
+      def __init__(self, t):
+        self.t = t
+
+    class _ClassHolder:
+      t = tensor
+
+    class _NonFuncCallable:
+      __call__ = functools.partial(
+          lambda b, h, q_i, kv_i, t: q_i >= kv_i, t=tensor
+      )
+
+    state_mod = types.ModuleType("_state_mod")
+    setattr(state_mod, "t", tensor)
+    helper_mod = types.ModuleType("_helper_mod")
+    setattr(helper_mod, "fn", lambda b, h, q_i, kv_i: tensor[q_i] >= 0)
+    cfg = {"window": 64}
+    tensor_key_map = {tensor: 1}
+    proxy = types.MappingProxyType(cfg)
+    items = [64]
+    flag_set = {64}
+    bad_slice = slice(items)
+    bound_tensor_method = tensor.index_select
+    bound_list_method = items.copy
+    aliased_globals = globals
+
+    def attr_mod(b, h, q_i, kv_i):
+      del b, h
+      return q_i >= kv_i
+
+    setattr(attr_mod, "window", 64)
+
+    def local_import_mod(b, h, q_i, kv_i):
+      import math  # pylint: disable=g-import-not-at-top
+
+      del b, h, kv_i
+      return math.isfinite(q_i)
+
+    class _TensorSubclass(torch.Tensor):
+      pass
+
+    subclass_tensor = torch.zeros(4, dtype=torch.int32).as_subclass(
+        _TensorSubclass
+    )
+    attr_tensor = torch.zeros(4, dtype=torch.int32)
+    setattr(attr_tensor, "tag", 1)
+
+    holder = _SlottedHolder(tensor)
+    opaque_mods = {
+        "slotted_holder": lambda b, h, q_i, kv_i: holder.t[q_i] >= 0,
+        "class_holder": lambda b, h, q_i, kv_i: _ClassHolder.t[q_i] >= 0,
+        "module_tensor": lambda b, h, q_i, kv_i: state_mod.t[q_i] >= 0,
+        "module_helper": lambda b, h, q_i, kv_i: helper_mod.fn(b, h, q_i, kv_i),
+        "dict_lookup": lambda b, h, q_i, kv_i: q_i - kv_i < cfg["window"],
+        "tensor_key_map": lambda b, h, q_i, kv_i: tensor_key_map[tensor] > 0,
+        "mapping_proxy": lambda b, h, q_i, kv_i: q_i - kv_i < proxy["window"],
+        "list_element": lambda b, h, q_i, kv_i: q_i - kv_i < items[0],
+        "set_membership": lambda b, h, q_i, kv_i: 64 in flag_set,
+        "slice_with_list": lambda b, h, q_i, kv_i: bad_slice.start[0] > 0,
+        "bound_tensor_method": (
+            lambda b, h, q_i, kv_i: bound_tensor_method(0, q_i) >= 0
+        ),
+        "bound_list_method": lambda b, h, q_i, kv_i: bound_list_method()[0] > 0,
+        "function_attr": attr_mod,
+        "tensor_subclass": lambda b, h, q_i, kv_i: subclass_tensor[q_i] >= 0,
+        "tensor_attr": lambda b, h, q_i, kv_i: attr_tensor[q_i] >= 0,
+        "dynamic_globals": lambda b, h, q_i, kv_i: globals()["x"] > 0,
+        "dynamic_vars": lambda b, h, q_i, kv_i: vars()["x"] > 0,
+        "dynamic_eval": lambda b, h, q_i, kv_i: eval("1") > 0,  # pylint: disable=eval-used
+        "aliased_globals": lambda b, h, q_i, kv_i: aliased_globals()["x"] > 0,
+        "local_import": local_import_mod,
+        "non_func_callable": _NonFuncCallable(),
+    }
+    for name, mod in opaque_mods.items():
+      for compiling in (False, True):
+        with self.subTest(case=name, compiling=compiling):
+          # pylint: disable=protected-access
+          self.assertIsNone(
+              flex_attention_redirect._mask_mod_version(
+                  mod, compiling=compiling
+              )
+          )
+          # pylint: enable=protected-access
+
+  def test_flex_attention_mask_mod_version_tracks_mutable_bindings(self):
+    # pylint: disable=protected-access
+    version_fn = flex_attention_redirect._mask_mod_version
+
+    def pure_causal(b, h, q_i, kv_i):
+      del b, h
+      return q_i >= kv_i
+
+    for pure_mod in (flex_attention.noop_mask, pure_causal):
+      compiled_ver = version_fn(pure_mod, compiling=True)
+      eager_ver = version_fn(pure_mod, compiling=False)
+      self.assertIsNotNone(compiled_ver)
+      self.assertEqual(compiled_ver, eager_ver)
+      self.assertNotEmpty(compiled_ver[0])
+
+    window: Any = 64
+
+    def closure_mod(b, h, q_i, kv_i):
+      del b, h
+      return q_i - kv_i < window
+
+    self.assertIsNone(version_fn(closure_mod, compiling=True))
+    v64 = version_fn(closure_mod, compiling=False)
+    window = 32
+    v32 = version_fn(closure_mod, compiling=False)
+    window = 1
+    v_int = version_fn(closure_mod, compiling=False)
+    window = True
+    v_bool = version_fn(closure_mod, compiling=False)
+    self.assertIsNotNone(v64)
+    self.assertIsNotNone(v32)
+    self.assertIsNotNone(v_int)
+    self.assertIsNotNone(v_bool)
+    self.assertNotEqual(v64[0], v32[0])
+    self.assertNotEqual(v_int[0], v_bool[0])
+
+    def default_mod(b, h, q_i, kv_i, w=64, *, kw=64):
+      del b, h
+      return (q_i - kv_i < w) & (q_i - kv_i < kw)
+
+    self.assertIsNone(version_fn(default_mod, compiling=True))
+    vd1 = version_fn(default_mod, compiling=False)
+    default_mod.__defaults__ = (32,)
+    vd2 = version_fn(default_mod, compiling=False)
+    default_mod.__kwdefaults__["kw"] = 32
+    vd3 = version_fn(default_mod, compiling=False)
+    self.assertIsNotNone(vd1)
+    self.assertIsNotNone(vd2)
+    self.assertIsNotNone(vd3)
+    self.assertNotEqual(vd1[0], vd2[0])
+    self.assertNotEqual(vd2[0], vd3[0])
+
+    ns: dict[str, Any] = {"w": 64}
+    code = next(
+        const
+        for const in compile(
+            "lambda b, h, q_i, kv_i: q_i - kv_i < w", "<test>", "eval"
+        ).co_consts
+        if isinstance(const, types.CodeType)
+    )
+    global_mod = types.FunctionType(code, ns)
+    self.assertIsNone(version_fn(global_mod, compiling=True))
+    vg1 = version_fn(global_mod, compiling=False)
+    ns["w"] = 32
+    vg2 = version_fn(global_mod, compiling=False)
+    ns["w"] = None
+    vg_none = version_fn(global_mod, compiling=False)
+    del ns["w"]
+    vg_del = version_fn(global_mod, compiling=False)
+    self.assertIsNotNone(vg1)
+    self.assertIsNotNone(vg2)
+    self.assertIsNotNone(vg_none)
+    self.assertIsNotNone(vg_del)
+    self.assertNotEqual(vg1[0], vg2[0])
+    self.assertNotEqual(vg2[0], vg_none[0])
+    self.assertNotEqual(vg_none[0], vg_del[0])
+
+    captured = torch.zeros(4, dtype=torch.int32)
+
+    def tensor_mod(b, h, q_i, kv_i):
+      del b, h, kv_i
+      return captured[q_i] >= 0
+
+    vt1 = version_fn(tensor_mod, compiling=False)
+    captured.data = torch.ones(4, dtype=torch.int32)
+    vt2 = version_fn(tensor_mod, compiling=False)
+    self.assertIsNotNone(vt1)
+    self.assertIsNotNone(vt2)
+    self.assertNotEqual(vt1[0], vt2[0])
+    # pylint: enable=protected-access
+
+  def test_flex_attention_block_mask_table_mutation_invalidates_cache(self):
+    seq = 128
+    q, k, v = (
+        torch.randn(1, 2, seq, 64, device="tpu", dtype=torch.float32)
+        for _ in range(3)
+    )
+    # 2x2 grid with block 0 active: at BLOCK_SIZE=(64, 64) only the first 64
+    # keys are attended; at BLOCK_SIZE=(128, 128) all 128 keys are attended.
+    kv_num_blocks = torch.ones((1, 1, 2), dtype=torch.int32, device="tpu")
+    kv_indices = torch.zeros((1, 1, 2, 2), dtype=torch.int32, device="tpu")
+    bm = flex_attention.BlockMask.from_kv_blocks(
+        kv_num_blocks,
+        kv_indices,
+        BLOCK_SIZE=(64, 64),
+        mask_mod=flex_attention.noop_mask,
+    )
+    half_mask = torch.arange(seq)[None, :] < 64
+    expected_half = torch.nn.functional.scaled_dot_product_attention(
+        q.cpu(), k.cpu(), v.cpu(), attn_mask=half_mask
+    )
+    expected_full = torch.nn.functional.scaled_dot_product_attention(
+        q.cpu(), k.cpu(), v.cpu()
+    )
+
+    # pylint: disable=protected-access
+    v_initial = flex_attention_redirect._block_mask_version(bm, compiling=False)
+    v_compiled = flex_attention_redirect._block_mask_version(bm, compiling=True)
+    self.assertIsNotNone(v_initial)
+    self.assertIsNotNone(v_compiled)
+    self.assertEqual(v_initial[0], v_compiled[0])
+    self.assertEmpty(v_compiled[1])
+
+    with mock.patch.object(
+        flex_attention_redirect,
+        "_materialize_bool_mask",
+        wraps=flex_attention_redirect._materialize_bool_mask,
+        autospec=True,
+    ) as materialize_spy:
+      out_first = flex_attention.flex_attention(q, k, v, block_mask=bm).cpu()
+      self.assertEqual(materialize_spy.call_count, 1)
+      self.assert_close(
+          golden_result=expected_half,
+          torch_tpu_result=out_first,
+          atol=5e-2,
+          rtol=5e-2,
+      )
+
+      # Repeated eager call hits the cache without re-materializing.
+      out_cached = flex_attention.flex_attention(q, k, v, block_mask=bm).cpu()
+      self.assertEqual(materialize_spy.call_count, 1)
+      self.assert_close(
+          golden_result=expected_half,
+          torch_tpu_result=out_cached,
+          atol=5e-2,
+          rtol=5e-2,
+      )
+
+      # In-place mutation of a block-table tensor updates the version tag and
+      # invalidates the eager cache.
+      bm.kv_num_blocks.zero_()
+      v_after_table = flex_attention_redirect._block_mask_version(
+          bm, compiling=False
+      )
+      self.assertIsNotNone(v_after_table)
+      self.assertNotEqual(v_initial[0], v_after_table[0])
+      out_empty = flex_attention.flex_attention(q, k, v, block_mask=bm).cpu()
+      self.assertEqual(materialize_spy.call_count, 2)
+      self.assertFalse(torch.allclose(out_first, out_empty, equal_nan=True))
+
+      # Restore active block and verify cache population before isolating
+      # BLOCK_SIZE mutation.
+      bm.kv_num_blocks.fill_(1)
+      out_restored = flex_attention.flex_attention(q, k, v, block_mask=bm).cpu()
+      self.assertEqual(materialize_spy.call_count, 3)
+      self.assert_close(
+          golden_result=expected_half,
+          torch_tpu_result=out_restored,
+          atol=5e-2,
+          rtol=5e-2,
+      )
+
+      # Updating only BLOCK_SIZE updates the version tag and invalidates the
+      # eager cache without modifying block-table tensors.
+      v_before_block_size = flex_attention_redirect._block_mask_version(
+          bm, compiling=False
+      )
+      bm.BLOCK_SIZE = (128, 128)
+      v_after_block_size = flex_attention_redirect._block_mask_version(
+          bm, compiling=False
+      )
+      self.assertIsNotNone(v_before_block_size)
+      self.assertIsNotNone(v_after_block_size)
+      self.assertNotEqual(v_before_block_size[0], v_after_block_size[0])
+      out_full = flex_attention.flex_attention(q, k, v, block_mask=bm).cpu()
+      self.assertEqual(materialize_spy.call_count, 4)
+      self.assert_close(
+          golden_result=expected_full,
+          torch_tpu_result=out_full,
+          atol=5e-2,
+          rtol=5e-2,
+      )
+    # pylint: enable=protected-access
+
+  def test_flex_attention_compiled_in_graph_pure_mutation_no_graph_break(self):
+    torch._dynamo.reset()
+    self.addCleanup(torch._dynamo.reset)
+    seq = 128
+    q, k, v = (
+        torch.randn(1, 2, seq, 64, device="tpu", dtype=torch.float32)
+        for _ in range(3)
+    )
+    kv_num_blocks = torch.ones((1, 1, 1), dtype=torch.int32, device="tpu")
+    kv_indices = torch.zeros((1, 1, 1, 1), dtype=torch.int32, device="tpu")
+    bm = flex_attention.BlockMask.from_kv_blocks(
+        kv_num_blocks,
+        kv_indices,
+        BLOCK_SIZE=(128, 128),
+        mask_mod=flex_attention.noop_mask,
+    )
+
+    def run(q_in, k_in, v_in):
+      def local_causal(b, h, q_i, kv_i):
+        del b, h
+        return q_i >= kv_i
+
+      bm.mask_mod = local_causal
+      return flex_attention.flex_attention(q_in, k_in, v_in, block_mask=bm)
+
+    fn = torch.compile(run, backend="tpu", fullgraph=True)
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q.cpu(), k.cpu(), v.cpu(), is_causal=True
+    )
+    for _ in range(2):
+      out = fn(q, k, v).cpu()
+      self.assert_close(
+          golden_result=expected,
+          torch_tpu_result=out,
+          atol=5e-2,
+          rtol=5e-2,
+      )
+
+    # Also verify in-graph block-table tensor replacement fails closed without
+    # graph-breaking.
+    def run_table_replace(q_in, k_in, v_in):
+      bm.kv_num_blocks = torch.zeros_like(bm.kv_num_blocks)
+      return flex_attention.flex_attention(q_in, k_in, v_in, block_mask=bm)
+
+    fn_table = torch.compile(run_table_replace, backend="tpu", fullgraph=True)
+    out_zero = fn_table(q, k, v).cpu()
+    self.assertFalse(torch.allclose(out_zero, expected, equal_nan=True))
+
+  def test_flex_attention_sliced_block_mask_matches_upstream(self):
+    if not hasattr(flex_attention, "_sliced_mask_mod_error"):
+      self.skipTest("PyTorch lacks _sliced_mask_mod_error.")
+    seq = 256
+    bm = flex_attention.create_block_mask(
+        lambda b, h, q_i, kv_i: q_i >= kv_i, 2, 1, seq, seq, device="tpu"
+    )
+    sliced = bm[0]
+    q, k, v = (
+        torch.randn(1, 2, seq, 64, device="tpu", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
+    with (
+        mock.patch.object(
+            flex_attention,
+            "create_mask",
+            autospec=True,
+            wraps=flex_attention.create_mask,
+        ) as create_mask_mock,
+        self.assertRaisesRegex(  # ASSERT_RAISES_OK=Matches upstream RuntimeError.
+            RuntimeError, "Cannot use mask_mod from a sliced BlockMask"
+        ),
+    ):
+      flex_attention.flex_attention(q, k, v, block_mask=sliced)
+    self.assertEqual(create_mask_mock.call_count, 0)
 
   def test_splash_sdpa_gqa_fwd_bwd(self):
     batch, n_heads, n_kv_heads, seq_len, head_dim = 2, 8, 2, 512, 128
