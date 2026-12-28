@@ -241,7 +241,7 @@ bazel test -c opt //tests:ops_test_dynamic_compiled_tpu-v5lite \
         `nopresubmit` (presubmit CI doesn't run them), so run them manually; a
         green presubmit does not cover them.
     *   Any `//tests/dynamism:<target>` added or changed in §4.
-    *   `//tests:ops_test_symbolic_shapes_tpu-v5lite`; also remove the op from
+    *   `//tests:ops_test_symbolic_shapes`; also remove the op from
         `SYMBOLIC_SHAPES_KNOWN_FAILURES` in `ops_test.py` if fixed.
     *   `//tests:ops_test_dynamic_tpu-v5lite`, which runs in presubmit. If a C++
         fix makes `EAGER` pass too, remove the op from `DYNAMISM_DENY_LISTS`

@@ -12,7 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("//build_files:build_defs.bzl", "torch_tpu_package_end", "torch_tpu_py_library", "torch_tpu_py_test")
+load(
+    "//build_files:accelerator_specification.bzl",
+    "ALL_TPUS",
+    "run_on_config",
+    "tpu_config",
+    "tpus",
+)
+load(
+    "//build_files:build_defs.bzl",
+    "if_oss",
+    "torch_tpu_package_end",
+    "torch_tpu_py_library",
+    "torch_tpu_py_test",
+)
 load("//shims/py_rules:py_binary.bzl", "py_binary")
 load("//shims/py_rules:py_library.bzl", "py_library")
 
@@ -86,12 +99,15 @@ torch_tpu_py_library(
 torch_tpu_py_test(
     name = "blockwise_scaled_mm_kernel_test",
     srcs = ["blockwise_scaled_mm_kernel_test.py"],
+    compatible_accelerators = tpus(exclude = ["v5p"]),
     main = "blockwise_scaled_mm_kernel_test.py",
-    run_on_accelerators = [
-        "requires-tpu-v5lite",
-        "requires-tpu-v6e",
-        "requires-tpu-v7x",
-    ],
+    run_on = run_on_config(
+        postsubmit = if_oss(
+            [tpu_config("v5e")],
+            ALL_TPUS,
+        ),
+        reason = "Runs on every compatible TPU in postsubmit; OSS runs only v5e in postsubmit and the others nightly.",
+    ),
     deps = [
         ":blockwise_scaled_mm_kernel",
         ":scaled_mm_test_utils",
@@ -141,12 +157,15 @@ torch_tpu_py_library(
 torch_tpu_py_test(
     name = "blockwise128_scaled_mm_kernel_test",
     srcs = ["blockwise128_scaled_mm_kernel_test.py"],
+    compatible_accelerators = tpus(exclude = ["v5p"]),
     main = "blockwise128_scaled_mm_kernel_test.py",
-    run_on_accelerators = [
-        "requires-tpu-v5lite",
-        "requires-tpu-v6e",
-        "requires-tpu-v7x",
-    ],
+    run_on = run_on_config(
+        postsubmit = if_oss(
+            [tpu_config("v5e")],
+            ALL_TPUS,
+        ),
+        reason = "Runs on every compatible TPU in postsubmit; OSS runs only v5e in postsubmit and the others nightly.",
+    ),
     tags = [
         "nosan",  # *san builds are low-value for accelerator numerics tests.
     ],
