@@ -74,6 +74,11 @@ absl::StatusOr<at::Tensor> MakePlaceholder(Shape shape, bool requires_grad,
 //   result_tensors: The result tensors of the graph.
 //   use_stablehlo_bounds: If true, use StableHLO style bounds in the generated
 //     MLIR for dynamic inputs.
+//   argument_layouts: Optional per-argument custom layouts to annotate on
+//     `@main` arguments.
+//   donated_inputs: Optional 0-based indices of arguments eligible for buffer
+//     donation.
+//   module_name: Optional module name for the emitted MLIR module.
 //
 // Returns:
 //   The extracted `ContextedModule` with its resolved `DeviceAssignment`.
@@ -81,7 +86,10 @@ absl::StatusOr<at::Tensor> MakePlaceholder(Shape shape, bool requires_grad,
 // If the tensors are already materialized, returns an error status.
 absl::StatusOr<ContextedModule> ExtractMlirFromGraph(
     const std::vector<at::Tensor>& arg_tensors,
-    const std::vector<at::Tensor>& result_tensors, bool use_stablehlo_bounds);
+    const std::vector<at::Tensor>& result_tensors, bool use_stablehlo_bounds,
+    absl::Span<const CustomLayout> argument_layouts = {},
+    absl::Span<const int64_t> donated_inputs = {},
+    std::optional<std::string_view> module_name = std::nullopt);
 
 // Result of `TraverseAndCompile`, containing the compiled executable and
 // optionally additional compilation artifacts (like the MLIR module) if

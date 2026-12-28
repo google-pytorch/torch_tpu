@@ -716,15 +716,49 @@ std::vector<std::optional<PyLayout>> PyGetOutputLayoutsFromMetadata(
   return PyGetOutputLayouts(*executable);
 }
 
+std::vector<CustomLayout> ConvertArgumentLayouts(
+    const std::vector<at::Tensor>& argument_tensors,
+    std::optional<std::vector<py::object>> argument_layouts_opt) {
+  if (!argument_layouts_opt.has_value() || argument_layouts_opt->empty()) {
+    return {};
+  }
+  const std::vector<py::object>& argument_layouts = *argument_layouts_opt;
+  TT_CHECK_THROW(argument_layouts.size() == argument_tensors.size(),
+                 error::kInvalidArgument)
+      << "expected number of argument_layouts to match the number of "
+         "argument_tensors, got number of argument_layouts "
+      << argument_layouts.size() << " and number of argument_tensors "
+      << argument_tensors.size();
+
+  std::vector<CustomLayout> converted_layouts;
+  converted_layouts.reserve(argument_layouts.size());
+  const int64_t num_layouts = static_cast<int64_t>(argument_layouts.size());
+  for (int64_t i = 0; i < num_layouts; ++i) {
+    CustomLayout layout = ParseCustomLayout(argument_layouts[i]);
+    ValidateCustomLayout(layout, argument_tensors[i], i);
+    converted_layouts.push_back(std::move(layout));
+  }
+  return converted_layouts;
+}
+
 // Returns a ContextedModule corresponding to the graph terminating at
 // result_tensors and taking argument_tensors as inputs.
 std::shared_ptr<ContextedModule> PyBuildMlir(
     const std::vector<at::Tensor>& result_tensors,
     const std::vector<at::Tensor>& argument_tensors,
-    bool use_stablehlo_bounds) {  // INT_VEC_OK
+    const bool use_stablehlo_bounds = false,
+    std::optional<std::vector<py::object>> argument_layouts_opt = std::nullopt,
+    const std::vector<int64_t>& donated_inputs = {},  // INT_VEC_OK
+    const std::optional<std::string>& module_name = std::nullopt) {
+  const std::vector<CustomLayout> argument_layouts =
+      ConvertArgumentLayouts(argument_tensors, std::move(argument_layouts_opt));
+  const std::optional<std::string_view> module_name_view =
+      module_name.has_value() ? std::optional<std::string_view>(*module_name)
+                              : std::nullopt;
   TT_ASSIGN_OR_THROW(ContextedModule module,
-                     ExtractMlirFromGraph(argument_tensors, result_tensors,
-                                          use_stablehlo_bounds));
+                     ExtractMlirFromGraph(
+                         argument_tensors, result_tensors, use_stablehlo_bounds,
+                         argument_layouts, donated_inputs, module_name_view));
 
   mlir::BaseScopedDiagnosticHandler diag_handler(&module.context());
   if (failed(mlir::verify(module.get()))) {
@@ -929,31 +963,6 @@ SharedLoadedExecutableWithMetadata PyCompileMlir(
   TT_ASSIGN_OR_THROW(SharedLoadedExecutableWithMetadata result,
                      std::move(executable));
   return result;
-}
-
-std::vector<CustomLayout> ConvertArgumentLayouts(
-    const std::vector<at::Tensor>& argument_tensors,
-    std::optional<std::vector<py::object>> argument_layouts_opt) {
-  if (!argument_layouts_opt.has_value() || argument_layouts_opt->empty()) {
-    return {};
-  }
-  const std::vector<py::object>& argument_layouts = *argument_layouts_opt;
-  TT_CHECK_THROW(argument_layouts.size() == argument_tensors.size(),
-                 error::kInvalidArgument)
-      << "expected number of argument_layouts to match the number of "
-         "argument_tensors, got number of argument_layouts "
-      << argument_layouts.size() << " and number of argument_tensors "
-      << argument_tensors.size();
-
-  std::vector<CustomLayout> converted_layouts;
-  converted_layouts.reserve(argument_layouts.size());
-  const int64_t num_layouts = static_cast<int64_t>(argument_layouts.size());
-  for (int64_t i = 0; i < num_layouts; ++i) {
-    CustomLayout layout = ParseCustomLayout(argument_layouts[i]);
-    ValidateCustomLayout(layout, argument_tensors[i], i);
-    converted_layouts.push_back(std::move(layout));
-  }
-  return converted_layouts;
 }
 
 TraverseAndCompileOptions ConvertTraverseAndCompileOptions(
@@ -3146,6 +3155,9 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
 
   m.def("build_mlir", PyBuildMlir, py::arg("result_tensors"),
         py::arg("argument_tensors"), py::arg("use_stablehlo_bounds") = false,
+        py::arg("argument_layouts") = py::none(),
+        py::arg("donated_inputs") = std::vector<int64_t>{},  // INT_VEC_OK
+        py::arg("module_name") = py::none(),
         "Builds an MLIR module from the graph.");
   // Returns: PjRtLoadedExecutable
   m.def("compile_mlir", PyCompileMlir, py::arg("module").none(false),
