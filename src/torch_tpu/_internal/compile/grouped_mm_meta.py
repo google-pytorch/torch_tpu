@@ -139,10 +139,13 @@ def _tpu_grouped_mm_meta(
       f"expected self to be float32, float16, or bfloat16, got {_name(dtype)}",
   )
   out_dtype = out_dtype or dtype
+  valid_out_dtype = out_dtype == dtype or (
+      out_dtype == torch.float32 and dtype in (torch.bfloat16, torch.float16)
+  )
   _check(
-      out_dtype == dtype,
-      f"expected out_dtype to match self dtype {_name(dtype)}, got"
-      f" {_name(out_dtype)}",
+      valid_out_dtype,
+      f"expected out_dtype to match self dtype {_name(dtype)} or be float32 for"
+      f" float16/bfloat16 inputs, got {_name(out_dtype)}",
   )
   if offs is not None:
     _check(offs.dim() == 1, f"expected offs to be 1D, got {offs.dim()}D")

@@ -312,6 +312,7 @@ mlir::MlirOp BuildRaggedDot2d3d(mlir::MlirOp self_op, mlir::MlirOp mat2_op,
 
 mlir::MlirOp BuildBatchedDot3d3d(mlir::MlirOp self_op, mlir::MlirOp mat2_op,
                                  bool transpose_mat2,
+                                 mlir::ElementType comp_dtype,
                                  mlir::stablehlo::Precision precision) {
   auto precision_config = mlir::stablehlo::PrecisionConfigAttr::get(
       &self_op.getContext(), {precision, precision});
@@ -324,7 +325,7 @@ mlir::MlirOp BuildBatchedDot3d3d(mlir::MlirOp self_op, mlir::MlirOp mat2_op,
           /*lhs_contracting_dimensions=*/{2},
           /*rhs_contracting_dimensions=*/{rhs_contracting_dim});
   return mlir::stablehlo::DotGeneral(self_op, mat2_op, dot_dimension_numbers,
-                                     precision_config);
+                                     precision_config, comp_dtype);
 }
 
 // XLA:TPU's grouped matmul (Gmm) kernel tiles the ragged token dimension by
@@ -454,6 +455,57 @@ absl::StatusOr<RaggedDot2d3dRhsMode> GetAndAddRaggedDot2d3dRhsModeTo(
                         : RaggedDot2d3dRhsMode::kKeepExplicitTranspose;
 }
 
+struct GroupedMmPreparedInputs {
+  mlir::MlirOp self_op;
+  mlir::MlirOp mat2_op;
+  mlir::ElementType comp_dtype;
+  mlir::ArrayAttr chlo_precision_config;
+};
+
+// Prepares grouped matmul operands and CHLO precision config for lowering.
+// Upcasts inputs to `comp_dtype` prior to RaggedDot/DotGeneral because CHLO
+// RaggedDot does not natively handle sub-byte types like FP4/MXFP8 or mixed
+// precision without explicit casts, and TPU Mosaic RaggedDot fails to legalize
+// F16 pack_subelements. Cases 1-3 keep FP8 x FP8 operands (Gmm consumes f8
+// natively on the MXU with DEFAULT precision), and all cases keep BF16 x BF16
+// operands so bf16 -> f32 widening runs in a single native MXU pass.
+GroupedMmPreparedInputs PrepareGroupedMmInputs(
+    mlir::MlirOp self_op, mlir::MlirOp mat2_op, mlir::ElementType out_dtype,
+    mlir::stablehlo::Precision precision) {
+  const mlir::RankedTensorType self_type = GetTensorTypeOrDie(self_op);
+  const mlir::RankedTensorType mat2_type = GetTensorTypeOrDie(mat2_op);
+  const mlir::ElementType comp_dtype = (out_dtype == mlir::ElementType::F16)
+                                           ? mlir::ElementType::F32
+                                           : out_dtype;
+  const auto is_f8 = [](mlir::Type t) {
+    return mlir::isa<mlir::Float8E4M3FNType, mlir::Float8E5M2Type>(t);
+  };
+  const bool is_ragged_dot =
+      self_type.getRank() == 2 || mat2_type.getRank() == 2;
+  const bool is_native_fp8 = is_f8(self_type.getElementType()) &&
+                             is_f8(mat2_type.getElementType()) && is_ragged_dot;
+  const bool is_bf16 =
+      mlir::isa<mlir::BFloat16Type>(self_type.getElementType()) &&
+      mlir::isa<mlir::BFloat16Type>(mat2_type.getElementType());
+  if (!is_native_fp8 && !is_bf16) {
+    self_op = mlir::stablehlo::ConvertElementType(self_op, comp_dtype);
+    mat2_op = mlir::stablehlo::ConvertElementType(mat2_op, comp_dtype);
+  }
+
+  // Gmm kernel requires DEFAULT precision when consuming native FP8 operands.
+  const mlir::stablehlo::Precision effective_precision =
+      is_native_fp8
+          ? mlir::stablehlo::Precision::DEFAULT  // EXPLICIT_PRECISION_OK
+          : precision;
+  const mlir::chlo::Precision chlo_precision =
+      static_cast<mlir::chlo::Precision>(effective_precision);
+  auto precision_attr =
+      mlir::chlo::PrecisionAttr::get(&self_op.getContext(), chlo_precision);
+  auto chlo_precision_config = mlir::ArrayAttr::get(
+      &self_op.getContext(), {precision_attr, precision_attr});
+  return {self_op, mat2_op, comp_dtype, chlo_precision_config};
+}
+
 absl::StatusOr<mlir::MlirOp> BuildGroupedMmShlo(
     mlir::MlirOp self_op, mlir::MlirOp mat2_op,
     std::optional<mlir::MlirOp> offs_op, mlir::ElementType out_dtype,
@@ -474,81 +526,59 @@ absl::StatusOr<mlir::MlirOp> BuildGroupedMmShlo(
   const mlir::RankedTensorType mat2_type = GetTensorTypeOrDie(mat2_op);
   const bool b_is_2d = mat2_type.getRank() == 2;
 
-  // Upcast input tensors to the computation precision (e.g., F32 or BF16)
-  // prior to RaggedDot/DotGeneral because CHLO RaggedDot does not natively
-  // handle sub-byte types like FP4/MXFP8 or mixed precision without explicit
-  // casts, and TPU Mosaic RaggedDot fails to legalize F16 pack_subelements.
-  // Cases 1-3 keep FP8 x FP8 operands: Gmm consumes f8 natively on the MXU.
-  const mlir::ElementType comp_dtype = (out_dtype == mlir::ElementType::F16)
-                                           ? mlir::ElementType::F32
-                                           : out_dtype;
-  const auto is_f8 = [](mlir::Type t) {
-    return mlir::isa<mlir::Float8E4M3FNType, mlir::Float8E5M2Type>(t);
-  };
-  const bool is_ragged_dot = a_is_2d || b_is_2d;
-  const bool skip_upcast = is_f8(self_type.getElementType()) &&
-                           is_f8(mat2_type.getElementType()) && is_ragged_dot;
-  if (!skip_upcast) {
-    self_op = mlir::stablehlo::ConvertElementType(self_op, comp_dtype);
-    mat2_op = mlir::stablehlo::ConvertElementType(mat2_op, comp_dtype);
-  }
-
-  // Gmm kernel requires DEFAULT precision when consuming native FP8 operands.
-  const mlir::stablehlo::Precision effective_precision =
-      skip_upcast
-          ? mlir::stablehlo::Precision::DEFAULT  // EXPLICIT_PRECISION_OK
-          : precision;
-  const mlir::chlo::Precision chlo_precision =
-      static_cast<mlir::chlo::Precision>(effective_precision);
-  auto precision_attr =
-      mlir::chlo::PrecisionAttr::get(&self_op.getContext(), chlo_precision);
-  auto precision_config = mlir::ArrayAttr::get(
-      &self_op.getContext(), {precision_attr, precision_attr});
+  const GroupedMmPreparedInputs prepared =
+      PrepareGroupedMmInputs(self_op, mat2_op, out_dtype, precision);
 
   mlir::MlirOp result;
   if (a_is_2d && !b_is_2d) {
     // Case 1 (2D x 3D with offs): lhs first dimension is ragged (Mode 1).
     ABSL_CHECK(offs_op.has_value());  // CRASH_OK
-    result = BuildRaggedDot2d3d(self_op, mat2_op, *offs_op, transpose_mat2,
-                                comp_dtype, precision_config);
+    result = BuildRaggedDot2d3d(prepared.self_op, prepared.mat2_op, *offs_op,
+                                transpose_mat2, prepared.comp_dtype,
+                                prepared.chlo_precision_config);
   } else if (!a_is_2d && b_is_2d) {
     // Case 2 (3D x 2D with offs): rhs tailing dimension is ragged (Mode 1).
     ABSL_CHECK(offs_op.has_value());  // CRASH_OK
     mlir::MlirOp group_sizes = ComputeGroupSizesFromOffsets(*offs_op);
 
-    mlir::MlirOp mat2_transposed = mlir::stablehlo::Transpose(mat2_op, {1, 0});
+    mlir::MlirOp mat2_transposed =
+        mlir::stablehlo::Transpose(prepared.mat2_op, {1, 0});
     mlir::MlirOp self_transposed =
-        mlir::stablehlo::Transpose(self_op, {0, 2, 1});
+        mlir::stablehlo::Transpose(prepared.self_op, {0, 2, 1});
 
     const mlir::chlo::RaggedDotDimensionNumbersAttr dimension_numbers =
         mlir::chlo::RaggedDotDimensionNumbersAttr::get(
-            &self_op.getContext(), /*lhsBatchingDimensions=*/{},
+            &prepared.self_op.getContext(), /*lhsBatchingDimensions=*/{},
             /*rhsBatchingDimensions=*/{},
             /*lhsContractingDimensions=*/{1},
             /*rhsContractingDimensions=*/{1},
             /*lhsRaggedDimensions=*/{0},
             /*rhsGroupDimensions=*/{0});
 
-    const mlir::Type ragged_out_type = mlir::makeTensorType(
-        self_op.getContext(),
-        {mat2_type.getShape()[1], self_type.getShape()[1]}, comp_dtype);
-    mlir::MlirOp ragged_dot =
-        mlir::chlo::RaggedDot(ragged_out_type, mat2_transposed, self_transposed,
-                              group_sizes, dimension_numbers, precision_config);
+    const mlir::Type ragged_out_type =
+        mlir::makeTensorType(prepared.self_op.getContext(),
+                             {mat2_type.getShape()[1], self_type.getShape()[1]},
+                             prepared.comp_dtype);
+    mlir::MlirOp ragged_dot = mlir::chlo::RaggedDot(
+        ragged_out_type, mat2_transposed, self_transposed, group_sizes,
+        dimension_numbers, prepared.chlo_precision_config);
     result = mlir::stablehlo::Transpose(ragged_dot, {1, 0});
   } else if (a_is_2d && b_is_2d) {
     // Case 3 (2D x 2D with offs): contracting dimension is ragged (Mode 2).
     // The trailing dimension of lhs and the leading dimension of rhs are
     // partitioned according to the same offs tensor.
     ABSL_CHECK(offs_op.has_value());  // CRASH_OK
-    result = BuildRaggedDot2d2d(self_op, mat2_op, *offs_op, comp_dtype,
-                                precision_config);
+    result =
+        BuildRaggedDot2d2d(prepared.self_op, prepared.mat2_op, *offs_op,
+                           prepared.comp_dtype, prepared.chlo_precision_config);
   } else {
     // Case 4 (3D x 3D without offs): fallback to standard batched matrix
     // multiplication (DotGeneral).
-    result = BuildBatchedDot3d3d(self_op, mat2_op, transpose_mat2, precision);
+    result =
+        BuildBatchedDot3d3d(prepared.self_op, prepared.mat2_op, transpose_mat2,
+                            prepared.comp_dtype, precision);
   }
-  if (comp_dtype != out_dtype) {
+  if (prepared.comp_dtype != out_dtype) {
     result = mlir::stablehlo::ConvertElementType(result, out_dtype);
   }
   return result;
@@ -694,11 +724,19 @@ absl::Status ValidateGroupedMmInputs(const at::Tensor& self,
       << "expected self to be float32, float16, or bfloat16, got "
       << ToString(self.scalar_type());
 
-  // Matches CUDA: output dtype must match `self`.
+  // Allow matching output dtype or lossless widening to float32 for
+  // float16/bfloat16 inputs.
   const at::ScalarType target_dtype = out_dtype.value_or(self.scalar_type());
-  TT_RET_CHECK(target_dtype == self.scalar_type(), error::kInvalidArgument)
+  const bool valid_out_dtype =
+      target_dtype == self.scalar_type() ||
+      (target_dtype == at::ScalarType::Float &&
+       (self.scalar_type() == at::ScalarType::BFloat16 ||
+        self.scalar_type() == at::ScalarType::Half));
+  TT_RET_CHECK(valid_out_dtype, error::kInvalidArgument)
       << "expected out_dtype to match self dtype "
-      << ToString(self.scalar_type()) << ", got " << ToString(target_dtype);
+      << ToString(self.scalar_type())
+      << " or be float32 for float16/bfloat16 inputs, got "
+      << ToString(target_dtype);
 
   if (offs.has_value() && offs->defined()) {
     TT_RET_CHECK(offs->dim() == 1, error::kInvalidArgument)
