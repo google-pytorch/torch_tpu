@@ -23,6 +23,7 @@ WHEEL_PY_TARGETS = [
     "//src/torch_tpu/_internal/compile/dynamic:view_decomposition",
     "//src/torch_tpu/_internal/compile/fx_passes",
     "//src/torch_tpu/_internal/compile/fx_passes:clone_mutated_returned_placeholders",
+    "//src/torch_tpu/_internal/compile/fx_passes:inline_flex_gemm",
     "//src/torch_tpu/_internal/compile/fx_passes:propagate_symints",
     "//src/torch_tpu/_internal/compile/fx_passes:reorder_symints",
     "//src/torch_tpu/_internal/compile/fx_passes:sink_get_attr_constants",

@@ -39,6 +39,7 @@ Tests that don't belong in this file:
 import collections
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
+import importlib
 import inspect
 import itertools
 import os
@@ -12314,6 +12315,42 @@ class TraceContextErrorsTest(et.TpuOnlyErrorTestBase):
           tpu="""torch.tpu.compiler.trace_context(): cannot compile or export an RNG-using graph after additional RNG operations were traced in the same `trace_context(uses_rng=True)` block; open a new `trace_context(uses_rng=True)` block for each independent RNG computation""",
       ):
         rng_ctx.compile([out2], [ph_rng])
+
+
+@utils.skip_if_torch_lt((2, 17), require_attr="nn.functional.flex_mm")
+class FlexGemmTpuErrorsTest(et.TpuOnlyErrorTestBase):
+  """TPU-only error tests for FlexGEMM epilogues."""
+
+  @et.why_tpu_only(
+      "inline_asm_elementwise emits CUDA PTX and is only rejected on TPU."
+  )
+  def test_flex_gemm_inline_asm_elementwise_rejected(self):
+    # `torch._higher_order_ops.__init__` shadows the `flex_gemm` submodule with
+    # the `flex_gemm` function, so load the module via `importlib`.
+    flex_gemm_mod = importlib.import_module("torch._higher_order_ops.flex_gemm")
+
+    a = torch.randn(16, 32, dtype=torch.bfloat16, device=et.device())
+    b = torch.randn(32, 16, dtype=torch.bfloat16, device=et.device())
+    compiled = torch.compile(
+        lambda x, y: torch.nn.functional.flex_mm(
+            x,
+            y,
+            epilogue_fn=lambda acc: flex_gemm_mod.nvfp4_pack(
+                acc.float().view(16, 8, 2)
+            ),
+        ),
+        backend="tpu",
+        fullgraph=True,
+    )
+    with et.assert_raises_message(
+        torch._dynamo.exc.BackendCompilerFailed,  # pylint: disable=protected-access
+        tpu=re.compile(
+            r".*NotImplementedError: flex_gemm\(\): inline_asm_elementwise"
+            r" inside flex_gemm epilogue is not supported on TPU.*",
+            re.DOTALL,
+        ),
+    ):
+      compiled(a, b)
 
 
 if __name__ == "__main__":

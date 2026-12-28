@@ -103,4 +103,13 @@ torch_tpu_py_library(
     ],
 )
 
+torch_tpu_py_library(
+    name = "inline_flex_gemm",
+    srcs = ["inline_flex_gemm.py"],
+    deps = [
+        "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal:errors",
+    ],
+)
+
 torch_tpu_package_end()
