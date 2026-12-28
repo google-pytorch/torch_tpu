@@ -2230,6 +2230,56 @@ class OpTestingTest(op_testing.OpInfoTestBase):
     ):
       op_testing._to_plistlib_compatible(_SlotsOnlyObject(42))
 
+  def test_plistlib_exception_sanitization_and_roundtrip(self):
+    class BackendCompilerFailed(Exception):  # pylint: disable=g-bad-exception-name
+      pass
+
+    raw_message = "\n".join([
+        "backend='inductor' raised:",
+        "NotImplementedError: Could not run 'aten::fake_op'.",
+        'File "/workspace/env/deps/torch_tpu/tests/op_testing.py", line 10',
+        "registered at out/opt/bin/deps/torch/aten/RegisterCPU_0.cpp:12",
+    ])
+    expected_message = "\n".join([
+        "backend='inductor' raised:",
+        "NotImplementedError: Could not run 'aten::fake_op'.",
+        'File "torch_tpu/tests/op_testing.py", line 10',
+        "registered at torch/aten/RegisterCPU_0.cpp:12",
+    ])
+    encoded = op_testing._to_plistlib_compatible(
+        BackendCompilerFailed(raw_message)
+    )
+    self.assertEqual(
+        encoded,
+        {
+            "$$exception": {
+                "type": "BackendCompilerFailed",
+                "message": expected_message,
+            }
+        },
+    )
+
+    loaded = plistlib.loads(
+        plistlib.dumps(encoded, fmt=plistlib.FMT_BINARY),
+        fmt=plistlib.FMT_BINARY,
+    )
+    restored = op_testing._from_plistlib_compatible(loaded)
+    self.assertIsInstance(restored, Exception)
+    self.assertEqual(type(restored).__name__, "BackendCompilerFailed")
+    self.assertEqual(str(restored), expected_message)
+    self.assertTrue(op_testing._is_wrapped_semantic_error(restored))
+    self.assertFalse(op_testing._is_golden_compiler_failure(restored))
+
+    # Builtin exceptions round-trip with sanitized messages and original type.
+    builtin_exc = NotImplementedError(
+        "registered at out/opt/bin/deps/torch/Op.cpp:5"
+    )
+    restored_builtin = op_testing._from_plistlib_compatible(
+        op_testing._to_plistlib_compatible(builtin_exc)
+    )
+    self.assertIsInstance(restored_builtin, NotImplementedError)
+    self.assertEqual(str(restored_builtin), "registered at torch/Op.cpp:5")
+
   @parameterized.named_parameters(
       ("csr", lambda t: t.to_sparse_csr()),
       ("csc", lambda t: t.to_sparse_csc()),

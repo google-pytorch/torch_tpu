@@ -68,6 +68,7 @@ from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.utils import test_utils
 from torch_tpu._internal.utils import utils
 from tests import dynamism_test_utils
+from tests import golden_sanitizer
 from tests import quantize_utils
 from tests import seed_test_utils
 from tests import test_utils as tests_test_utils
@@ -6635,7 +6636,12 @@ def _to_plistlib_compatible(ptree: _pytree.PyTree) -> _pytree.PyTree:
     if isinstance(x, Exception):
       # Preserve the exception type and message separately so the harness can
       # enforce exception parity between the golden device and TPU.
-      return {"$$exception": {"type": type(x).__name__, "message": str(x)}}
+      return {
+          "$$exception": {
+              "type": type(x).__name__,
+              "message": golden_sanitizer.sanitize_exception_message(str(x)),
+          }
+      }
     if not isinstance(
         x, (bool, int, float, str, bytes, list, dict, type(None))
     ):
