@@ -63,6 +63,7 @@ from torch.utils import _pytree
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal.compile import compiler
 from torch_tpu._internal.compile import split_compiler
+from torch_tpu._internal.compile import stream_boundary
 from torch_tpu._internal.compile.debug import TpuCompileDebug
 from torch_tpu._internal.compile.dynamic import dynamic_compiler
 from torch_tpu._internal.compiler_options import compiler_options_impl
@@ -1049,6 +1050,7 @@ class TpuBackend:
 
     _log_gm_and_inputs("__call__", "Pre", graph_module, example_inputs)
     _guard_input_storage_offsets(graph_module)
+    boundary, aot_graph_module = stream_boundary.lift_stream_calls(graph_module)
     _guard_matmul_precision()
     input_layouts = {}
     pinned_host_inputs: set[_aot_descriptors.AOTInput] = set()
@@ -1061,8 +1063,9 @@ class TpuBackend:
       if layouts:
         input_indices.append(i)
       pinned_host_inputs.update(_get_pinned_host_inputs(x, desc))
-    if input_layouts or pinned_host_inputs:
-      # AOTAutogradCache keys don't include device layouts or pinned-host flags.
+    if input_layouts or pinned_host_inputs or boundary is not None:
+      # AOTAutogradCache keys don't include device layouts or pinned-host flags,
+      # and a serialized function would lose its stream calls.
       serializable = False
 
     custom_module_name = name or _infer_default_base_name(graph_module)
@@ -1080,7 +1083,7 @@ class TpuBackend:
         num_dynamic_buckets=num_dynamic_buckets,
         bucket_size=bucket_size,
     )
-    compiler_instance.execute_pre_grad_passes(graph_module)
+    compiler_instance.execute_pre_grad_passes(aot_graph_module)
 
     compiled_artifacts: list[compiler.CompiledArtifact] = []
 
@@ -1120,6 +1123,8 @@ class TpuBackend:
         input_layouts,
         pinned_host_inputs,
     )
+    if boundary is not None:
+      bw_compiler = boundary.wrap_bw_compiler(bw_compiler)
 
     save_context = (
         _cache_saves_manager.async_aot_cache_saves()
@@ -1142,7 +1147,10 @@ class TpuBackend:
               partition_fn=min_cut_rematerialization_partition,
               decompositions=_TPU_DECOMPOSITIONS,  # pyrefly: ignore[bad-argument-type]
               keep_inference_input_mutations=False,
-          )(graph_module, example_inputs)
+          )(aot_graph_module, example_inputs)
+
+      if boundary is not None:
+        result = functools.partial(boundary.run, result)
 
       if input_indices:
         # An input can lose its layout after compilation, e.g. copy_() from a

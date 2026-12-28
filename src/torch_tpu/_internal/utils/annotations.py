@@ -290,11 +290,11 @@ def _create_warning_wrapper(
     # TorchDynamo cannot trace `sys._getframe()`, so skip the caller check while
     # compiling to let callers inside `torch.compile` regions trace through
     # without graph breaks. The warning is emitted on the first eager call
-    # instead.
+    # instead. Checked first, so that Dynamo sets no guard on `_warned`.
     # TODO(wan): Raise for outside callers under torch.compile when strict is
     # True. Dynamo can't trace `sys._getframe()`, so this needs a trace-time
     # caller check.
-    if (raises or not _warned) and not torch.compiler.is_compiling():
+    if not torch.compiler.is_compiling() and (raises or not _warned):
       caller_frame, stacklevel = _get_caller_frame(skip_codes=skip_codes)
       if not _is_framework_caller_frame(caller_frame):
         name = getattr(display_target, "__name__", str(display_target))

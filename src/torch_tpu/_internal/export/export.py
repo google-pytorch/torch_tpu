@@ -24,6 +24,7 @@ from typing import Any, TypeAlias
 
 from absl import logging
 import torch
+from torch._higher_order_ops import wrap
 import torch.export
 import torch.utils._pytree as pytree
 from torch_tpu._internal import errors as tt_errors
@@ -304,6 +305,9 @@ class EagerLikeFxInterpreter(torch.fx.Interpreter):
 
   def run_node(self, node) -> Any:
     """(Override) Run a single node in the FX graph, adding source locations."""
+    # Stream calls have no effect inside a program.
+    if getattr(node.target, "namespace", None) == "streams":
+      return None
 
     def dispatch_fx_node(node):
       return super(EagerLikeFxInterpreter, self).run_node(node)
@@ -315,6 +319,18 @@ class EagerLikeFxInterpreter(torch.fx.Interpreter):
       return dispatch_fx_node(node)
     finally:
       tpu_torch_compile.pop_name_scopes()
+
+  def fetch_args_kwargs_from_env(
+      self, n: torch.fx.Node
+  ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """(Override) Makes no_grad and autocast blocks interpret their bodies."""
+    args, kwargs = super().fetch_args_kwargs_from_env(n)
+    if n.target in (wrap.wrap_with_set_grad_enabled, wrap.wrap_with_autocast):
+      args = tuple(
+          type(self)(arg).run if isinstance(arg, torch.fx.GraphModule) else arg
+          for arg in args
+      )
+    return args, kwargs
 
 
 def exported_to_mlir(

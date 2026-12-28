@@ -117,8 +117,9 @@ class AnnotationsTest(seed_test_utils.RepeatableTest):
       return x * 2
 
     # `fullgraph=True` raises on any graph break in the warning wrapper.
+    counter = torch._dynamo.testing.CompileCounter()
     compiled = torch.compile(
-        lambda x: sample_func(x) + 1, backend="eager", fullgraph=True
+        lambda x: sample_func(x) + 1, backend=counter, fullgraph=True
     )
     with warnings.catch_warnings(record=True) as w:
       warnings.simplefilter("always")
@@ -135,6 +136,10 @@ class AnnotationsTest(seed_test_utils.RepeatableTest):
       sample_func(torch.ones(3))
       self.assertLen(w, 1)
       self.assertIn("sample_func is experimental", str(w[0].message))
+
+    # That warning does not make the function compile again.
+    compiled(torch.ones(3))
+    self.assertEqual(counter.frame_count, 1)
 
   def test_experimental_multiple_functions_independent_warnings(self):
     """Verifies that multiple experimental functions trigger warnings independently."""

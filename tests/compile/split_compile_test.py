@@ -1622,7 +1622,7 @@ class SplitCompileHermeticTest(seed_test_utils.RepeatableTest):
     self.assertLen(child_buffers, 1)
     const_name, child_const = next(iter(child_buffers.items()))
 
-    cloned = split_compiler._clone_graph_module(gm)
+    cloned = split_compiler.clone_graph_module(gm)
 
     self.assertIsNot(cloned, gm)
     self.assertIsNot(cloned.true_graph_0, gm.true_graph_0)
