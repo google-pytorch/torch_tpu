@@ -2048,12 +2048,21 @@ class TestOps(op_testing.OpInfoTestBase):
         # ATen's baddbmm.dtype overload does not register an autograd
         # derivative.
         check_grad=False,
-        # In torch.compile mode, baddbmm.dtype_out with beta=1 aliases self and
-        # out in AOTAutograd functionalization and raises a RuntimeError.
+        # In torch.compile mode:
+        # - baddbmm.dtype_out with beta=1 aliases self and out in AOTAutograd
+        #   functionalization and raises a RuntimeError.
+        # - Upstream PyTorch's baddbmm decomposition lacks `out_dtype`, so the
+        #   compiled GPU golden for baddbmm.dtype with default beta=1 fails in
+        #   FakeTensorMode while TorchTPU's Meta override succeeds.
         skip_if=lambda variant, op_input: (
-            op_testing.is_compiled_mode()
-            and variant == OpVariant.OUT
-            and op_input.kwargs.get("beta") == 1
+            op_input.kwargs.get("beta") == 1
+            and (
+                (op_testing.is_compiled_mode() and variant == OpVariant.OUT)
+                or (
+                    op_testing.is_tpu_vs_gpu_compiled()
+                    and variant == OpVariant.BASE
+                )
+            )
         ),
     )
 
