@@ -443,6 +443,86 @@ class AcceleratorStreamAndSyncTest(seed_test_utils.RepeatableTest):
 
     torch.accelerator.set_stream(default_stream)
 
+  def test_set_stream_defers_materialization_error(self):
+    device = torch.device("tpu", torch.accelerator.current_device_index())
+    default_stream = torch.accelerator.current_stream(device)
+
+    seed = torch.ones(1, dtype=torch.int8, device=device)
+    _ = seed.cpu()  # Materialize seed so cumsum is the only failing op.
+
+    # Switching away from a stream with a synchronous materialization failure
+    # must not raise during set_stream; the error is preserved for the next
+    # sync on the exited stream.
+    side_stream = torch.tpu.Stream(device=device)
+    bad = seed.expand(1 << 31).cumsum(0, dtype=torch.int8)
+    torch.accelerator.set_stream(side_stream)
+    self.assertEqual(torch.accelerator.current_stream(device), side_stream)
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=tests deferred stream error
+        NotImplementedError, "expected scan dimension size"
+    ):
+      default_stream.synchronize()
+    default_stream.synchronize()
+    del bad
+    torch.accelerator.set_stream(default_stream)
+
+  def test_autograd_stream_guard_does_not_terminate_on_backward_error(self):
+    device = torch.device("tpu", torch.accelerator.current_device_index())
+    seed = torch.ones(1, dtype=torch.int8, device=device)
+    _ = seed.cpu()  # Materialize seed so cumsum is the only failing op.
+
+    # Exiting autograd's C++ OptionalStreamGuard on a non-default stream with
+    # a failing deferred op must not call std::terminate() from noexcept
+    # ~InlineStreamGuard().
+    class _FailingBackwardFn(torch.autograd.Function):
+      fail_backward = False
+      keep = []
+
+      @staticmethod
+      def forward(ctx, x):
+        return x * 2.0
+
+      @staticmethod
+      def backward(ctx, grad_out):
+        if _FailingBackwardFn.fail_backward:
+          _FailingBackwardFn.keep.append(
+              seed.expand((1 << 31) + 1).cumsum(0, dtype=torch.int8)
+          )
+        return grad_out * 2.0
+
+    autograd_stream = torch.tpu.Stream(device=device)
+    with torch.tpu.stream(autograd_stream):
+      x = torch.ones((4, 4), device=device, requires_grad=True)
+      y = _FailingBackwardFn.apply(x)
+      gy = torch.ones((4, 4), device=device)
+    torch.accelerator.synchronize()
+    y.backward(gy, retain_graph=True)
+    torch.accelerator.synchronize()
+    x.grad = None
+
+    _FailingBackwardFn.fail_backward = True
+    try:
+      y.backward(gy)
+      # Autograd post-processing records a leaf-stream event on autograd_stream
+      # to sync the caller stream, consuming the stream future into an
+      # OkCallback event; the failing tensor itself still carries the error.
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=tests deferred backward error
+          NotImplementedError, "expected scan dimension size"
+      ):
+        _ = _FailingBackwardFn.keep[0].cpu()
+    finally:
+      _FailingBackwardFn.keep.clear()
+      torch.accelerator.synchronize()
+
+  def test_stream_context_allows_fx_trace(self):
+    device = torch.device("tpu", torch.accelerator.current_device_index())
+    default_stream = torch.accelerator.current_stream(device)
+    fx_stream = torch.tpu.Stream(device=device)
+
+    with execution_mode.set_eager_mode(EagerMode._INTERNAL_COMPILE_FX_GRAPH):
+      with torch.tpu.stream(fx_stream):
+        self.assertEqual(torch.accelerator.current_stream(device), fx_stream)
+    self.assertEqual(torch.accelerator.current_stream(device), default_stream)
+
   def test_synchronize_device_args_and_errors(self):
     for device_arg in (
         None,

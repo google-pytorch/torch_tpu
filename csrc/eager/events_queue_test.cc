@@ -21,21 +21,30 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
 
+#include "absl/base/no_destructor.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "c10/core/Allocator.h"
 #include "c10/core/Device.h"
 #include "c10/core/Stream.h"
+#include "c10/core/StreamGuard.h"
+#include "c10/core/impl/DeviceGuardImplInterface.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_spec.h"
+#include "csrc/common/device_type.h"
 #include "csrc/common/dimension_types.h"
+#include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/macro_utils.h"
 #include "csrc/common/shape.h"
@@ -86,6 +95,13 @@ class EventsQueueTest : public testing::Test {
 absl::StatusOr<DynamicMlirOpResults> DummyBuilder(
     mlir::MlirBuilder& builder, absl::Span<mlir::MlirOp> inputs) {
   return DynamicMlirOpResults{};
+}
+
+// Registers PrivateUse1 hooks once per process (and forces tpu_hooks.o to be
+// linked so its static TpuDeviceGuardImpl registrar runs).
+const absl::Status& EnsureTpuHooksRegistered() {
+  static const absl::NoDestructor<absl::Status> kStatus(AddTpuHooks());
+  return *kStatus;
 }
 
 TEST_F(EventsQueueTest, GetsLiveDeferredBuffers) {
@@ -1892,7 +1908,7 @@ TEST(StreamGraphCaptureTest, QueriesAboutUnknownStreamsReturnFalse) {
 #if TT_TORCH_VERSION_GE(2, 12)  // PyTorch 2.12 added Stream::is_capturing().
 TEST(StreamGraphCaptureTest, StreamsReportCapture) {
   // Links the TPU device guard, which c10::Stream::is_capturing() calls.
-  ASSERT_EQ(AddTpuHooks(), absl::OkStatus());
+  ASSERT_THAT(EnsureTpuHooksRegistered(), absl_testing::IsOk());
   const c10::Device device(c10::DeviceType::PrivateUse1, /*index=*/0);
   const c10::StreamId stream_id = NextStreamId(/*device_index=*/0);
   const c10::Stream stream(c10::Stream::UNSAFE, device, stream_id);
@@ -2462,6 +2478,136 @@ TEST_F(EventsQueueTest, CaptureSkipsGlobalCollectivesOrder) {
   EXPECT_TRUE(
       std::holds_alternative<EagerExecution>(ready_c.ready_work_items[0]));
   EXPECT_FALSE(ready_c.blocked_after.has_value());
+}
+
+TEST_F(EventsQueueTest,
+       ExchangeStreamNonBlockingExitDefersMaterializationError) {
+  using absl_testing::IsOk;
+  using absl_testing::StatusIs;
+  using testing::HasSubstr;
+  using testing::IsEmpty;
+  using testing::Not;
+
+  ASSERT_FALSE(
+      GetBooleanEnvOnce<kTorchTpuInternalBlockOnStreamExitEnvVar>().value_or(
+          true));
+  ASSERT_THAT(EnsureTpuHooksRegistered(), IsOk());
+  ClearAllStreams();
+
+  const EagerMode prev_mode = GetEagerMode();
+  const c10::Device device(GetPrivateUse1DeviceType(), /*index=*/0);
+  const c10::impl::DeviceGuardImplInterface* const impl =
+      c10::impl::getDeviceGuardImpl(GetPrivateUse1DeviceType());
+  ASSERT_NE(impl, nullptr);
+  const c10::Stream default_stream = impl->getDefaultStream(device);
+  const absl::Cleanup restore = [&] {
+    SetEagerMode(prev_mode);
+    ExchangeCurrentStreamId(/*device_index=*/0, default_stream.id());
+  };
+  SetEagerMode(EagerMode::kDeferAndFuse);
+
+  const auto queue_failing_op =
+      [](const std::string_view message, const int64_t dim_size,
+         std::shared_ptr<absl::Notification> builder_invoked)
+      -> absl::StatusOr<std::vector<DeviceBufferRef>> {
+    const ScopedPythonContextCapturer capturer(OpName::kAdd);
+    TT_ASSIGN_OR_RETURN(
+        std::vector<DeviceBufferRef> refs,
+        DeviceBufferList::CreateDeferred(
+            OpName::kAdd,
+            [msg = std::string(message), invoked = std::move(builder_invoked)](
+                mlir::MlirBuilder&, absl::Span<mlir::MlirOp>)
+                -> absl::StatusOr<DynamicMlirOpResults> {
+              if (!invoked->HasBeenNotified()) {
+                invoked->Notify();
+              }
+              return TT_ERROR(error::kInvalidArgument) << msg;
+            },
+            /*inputs=*/{}, OpParamCacheKeys::Empty(),
+            {Shape({dim_size}, mlir::ElementType::F32)}));
+    RecordDeferredOpCreated(refs[0].device_buffer_list());
+    return refs;
+  };
+
+  // 1. Exiting c10::StreamGuard (~InlineStreamGuard is noexcept) with
+  // TORCH_TPU_INTERNAL_BLOCK_ON_STREAM_EXIT=0 triggers EagerlyExecuteStream
+  // without throwing / std::terminate(), and surfaces the deferred error on the
+  // next sync of the exited stream.
+  const c10::Stream side_stream = impl->getNewStream(device, /*priority=*/0);
+  const auto guard_started = std::make_shared<absl::Notification>();
+  std::vector<DeviceBufferRef> guard_failed_refs;
+  {
+    const c10::StreamGuard guard(side_stream);
+    EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), side_stream.id());
+    TT_ASSERT_OK_AND_ASSIGN(
+        guard_failed_refs, queue_failing_op("non-blocking stream guard failure",
+                                            1001, guard_started));
+  }
+  EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), default_stream.id());
+  EXPECT_TRUE(guard_started->WaitForNotificationWithTimeout(absl::Seconds(30)));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const EventSnapshot guard_snapshot,
+      MaterializeStream(/*device_index=*/0, side_stream.id(),
+                        MaterializationReason::kExplicitSync));
+  EXPECT_THAT(guard_snapshot.Synchronize(),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("non-blocking stream guard failure")));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const EventSnapshot clean_snapshot,
+      MaterializeStream(/*device_index=*/0, side_stream.id(),
+                        MaterializationReason::kExplicitSync));
+  EXPECT_THAT(clean_snapshot.Synchronize(), IsOk());
+  EXPECT_THAT(guard_failed_refs, Not(IsEmpty()));
+
+  // 2. Exiting c10::MultiStreamGuard (~InlineMultiStreamGuard is noexcept)
+  // likewise triggers EagerlyExecuteStream and defers the error without
+  // terminating.
+  const c10::Stream multi_stream = impl->getNewStream(device, /*priority=*/0);
+  const auto multi_started = std::make_shared<absl::Notification>();
+  std::vector<DeviceBufferRef> multi_failed_refs;
+  {
+    const c10::MultiStreamGuard guard({multi_stream});
+    EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), multi_stream.id());
+    TT_ASSERT_OK_AND_ASSIGN(
+        multi_failed_refs,
+        queue_failing_op("non-blocking multi stream guard failure", 1002,
+                         multi_started));
+  }
+  EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), default_stream.id());
+  EXPECT_TRUE(multi_started->WaitForNotificationWithTimeout(absl::Seconds(30)));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const EventSnapshot multi_snapshot,
+      MaterializeStream(/*device_index=*/0, multi_stream.id(),
+                        MaterializationReason::kExplicitSync));
+  EXPECT_THAT(multi_snapshot.Synchronize(),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("non-blocking multi stream guard failure")));
+  EXPECT_THAT(multi_failed_refs, Not(IsEmpty()));
+
+  // 3. Direct exchangeStream away from a stream with a failing deferred op
+  // switches cleanly, triggers EagerlyExecuteStream, and preserves the deferred
+  // error on the old stream.
+  const c10::Stream target_stream = impl->getNewStream(device, /*priority=*/0);
+  const auto direct_started = std::make_shared<absl::Notification>();
+  TT_ASSERT_OK_AND_ASSIGN(
+      const std::vector<DeviceBufferRef> direct_failed_refs,
+      queue_failing_op("non-blocking direct exchange failure", 1003,
+                       direct_started));
+  const c10::Stream prev_stream = impl->exchangeStream(target_stream);
+  EXPECT_EQ(prev_stream.id(), default_stream.id());
+  EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), target_stream.id());
+  EXPECT_TRUE(
+      direct_started->WaitForNotificationWithTimeout(absl::Seconds(30)));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const EventSnapshot direct_snapshot,
+      MaterializeStream(/*device_index=*/0, default_stream.id(),
+                        MaterializationReason::kExplicitSync));
+  EXPECT_THAT(direct_snapshot.Synchronize(),
+              StatusIs(error::kInvalidArgument,
+                       HasSubstr("non-blocking direct exchange failure")));
+  EXPECT_EQ(impl->exchangeStream(default_stream).id(), target_stream.id());
+  EXPECT_EQ(GetCurrentStreamId(/*device_index=*/0), default_stream.id());
+  EXPECT_THAT(direct_failed_refs, Not(IsEmpty()));
 }
 
 }  // namespace
