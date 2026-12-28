@@ -86,7 +86,7 @@ _R = TypeVar("_R")
 
 
 class _TraceContextState(threading.local):
-  """Per-thread active `TraceContext` state."""
+  """Per-thread innermost active `TraceContext` state."""
 
   active: "TraceContext | None" = None
 
@@ -179,7 +179,7 @@ def _require_active(
     if _TRACE_CONTEXT_STATE.active is not self:
       raise tt_errors.tt_error(
           RuntimeError,
-          "must be called inside an active "
+          "must be called when this context is the innermost active "
           "`with torch.tpu.compiler.trace_context() as ctx:` block on the "
           "current thread",
           api_name=f"torch.tpu.compiler.trace_context.{fn.__name__}",
@@ -260,14 +260,16 @@ class TraceContext:
   `is_compiling()` is process-wide while any `trace_context` block is active, so
   avoid running `trace_context` concurrently with `torch.compile` or
   `torch.export` on another thread), and optionally installs an export-mode
-  device RNG generator for the current TPU device. Entering yields this
+  device RNG generator for the current TPU device. Contexts can be nested on the
+  same thread; each context captures its own graph from its own
+  `prepare_inputs()` placeholders and restores any enclosing context's state on
+  exit. Each thread should create its own `trace_context()` instance; do not
+  share a single instance concurrently across threads. Entering yields this
   `TraceContext`, whose `prepare_inputs()`, `export_mlir_text()`, `compile()`,
-  and `compile_async()` methods must be called while this context is active on
-  the current thread. Nesting on the same thread is not supported. Each thread
-  should create its own `trace_context()` instance; do not share a single
-  instance concurrently across threads. When `uses_rng=True`, at most one
-  RNG-using graph may be compiled per block; deterministic graphs in the same
-  block do not inherit RNG state.
+  and `compile_async()` methods must be called while this context is the
+  innermost active context on the current thread. When `uses_rng=True`, at most
+  one RNG-using graph may be compiled per block; deterministic graphs in the
+  same block do not inherit RNG state.
   """
 
   def __init__(self, *, uses_rng: bool = False) -> None:
@@ -293,8 +295,8 @@ class TraceContext:
     self._prepared_inputs: tpu_torch_compile.PreparedInputs | None = None
     self._stack: contextlib.ExitStack | None = None
 
-  def _reset_state(self) -> None:
-    _TRACE_CONTEXT_STATE.active = None
+  def _reset_state(self, prev_active: "TraceContext | None" = None) -> None:
+    _TRACE_CONTEXT_STATE.active = prev_active
     self._prepared_inputs = None
     self._rng_state = None
     self._committed_rng_output = None
@@ -304,18 +306,19 @@ class TraceContext:
     _check_not_in_torch_compile()
     stack = contextlib.ExitStack()
     try:
-      if _TRACE_CONTEXT_STATE.active is not None:
+      if self._stack is not None:
         raise tt_errors.tt_error(
             RuntimeError,
-            "cannot nest `torch.tpu.compiler.trace_context` blocks on the same "
-            "thread",
+            "cannot enter the same `torch.tpu.compiler.trace_context` instance "
+            "while already active",
             api_name="torch.tpu.compiler.trace_context",
         )
+      prev_active = _TRACE_CONTEXT_STATE.active
       # Isolate export-mode RNG overrides on this thread: reading
       # `torch.tpu.default_generators` inside a tracing block can lazily install
       # placeholder overrides, and enclosing tracing sessions must be restored.
       stack.enter_context(tpu_torch_compile.ExportModeGeneratorScope())
-      stack.callback(self._reset_state)
+      stack.callback(self._reset_state, prev_active)
       stack.enter_context(_compile_session_context())
       stack.enter_context(torch.no_grad())
       stack.enter_context(
@@ -349,11 +352,18 @@ class TraceContext:
       exc_val: BaseException | None,
       exc_tb: types.TracebackType | None,
   ) -> bool:
-    if self._stack is not None:
-      stack = self._stack
-      self._stack = None
-      return bool(stack.__exit__(exc_type, exc_val, exc_tb))
-    return False
+    if self._stack is None:
+      return False
+    if _TRACE_CONTEXT_STATE.active is not self:
+      raise tt_errors.tt_error(
+          RuntimeError,
+          "cannot exit an enclosing `torch.tpu.compiler.trace_context` before "
+          "inner nested contexts have exited",
+          api_name="torch.tpu.compiler.trace_context",
+      )
+    stack = self._stack
+    self._stack = None
+    return bool(stack.__exit__(exc_type, exc_val, exc_tb))
 
   @annotations.forbid_in_torch_compile(_FORBID_IN_TORCH_COMPILE_REASON)
   @annotations.experimental(

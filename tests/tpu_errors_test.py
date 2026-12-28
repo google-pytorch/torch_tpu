@@ -12255,7 +12255,7 @@ class TraceContextErrorsTest(et.TpuOnlyErrorTestBase):
     ctx = trace_context.trace_context()
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""torch.tpu.compiler.trace_context.prepare_inputs(): must be called inside an active `with torch.tpu.compiler.trace_context() as ctx:` block on the current thread""",
+        tpu="""torch.tpu.compiler.trace_context.prepare_inputs(): must be called when this context is the innermost active `with torch.tpu.compiler.trace_context() as ctx:` block on the current thread""",
     ):
       ctx.prepare_inputs([x])
 
@@ -12264,10 +12264,16 @@ class TraceContextErrorsTest(et.TpuOnlyErrorTestBase):
       out = ph + 1.0
       with et.assert_raises_message(
           RuntimeError,
-          tpu="""torch.tpu.compiler.trace_context(): cannot nest `torch.tpu.compiler.trace_context` blocks on the same thread""",
+          tpu="""torch.tpu.compiler.trace_context(): cannot enter the same `torch.tpu.compiler.trace_context` instance while already active""",
       ):
-        with trace_context.trace_context():
+        with ctx:
           pass
+      with trace_context.trace_context():
+        with et.assert_raises_message(
+            RuntimeError,
+            tpu="""torch.tpu.compiler.trace_context(): cannot exit an enclosing `torch.tpu.compiler.trace_context` before inner nested contexts have exited""",
+        ):
+          ctx.__exit__(None, None, None)
       with et.assert_raises_message(
           TypeError,
           tpu="""expected a sequence of torch.Tensor, got Tensor""",

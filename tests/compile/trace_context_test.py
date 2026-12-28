@@ -22,12 +22,15 @@ import threading
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import torch
 from torch._subclasses import fake_tensor
+from torch_tpu._internal import execution_mode
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.compile import tpu_torch_compile
 from torch_tpu._internal.compile import trace_context
 from torch_tpu._internal.device import _device_module
+from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.utils import test_utils
 from tests import seed_test_utils
 
@@ -617,36 +620,188 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
           ):
             call()
 
-  def test_error_nesting_and_execution_while_active(self):
-    x = torch.ones(4, 4, device="tpu")
+  def test_nested_trace_context_and_rng_restoration(self):
+    x = torch.ones(4, 4, device="tpu") * 2.0
 
-    with trace_context.trace_context() as ctx:
-      (ph,) = ctx.prepare_inputs([x])
-      exe = ctx.compile([ph + 1.0], [ph])
+    with trace_context.trace_context(uses_rng=True) as outer_ctx:
+      (ph_outer,) = outer_ctx.prepare_inputs([x])
+      r_before = torch.randn_like(ph_outer)
 
+      # Nested context with `uses_rng=True` captures its own RNG graph without
+      # disturbing the enclosing context's generator state.
+      with trace_context.trace_context(uses_rng=True) as inner_rng_ctx:
+        (ph_inner,) = inner_rng_ctx.prepare_inputs([x])
+        inner_out = ph_inner * 3.0 + torch.randn_like(ph_inner)
+        inner_rng_exe = inner_rng_ctx.compile([inner_out], [ph_inner])
+
+      # Nested context with `uses_rng=False` hides the enclosing generator so
+      # random ops fail, while deterministic ops compile cleanly.
+      with trace_context.trace_context(uses_rng=False) as inner_det_ctx:
+        (ph_det,) = inner_det_ctx.prepare_inputs([x])
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+            RuntimeError, "expected export mode default generator to be set"
+        ):
+          _ = torch.randn_like(ph_det)
+        det_out = ph_det + 5.0
+        inner_det_exe = inner_det_ctx.compile([det_out], [ph_det])
+
+      # Exception inside a nested context restores the enclosing context's
+      # compiler, autograd, and RNG state.
       with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
-          RuntimeError, "cannot nest"
+          ValueError, "nested_boom"
       ):
-        with ctx:
-          pass
+        with trace_context.trace_context(uses_rng=True):
+          _ = torch.randn(4, 4, device="tpu")
+          if torch.compiler.is_compiling():
+            raise ValueError("nested_boom")
 
-      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
-          RuntimeError, "cannot nest"
-      ):
-        with trace_context.trace_context():
-          pass
+      self.assertTrue(torch.compiler.is_compiling())
+      self.assertFalse(torch.is_grad_enabled())
 
+      # Executing a compiled callable while the outer context is still active
+      # is rejected.
       with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
           RuntimeError,
           "cannot execute a CompiledExecutable while tracing a compiled graph",
       ):
-        exe([x])
+        inner_det_exe([x])
 
-      # The outer context remains usable after rejected nested attempts.
-      exe_after = ctx.compile([ph + 2.0], [ph])
+      # Random ops in the outer context after nested contexts exit continue to
+      # chain on the restored outer generator.
+      r_after = torch.randn_like(ph_outer)
+      outer_out = ph_outer + r_before + r_after
+      outer_exe = outer_ctx.compile([outer_out], [ph_outer])
 
-    (res_after,) = exe_after([x])
-    test_utils.assert_close(res_after.cpu(), torch.ones(4, 4) * 3.0)
+    self.assertFalse(torch.compiler.is_compiling())
+    self.assertTrue(torch.is_grad_enabled())
+
+    # Same two draws without nested contexts. Comparing against it fails if a
+    # nested context advanced or reset the outer generator.
+    with trace_context.trace_context(uses_rng=True) as ref_ctx:
+      (ph_ref,) = ref_ctx.prepare_inputs([x])
+      ref_out = ph_ref + torch.randn_like(ph_ref) + torch.randn_like(ph_ref)
+      ref_exe = ref_ctx.compile([ref_out], [ph_ref])
+
+    (det_res,) = inner_det_exe([x])
+    test_utils.assert_close(det_res.cpu(), torch.ones(4, 4) * 7.0)
+    self._assert_rng_advances_and_reproduces(inner_rng_exe, [x], seed=101)
+    self._assert_rng_advances_and_reproduces(
+        outer_exe, [x], seed=202, compare_executable=ref_exe
+    )
+
+  def test_error_nested_setup_failure_restores_enclosing_state(self):
+    x = torch.ones(4, 4, device="tpu")
+
+    with trace_context.trace_context(uses_rng=True) as outer_ctx:
+      (ph,) = outer_ctx.prepare_inputs([x])
+      # Fail after `set_export_mode_default_device_generator` has overwritten
+      # the thread's generator override so rollback must restore `outer_ctx`'s.
+      with mock.patch.object(
+          trace_context.tpu_torch_compile,
+          "get_device_state_tensor",
+          autospec=True,
+          side_effect=RuntimeError("injected_failure"),
+      ):
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+            RuntimeError, "injected_failure"
+        ):
+          with trace_context.trace_context(uses_rng=True):
+            pass
+
+      # If rollback failed to restore `outer_ctx`'s generator, `randn_like`
+      # would draw from the leaked inner generator and `uses_rng` would be
+      # False.
+      out = ph + torch.randn_like(ph)
+      exe = outer_ctx.compile([out], [ph])
+
+    self.assertTrue(exe.uses_rng)
+    self._assert_rng_advances_and_reproduces(exe, [x], seed=17)
+
+  def test_nested_inside_external_export_mode_preserves_rng_override(self):
+    outer_gen = _device_ops_backend.make_export_mode_placeholder_generator(0)
+    outer_state_before = tpu_torch_compile.get_device_state_tensor(outer_gen)
+    try:
+      tpu_torch_compile.set_export_mode_default_device_generator(outer_gen, 0)
+      with execution_mode.set_eager_mode(
+          execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH  # pylint: disable=protected-access
+      ):
+        with trace_context.trace_context(uses_rng=False):
+          pass
+        with trace_context.trace_context(uses_rng=True):
+          _ = torch.randn((4, 4), device="tpu")
+        restored = _device_ops_backend.get_default_generator(0)
+        self.assertEqual(
+            tpu_torch_compile.get_device_state_tensor(restored).data_ptr(),
+            outer_state_before.data_ptr(),
+        )
+    finally:
+      tpu_torch_compile.clear_export_mode_default_device_generators()
+
+  @parameterized.named_parameters(
+      ("prepare_inputs", lambda ctx: ctx.prepare_inputs([])),
+      ("export_mlir_text", lambda ctx: ctx.export_mlir_text([], [])),
+      ("compile", lambda ctx: ctx.compile([], [])),
+      ("compile_async", lambda ctx: ctx.compile_async([], [])),
+  )
+  def test_error_enclosing_context_method_rejected_while_nested(self, call):
+    with trace_context.trace_context() as outer_ctx:
+      with trace_context.trace_context():
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+            RuntimeError, "innermost active"
+        ):
+          call(outer_ctx)
+
+  def test_error_non_lifo_exit_rejected(self):
+    x = torch.ones(4, 4, device="tpu")
+    with trace_context.trace_context() as outer_ctx:
+      (ph_outer,) = outer_ctx.prepare_inputs([x])
+      with trace_context.trace_context() as inner_ctx:
+        (ph_inner,) = inner_ctx.prepare_inputs([x])
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+            RuntimeError, "inner nested contexts"
+        ):
+          outer_ctx.__exit__(None, None, None)
+        # Inner context remains usable and exits cleanly in LIFO order.
+        inner_exe = inner_ctx.compile([ph_inner + 2.0], [ph_inner])
+      outer_exe = outer_ctx.compile([ph_outer + 1.0], [ph_outer])
+    test_utils.assert_close(inner_exe([x])[0].cpu(), torch.ones(4, 4) * 3.0)
+    test_utils.assert_close(outer_exe([x])[0].cpu(), torch.ones(4, 4) * 2.0)
+
+  def test_error_nested_scope_and_reentry_guards(self):
+    x = torch.ones(4, 4, device="tpu")
+
+    with trace_context.trace_context() as outer_ctx:
+      (ph_outer,) = outer_ctx.prepare_inputs([x])
+      outer_out = ph_outer + 1.0
+
+      # Re-entering the same active instance raises RuntimeError without
+      # invalidating the active context.
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+          RuntimeError, "already active"
+      ):
+        with outer_ctx:
+          pass
+
+      with trace_context.trace_context() as inner_ctx:
+        (ph_inner,) = inner_ctx.prepare_inputs([x])
+        inner_out = ph_inner + 2.0
+
+        # Placeholders prepared in the outer context are rejected as inputs to
+        # the inner context.
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+            ValueError, "to be a symbolic tensor returned by"
+        ):
+          inner_ctx.compile([outer_out], [ph_outer])
+
+        inner_exe = inner_ctx.compile([inner_out], [ph_inner])
+
+      # Once the inner context exits, the outer context is innermost again.
+      outer_exe = outer_ctx.compile([outer_out], [ph_outer])
+
+    (inner_res,) = inner_exe([x])
+    (outer_res,) = outer_exe([x])
+    test_utils.assert_close(inner_res.cpu(), torch.ones(4, 4) * 3.0)
+    test_utils.assert_close(outer_res.cpu(), torch.ones(4, 4) * 2.0)
 
   def test_error_compile_argument_validation(self):
     tpu_tensor = torch.ones(2, 2, device="tpu")
