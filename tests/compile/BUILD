@@ -1013,4 +1013,26 @@ torch_tpu_py_test(
     ],
 )
 
+torch_tpu_py_test(
+    name = "flex_gemm_numerics_test",
+    srcs = ["flex_gemm_numerics_test.py"],
+    oss_presubmit_tpu_generation = tpu_gen(
+        "v7",
+        reason = "Faster compilation on single-chip TPU v7",
+    ),
+    tags = [
+        "requires-tpu-v5lite",
+    ],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal:testing",
+        "//src/torch_tpu/_internal/utils:test_utils",
+        "//tests:quantize_utils",
+        "//tests:seed_test_utils",
+    ],
+)
+
 torch_tpu_package_end()

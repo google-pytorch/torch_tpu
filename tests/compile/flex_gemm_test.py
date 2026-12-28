@@ -263,37 +263,6 @@ class FlexGemmCompileTest(seed_test_utils.RepeatableTest):
     self.assertEqual(compiled_out.dtype, torch.bfloat16)
     utils.assert_close(compiled_out.cpu(), expected, atol=3e-2, rtol=3e-2)
 
-  def test_fp32_accumulator_precision_cancelling_bias(self):
-    # Each output of a @ b is 1000.375 in FP32, which rounds to 1000.0 in bf16
-    # (ULP=4.0). Subtracting 1000.0 yields 0.375 only with FP32 accumulation.
-    a_cpu = torch.zeros((16, 32), dtype=torch.bfloat16)
-    a_cpu[:, 0], a_cpu[:, 1] = 32.0, 0.5
-    b_cpu = torch.zeros((32, 16), dtype=torch.bfloat16)
-    b_cpu[0, :], b_cpu[1, :] = 31.25, 0.75
-    cancel = torch.full(
-        (16,), -1000.0, dtype=torch.bfloat16, device=self.device
-    )
-    expected = torch.full((16, 16), 0.375, dtype=torch.bfloat16)
-    a, b = a_cpu.to(self.device), b_cpu.to(self.device)
-
-    mm_out = torch.compile(
-        lambda x, y, c: F.flex_mm(x, y, epilogue_fn=lambda acc: acc + c),
-        backend="tpu",
-        fullgraph=True,
-    )(a, b, cancel)
-    utils.assert_close(mm_out.cpu(), expected, atol=0.0, rtol=0.0)
-
-    b_grp = b_cpu.unsqueeze(0).expand(2, 32, 16).contiguous().to(self.device)
-    offs = torch.tensor([8, 16], dtype=torch.int32, device=self.device)
-    grouped_out = torch.compile(
-        lambda x, y, o, c: F.flex_grouped_mm(
-            x, y, offs=o, epilogue_fn=lambda acc: acc + c
-        ),
-        backend="tpu",
-        fullgraph=True,
-    )(a, b_grp, offs, cancel)
-    utils.assert_close(grouped_out.cpu(), expected, atol=0.0, rtol=0.0)
-
   def test_epilogue_patterns_captures_multi_output_glu_reduction_const(self):
     a_cpu = torch.randn(16, 32, dtype=torch.bfloat16)
     b_cpu = torch.randn(32, 32, dtype=torch.bfloat16)
