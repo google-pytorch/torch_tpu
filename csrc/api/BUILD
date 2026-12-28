@@ -62,6 +62,44 @@ torch_tpu_cc_library(
     alwayslink = True,
 )
 
+torch_tpu_cc_library(
+    name = "runtime",
+    srcs = ["runtime.cc"],
+    hdrs = ["runtime.h"],
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/synchronization",
+        "//shims/torch/c10/core:base_headers",
+        "//shims/torch:aten_headers",
+        "//csrc/common:compilation_cache",
+        "//csrc/common:device_type",
+        "//csrc/common:error_utils",
+        "//csrc/eager:materialize",
+        "//csrc/eager:tensor_to_buffer",
+        # The TPU kernels of PyTorch's operators, which nothing here calls.
+        "//csrc/eager:tpu_aten_kernels",  # build_cleaner: keep
+        "//csrc/eager:tpu_hooks",
+        "//csrc/pjrt:pjrt_state",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "runtime_test",
+    srcs = ["runtime_test.cc"],
+    exec_properties = {
+        "cpp_link.mem": "16g",  # Needed for asan.
+    },
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":runtime",
+        "//csrc/common:oss_test_main",
+        "//shims/torch:aten_headers",
+        "//shims/torch/c10/core:base_headers",
+        "@com_google_absl//absl/status",
+    ],
+)
+
 torch_tpu_cc_test(
     name = "tensor_buffer_test",
     srcs = ["tensor_buffer_test.cc"],

@@ -1028,6 +1028,8 @@ torch_tpu_cc_library(
         "//csrc/ops/xlogy:xlogy_aten_kernels",
         "@xla//xla:xla_data_proto_cc",
     ],
+    # The kernels register themselves with PyTorch: nothing calls them by name.
+    alwayslink = True,
 )
 
 torch_tpu_cc_library(
@@ -1043,6 +1045,8 @@ torch_tpu_cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:absl_log",
     ],
+    # The policies register themselves with PyTorch: nothing calls them by name.
+    alwayslink = True,
 )
 
 torch_tpu_cc_library(
