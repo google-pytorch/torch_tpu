@@ -320,6 +320,7 @@ torch_tpu_py_library(
         ":tpu_torch_compile",
         "//shims/torch:pytorch",
         "//src/torch_tpu/_internal:errors",
+        "//src/torch_tpu/_internal/device:_device_ops_backend",
         "//src/torch_tpu/_internal/execution_mode",
         "//src/torch_tpu/_internal/utils:annotations",
     ],

@@ -14,7 +14,7 @@
 
 """Unit tests for the `trace_context` direct compilation module."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 import concurrent.futures
 import contextlib
 import sys
@@ -54,6 +54,29 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
         torch.tpu._get_cache_misses() - misses_before,  # pylint: disable=protected-access
         misses,
     )
+
+  def _assert_rng_advances_and_reproduces(
+      self,
+      exe: Callable[[Sequence[torch.Tensor]], Sequence[torch.Tensor]],
+      inputs: Sequence[torch.Tensor],
+      *,
+      seed: int,
+      compare_executable: (
+          Callable[[Sequence[torch.Tensor]], Sequence[torch.Tensor]] | None
+      ) = None,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    torch.tpu.manual_seed(seed)
+    (first,) = exe(inputs)
+    (second,) = exe(inputs)
+    self.assertFalse(torch.equal(first.cpu(), second.cpu()))
+
+    replay_exe = exe if compare_executable is None else compare_executable
+    torch.tpu.manual_seed(seed)
+    (first_replay,) = replay_exe(inputs)
+    (second_replay,) = replay_exe(inputs)
+    test_utils.assert_close(first.cpu(), first_replay.cpu())
+    test_utils.assert_close(second.cpu(), second_replay.cpu())
+    return first, second
 
   def test_compile_sync_and_execute(self):
     x = torch.randn(4, 8, device="tpu")
@@ -365,7 +388,7 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
     with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
         ValueError, "boom"
     ):
-      with trace_context.trace_context():
+      with trace_context.trace_context(uses_rng=True):
         self.assertTrue(torch.compiler.is_compiling())
         if torch.compiler.is_compiling():
           raise ValueError("boom")
@@ -850,6 +873,132 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
           ValueError, "modified in-place"
       ):
         ctx.compile([bn_out], [ph_bn_x, ph_mean, ph_var])
+
+  def test_uses_rng_active_and_reproducible(self):
+    custom_layout = torch.tpu.TpuLayout(minor_to_major=[0, 1])
+    with torch.tpu.LayoutContext(custom_layout):
+      x = torch.zeros(16, 16).to("tpu")
+
+    with trace_context.trace_context(uses_rng=True) as ctx:
+      (ph_x,) = ctx.prepare_inputs([x])
+      out = ph_x + torch.randn_like(ph_x)
+      mlir_text = ctx.export_mlir_text([out], [ph_x])
+      self.assertIn("stablehlo", mlir_text)
+      self.assertIn("%arg0", mlir_text)
+      self.assertIn("%arg1", mlir_text)
+      exe = ctx.compile([out], [ph_x])
+
+    with trace_context.trace_context(uses_rng=True) as ctx:
+      (ph_x_async,) = ctx.prepare_inputs([x])
+      out_async = (ph_x_async + torch.randn_like(ph_x_async)) * 2.0
+      async_future = ctx.compile_async([out_async], [ph_x_async])
+
+    async_exe = async_future.result(timeout=30.0)
+    self.assertTrue(exe.uses_rng)
+    self.assertTrue(async_exe.uses_rng)
+    self.assertSequenceEqual(
+        exe.input_layouts,
+        (torch.tpu.get_device_layout_if_materialized(x),),
+    )
+
+    restored_raw = trace_context.CompiledExecutable.deserialize(
+        exe.serialize(),
+        uses_rng=exe.uses_rng,
+        subslice_origin=exe.subslice_origin,
+    )
+    self.assertTrue(restored_raw.uses_rng)
+    self.assertEqual(restored_raw.input_layouts, exe.input_layouts)
+    self._assert_rng_advances_and_reproduces(
+        exe, [x], seed=42, compare_executable=restored_raw
+    )
+    self._assert_rng_advances_and_reproduces(async_exe, [x], seed=77)
+
+  def test_uses_rng_zero_user_inputs(self):
+    with trace_context.trace_context(uses_rng=True) as ctx:
+      out = torch.randn((8, 8), device="tpu")
+      exe = ctx.compile([out], [])
+
+    self.assertTrue(exe.uses_rng)
+    self.assertEmpty(exe.input_layouts)
+    self._assert_rng_advances_and_reproduces(exe, [], seed=123)
+
+  def test_uses_rng_empty_tensor(self):
+    with trace_context.trace_context(uses_rng=True) as ctx:
+      out = torch.randn((0, 4), device="tpu")
+      mlir_text = ctx.export_mlir_text([out], [])
+      exe = ctx.compile([out], [])
+
+    self.assertIn("stablehlo", mlir_text)
+    (res,) = exe([])
+    self.assertEqual(tuple(res.shape), (0, 4))
+
+  def test_uses_rng_dead_generator_pruning(self):
+    x = torch.ones(4, 4, device="tpu")
+
+    with trace_context.trace_context(uses_rng=True) as ctx:
+      (ph_x,) = ctx.prepare_inputs([x])
+      out = ph_x + 3.0
+      mlir_text = ctx.export_mlir_text([out], [ph_x])
+      exe = ctx.compile([out], [ph_x])
+
+    self.assertFalse(exe.uses_rng)
+    self.assertIn("%arg0", mlir_text)
+    self.assertNotIn("%arg1", mlir_text)
+    (res,) = exe([x])
+    test_utils.assert_close(res.cpu(), torch.ones(4, 4) * 4.0)
+
+  def test_uses_rng_deterministic_graph_not_poisoned_by_earlier_rng(self):
+    x = torch.ones(4, 4, device="tpu")
+
+    with trace_context.trace_context(uses_rng=True) as ctx:
+      (ph_x,) = ctx.prepare_inputs([x])
+      out_rng = ph_x + torch.randn_like(ph_x)
+      out_det = ph_x * 2.0
+      exe_rng = ctx.compile([out_rng], [ph_x])
+      mlir_det = ctx.export_mlir_text([out_det], [ph_x])
+      exe_det = ctx.compile([out_det], [ph_x])
+
+    self.assertTrue(exe_rng.uses_rng)
+    self.assertFalse(exe_det.uses_rng)
+    self.assertIn("%arg0", mlir_det)
+    self.assertNotIn("%arg1", mlir_det)
+
+    # Running `exe_det` must not advance the default TPU RNG state.
+    torch.tpu.manual_seed(99)
+    (before,) = exe_rng([x])
+    torch.tpu.manual_seed(99)
+    (det_res,) = exe_det([x])
+    (after,) = exe_rng([x])
+    test_utils.assert_close(det_res.cpu(), torch.ones(4, 4) * 2.0)
+    test_utils.assert_close(before.cpu(), after.cpu())
+
+  def test_uses_rng_failed_compile_does_not_poison_block(self):
+    x = torch.zeros(4, 4, device="tpu")
+
+    with trace_context.trace_context(uses_rng=True) as ctx:
+      ph_x, ph_y = ctx.prepare_inputs([x, x])
+      out = ph_x + ph_y + torch.randn_like(ph_x)
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+          RuntimeError, "failed to validate and reorder traversal inputs"
+      ):
+        ctx.compile([out], [ph_x])
+      # A failed compile must not commit RNG state or poison the block.
+      exe = ctx.compile([out], [ph_x, ph_y])
+
+    self.assertTrue(exe.uses_rng)
+    self._assert_rng_advances_and_reproduces(exe, [x, x], seed=314)
+
+  def test_eager_rng_state_apis_raise_inside_trace_context(self):
+    with trace_context.trace_context(uses_rng=True):
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+          RuntimeError, "not supported on an export-mode TPU generator"
+      ):
+        torch.tpu.get_rng_state()
+    with trace_context.trace_context(uses_rng=False):
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+          RuntimeError, "not supported on an export-mode TPU generator"
+      ):
+        torch.tpu.initial_seed()
 
 
 if __name__ == "__main__":

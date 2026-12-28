@@ -28,6 +28,7 @@ import torch
 from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal.compile import tpu_torch_compile
+from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.utils import annotations
 
 if TYPE_CHECKING:
@@ -242,6 +243,11 @@ class _CompileArgs:
   argument_layouts: list[_PyLayout | None]
   donated_inputs: list[int]
   module_name: str | None
+  rng_output_tensor: torch.Tensor | None
+
+  @property
+  def uses_rng_active(self) -> bool:
+    return self.rng_output_tensor is not None
 
 
 @annotations.forbid_in_torch_compile(_FORBID_IN_TORCH_COMPILE_REASON)
@@ -249,19 +255,36 @@ class _CompileArgs:
 class TraceContext:
   """Context manager for thread-safe symbolic TPU graph capture and compilation.
 
-  Enters `torch.no_grad()`, switches TorchTPU into symbolic capture mode, and
-  sets `torch.compiler.is_compiling()` to `True` (on PyTorch < 2.16,
+  Enters `torch.no_grad()`, switches TorchTPU into symbolic capture mode, sets
+  `torch.compiler.is_compiling()` to `True` (on PyTorch < 2.16,
   `is_compiling()` is process-wide while any `trace_context` block is active, so
   avoid running `trace_context` concurrently with `torch.compile` or
-  `torch.export` on another thread). Entering yields this `TraceContext`, whose
-  `prepare_inputs()`, `export_mlir_text()`, `compile()`, and `compile_async()`
-  methods must be called while this context is active on the current thread.
-  Nesting on the same thread is not supported. Each thread should create its own
-  `trace_context()` instance; do not share a single instance concurrently across
-  threads.
+  `torch.export` on another thread), and optionally installs an export-mode
+  device RNG generator for the current TPU device. Entering yields this
+  `TraceContext`, whose `prepare_inputs()`, `export_mlir_text()`, `compile()`,
+  and `compile_async()` methods must be called while this context is active on
+  the current thread. Nesting on the same thread is not supported. Each thread
+  should create its own `trace_context()` instance; do not share a single
+  instance concurrently across threads. When `uses_rng=True`, at most one
+  RNG-using graph may be compiled per block; deterministic graphs in the same
+  block do not inherit RNG state.
   """
 
-  def __init__(self) -> None:
+  def __init__(self, *, uses_rng: bool = False) -> None:
+    """Initializes a `trace_context`.
+
+    Args:
+      uses_rng: If `True`, intercepts default TPU RNG generator operations on
+        the active device (`torch.accelerator.current_device_index()`) at trace
+        time so RNG state is threaded as an implicit input and output. At call
+        time, executing the returned `CompiledExecutable` reads and updates the
+        default TPU generator for the calling thread's current TPU device
+        (`torch.accelerator.current_device_index()`).
+    """
+    self._uses_rng: bool = uses_rng
+    self._rng_state: tuple[torch.Generator, torch.Tensor] | None = None
+    self._committed_rng_output: torch.Tensor | None = None
+    self._rng_compiled: bool = False
     # C++ registry of placeholders returned by `prepare_inputs()` in the active
     # block (buffer identity, view layout, and recorded device layout). Used by
     # `validate_trace_io()` to enforce context isolation, reject derived views
@@ -273,6 +296,9 @@ class TraceContext:
   def _reset_state(self) -> None:
     _TRACE_CONTEXT_STATE.active = None
     self._prepared_inputs = None
+    self._rng_state = None
+    self._committed_rng_output = None
+    self._rng_compiled = False
 
   def __enter__(self) -> Self:
     _check_not_in_torch_compile()
@@ -289,6 +315,7 @@ class TraceContext:
       # `torch.tpu.default_generators` inside a tracing block can lazily install
       # placeholder overrides, and enclosing tracing sessions must be restored.
       stack.enter_context(tpu_torch_compile.ExportModeGeneratorScope())
+      stack.callback(self._reset_state)
       stack.enter_context(_compile_session_context())
       stack.enter_context(torch.no_grad())
       stack.enter_context(
@@ -296,9 +323,20 @@ class TraceContext:
               execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH  # pylint: disable=protected-access
           )
       )
+      if self._uses_rng:
+        device_index = torch.accelerator.current_device_index()
+        export_gen = _device_ops_backend.make_export_mode_placeholder_generator(
+            device_index
+        )
+        tpu_torch_compile.set_export_mode_default_device_generator(
+            export_gen, device_index
+        )
+        self._rng_state = (
+            export_gen,
+            tpu_torch_compile.get_device_state_tensor(export_gen),
+        )
       self._prepared_inputs = tpu_torch_compile.PreparedInputs()
       _TRACE_CONTEXT_STATE.active = self
-      stack.callback(self._reset_state)
       self._stack = stack
       return self
     except BaseException:
@@ -347,14 +385,71 @@ class TraceContext:
         input_list, self._prepared_inputs, record_layouts=record_layouts
     )
 
+  def _append_rng_tensors(
+      self,
+      outputs: list[torch.Tensor],
+      inputs: list[torch.Tensor],
+      *,
+      is_compile: bool,
+  ) -> torch.Tensor | None:
+    """Appends implicit RNG state tensors when RNG is reachable from outputs.
+
+    Returns:
+      The post-trace RNG state output tensor when RNG is active and reachable
+      from `outputs`, or `None` when `uses_rng` is `False` or RNG is not
+      reachable from `outputs`.
+    """
+    if self._rng_state is None:
+      return None
+    export_gen, rng_input_tensor = self._rng_state
+    if not tpu_torch_compile.uses_placeholder(outputs, rng_input_tensor):
+      return None
+    rng_output_tensor = tpu_torch_compile.get_device_state_tensor(export_gen)
+    if (
+        self._committed_rng_output is not None
+        and rng_output_tensor is not self._committed_rng_output
+        and rng_output_tensor.data_ptr()
+        != self._committed_rng_output.data_ptr()
+    ):
+      raise tt_errors.tt_error(
+          RuntimeError,
+          "cannot compile or export an RNG-using graph after additional RNG "
+          "operations were traced in the same `trace_context(uses_rng=True)` "
+          "block; open a new `trace_context(uses_rng=True)` block for each "
+          "independent RNG computation",
+          api_name="torch.tpu.compiler.trace_context",
+      )
+    if is_compile and self._rng_compiled:
+      raise tt_errors.tt_error(
+          RuntimeError,
+          "cannot compile more than one RNG-using graph in the same "
+          "`trace_context(uses_rng=True)` block; open a new "
+          "`trace_context(uses_rng=True)` block for each RNG compilation",
+          api_name="torch.tpu.compiler.trace_context",
+      )
+    inputs.append(rng_input_tensor)
+    outputs.append(rng_output_tensor)
+    return rng_output_tensor
+
+  def _commit_rng_state(
+      self, rng_output_tensor: torch.Tensor | None, *, is_compile: bool
+  ) -> None:
+    """Records RNG state commitment after lowering or compilation succeeds."""
+    if rng_output_tensor is not None:
+      self._committed_rng_output = rng_output_tensor
+      if is_compile:
+        self._rng_compiled = True
+
   def _prepare_compile_args(
       self,
       outputs: Sequence[torch.Tensor],
       inputs: Sequence[torch.Tensor],
       donated_inputs: Sequence[int] | None,
       module_name: str | None,
+      *,
+      is_compile: bool,
   ) -> _CompileArgs:
-    """Validates and normalizes arguments for `compile` and `compile_async`."""
+    """Validates and normalizes arguments for lowering and compilation."""
     actual_outputs = _as_tensor_list(outputs)
     actual_inputs = _as_tensor_list(inputs)
     resolved_layouts = tpu_torch_compile.validate_trace_io(
@@ -362,14 +457,21 @@ class TraceContext:
         actual_inputs,
         self._prepared_inputs,
     )
+    validated_donated = _validate_donated_inputs(
+        donated_inputs, len(actual_inputs)
+    )
+    rng_output_tensor = self._append_rng_tensors(
+        actual_outputs, actual_inputs, is_compile=is_compile
+    )
+    if rng_output_tensor is not None and resolved_layouts:
+      resolved_layouts.append(None)
     return _CompileArgs(
         result_tensors=actual_outputs,
         argument_tensors=actual_inputs,
         argument_layouts=resolved_layouts,
-        donated_inputs=_validate_donated_inputs(
-            donated_inputs, len(actual_inputs)
-        ),
+        donated_inputs=validated_donated,
         module_name=_sanitize_module_name(module_name),
+        rng_output_tensor=rng_output_tensor,
     )
 
   @annotations.forbid_in_torch_compile(_FORBID_IN_TORCH_COMPILE_REASON)
@@ -389,7 +491,10 @@ class TraceContext:
     """Lowers traced outputs and inputs to human-readable StableHLO MLIR text.
 
     Applies the same layout, donation, and module-name annotations as
-    `compile()`.
+    `compile()`. When traced inside `trace_context(uses_rng=True)` and
+    `outputs` depend on the default TPU RNG state, an additional trailing
+    `tensor<2xui64>` RNG state argument and return value are included in the
+    lowered MLIR.
 
     Args:
       outputs: Traced TPU output tensors.
@@ -406,7 +511,7 @@ class TraceContext:
       Human-readable StableHLO MLIR text (`str`).
     """
     args = self._prepare_compile_args(
-        outputs, inputs, donated_inputs, module_name
+        outputs, inputs, donated_inputs, module_name, is_compile=False
     )
     mlir_module = tpu_torch_compile.build_mlir(
         result_tensors=args.result_tensors,
@@ -415,6 +520,7 @@ class TraceContext:
         donated_inputs=args.donated_inputs,
         module_name=args.module_name,
     )
+    self._commit_rng_state(args.rng_output_tensor, is_compile=False)
     return tpu_torch_compile.serialize_mlir_text(
         mlir_module, enable_debug_info=debug_info
     )
@@ -445,7 +551,7 @@ class TraceContext:
       tensors.
     """
     args = self._prepare_compile_args(
-        outputs, inputs, donated_inputs, module_name
+        outputs, inputs, donated_inputs, module_name, is_compile=True
     )
     compile_result = tpu_torch_compile.traverse_and_compile(
         result_tensors=args.result_tensors,
@@ -454,7 +560,11 @@ class TraceContext:
         donated_inputs=args.donated_inputs,
         module_name=args.module_name,
     )
-    return tpu_torch_compile.make_compiled_executable(compile_result.executable)
+    executable = tpu_torch_compile.make_compiled_executable(
+        compile_result.executable, uses_rng=args.uses_rng_active
+    )
+    self._commit_rng_state(args.rng_output_tensor, is_compile=True)
+    return executable
 
   @annotations.forbid_in_torch_compile(_FORBID_IN_TORCH_COMPILE_REASON)
   @annotations.experimental("Low-level asynchronous TPU graph compilation.")
@@ -477,7 +587,7 @@ class TraceContext:
       compilation completes.
     """
     args = self._prepare_compile_args(
-        outputs, inputs, donated_inputs, module_name
+        outputs, inputs, donated_inputs, module_name, is_compile=True
     )
     async_result = tpu_torch_compile.async_traverse_and_compile(
         result_tensors=args.result_tensors,
@@ -486,23 +596,28 @@ class TraceContext:
         donated_inputs=args.donated_inputs,
         module_name=args.module_name,
     )
+    self._commit_rng_state(args.rng_output_tensor, is_compile=True)
+
+    # Capture only scalar flags so the closure does not retain traced tensors.
+    uses_rng_active = args.uses_rng_active
+
+    def _build_executable() -> CompiledExecutable:
+      return tpu_torch_compile.make_compiled_executable(
+          async_result.get(), uses_rng=uses_rng_active
+      )
 
     if async_result.is_ready():
       future: concurrent.futures.Future[CompiledExecutable] = (
           concurrent.futures.Future()
       )
       try:
-        future.set_result(
-            tpu_torch_compile.make_compiled_executable(async_result.get())
-        )
+        future.set_result(_build_executable())
       # Surface compilation failures through the Future like ThreadPoolExecutor.
       except Exception as exc:  # pylint: disable=broad-exception-caught
         future.set_exception(exc)
       return future
 
-    return _ASYNC_WAIT_EXECUTOR.submit(
-        lambda: tpu_torch_compile.make_compiled_executable(async_result.get())
-    )
+    return _ASYNC_WAIT_EXECUTOR.submit(_build_executable)
 
 
 trace_context = TraceContext

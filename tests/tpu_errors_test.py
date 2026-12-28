@@ -12288,6 +12288,33 @@ class TraceContextErrorsTest(et.TpuOnlyErrorTestBase):
       ):
         ctx.compile([out], [ph], donated_inputs=[0, 0])
 
+    with trace_context.trace_context(uses_rng=True) as rng_ctx:
+      (ph_rng,) = rng_ctx.prepare_inputs([x])
+      out1 = ph_rng + torch.randn_like(ph_rng)
+      with et.assert_raises_message(
+          IndexError,
+          tpu="""donated_inputs index 1 is out of range for 1 inputs""",
+      ):
+        rng_ctx.compile([out1], [ph_rng], donated_inputs=[1])
+      _ = rng_ctx.compile([out1], [ph_rng])
+      scaled = out1 * 2.0
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""torch.tpu.compiler.trace_context(): cannot compile more than one RNG-using graph in the same `trace_context(uses_rng=True)` block; open a new `trace_context(uses_rng=True)` block for each RNG compilation""",
+      ):
+        rng_ctx.compile([scaled], [ph_rng])
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""torch.tpu.compiler.trace_context(): cannot compile more than one RNG-using graph in the same `trace_context(uses_rng=True)` block; open a new `trace_context(uses_rng=True)` block for each RNG compilation""",
+      ):
+        rng_ctx.compile_async([scaled], [ph_rng])
+      out2 = ph_rng + torch.randn_like(ph_rng)
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""torch.tpu.compiler.trace_context(): cannot compile or export an RNG-using graph after additional RNG operations were traced in the same `trace_context(uses_rng=True)` block; open a new `trace_context(uses_rng=True)` block for each independent RNG computation""",
+      ):
+        rng_ctx.compile([out2], [ph_rng])
+
 
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)
