@@ -227,6 +227,58 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
     (res,) = exe([x, y])
     test_utils.assert_close(res.cpu(), x.cpu() + y.cpu() * 2.0)
 
+  def test_used_input_indices(self):
+    w0 = torch.randn(4, 4, device="tpu")
+    w1_unused = torch.randn(4, 4, device="tpu")
+    w2 = torch.randn(4, 4, device="tpu")
+    x = torch.randn(4, 4, device="tpu")
+    int_x = torch.arange(4, dtype=torch.int32, device="tpu")
+
+    with trace_context.trace_context() as ctx:
+      ph_w0, ph_w1, ph_w2, ph_x, ph_int = ctx.prepare_inputs(
+          [w0, w1_unused, w2, x, int_x]
+      )
+      out = torch.matmul(ph_x, ph_w0) + ph_w2
+
+      # Full input list: reports all live inputs in sorted index order.
+      self.assertEqual(
+          ctx.used_input_indices([out], [ph_w0, ph_w1, ph_w2, ph_x]),
+          (0, 2, 3),
+      )
+      # Subset query (e.g. only model weights): unprovided graph inputs are
+      # ignored, and the pruned list compiles cleanly.
+      live_weights = ctx.used_input_indices([out], [ph_w0, ph_w1, ph_w2])
+      self.assertEqual(live_weights, (0, 2))
+      pruned_inputs = [[ph_w0, ph_w1, ph_w2][i] for i in live_weights] + [ph_x]
+      exe = ctx.compile([out], pruned_inputs)
+
+      # Passthrough output and derived view output both mark their input live.
+      self.assertEqual(
+          ctx.used_input_indices([ph_w2], [ph_w1, ph_w2]),
+          (1,),
+      )
+      self.assertEqual(
+          ctx.used_input_indices([ph_w0.transpose(0, 1)], [ph_w0, ph_w1]),
+          (0,),
+      )
+
+      # Constant output with no live inputs (both non-empty and empty `inputs`).
+      const_out = torch.ones(2, 2, device="tpu")
+      self.assertEqual(ctx.used_input_indices([const_out], [ph_w0, ph_w1]), ())
+      self.assertEqual(ctx.used_input_indices([const_out], []), ())
+
+      # Traversal-level liveness stays consistent with `compile()` even for ops
+      # like integer `isnan` that fold to constants during MLIR lowering.
+      isnan_out = torch.isnan(ph_int)
+      isnan_live = ctx.used_input_indices([isnan_out], [ph_w1, ph_int])
+      isnan_inputs = [[ph_w1, ph_int][i] for i in isnan_live]
+      isnan_exe = ctx.compile([isnan_out], isnan_inputs)
+
+    (res,) = exe([w0, w2, x])
+    test_utils.assert_close(res.cpu(), (torch.matmul(x, w0) + w2).cpu())
+    (isnan_res,) = isnan_exe([[w1_unused, int_x][i] for i in isnan_live])
+    self.assertFalse(isnan_res.cpu().any().item())
+
   def test_prepare_inputs_decouples_sliced_views_and_preserves_layouts(self):
     pool_64 = torch.arange(64, dtype=torch.float32, device="tpu")
     pool_16 = torch.arange(16, dtype=torch.float32, device="tpu") * 3.0
@@ -608,6 +660,10 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
               "export_mlir_text",
               lambda c=inactive_ctx: c.export_mlir_text([out], [ph_x]),
           ),
+          (
+              "used_input_indices",
+              lambda c=inactive_ctx: c.used_input_indices([out], [ph_x]),
+          ),
           ("compile", lambda c=inactive_ctx: c.compile([out], [ph_x])),
           (
               "compile_async",
@@ -740,6 +796,7 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
   @parameterized.named_parameters(
       ("prepare_inputs", lambda ctx: ctx.prepare_inputs([])),
       ("export_mlir_text", lambda ctx: ctx.export_mlir_text([], [])),
+      ("used_input_indices", lambda ctx: ctx.used_input_indices([], [])),
       ("compile", lambda ctx: ctx.compile([], [])),
       ("compile_async", lambda ctx: ctx.compile_async([], [])),
   )
@@ -961,6 +1018,10 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
             "export_mlir_text",
             lambda x: precreated_ctx.export_mlir_text([x], [x]),
         ),
+        (
+            "used_input_indices",
+            lambda x: precreated_ctx.used_input_indices([x], [x]),
+        ),
         ("compile", lambda x: precreated_ctx.compile([x], [x])),
         ("compile_async", lambda x: precreated_ctx.compile_async([x], [x])),
     ):
@@ -991,6 +1052,10 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
             ValueError, "modified in-place"
         ):
           ctx.export_mlir_text([ph + 1.0], [ph])
+        with self.assertRaisesRegex(  # ASSERT_RAISES_OK=validation
+            ValueError, "modified in-place"
+        ):
+          ctx.used_input_indices([ph + 1.0], [ph])
       self.assertIn("stablehlo", mlir_text)
       test_utils.assert_close(exe([x])[0].cpu(), (x * 2.0).cpu())
 

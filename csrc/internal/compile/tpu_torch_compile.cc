@@ -533,6 +533,23 @@ bool PyHasDynamicShape(const at::Tensor& tensor) {
   return tensor.storage().data_ptr().get();
 }
 
+void ValidateTraceOutputs(const std::vector<at::Tensor>& outputs) {
+  if (outputs.empty()) {
+    throw py::value_error(  // TT errors cannot raise Python ValueError.
+        "expected `outputs` to contain at least one tensor, got 0");
+  }
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    TT_ASSIGN_OR_THROW(const DeviceBufferRef buffer,
+                       PeekBaseBuffer(outputs[i]));
+    if (buffer.is_materializing()) {
+      throw py::value_error(  // TT errors cannot raise Python ValueError.
+          absl::StrCat("expected `outputs[", i,
+                       "]` to be a traced symbolic tensor, got an "
+                       "already-materializing tensor"));
+    }
+  }
+}
+
 // Registry of placeholders prepared in an active `trace_context`, keyed by
 // storage data pointer so COW clones collide on the same entry.
 class PreparedInputs {
@@ -548,6 +565,13 @@ class PreparedInputs {
   [[nodiscard]] std::vector<std::optional<PyLayout>> ValidateAndResolveLayouts(
       const std::vector<at::Tensor>& inputs) const;
 
+  // Validates `outputs` and `inputs`, traverses the deferred graph rooted at
+  // `outputs`, and returns the sorted 0-based indices of `inputs` reachable
+  // from `outputs` without lowering to MLIR or compiling.
+  [[nodiscard]] std::vector<size_t> FindUsedInputIndices(
+      const std::vector<at::Tensor>& outputs,
+      const std::vector<at::Tensor>& inputs) const;
+
  private:
   struct Entry {
     c10::Storage storage ABSL_REQUIRE_EXPLICIT_INIT;  // Keeps data ptr alive.
@@ -559,13 +583,14 @@ class PreparedInputs {
     std::optional<PyLayout> recorded_layout = std::nullopt;
   };
 
-  // Compares buffer identity (catching all in-place mutations, including under
-  // `torch.inference_mode()`, `.data`, and `copy_` aliasing) and view metadata
-  // (rejecting derived views). Placeholders are never conj/neg, so those flags
-  // are checked directly without storing them in `Entry`.
-  static void ValidateEntry(size_t index, const at::Tensor& input,
-                            const Entry& entry,
-                            absl::flat_hash_set<const Entry*>& seen_entries);
+  // Looks up `input` in `entries_`, checks view metadata and buffer identity
+  // (catching derived views and all in-place mutations, including under
+  // `torch.inference_mode()`, `.data`, and `copy_` aliasing), and rejects
+  // duplicates. Placeholders are never conj/neg, so those flags are checked
+  // directly without storing them in `Entry`.
+  const Entry& FindAndValidateEntry(
+      size_t index, const at::Tensor& input,
+      absl::flat_hash_set<const Entry*>& seen_entries) const;
 
   absl::flat_hash_map<const void*, Entry> entries_;
 };
@@ -607,17 +632,7 @@ std::vector<std::optional<PyLayout>> PreparedInputs::ValidateAndResolveLayouts(
   absl::flat_hash_set<const Entry*> seen_entries;
   seen_entries.reserve(inputs.size());
   for (size_t i = 0; i < inputs.size(); ++i) {
-    const at::Tensor& input = inputs[i];
-    const auto it = entries_.find(StoragePtr(input));
-    if (it == entries_.end()) {
-      throw py::value_error(  // TT errors cannot raise Python ValueError.
-          absl::StrCat("expected `inputs[", i,
-                       "]` to be a symbolic tensor returned by "
-                       "`ctx.prepare_inputs()` in the active trace_context, "
-                       "got an unrecognized tensor"));
-    }
-    const Entry& entry = it->second;
-    ValidateEntry(i, input, entry, seen_entries);
+    const Entry& entry = FindAndValidateEntry(i, inputs[i], seen_entries);
     if (!entry.recorded_layout.has_value()) {
       continue;
     }
@@ -629,9 +644,46 @@ std::vector<std::optional<PyLayout>> PreparedInputs::ValidateAndResolveLayouts(
   return resolved_layouts;
 }
 
-void PreparedInputs::ValidateEntry(
-    const size_t index, const at::Tensor& input, const Entry& entry,
-    absl::flat_hash_set<const Entry*>& seen_entries) {
+std::vector<size_t> PreparedInputs::FindUsedInputIndices(
+    const std::vector<at::Tensor>& outputs,
+    const std::vector<at::Tensor>& inputs) const {
+  ValidateTraceOutputs(outputs);
+  std::vector<DeviceBufferRef> result_refs;
+  result_refs.reserve(outputs.size());
+  for (const at::Tensor& output : outputs) {
+    TT_ASSIGN_OR_THROW(DeviceBufferRef buffer, GetBuffer(output));
+    result_refs.push_back(std::move(buffer));
+  }
+  TT_ASSIGN_OR_THROW(const auto traversal,
+                     Traversal::Create(std::move(result_refs)));
+  const absl::flat_hash_set<DeviceBufferRef> live_args(
+      traversal->arguments().begin(), traversal->arguments().end());
+
+  std::vector<size_t> used_indices;
+  used_indices.reserve(std::min(inputs.size(), live_args.size()));
+  absl::flat_hash_set<const Entry*> seen_entries;
+  seen_entries.reserve(inputs.size());
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const Entry& entry = FindAndValidateEntry(i, inputs[i], seen_entries);
+    if (live_args.contains(entry.buffer)) {
+      used_indices.push_back(i);
+    }
+  }
+  return used_indices;
+}
+
+const PreparedInputs::Entry& PreparedInputs::FindAndValidateEntry(
+    const size_t index, const at::Tensor& input,
+    absl::flat_hash_set<const Entry*>& seen_entries) const {
+  const auto it = entries_.find(StoragePtr(input));
+  if (it == entries_.end()) {
+    throw py::value_error(  // TT errors cannot raise Python ValueError.
+        absl::StrCat("expected `inputs[", index,
+                     "]` to be a symbolic tensor returned by "
+                     "`ctx.prepare_inputs()` in the active trace_context, "
+                     "got an unrecognized tensor"));
+  }
+  const Entry& entry = it->second;
   if (StridedLayout::FromTensor(input) != entry.layout ||
       input.scalar_type() != entry.scalar_type || input.is_conj() ||
       input.is_neg()) {
@@ -655,6 +707,7 @@ void PreparedInputs::ValidateEntry(
                      "got duplicate tensor at `inputs[",
                      index, "]`"));
   }
+  return entry;
 }
 
 std::vector<at::Tensor> PyPrepareInputs(const std::vector<at::Tensor>& inputs,
@@ -671,23 +724,15 @@ std::vector<std::optional<PyLayout>> PyValidateTraceIo(
     const std::vector<at::Tensor>& outputs,
     const std::vector<at::Tensor>& inputs,
     const PreparedInputs& prepared_inputs) {
-  if (outputs.empty()) {
-    throw py::value_error(  // TT errors cannot raise Python ValueError.
-        "expected `outputs` to contain at least one tensor, got 0");
-  }
-  std::vector<std::optional<PyLayout>> resolved_layouts =
-      prepared_inputs.ValidateAndResolveLayouts(inputs);
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    TT_ASSIGN_OR_THROW(const DeviceBufferRef buffer,
-                       PeekBaseBuffer(outputs[i]));
-    if (buffer.is_materializing()) {
-      throw py::value_error(  // TT errors cannot raise Python ValueError.
-          absl::StrCat("expected `outputs[", i,
-                       "]` to be a traced symbolic tensor, got an "
-                       "already-materializing tensor"));
-    }
-  }
-  return resolved_layouts;
+  ValidateTraceOutputs(outputs);
+  return prepared_inputs.ValidateAndResolveLayouts(inputs);
+}
+
+std::vector<size_t> PyFindUsedInputIndices(
+    const std::vector<at::Tensor>& outputs,
+    const std::vector<at::Tensor>& inputs,
+    const PreparedInputs& prepared_inputs) {
+  return prepared_inputs.FindUsedInputIndices(outputs, inputs);
 }
 
 std::vector<std::optional<PyLayout>> PyGetParameterLayouts(
@@ -3081,6 +3126,8 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("prepare_inputs", &PyPrepareInputs, py::arg("inputs"),
         py::arg("prepared_inputs"), py::arg("record_layouts") = true);
   m.def("validate_trace_io", &PyValidateTraceIo, py::arg("outputs"),
+        py::arg("inputs"), py::arg("prepared_inputs"));
+  m.def("find_used_input_indices", &PyFindUsedInputIndices, py::arg("outputs"),
         py::arg("inputs"), py::arg("prepared_inputs"));
   m.def("placeholder", PyMakePlaceholder, py::arg("sizes"), py::arg("dtype"),
         py::arg("requires_grad") = false, py::arg("is_pinned_host") = false);

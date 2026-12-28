@@ -265,11 +265,11 @@ class TraceContext:
   `prepare_inputs()` placeholders and restores any enclosing context's state on
   exit. Each thread should create its own `trace_context()` instance; do not
   share a single instance concurrently across threads. Entering yields this
-  `TraceContext`, whose `prepare_inputs()`, `export_mlir_text()`, `compile()`,
-  and `compile_async()` methods must be called while this context is the
-  innermost active context on the current thread. When `uses_rng=True`, at most
-  one RNG-using graph may be compiled per block; deterministic graphs in the
-  same block do not inherit RNG state.
+  `TraceContext`, whose `prepare_inputs()`, `export_mlir_text()`,
+  `used_input_indices()`, `compile()`, and `compile_async()` methods must be
+  called while this context is the innermost active context on the current
+  thread. When `uses_rng=True`, at most one RNG-using graph may be compiled per
+  block; deterministic graphs in the same block do not inherit RNG state.
   """
 
   def __init__(self, *, uses_rng: bool = False) -> None:
@@ -533,6 +533,39 @@ class TraceContext:
     self._commit_rng_state(args.rng_output_tensor, is_compile=False)
     return tpu_torch_compile.serialize_mlir_text(
         mlir_module, enable_debug_info=debug_info
+    )
+
+  @annotations.forbid_in_torch_compile(_FORBID_IN_TORCH_COMPILE_REASON)
+  @annotations.experimental(
+      "Low-level liveness query for traced TPU graph inputs."
+  )
+  @_require_active
+  def used_input_indices(
+      self,
+      outputs: Sequence[torch.Tensor],
+      inputs: Sequence[torch.Tensor],
+  ) -> tuple[int, ...]:
+    """Returns sorted 0-based indices of `inputs` reachable from `outputs`.
+
+    Traverses the deferred computation graph without lowering to MLIR or
+    compiling. `inputs` may be a subset (e.g. only model weights) or a
+    superset of the graph's inputs: graph inputs omitted from `inputs` are
+    ignored.
+
+    Args:
+      outputs: Traced TPU output tensors.
+      inputs: Unmutated symbolic input tensors from `ctx.prepare_inputs()`.
+
+    Returns:
+      Sorted tuple of 0-based indices into `inputs` referenced by the deferred
+      graph rooted at `outputs`.
+    """
+    actual_outputs = _as_tensor_list(outputs)
+    actual_inputs = _as_tensor_list(inputs)
+    return tuple(
+        tpu_torch_compile.find_used_input_indices(
+            actual_outputs, actual_inputs, self._prepared_inputs
+        )
     )
 
   @annotations.forbid_in_torch_compile(_FORBID_IN_TORCH_COMPILE_REASON)
