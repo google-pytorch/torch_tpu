@@ -652,6 +652,10 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_InstanceNorm2d_general": "*",
             "test_InstanceNorm3d_general": "*",
             "test_LSTM_grad_and_gradgrad": "*",
+            # TPU XLA lowers 244.0f / 244.0f via reciprocal multiplication
+            # (244.0f * float32(1.0 / 244.0) = 1.0 - 2^-24), failing rtol=0,
+            # atol=0 on width=244.
+            "test_LayerNorm_constant_input_is_exactly_zero": "*",
             "test_MarginLoss_empty": "*",
             "test_MarginLoss_race": "*",
             "test_MarginLoss_warnings": "*",
@@ -674,6 +678,11 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_clip_grad_norm_error_if_nonfinite": "*",
             "test_cross_entropy_label_smoothing_errors": "*",
             "test_ctc_loss_error": "*",
+            # TODO(https://github.com/pytorch/pytorch/issues/211574): remove
+            # once https://github.com/pytorch/pytorch/pull/211577 lands.
+            "test_grid_sample_2d_backward_rocm_channel_lane_override": "*",
+            "test_grid_sample_2d_backward_rocm_channel_lane_policy": "*",
+            "test_grid_sample_2d_backward_rocm_routes": "*",
             "test_grid_sample_3d": "*",
             "test_grid_sample_3d_bicubic_double_backward_low_precision": "*",
             "test_grid_sample_3d_bicubic_far_coordinates": "*",
@@ -686,6 +695,9 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_grid_sample_bfloat16_precision": "*",
             "test_grid_sample_double_backward_drops_masked_taps": "*",
             "test_grid_sample_error_checking": "*",
+            # XLA materializes the stride-0 broadcast ([1, 1, 1, 1, 2^31 + 1])
+            # in HBM, causing OOM on TPU.
+            "test_grid_sample_expanded_axis_beyond_int_range": "*",
             "test_grid_sample_half_precision": "*",
             "test_grid_sample_large": "*",
             "test_gumbel_softmax": {"dtypes": [torch.float64]},
@@ -721,6 +733,10 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_linear_cross_entropy_prob_target_dispatch": "*",
             "test_linear_inplace_activation": "*",
             "test_linear_sparse_inplace_activation": "*",
+            # Huber and SmoothL1 variants require unimplemented
+            # aten::huber_loss_backward.out and
+            # aten::smooth_l1_loss_backward.grad_input.
+            "test_loss_backward_mean_reduced_precision": "*",
             "test_mse_loss_mixed_dtype_grad": "*",
             "test_mse_loss_reduced_storage": "*",
             "test_nll_loss_1d_input_1d_target_invalid_size": "*",
@@ -768,7 +784,12 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
         "TestNumPyInterop": ["test_to_numpy_force_argument"],
     },
     "test_opaque_obj_v2": {
-        "TestOpaqueGeneratorDevice": ["test_make_fx_with_generator"],
+        "TestOpaqueGeneratorDevice": [
+            # TODO(https://github.com/pytorch/pytorch/pull/209227): remove once
+            # upstream PR lands.
+            "test_graphsafe_rng_restores_generator_on_error",
+            "test_make_fx_with_generator",
+        ],
     },
     "test_optim": {
         "TestOptimRenewed": [
@@ -793,6 +814,9 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_state_dict_cross_device",
             "test_state_dict_deterministic",
             "test_step_is_noop_for_zero_grads",
+            # TODO(b/599439165): re-enable once SparseAdam (sparse tensors) can
+            # be excluded per optimizer.
+            "test_step_with_empty_params",
             "test_tensor_lr",
         ],
         "TestSWAUtils": ["test_update_bn_cnn", "test_update_bn_dnn"],
@@ -921,6 +945,12 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_corrcoef": "*",
             "test_cov": "*",
             "test_cummax_cummin": "*",
+            # TPU XLA emulates float64 via double-double (pair<f32, f32>),
+            # which keeps the f32 exponent range (~2^128), so 2.0**1000
+            # overflows to inf.
+            "test_cumsum_cumprod_no_spurious_overflow": {
+                "dtypes": [torch.float64]
+            },
             "test_deepcopy": {"dtypes": [torch.complex64]},
             "test_deterministic_empty": {
                 "dtypes": [
@@ -957,6 +987,9 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             ),
             "test_has_storage_data": "*",
             "test_index_add_all_dtypes": "*",
+            # XLA TPU compiler abort in xprecision_rewriter.cc:6549
+            # (Check failed: 2 == hlo->shape().tuple_shapes().size()).
+            "test_index_add_correctness": "*",
             "test_index_add_large_inputs": "*",
             "test_index_fill_mem_overlap": "*",
             "test_index_put_mem_overlap": "*",

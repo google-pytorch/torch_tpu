@@ -56,55 +56,99 @@ absl::StatusOr<MlirOpResults<1>> BuildExponentialShlo(
     const llvm::ArrayRef<int64_t> sizes, const mlir::ElementType output_dtype) {
   TT_ASSIGN_OR_RETURN(const mlir::ElementType compute_dtype,
                       InferComputationDtype(output_dtype));
-
-  // Generate uniform distribution in [0, 1) using compute_dtype (F32 for
-  // F16/BF16/F32, F64 for F64).
-  TT_ASSIGN_OR_RETURN(
-      auto uniform_results,
-      BuildUniformShlo(rng_input_state, 0.0, 1.0, sizes, compute_dtype));
-
-  mlir::MlirOp u = uniform_results;
   TT_ASSIGN_OR_RETURN(lambd_op, CastIfNeeded(lambd_op, compute_dtype));
 
-  // Broadcast scalar lambda to match tensor shape.
-  TT_ASSIGN_OR_RETURN((auto [u_bcast, lambd_bcast]),
-                      ApplyBroadcastIfNeeded(u, lambd_op));
+  mlir::MlirOp neg_log;
+  if (compute_dtype == mlir::ElementType::F32) {
+    // Match PyTorch CUDA's `standard_exponential(uint32_t x)` so both tails
+    // use all 32 bits of entropy (samples down to 2^-33 and upper tail up to
+    // -ln(2^-33) ~= 22.9) instead of saturating on fp32's 2^-24 uniform grid.
+    auto& builder = rng_input_state.getBuilder();
+    auto& op_builder = builder.getOpBuilder();
+    const mlir::stablehlo::RngAlgorithmAttr rng_alg =
+        mlir::stablehlo::RngAlgorithmAttr::get(
+            op_builder.getContext(), mlir::stablehlo::RngAlgorithm::DEFAULT);
+    mlir::RankedTensorType rng_bits_type =
+        makeTensorType(builder.getContext(), sizes, mlir::ElementType::UI32);
+    auto [rng_output_state, x] =
+        RngBitGeneratorLike(rng_input_state, rng_bits_type, rng_alg);
 
-  // exponential = -ln(1 - U) / lambda
-  // U is in [0, 1), so 1 - U is in (0, 1].
-  // When U == 0, 1 - U == 1 and ln(1 - U) == 0, which would yield -0.0 and
-  // violate exponential_'s strictly positive (0, inf) support.
-  // Cap ln(1 - U) at -epsilon / 2 before negation and division by lambda.
-  const double eps =
-      (compute_dtype == mlir::ElementType::F64)
-          ? std::numeric_limits<double>::epsilon()
-          : static_cast<double>(std::numeric_limits<float>::epsilon());
-  mlir::MlirOp one_op = MakeConstantLike(u_bcast, 1.0);
-  mlir::MlirOp max_log_op = MakeConstantLike(u_bcast, -eps / 2.0);
+    mlir::MlirOp small_thresh = MakeConstantLike(x, uint32_t{0x00FFFFFFu});
+    mlir::MlirOp is_small = mlir::stablehlo::Compare(
+        x, small_thresh, mlir::stablehlo::ComparisonDirection::LT);
+    mlir::MlirOp raw =
+        mlir::stablehlo::Select(is_small, x, mlir::stablehlo::Not(x));
 
-  auto one_minus_u = mlir::stablehlo::Subtract(one_op, u_bcast);
-  auto log_one_minus_u = mlir::stablehlo::Log(one_minus_u);
-  log_one_minus_u = mlir::stablehlo::Min(log_one_minus_u, max_log_op);
-  auto neg_log = mlir::stablehlo::Neg(log_one_minus_u);
-  auto result = mlir::stablehlo::Div(neg_log, lambd_bcast);
+    mlir::RankedTensorType f32_type =
+        makeTensorType(builder.getContext(), sizes, mlir::ElementType::F32);
+    mlir::MlirOp raw_f32 = mlir::stablehlo::Convert(f32_type, raw);
+    mlir::MlirOp scale = MakeConstantLike(raw_f32, 0x1p-32f);
+    mlir::MlirOp half_step = MakeConstantLike(raw_f32, 0x1p-33f);
+    mlir::MlirOp v =
+        mlir::stablehlo::Add(mlir::stablehlo::Mul(raw_f32, scale), half_step);
 
-  // For reduced-precision outputs (F16/BF16), prevent strictly positive
-  // compute_dtype samples (e.g. 2^-24 / lambd when lambd >= 2) from rounding
-  // down to 0.0 upon conversion to output_dtype, while preserving 0.0 when
-  // lambd == +inf. Half uses denorm_min (2^-24, which is normal in f32),
-  // whereas BFloat16 uses min (2^-126, since TPU flushes f32/bf16 subnormals).
+    // For small v < 2^-8, -ln(1 - v) = v * (1 + v * (1/2 + v/3)) to fp32
+    // precision; for v >= 2^-8, -ln(v) covers the upper tail.
+    mlir::MlirOp one = MakeConstantLike(v, 1.0f);
+    mlir::MlirOp half = MakeConstantLike(v, 0.5f);
+    mlir::MlirOp third = MakeConstantLike(v, 1.0f / 3.0f);
+    mlir::MlirOp poly = mlir::stablehlo::Add(
+        one,
+        mlir::stablehlo::Mul(
+            v, mlir::stablehlo::Add(half, mlir::stablehlo::Mul(v, third))));
+    mlir::MlirOp small_q = mlir::stablehlo::Mul(v, poly);
+    mlir::MlirOp large_q = mlir::stablehlo::Neg(mlir::stablehlo::Log(v));
+    neg_log = mlir::stablehlo::Select(is_small, small_q, large_q);
+  } else {
+    // Generate uniform distribution in [0, 1) using F64 (52-bit mantissa).
+    TT_ASSIGN_OR_RETURN(
+        auto uniform_results,
+        BuildUniformShlo(rng_input_state, 0.0, 1.0, sizes, compute_dtype));
+    mlir::MlirOp u = uniform_results;
+
+    // exponential = -ln(1 - U) / lambda
+    // U is in [0, 1), so 1 - U is in (0, 1].
+    // When U == 0, 1 - U == 1 and ln(1 - U) == 0, which would yield -0.0 and
+    // violate exponential_'s strictly positive (0, inf) support.
+    // Cap ln(1 - U) at -epsilon / 2 before negation and division by lambda.
+    const double eps = std::numeric_limits<double>::epsilon();
+    mlir::MlirOp one_op = MakeConstantLike(u, 1.0);
+    mlir::MlirOp max_log_op = MakeConstantLike(u, -eps / 2.0);
+    auto one_minus_u = mlir::stablehlo::Subtract(one_op, u);
+    auto log_one_minus_u = mlir::stablehlo::Log(one_minus_u);
+    log_one_minus_u = mlir::stablehlo::Min(log_one_minus_u, max_log_op);
+    neg_log = mlir::stablehlo::Neg(log_one_minus_u);
+  }
+
+  TT_ASSIGN_OR_RETURN((auto [neg_log_bcast, lambd_bcast]),
+                      ApplyBroadcastIfNeeded(neg_log, lambd_op));
+  auto result = mlir::stablehlo::Div(neg_log_bcast, lambd_bcast);
+
+  // For F16/BF16/F32 outputs, prevent strictly positive samples from rounding
+  // or flushing to 0.0 on TPU (e.g. small neg_log / large finite lambd falling
+  // below F32 normal min 2^-126, or F16/BF16 conversion underflow), while
+  // preserving 0.0 when lambd == +inf. Half uses denorm_min (2^-24, which is
+  // normal in f32), whereas BFloat16 and Float32 use min (2^-126, since TPU
+  // flushes f32/bf16 subnormals).
   if (output_dtype == mlir::ElementType::F16 ||
-      output_dtype == mlir::ElementType::BF16) {
-    const double min_pos =
-        (output_dtype == mlir::ElementType::F16)
-            ? static_cast<double>(std::numeric_limits<c10::Half>::denorm_min())
-            : static_cast<double>(std::numeric_limits<c10::BFloat16>::min());
-    mlir::MlirOp zero_op = MakeConstantLike(result, 0.0);
+      output_dtype == mlir::ElementType::BF16 ||
+      output_dtype == mlir::ElementType::F32) {
+    double min_pos = 0.0;
+    if (output_dtype == mlir::ElementType::F16) {
+      min_pos =
+          static_cast<double>(std::numeric_limits<c10::Half>::denorm_min());
+    } else if (output_dtype == mlir::ElementType::BF16) {
+      min_pos = static_cast<double>(std::numeric_limits<c10::BFloat16>::min());
+    } else {
+      min_pos = static_cast<double>(std::numeric_limits<float>::min());
+    }
+    mlir::MlirOp pos_inf_op =
+        MakeConstantLike(lambd_bcast, std::numeric_limits<double>::infinity());
     mlir::MlirOp min_pos_op = MakeConstantLike(result, min_pos);
-    mlir::MlirOp is_pos = mlir::stablehlo::Compare(
-        result, zero_op, mlir::stablehlo::ComparisonDirection::GT);
+    mlir::MlirOp is_finite_lambd = mlir::stablehlo::Compare(
+        lambd_bcast, pos_inf_op, mlir::stablehlo::ComparisonDirection::LT);
     mlir::MlirOp clamped = mlir::stablehlo::Max(result, min_pos_op);
-    result = mlir::stablehlo::Select(is_pos, clamped, result);
+    result = mlir::stablehlo::Select(is_finite_lambd, clamped, result);
   }
 
   return CastIfNeeded(result, output_dtype);

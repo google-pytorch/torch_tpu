@@ -10756,6 +10756,15 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         self.assertTrue(torch.all(q_rate > 0).item())
         self.assertFalse(torch.signbit(q_rate).any().item())
 
+    if dtype == torch.float32:
+      # Verify large finite rates whose quotients fall below f32 normal min
+      # (2^-126) are clamped to float::min() rather than flushing to 0.0 on TPU.
+      q_rate = torch.empty(
+          100_000, device=tpu_device, dtype=dtype
+      ).exponential_(1e35)
+      self.assertTrue(torch.all(q_rate > 0).item())
+      self.assertFalse(torch.signbit(q_rate).any().item())
+
     # lambd = inf must still produce 0.0 (upstream PyTorch contract).
     q_inf = torch.empty(16, device=tpu_device, dtype=dtype).exponential_(
         float("inf")
@@ -10807,6 +10816,24 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     res = t.exponential_(1.0)
     self.assertEqual(res.shape, (0,))
     self.assertEqual(res.dtype, dtype)
+
+  def test_exponential_float32_tails(self) -> None:
+    """Verifies both tails of float32 exponential_ resolve past 2^-24."""
+    gen = torch.Generator(device="tpu").manual_seed(0)
+    n_small = 0
+    q_max = 0.0
+    for _ in range(16):
+      q = torch.empty(2**24, device="tpu", dtype=torch.float32).exponential_(
+          generator=gen
+      )
+      n_small += int((q <= 5.4e-8).sum().item())
+      q_max = max(q_max, q.max().item())
+    # Over 2^28 draws: E[n_small] ~= 14.5, and P(q_max <= 16.7) ~= 3.3e-7.
+    # 16.7 > -ln(2^-24) ~= 16.6355, verifying the upper tail beats a 24-bit grid.
+    self.assertGreater(n_small, 2)
+    self.assertLess(n_small, 50)
+    self.assertGreater(q_max, 16.7)
+    self.assertLess(q_max, 23.0)
 
   def test_random_distribution(self):
     for dtype in [
@@ -11492,6 +11519,29 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
             torch.tensor(2, device=device),
         ),
     )
+
+  def test_fill_tensor_cpu_scalar(self):
+    cpu_scalar = torch.tensor(3.5, device="cpu")
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.empty(
+            (2, 3), device=device, dtype=torch.float32
+        ).fill_(cpu_scalar),
+    )
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.empty(
+            (2, 3), device=device, dtype=torch.int64
+        ).fill_(torch.tensor(7, device="cpu")),
+    )
+    # Symmetric case: CPU destination filled with a 0D TPU scalar tensor.
+    tpu_scalar = torch.tensor(3.5, device="tpu")
+    cpu_dst = torch.empty((5,), device="cpu", dtype=torch.float32).fill_(
+        tpu_scalar
+    )
+    self.assertEqual(cpu_dst.device.type, "cpu")
+    utils.assert_close(cpu_dst, torch.full((5,), 3.5, dtype=torch.float32))
+    full_res = torch.full((5,), tpu_scalar)
+    self.assertEqual(full_res.device.type, "cpu")
+    utils.assert_close(full_res, torch.full((5,), 3.5, dtype=torch.float32))
 
   def test_fill_tensor_empty(self):
     self.assert_close_tpu_vs_cpu(
@@ -19082,6 +19132,32 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       return op(self_list, tensor1_list, tensor2_list, scalars)
 
     self.assert_close_tpu_vs_cpu(foreach_addc_inside_fn)
+
+  def test_foreach_mul_cpu_0d_scalar_tensors(self):
+    """Tests _foreach_mul and _foreach_mul_ with 0D CPU scalar tensors."""
+    cpu_scalar = torch.tensor(0.5, dtype=torch.float32, device="cpu")
+    cpu_scalar_list = [
+        torch.tensor(2.0, dtype=torch.float32, device="cpu"),
+        torch.tensor(-3.0, dtype=torch.float32, device="cpu"),
+    ]
+
+    def foreach_mul_list_fn(device):
+      tensors = [
+          torch.tensor([1.0, 2.0], dtype=torch.bfloat16, device=device),
+          torch.empty((0, 2), dtype=torch.float32, device=device),
+      ]
+      return torch._foreach_mul(tensors, cpu_scalar_list)
+
+    def foreach_mul_inplace_tensor_fn(device):
+      tensors = [
+          torch.tensor([2.0, 4.0], dtype=torch.bfloat16, device=device),
+          torch.empty((0, 2), dtype=torch.float32, device=device),
+      ]
+      torch._foreach_mul_(tensors, cpu_scalar)
+      return tensors
+
+    self.assert_close_tpu_vs_cpu(foreach_mul_list_fn)
+    self.assert_close_tpu_vs_cpu(foreach_mul_inplace_tensor_fn)
 
   @parameterized.named_parameters(
       ("addcmul", torch._foreach_addcmul_),
@@ -41536,6 +41612,70 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         else:
           self.assertIsNone(grid_tpu.grad)
 
+  @parameterized.parameters((2, 0), (2, 1), (2, 2), (3, 0), (3, 1))
+  def test_grid_sampler_backward_output_mask_false_returns_none(
+      self, spatial_ndim: int, interpolation_mode: int
+  ) -> None:
+    torch.manual_seed(0)
+    if spatial_ndim == 2:
+      x = torch.randn((2, 3, 4, 5), dtype=torch.float32)
+      grid = torch.empty((2, 3, 4, 2), dtype=torch.float32).uniform_(-1.5, 1.5)
+      grad_out = torch.randn((2, 3, 3, 4), dtype=torch.float32)
+      op = torch.ops.aten.grid_sampler_2d_backward
+    else:
+      x = torch.randn((1, 2, 3, 4, 4), dtype=torch.float32)
+      grid = torch.empty((1, 2, 3, 3, 3), dtype=torch.float32).uniform_(
+          -1.5, 1.5
+      )
+      grad_out = torch.randn((1, 2, 2, 3, 3), dtype=torch.float32)
+      op = torch.ops.aten.grid_sampler_3d_backward
+
+    grad_in_cpu, grad_grid_cpu = op(
+        grad_out, x, grid, interpolation_mode, 0, False, [False, True]
+    )
+    grad_in_tpu, grad_grid_tpu = op(
+        grad_out.to("tpu"),
+        x.to("tpu"),
+        grid.to("tpu"),
+        interpolation_mode,
+        0,
+        False,
+        [False, True],
+    )
+    self.assertIsNone(grad_in_cpu)
+    self.assertIsNone(grad_in_tpu)
+    utils.assert_close(
+        actual=grad_grid_tpu.cpu(),
+        expected=grad_grid_cpu,
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+  def test_grid_sample_2d_backward_oob_empty_and_validation(self):
+    # Out-of-bounds zero-padding with inf grad_output must yield finite zeros.
+    inp = torch.ones(1, 4, 5, 5, device="tpu", dtype=torch.float32)
+    inp[:, :, 0, 0] = float("inf")
+    grid = torch.full((1, 1, 4, 2), 4.0, device="tpu", dtype=torch.float32)
+    grad_out = torch.full(
+        (1, 4, 1, 4), float("inf"), device="tpu", dtype=torch.float32
+    )
+    _, grad_grid = torch.ops.aten.grid_sampler_2d_backward(
+        grad_out, inp, grid, 0, 0, True, [True, True]
+    )
+    utils.assert_close(
+        grad_grid.cpu(), torch.zeros_like(grid.cpu()), rtol=0, atol=0
+    )
+
+    # Empty batch=0 tensors must return zero-sized outputs without crashing.
+    empty_in = torch.empty((0, 4, 5, 5), device="tpu", dtype=torch.float32)
+    empty_grid = torch.empty((0, 1, 4, 2), device="tpu", dtype=torch.float32)
+    empty_go = torch.empty((0, 4, 1, 4), device="tpu", dtype=torch.float32)
+    gi, gg = torch.ops.aten.grid_sampler_2d_backward(
+        empty_go, empty_in, empty_grid, 0, 0, True, [True, True]
+    )
+    self.assertEqual(gi.shape, (0, 4, 5, 5))
+    self.assertEqual(gg.shape, (0, 1, 4, 2))
+
   @parameterized.product(
       in_shape=[(2, 2, 1, 4), (2, 2, 4, 1), (2, 2, 1, 1), (1, 2, 1, 3, 4)],
       align_corners=[False, True],
@@ -44403,6 +44543,30 @@ class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
     )
     self.assertEqual(lu_tpu_resize.shape, (3, 1))
     utils.assert_close(actual=lu_tpu_resize.cpu(), expected=expected_col)
+
+  @parameterized.parameters(torch.float16, torch.bfloat16)
+  def test_mse_loss_backward_mean_reduced_precision(self, dtype):
+    """Mean-reduced MSE backward stays accurate for large numel in fp16/bf16."""
+    torch.manual_seed(0)
+    x_full = torch.randn(200000, dtype=dtype)
+    t_full = torch.randn(200000, dtype=dtype)
+    x = x_full[::2].to("tpu").requires_grad_(True)
+    t = t_full[::2].to("tpu")
+    grad_out = torch.tensor(100.0, dtype=dtype, device="tpu")
+
+    loss = torch.nn.functional.mse_loss(x, t, reduction="mean")
+    loss.backward(grad_out)
+
+    expected = (
+        (2.0 / x.numel()) * (x_full[::2].float() - t_full[::2].float()) * 100.0
+    ).to(dtype)
+    utils.assert_close(x.grad.cpu(), expected)
+
+    grad_in = torch.empty(0, dtype=dtype, device="tpu")
+    torch.ops.aten.mse_loss_backward.grad_input(
+        grad_out, x.detach(), t, 1, grad_input=grad_in
+    )
+    utils.assert_close(grad_in.cpu(), expected)
 
   def test_mse_loss_backward_grad_input(self):
     for reduction in (0, 1, 2):

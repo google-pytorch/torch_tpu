@@ -101,17 +101,11 @@ absl::StatusOr<mlir::MlirOp> BuildMseLossBackwardShlo(
 
   mlir::MlirOp alpha = MakeScalarConstant(builder, 2.0, mlir_type);
   if (reduction == at::Reduction::Mean) {
-    // Compute the scalar norm (2.0 / numel) in at least F32 before casting to
-    // `mlir_type` (e.g., bf16/f16) to avoid integer precision loss for large
-    // element counts while supporting dynamic shapes via `GetNumElements`.
-    const mlir::Type norm_type =
-        mlir_type.isF64() ? mlir_type : builder.getOpBuilder().getF32Type();
-    mlir::MlirOp two = MakeScalarConstant(builder, 2.0, norm_type);
-    mlir::MlirOp numel = GetNumElements(self_op, norm_type);
-    mlir::MlirOp norm = mlir::stablehlo::Div(two, numel);
-    alpha = (norm_type == mlir_type)
-                ? norm
-                : mlir::stablehlo::ConvertElementType(norm, mlir_type);
+    // `self_op` is already promoted to `InferComputationDtype` (at least F32),
+    // keeping `2.0 / numel` accurate for large element counts even when the
+    // output dtype is F16/BF16.
+    mlir::MlirOp numel = GetNumElements(self_op, mlir_type);
+    alpha = mlir::stablehlo::Div(alpha, numel);
   }
 
   TT_ASSIGN_OR_RETURN((auto [self_b, target_b]),
@@ -198,6 +192,9 @@ at::Tensor AtenMseLossBackward(const at::Tensor& grad_output,
 
         TT_ASSIGN_OR_THROW(const mlir::ElementType out_dtype,
                            ConvertTo<mlir::ElementType>(self.scalar_type()));
+        TT_ASSIGN_OR_THROW(const mlir::ElementType computation_dtype,
+                           ConvertTo<mlir::ElementType>(
+                               InferComputationDtype(self.scalar_type())));
 
         auto op_builder = [reduction](FixedSizeSpan<mlir::MlirOp, 3> inputs)
             -> absl::StatusOr<mlir::MlirOp> {
@@ -206,13 +203,10 @@ at::Tensor AtenMseLossBackward(const at::Tensor& grad_output,
                                           reduction);
         };
 
-        // `.computation_dtype` is intentionally omitted here because backward
-        // `mse_loss` is a pointwise operation (`alpha * (self - target) *
-        // grad_output`) rather than a reduction, so it executes in the input
-        // dtype.
         DispatchOpOptions<1> options = {
             .out_dtype = out_dtype,
             .out_dims = out_dims,
+            .computation_dtype = computation_dtype,
             .op_param_cache_keys = std::move(param_keys),
         };
         TT_ASSIGN_OR_THROW(
@@ -250,8 +244,9 @@ at::Tensor& AtenMseLossBackwardGradInput(const at::Tensor& grad_output,
         TT_THROW_IF_ERROR(ValidateInPlaceBroadcast(
             grad_input, {grad_output, self, target}, out_dims));
 
-        TT_ASSIGN_OR_THROW(const mlir::ElementType computation_dtype,
-                           ConvertTo<mlir::ElementType>(promoted_type));
+        TT_ASSIGN_OR_THROW(
+            const mlir::ElementType computation_dtype,
+            ConvertTo<mlir::ElementType>(InferComputationDtype(promoted_type)));
         TT_ASSIGN_OR_THROW(
             const mlir::ElementType out_dtype,
             ConvertTo<mlir::ElementType>(grad_input.scalar_type()));
