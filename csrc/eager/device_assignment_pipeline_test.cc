@@ -1595,5 +1595,97 @@ TEST(DeviceAssignmentPipelineTest,
   EXPECT_FALSE(empty_pallas_with_subgroup.contains_pallas_kernel);
 }
 
+TEST(DeviceAssignmentPipelineTest,
+     AddDeviceAssignmentCacheKeysCanonicalizesTiledAndPreservesNonTiled) {
+  const std::vector<int64_t> tp_global = {0, 1, 4, 5,  // INT_VEC_OK
+                                          2, 3, 6, 7};
+  const std::vector<int64_t> dp_global = {0, 4, 2, 6,  // INT_VEC_OK
+                                          1, 5, 3, 7};
+  const std::vector<int64_t> stage0 = {0, 1, 4, 5};  // INT_VEC_OK
+
+  struct BuildResult {
+    bool tiled;
+    OpParamCacheKeys keys;
+  };
+  auto build =
+      [](absl::Span<const int64_t> op_da, absl::Span<const int64_t> global_da,
+         absl::Span<const int64_t> resolved_da) -> absl::StatusOr<BuildResult> {
+    OpParamCacheKeysBuilder builder;
+    const bool tiled = AddDeviceAssignmentCacheKeys(
+        builder, op_da, global_da, resolved_da, "da", "gda", "tiles");
+    TT_ASSIGN_OR_RETURN(OpParamCacheKeys keys, *std::move(builder));
+    return BuildResult{.tiled = tiled, .keys = std::move(keys)};
+  };
+
+  // Different tiles from the same layout share identical tiled keys.
+  TT_ASSERT_OK_AND_ASSIGN(const BuildResult tp0,
+                          build(/*op_da=*/{0, 1}, tp_global, tp_global));
+  TT_ASSERT_OK_AND_ASSIGN(const BuildResult tp3,
+                          build(/*op_da=*/{6, 7}, tp_global, tp_global));
+  TT_ASSERT_OK_AND_ASSIGN(const BuildResult dp0,
+                          build(/*op_da=*/{0, 4, 2, 6}, dp_global, tp_global));
+  TT_ASSERT_OK_AND_ASSIGN(const BuildResult dp1,
+                          build(/*op_da=*/{1, 5, 3, 7}, dp_global, tp_global));
+  TT_ASSERT_OK_AND_ASSIGN(const BuildResult stage0_t0,
+                          build(/*op_da=*/{0, 1}, tp_global, stage0));
+  TT_ASSERT_OK_AND_ASSIGN(const BuildResult stage0_t1,
+                          build(/*op_da=*/{4, 5}, tp_global, stage0));
+  EXPECT_TRUE(tp0.tiled);
+  EXPECT_TRUE(tp3.tiled);
+  EXPECT_TRUE(dp0.tiled);
+  EXPECT_TRUE(dp1.tiled);
+  EXPECT_TRUE(stage0_t0.tiled);
+  EXPECT_TRUE(stage0_t1.tiled);
+  EXPECT_THAT(tp0.keys, testing::ElementsAre(testing::Key("tiles")));
+  EXPECT_THAT(tp0.keys,
+              testing::ElementsAreArray(tp3.keys.begin(), tp3.keys.end()));
+  EXPECT_THAT(dp0.keys,
+              testing::ElementsAreArray(dp1.keys.begin(), dp1.keys.end()));
+  EXPECT_THAT(tp0.keys, testing::Not(testing::ElementsAreArray(
+                            dp0.keys.begin(), dp0.keys.end())));
+  EXPECT_THAT(stage0_t0.keys, testing::ElementsAreArray(stage0_t1.keys.begin(),
+                                                        stage0_t1.keys.end()));
+
+  // Non-tiled cases return false and record `da`/`gda` instead of `tiles`:
+  // empty, same-size, permutation, missing/equal global, or tile outside
+  // `resolved_da`.
+  TT_ASSERT_OK_AND_ASSIGN(const BuildResult empty_op,
+                          build(/*op_da=*/{}, tp_global, tp_global));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const BuildResult same_size,
+      build(/*op_da=*/{0, 1}, tp_global, /*resolved_da=*/{0, 1}));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const BuildResult permutation,
+      build(/*op_da=*/{0, 1}, tp_global, /*resolved_da=*/{1, 0}));
+  TT_ASSERT_OK_AND_ASSIGN(const BuildResult missing_global,
+                          build(/*op_da=*/{0, 1}, /*global_da=*/{}, tp_global));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const BuildResult equal_global,
+      build(/*op_da=*/{0, 1}, /*global_da=*/{0, 1}, /*resolved_da=*/{0, 1}));
+  TT_ASSERT_OK_AND_ASSIGN(const BuildResult outside_resolved,
+                          build(/*op_da=*/{2, 3}, tp_global, stage0));
+  EXPECT_FALSE(empty_op.tiled);
+  EXPECT_FALSE(same_size.tiled);
+  EXPECT_FALSE(permutation.tiled);
+  EXPECT_FALSE(missing_global.tiled);
+  EXPECT_FALSE(equal_global.tiled);
+  EXPECT_FALSE(outside_resolved.tiled);
+  EXPECT_THAT(empty_op.keys, testing::ElementsAre(testing::Key("gda")));
+  EXPECT_THAT(same_size.keys,
+              testing::ElementsAre(testing::Key("da"), testing::Key("gda")));
+  EXPECT_THAT(
+      permutation.keys,
+      testing::ElementsAreArray(same_size.keys.begin(), same_size.keys.end()));
+  EXPECT_THAT(missing_global.keys, testing::ElementsAre(testing::Key("da")));
+  EXPECT_THAT(equal_global.keys,
+              testing::ElementsAreArray(missing_global.keys.begin(),
+                                        missing_global.keys.end()));
+  EXPECT_THAT(outside_resolved.keys,
+              testing::ElementsAre(testing::Key("da"), testing::Key("gda")));
+  EXPECT_THAT(outside_resolved.keys,
+              testing::Not(testing::ElementsAreArray(same_size.keys.begin(),
+                                                     same_size.keys.end())));
+}
+
 }  // namespace
 }  // namespace torch_tpu

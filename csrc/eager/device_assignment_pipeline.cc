@@ -35,6 +35,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/types/span.h"
+#include "csrc/common/cache_key.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_buffer.h"
@@ -540,11 +541,12 @@ std::optional<mlir::DenseIntElementsAttr> TileReplicaGroupsAttr(
   return mlir::DenseIntElementsAttr::get(tiled_type, tiled);
 }
 
-std::optional<std::vector<std::vector<int64_t>>>  // INT_VEC_OK
-BuildSubgroupTiles(absl::Span<const int64_t> op_da,
-                   absl::Span<const int64_t> global_da,
-                   absl::Span<const int64_t> resolved_da) {
-  if (!ContainsSubgroupTile(global_da, op_da)) {
+std::optional<std::vector<int64_t>>  // INT_VEC_OK
+ResolveTiledPartitionOrder(absl::Span<const int64_t> op_da,
+                           absl::Span<const int64_t> global_da,
+                           absl::Span<const int64_t> resolved_da) {
+  if (op_da.size() >= resolved_da.size() ||
+      !ContainsSubgroupTile(global_da, op_da)) {
     return std::nullopt;
   }
   const absl::flat_hash_set<int64_t> resolved_devs(resolved_da.begin(),
@@ -553,13 +555,21 @@ BuildSubgroupTiles(absl::Span<const int64_t> op_da,
       !resolved_devs.contains(op_da[0])) {
     return std::nullopt;
   }
-  const size_t group_size = op_da.size();
+  return MapLayoutGroupsToPartitions(global_da, op_da.size(), resolved_devs,
+                                     resolved_da);
+}
+
+std::optional<std::vector<std::vector<int64_t>>>  // INT_VEC_OK
+BuildSubgroupTiles(absl::Span<const int64_t> op_da,
+                   absl::Span<const int64_t> global_da,
+                   absl::Span<const int64_t> resolved_da) {
   const std::optional<std::vector<int64_t>>  // INT_VEC_OK
-      rank_to_partition = MapLayoutGroupsToPartitions(
-          global_da, group_size, resolved_devs, resolved_da);
+      rank_to_partition =
+          ResolveTiledPartitionOrder(op_da, global_da, resolved_da);
   if (!rank_to_partition.has_value()) {
     return std::nullopt;
   }
+  const size_t group_size = op_da.size();
   const size_t num_groups = rank_to_partition->size() / group_size;
   std::vector<std::vector<int64_t>> tiles(num_groups);  // INT_VEC_OK
   for (size_t g = 0; g < num_groups; ++g) {
@@ -692,6 +702,33 @@ absl::StatusOr<DeviceAssignment> ResolveDeviceAssignmentForTraversal(
     }
   }
   return ResolveCombinedDeviceAssignment(ops, pallas_ops);
+}
+
+bool AddDeviceAssignmentCacheKeys(OpParamCacheKeysBuilder& builder,
+                                  const absl::Span<const int64_t> op_da,
+                                  const absl::Span<const int64_t> global_da,
+                                  const absl::Span<const int64_t> resolved_da,
+                                  const std::string_view da_key,
+                                  const std::string_view global_da_key,
+                                  const std::string_view tiles_key) {
+  if (std::optional<std::vector<int64_t>>  // INT_VEC_OK
+          partition_order =
+              ResolveTiledPartitionOrder(op_da, global_da, resolved_da);
+      partition_order.has_value()) {
+    // Prepend subgroup size so distinct tile sizes with identical flattened
+    // partition order hash to distinct keys.
+    partition_order->insert(partition_order->begin(),
+                            static_cast<int64_t>(op_da.size()));
+    builder.SetParam(tiles_key, *partition_order);
+    return true;
+  }
+  builder.SetParam(da_key, op_da);
+  // `SetParam` drops empty spans, so only skip `global == local` to
+  // canonicalize explicit global layouts equal to local.
+  if (global_da != op_da) {
+    builder.SetParam(global_da_key, global_da);
+  }
+  return false;
 }
 
 absl::Status RewriteAndTileOperationForSubgroup(

@@ -111,6 +111,7 @@ torch_tpu_cc_test(
     # (running on CPU took 600+ sec due to emulated device init).
     tags = if_oss(["requires-tpu-v5lite"]),
     deps = [
+        ":device_assignment",
         ":device_buffer",
         ":structured_log_buffer",
         ":traversal",
@@ -1211,6 +1212,7 @@ torch_tpu_cc_library(
     deps = [
         ":device_assignment",
         ":device_buffer",
+        "//csrc/common:cache_key",
         "//csrc/common:error_utils",
         "//csrc/ops:op_names",
         "@com_google_absl//absl/algorithm:container",

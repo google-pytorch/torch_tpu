@@ -820,20 +820,16 @@ absl::StatusOr<OpParamCacheKeys> BuildWhileLoopCacheKeys(
         .SetParam("num_stacked_carries", stack_chunk->num_stacked_carries);
   }
   if (rewrite_cond) {
-    cache_keys_builder.SetParam("cond_device_assignment", cond_da.local);
-    // `SetParam` drops empty vectors, so only skip `global == local` to
-    // canonicalize explicit global layouts equal to local.
-    if (cond_da.global != cond_da.local) {
-      cache_keys_builder.SetParam("cond_global_device_assignment",
-                                  cond_da.global);
-    }
+    AddDeviceAssignmentCacheKeys(
+        cache_keys_builder, cond_da.local, cond_da.global, resolved_da.local,
+        "cond_device_assignment", "cond_global_device_assignment",
+        "cond_subgroup_tiles");
   }
   if (rewrite_body) {
-    cache_keys_builder.SetParam("body_device_assignment", body_da.local);
-    if (body_da.global != body_da.local) {
-      cache_keys_builder.SetParam("body_global_device_assignment",
-                                  body_da.global);
-    }
+    AddDeviceAssignmentCacheKeys(
+        cache_keys_builder, body_da.local, body_da.global, resolved_da.local,
+        "body_device_assignment", "body_global_device_assignment",
+        "body_subgroup_tiles");
   }
   return *std::move(cache_keys_builder);
 }

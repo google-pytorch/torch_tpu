@@ -17,6 +17,7 @@
 #include "csrc/eager/traversal.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -41,6 +42,7 @@
 #include "csrc/common/shape.h"
 #include "csrc/common/status_test_utils.h"
 #include "csrc/common/unbounded_dynamic_kernel_registry.h"
+#include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/structured_log_buffer.h"
 #include "csrc/experimental/precompiled_kernels/kernel_utils.h"
@@ -699,6 +701,110 @@ TEST_F(TraversalTest, OpWithPreExistingDeviceAssignmentParamDoesNotCrash) {
       traversal_empty->GetCacheKey(kCompileOptionsKey, {}, {});
 
   EXPECT_EQ(key_pre_existing, key_empty);
+}
+
+TEST_F(TraversalTest, WidenedMixedGroupTraversalCacheKeys) {
+  auto make_traversal = [&](const DeviceAssignment& da1,
+                            const DeviceAssignment& da2)
+      -> absl::StatusOr<std::unique_ptr<Traversal>> {
+    TT_ASSIGN_OR_RETURN(const DeviceBufferRef input,
+                        DeviceBufferList::CreatePlaceholder(shape_.dimensions(),
+                                                            shape_.dtype()));
+    TT_ASSIGN_OR_RETURN(
+        const std::vector<DeviceBufferRef> op1,
+        DeviceBufferList::CreateDeferred(
+            OpName::kDistributedAllReduce, NegBuilder, {input},
+            OpParamCacheKeys::Empty(), {shape_}, OpSplitMode::kNone,
+            /*donated_indices=*/{}, da1));
+    TT_ASSIGN_OR_RETURN(
+        const std::vector<DeviceBufferRef> op2,
+        DeviceBufferList::CreateDeferred(
+            OpName::kDistributedAllGather, NegBuilder, {op1[0]},
+            OpParamCacheKeys::Empty(), {shape_}, OpSplitMode::kNone,
+            /*donated_indices=*/{}, da2));
+    return Traversal::Create({op2[0]});
+  };
+  auto graph_key_for =
+      [&](const DeviceAssignment& da1,
+          const DeviceAssignment& da2) -> absl::StatusOr<GraphKey> {
+    TT_ASSIGN_OR_RETURN(const std::unique_ptr<Traversal> tr,
+                        make_traversal(da1, da2));
+    return tr->GetCacheKey(CompileOptionsKey(0), {}, {}).graph_key();
+  };
+
+  // All ranks in a DPxTP widened world share one CompilationCacheKey.
+  const std::vector<int64_t> tp_global = {0, 1, 4, 5,  // INT_VEC_OK
+                                          2, 3, 6, 7};
+  const std::vector<int64_t> dp_global = {0, 4, 2, 6,  // INT_VEC_OK
+                                          1, 5, 3, 7};
+  const std::vector<std::vector<int64_t>> tp_groups = {// INT_VEC_OK
+                                                       {0, 1},
+                                                       {4, 5},
+                                                       {2, 3},
+                                                       {6, 7}};
+  const std::vector<std::vector<int64_t>> dp_groups = {// INT_VEC_OK
+                                                       {0, 4, 2, 6},
+                                                       {1, 5, 3, 7}};
+  std::optional<CompilationCacheKey> rank0_key;
+  for (size_t tp_idx = 0; tp_idx < tp_groups.size(); ++tp_idx) {
+    for (size_t dp_idx = 0; dp_idx < dp_groups.size(); ++dp_idx) {
+      TT_ASSERT_OK_AND_ASSIGN(
+          const std::unique_ptr<Traversal> tr,
+          make_traversal(DeviceAssignment(tp_groups[tp_idx], tp_global),
+                         DeviceAssignment(dp_groups[dp_idx], dp_global)));
+      CompilationSpec spec(std::make_unique<xla::CompileOptions>(),
+                           CompileOptionsKey(12345));
+      spec.xla_compile_options->executable_build_options
+          .mutable_debug_options();
+      ASSERT_THAT(tr->ApplyDeviceAssignmentToCompileSpec(spec), IsOk())
+          << "tp_idx=" << tp_idx << ", dp_idx=" << dp_idx;
+      const CompilationCacheKey key =
+          tr->GetCacheKey(spec.compile_options_key, {}, {});
+      if (!rank0_key.has_value()) {
+        rank0_key = key;
+      } else {
+        EXPECT_EQ(key, *rank0_key)
+            << "tp_idx=" << tp_idx << ", dp_idx=" << dp_idx;
+      }
+    }
+  }
+
+  // Closed-union stages share within a stage and differ across stages.
+  const std::vector<int64_t> stage_tp = {0, 1, 2, 3,  // INT_VEC_OK
+                                         4, 5, 6, 7};
+  const std::vector<int64_t> stage_cp = {0, 2, 1, 3,  // INT_VEC_OK
+                                         4, 6, 5, 7};
+  TT_ASSERT_OK_AND_ASSIGN(const GraphKey stage0_rank0,
+                          graph_key_for(DeviceAssignment({0, 1}, stage_tp),
+                                        DeviceAssignment({0, 2}, stage_cp)));
+  TT_ASSERT_OK_AND_ASSIGN(const GraphKey stage0_rank3,
+                          graph_key_for(DeviceAssignment({2, 3}, stage_tp),
+                                        DeviceAssignment({1, 3}, stage_cp)));
+  TT_ASSERT_OK_AND_ASSIGN(const GraphKey stage1_rank4,
+                          graph_key_for(DeviceAssignment({4, 5}, stage_tp),
+                                        DeviceAssignment({4, 6}, stage_cp)));
+  TT_ASSERT_OK_AND_ASSIGN(const GraphKey stage1_rank7,
+                          graph_key_for(DeviceAssignment({6, 7}, stage_tp),
+                                        DeviceAssignment({5, 7}, stage_cp)));
+  EXPECT_EQ(stage0_rank0, stage0_rank3);
+  EXPECT_EQ(stage1_rank4, stage1_rank7);
+  EXPECT_NE(stage0_rank0, stage1_rank4);
+
+  // Widened traversals still distinguish subgroup size and intra-group order.
+  const DeviceAssignment anchor({0, 4, 2, 6}, dp_global);
+  const std::vector<int64_t> reordered = {1, 0, 2, 3,  // INT_VEC_OK
+                                          4, 5, 6, 7};
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey group_size_2,
+      graph_key_for(anchor, DeviceAssignment({0, 1}, stage_tp)));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey group_size_4,
+      graph_key_for(anchor, DeviceAssignment({0, 1, 2, 3}, stage_tp)));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const GraphKey reordered_group_size_2,
+      graph_key_for(anchor, DeviceAssignment({1, 0}, reordered)));
+  EXPECT_NE(group_size_2, group_size_4);
+  EXPECT_NE(group_size_2, reordered_group_size_2);
 }
 
 TEST_F(TraversalTest,

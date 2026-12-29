@@ -18,12 +18,14 @@
 #define TORCH_TPU_CSRC_EAGER_DEVICE_ASSIGNMENT_PIPELINE_H_
 
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "csrc/common/cache_key.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/ops/op_names.h"
@@ -71,6 +73,18 @@ absl::StatusOr<DeviceAssignment> ResolveCombinedDeviceAssignment(
 absl::StatusOr<DeviceAssignment> ResolveDeviceAssignmentForTraversal(
     absl::Span<const SharedDeviceBufferList> execution_order,
     absl::Span<const int64_t> pallas_device_assignment = {});
+
+// Records device assignment cache keys on `builder` for an op on `op_da`
+// (layout `global_da`) executing under `resolved_da`. When `op_da` is tiled
+// across a strictly larger `resolved_da`, records `tiles_key` instead of
+// rank-local `da_key`/`global_da_key` and returns true.
+bool AddDeviceAssignmentCacheKeys(OpParamCacheKeysBuilder& builder,
+                                  absl::Span<const int64_t> op_da,
+                                  absl::Span<const int64_t> global_da,
+                                  absl::Span<const int64_t> resolved_da,
+                                  std::string_view da_key,
+                                  std::string_view global_da_key,
+                                  std::string_view tiles_key);
 
 // Rewrites rank-local collective attributes (`replica_groups`,
 // `source_target_pairs`, and CustomCall `backend_config` replica groups) from

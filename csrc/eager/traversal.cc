@@ -350,6 +350,11 @@ GraphKey Traversal::BuildGraphKey() const {
     tensor_index_map[argument] =
         graph.AddInput(argument.dimensions(), argument.element_type());
   }
+  const absl::StatusOr<DeviceAssignment> resolved_da =
+      ResolveDeviceAssignment();
+  const absl::Span<const int64_t> resolved_da_local =
+      resolved_da.ok() ? absl::MakeConstSpan(resolved_da->local)
+                       : absl::Span<const int64_t>{};
   int op_idx = 0;
   for (const SharedDeviceBufferList& node : execution_order()) {
     const auto maybe_deferred_op = node->deferred_op();
@@ -380,19 +385,16 @@ GraphKey Traversal::BuildGraphKey() const {
           orig_param_keys.begin(), orig_param_keys.end(),
           [](const auto& param) { return param.first == "device_assignment"; });
       if (!has_da) {
-        cloned_param_keys = orig_param_keys.Clone();
-        ABSL_CHECK_OK(  // CRASH_OK
-            cloned_param_keys->SetParam("device_assignment",
-                                        deferred_op.device_assignment()));
-        // A program that combines process groups tiles the op's collectives
-        // over the groups of its layout.
-        if (deferred_op.global_device_assignment() !=
-            deferred_op.device_assignment()) {
-          ABSL_CHECK_OK(  // CRASH_OK
-              cloned_param_keys->SetParam(
-                  "global_device_assignment",
-                  deferred_op.global_device_assignment()));
+        OpParamCacheKeysBuilder builder(orig_param_keys.Clone());
+        if (AddDeviceAssignmentCacheKeys(
+                builder, deferred_op.device_assignment(),
+                deferred_op.global_device_assignment(), resolved_da_local,
+                "device_assignment", "global_device_assignment",
+                "subgroup_tiles")) {
+          builder.SetParam("resolved_device_assignment", resolved_da_local);
         }
+        TT_ASSIGN_OR_CRASH(cloned_param_keys,  // CRASH_OK
+                           *std::move(builder));
       }
     }
     const OpParamCacheKeys& op_param_keys =

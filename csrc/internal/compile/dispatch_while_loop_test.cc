@@ -1982,6 +1982,64 @@ TEST_F(DispatchWhileLoopTest,
 }
 
 TEST_F(DispatchWhileLoopTest,
+       WidenedMixedGroupWhileLoopProducesIdenticalCacheKeyAcrossRanks) {
+  const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
+  const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
+  const std::vector<int64_t> tp_global = {0, 1, 2, 3,  // INT_VEC_OK
+                                          4, 5, 6, 7};
+  const std::vector<int64_t> cp_global = {0, 2, 1, 3,  // INT_VEC_OK
+                                          4, 6, 5, 7};
+  const std::vector<int64_t> dp_global = {0, 4, 1, 5,  // INT_VEC_OK
+                                          2, 6, 3, 7};
+
+  auto key_for =
+      [&](const std::vector<int64_t>& cond_local,        // INT_VEC_OK
+          const std::vector<int64_t>& body_local,        // INT_VEC_OK
+          const std::vector<int64_t>& outer_local = {})  // INT_VEC_OK
+      -> absl::StatusOr<GraphKey> {
+    const std::shared_ptr<ContextedModule> cond = CreateModule(kBasicCondMlir);
+    cond->set_device_assignment(DeviceAssignment(cond_local, tp_global));
+    const std::shared_ptr<ContextedModule> body = CreateModule(kBasicBodyMlir);
+    body->set_device_assignment(DeviceAssignment(body_local, cp_global));
+    const std::vector<at::Tensor> out =
+        PyCreateWhileLoopOp({i, x}, {}, cond, body);
+    TT_ASSIGN_OR_RETURN(const DeviceBufferRef b0, GetBuffer(out[0]));
+    TT_ASSIGN_OR_RETURN(const DeviceBufferRef b1, GetBuffer(out[1]));
+    std::vector<DeviceBufferRef> outputs = {b0, b1};
+    if (!outer_local.empty()) {
+      ScopedPythonContextCapturer capturer(OpName::kDistributedAllGather);
+      TT_ASSIGN_OR_RETURN(
+          outputs,
+          DeviceBufferList::CreateDeferred(
+              OpName::kDistributedAllGather, /*op_builder=*/nullptr, {b1},
+              OpParamCacheKeys::Empty(),
+              {Shape({2, 3}, mlir::ElementType::F32)}, OpSplitMode::kNone,
+              /*donated_indices=*/{},
+              DeviceAssignment(outer_local, dp_global)));
+    }
+    TT_ASSIGN_OR_RETURN(const std::unique_ptr<Traversal> t,
+                        Traversal::Create(std::move(outputs)));
+    return t->GetCacheKey(CompileOptionsKey(0), {}, {}).graph_key();
+  };
+
+  // All ranks within the same closed-union stage share a GraphKey; distinct
+  // stages still differ.
+  TT_ASSERT_OK_AND_ASSIGN(const GraphKey stage0_rank0, key_for({0, 1}, {0, 2}));
+  TT_ASSERT_OK_AND_ASSIGN(const GraphKey stage0_rank3, key_for({2, 3}, {1, 3}));
+  TT_ASSERT_OK_AND_ASSIGN(const GraphKey stage1_rank4, key_for({4, 5}, {4, 6}));
+  EXPECT_EQ(stage0_rank0, stage0_rank3);
+  EXPECT_NE(stage0_rank0, stage1_rank4);
+
+  // When an outer traversal widens the closed-union while_loop across stages,
+  // ranks in different stages also share one GraphKey.
+  TT_ASSERT_OK_AND_ASSIGN(const GraphKey nested_rank0,
+                          key_for({0, 1}, {0, 2}, {0, 4}));
+  TT_ASSERT_OK_AND_ASSIGN(const GraphKey nested_rank7,
+                          key_for({6, 7}, {5, 7}, {3, 7}));
+  EXPECT_EQ(nested_rank0, nested_rank7);
+}
+
+TEST_F(DispatchWhileLoopTest,
        PropagatesRewriteFailureAndAnchorsEarlierOuterOp) {
   const at::Tensor i = MakePlaceholder({}, mlir::ElementType::I32);
   const at::Tensor x = MakePlaceholder({2, 3}, mlir::ElementType::F32);
