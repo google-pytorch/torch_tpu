@@ -580,16 +580,12 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
         "TestIndexingDevice": (
             dict.fromkeys(
                 [
-                    "test_advancedindex",
                     "test_bool_indices",
                     "test_byte_mask",
                     "test_byte_mask_accumulate",
                     "test_byte_tensor_assignment",
-                    "test_empty_ndim_index",
                     "test_gather_take_along_dim_cross_device",
-                    "test_index_add_excluded_dtypes",
                     "test_index_add_smem_stage_alignment_regression",
-                    "test_index_copy",
                     "test_index_copy_deterministic",
                     "test_index_copy_scalars",
                     "test_index_fill",
@@ -600,25 +596,35 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
                     # once the upstream test uses a float32 reference.
                     *_if_tpu_v7(["test_index_put_large_indices"], []),
                     "test_index_put_no_defined_indices",
-                    "test_index_put_src_datatype",
-                    "test_index_reduce",
                     "test_index_select",
                     "test_multi_dimensional_bool_mask",
                     "test_multi_dimensional_bool_mask_assignment",
                     "test_multiple_bool_indices",
                     "test_multiple_byte_mask",
-                    "test_setitem_uint64_above_int64_max",
-                    "test_take_along_dim",
                 ],
                 "*",
+            )
+            # 128-bit complex scatters abort in XPrecisionRewriter on
+            # libtpu < 0.0.52.
+            | _only_before_libtpu(
+                (0, 0, 52),
+                {
+                    "test_index_add_excluded_dtypes": {
+                        "dtypes": [torch.complex128]
+                    },
+                    "test_index_put_src_datatype": {
+                        "dtypes": [torch.complex128]
+                    },
+                },
             )
             # Non-contiguous complex128 views miscopy planes on libtpu < 0.0.54.
             | _only_before_libtpu(
                 (0, 0, 54),
                 {
+                    "test_index_copy": {"dtypes": [torch.complex128]},
                     "test_index_single_dim_element_gather": {
                         "dtypes": [torch.complex128]
-                    }
+                    },
                 },
             )
         ),
