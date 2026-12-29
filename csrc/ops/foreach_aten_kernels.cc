@@ -432,6 +432,17 @@ absl::StatusOr<std::vector<DeviceBufferRef>> DispatchForeach(
     at::TensorList self,
     NAryMlirOpBuilder<kDynamicSize, kDynamicSize> op_builder,
     std::vector<at::Tensor> inputs, DispatchOpOptions<kDynamicSize> options) {
+  // PyTorch's dispatcher permits 0D CPU scalar tensors in secondary operands
+  // (e.g. `lr=torch.tensor(0.001)` in Adagrad `_foreach_mul(List)` and Muon
+  // `_foreach_mul_(Tensor)`). Promote them to 0D TPU tensors before dispatch,
+  // matching `MoveCpuScalarsToTpu` in `binary_aten_kernels.cc`.
+  for (size_t i = self.size(); i < inputs.size(); ++i) {
+    if (IsCpuDevice(inputs[i]) && inputs[i].dim() == 0) {
+      TT_ASSIGN_OR_RETURN(
+          inputs[i],
+          PromoteScalar(inputs[i].item()).GetTensor(inputs[i].scalar_type()));
+    }
+  }
   if (IsCurrentOpInPlace() && CanDispatchInPlace(self, options.out_dtypes)) {
     std::vector<at::Tensor> outputs(self.begin(), self.end());
     TT_RETURN_IF_ERROR((DispatchOpOut<kDynamicSize, kDynamicSize>(
@@ -479,8 +490,7 @@ absl::StatusOr<DtypeVec> GetOutputDtypes(at::TensorList self,
         c10::isIntegralType(other[i].scalar_type(), /*includeBool=*/true)) {
       output_scalar_type = default_aten_type;
     } else {
-      output_scalar_type =
-          c10::promoteTypes(self[i].scalar_type(), other[i].scalar_type());
+      output_scalar_type = at::result_type(self[i], other[i]);
     }
     TT_ASSIGN_OR_RETURN(const auto output_element_type,
                         ConvertTo<mlir::ElementType>(output_scalar_type));

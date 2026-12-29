@@ -19083,6 +19083,32 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(foreach_addc_inside_fn)
 
+  def test_foreach_mul_cpu_0d_scalar_tensors(self):
+    """Tests _foreach_mul and _foreach_mul_ with 0D CPU scalar tensors."""
+    cpu_scalar = torch.tensor(0.5, dtype=torch.float32, device="cpu")
+    cpu_scalar_list = [
+        torch.tensor(2.0, dtype=torch.float32, device="cpu"),
+        torch.tensor(-3.0, dtype=torch.float32, device="cpu"),
+    ]
+
+    def foreach_mul_list_fn(device):
+      tensors = [
+          torch.tensor([1.0, 2.0], dtype=torch.bfloat16, device=device),
+          torch.empty((0, 2), dtype=torch.float32, device=device),
+      ]
+      return torch._foreach_mul(tensors, cpu_scalar_list)
+
+    def foreach_mul_inplace_tensor_fn(device):
+      tensors = [
+          torch.tensor([2.0, 4.0], dtype=torch.bfloat16, device=device),
+          torch.empty((0, 2), dtype=torch.float32, device=device),
+      ]
+      torch._foreach_mul_(tensors, cpu_scalar)
+      return tensors
+
+    self.assert_close_tpu_vs_cpu(foreach_mul_list_fn)
+    self.assert_close_tpu_vs_cpu(foreach_mul_inplace_tensor_fn)
+
   @parameterized.named_parameters(
       ("addcmul", torch._foreach_addcmul_),
       ("addcdiv", torch._foreach_addcdiv_),
