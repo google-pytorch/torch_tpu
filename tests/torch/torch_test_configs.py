@@ -1107,29 +1107,32 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
     "test_view_ops": {
         "TestOldViewOpsDeviceType": [
             "test_as_strided_overflow_storage_offset",
-            "test_atleast",
             "test_crow_col_indices",
             "test_flatten",
             "test_memory_format_resize_",
             "test_ravel",
-            "test_resize_as_preserves_strides",
             "test_resize_overflow",
             "test_t",
-            "test_transpose_invalid",
-            "test_transpose_vs_numpy",
             "test_view",
         ],
-        "TestViewOps": [
-            "test_conj_imag_view",
-            "test_real_imag_view",
-            "test_resize_view_preserves_storage",
-            "test_view_as_complex",
-            "test_view_as_real",
-            "test_view_dtype_new",
-            "test_view_tensor_dsplit",
-            "test_view_tensor_hsplit",
-            "test_view_tensor_vsplit",
-        ],
+        "TestViewOps": (
+            dict.fromkeys(
+                [
+                    "test_view_as_complex",
+                    "test_view_as_real",
+                ],
+                "*",
+            )
+            # Complex128 bitcasts and non-contiguous complex128 views require
+            # libtpu >= 0.0.54.
+            | _only_before_libtpu(
+                (0, 0, 54),
+                {
+                    "test_real_imag_view": {"dtypes": [torch.complex128]},
+                    "test_view_dtype_new": "*",
+                },
+            )
+        ),
     },
     # go/keep-sorted end
 }
