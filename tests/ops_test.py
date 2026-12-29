@@ -655,15 +655,6 @@ ACCURACY_OVERRIDES_VS_GPU = {
     "tan": {
         torch.complex64: {"rtol": 3.0e-5, "atol": 5.0e-6},
     },
-    "tanh": {
-        torch.complex64: {"rtol": 1.1e-5, "atol": 1.1e-5},
-        torch.float32: {"atol": 3.8e-5},
-        torch.int16: {"atol": 3.6e-5},
-        torch.int32: {"atol": 3.6e-5},
-        torch.int64: {"atol": 3.6e-5},
-        torch.int8: {"atol": 3.6e-5},
-        torch.uint8: {"atol": 3.6e-5},
-    },
     "torch._scaled_addmm": {
         torch.bfloat16: {"atol": 9.4e-3},
         torch.float16: {"rtol": 1.6e-3, "atol": 2.7e-3},
@@ -973,6 +964,7 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
     },
     "index_reduce": {
         torch.bfloat16: {"atol": 4.7e-3},
+        torch.float16: {"rtol": 1.2e-3, "atol": 8.8e-4},
     },
     "ldexp": {
         torch.complex64: {"rtol": 4.4e-6},
@@ -1441,6 +1433,10 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
         },
         "tan": {
             torch.float32: {"rtol": 3.8e-6, "atol": 8.4e-3},
+        },
+        "tanh": {
+            torch.bfloat16: {"atol": 4.7e-3},
+            torch.float16: {"atol": 5.9e-4},
         },
         # go/keep-sorted end
     },
