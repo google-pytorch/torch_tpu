@@ -1087,13 +1087,11 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_complex_half",
             "test_complex_promotion",
             "test_integer_addcdiv_deprecated",
-            "test_many_promotions",
             "test_sparse_add",
             "test_sparse_div",
             "test_sparse_div_promotion",
             "test_sparse_mul",
             "test_sparse_sub",
-            "test_unary_op_out_casting",
         ],
     },
     "test_utils": {
