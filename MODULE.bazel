@@ -227,12 +227,12 @@ EXTRA_PYTORCH_VERSIONS = [
 
 # The release version the nightly channel currently leads up to. Its glue's
 # torch comes from the same machinery as the extra release versions -- hub
-# torch_tpu_pypi_2_16_0 -- except that it resolves from the nightly index and
+# torch_tpu_pypi_2_17_0 -- except that it resolves from the nightly index and
 # its lock is requirements_torch_nightly.txt (a dev-build pin refreshed by
 # re-running requirements/lock_environments.sh). Kept in sync with
 # NIGHTLY_TORCH_VERSION/GLUE_TORCH_VERSIONS in //bazel:pytorch_versions.bzl,
 # like the list above.
-NIGHTLY_TORCH_VERSION = "2.16.0"
+NIGHTLY_TORCH_VERSION = "2.17.0"
 
 EXTRA_GLUE_TORCH_VERSIONS = EXTRA_PYTORCH_VERSIONS + [NIGHTLY_TORCH_VERSION]
 
