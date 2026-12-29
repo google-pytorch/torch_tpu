@@ -19,18 +19,34 @@ import threading
 import warnings
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import torch
 from torch._dynamo import testing as dynamo_testing
+from torch._dynamo import utils as dynamo_utils
 from torch._functorch import config as functorch_config
+from torch._functorch._aot_autograd import autograd_cache
 from torch.nn.attention import sdpa_kernel
 from torch.nn.attention import SDPBackend
 import torch_tpu._internal.precision as p
 from torch_tpu._internal.precision import precision_impl as p_impl
+from torch_tpu._internal.utils import test_utils
 from torch_tpu._internal.utils import utils
 from tests import seed_test_utils
 
 precision = p.precision
 Precision = p.Precision
+
+# Absolute tolerance when comparing compiled and eager interpolate outputs.
+_INTERPOLATE_ATOL = 1e-5
+
+
+def _interpolate_antialias(x: torch.Tensor) -> torch.Tensor:
+  # Lowers via `GetAndAddPrecisionWithDefaultTo(..., HIGHEST)`, so unscoped
+  # "medium" lowers with HIGHEST while `with precision(Precision.DEFAULT):`
+  # lowers with DEFAULT.
+  return torch.nn.functional.interpolate(
+      x, size=(16, 16), mode="bilinear", antialias=True
+  )
 
 
 class PrecisionTest(seed_test_utils.RepeatableTest):
@@ -411,10 +427,160 @@ class PrecisionTest(seed_test_utils.RepeatableTest):
       # Dynamo must recompile for DEFAULT precision.
       self.assertEqual(compiled(x, w)[0, 0].item(), expected_default)
       self.assertEqual(counter.frame_count, 2)
-      # Switching global precision to highest reuses the HIGHEST frame.
+      # Re-entering the explicit HIGHEST context reuses the first frame.
+      with precision(Precision.HIGHEST):
+        self.assertEqual(compiled(x, w)[0, 0].item(), expected_highest)
+      self.assertEqual(counter.frame_count, 2)
+      # Switching global precision to highest compiles a distinct unscoped
+      # frame.
       torch.set_float32_matmul_precision("highest")
       self.assertEqual(compiled(x, w)[0, 0].item(), expected_highest)
-      self.assertEqual(counter.frame_count, 2)
+      self.assertEqual(counter.frame_count, 3)
+    finally:
+      torch.set_float32_matmul_precision(saved)
+
+  def test_precision_guard_key_distinguishes_scoped_and_global(self):
+    saved = torch.get_float32_matmul_precision()
+    try:
+      keys = set()
+      for global_mode, scoped_mode in (
+          ("medium", Precision.DEFAULT),
+          ("high", Precision.HIGH),
+          ("highest", Precision.HIGHEST),
+      ):
+        torch.set_float32_matmul_precision(global_mode)
+        unscoped_key = p_impl._get_precision_guard_key()
+        with precision(scoped_mode):
+          scoped_key = p_impl._get_precision_guard_key()
+        keys.update((unscoped_key, scoped_key))
+      self.assertLen(keys, 6)
+    finally:
+      torch.set_float32_matmul_precision(saved)
+
+  def _interpolate_input_and_eager_outputs(
+      self,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Returns the input and its unscoped and scoped-DEFAULT eager outputs."""
+    torch.manual_seed(0)
+    x = torch.randn(1, 4, 8, 8, device="tpu", dtype=torch.float32)
+    eager_unscoped = _interpolate_antialias(x).cpu()
+    with precision(Precision.DEFAULT):
+      eager_scoped = _interpolate_antialias(x).cpu()
+    # The two precisions must differ by much more than the comparison tolerance
+    # for the checks to tell the two compiled programs apart.
+    self.assertGreater(
+        (eager_unscoped - eager_scoped).abs().max().item(),
+        100 * _INTERPOLATE_ATOL,
+    )
+    return x, eager_unscoped, eager_scoped
+
+  @parameterized.named_parameters(
+      ("scoped_first", True),
+      ("unscoped_first", False),
+  )
+  def test_compile_guard_distinguishes_scoped_default_from_unscoped_medium(
+      self, first_scoped: bool
+  ):
+    saved = torch.get_float32_matmul_precision()
+    try:
+      torch.set_float32_matmul_precision("medium")
+      x, eager_unscoped, eager_scoped = (
+          self._interpolate_input_and_eager_outputs()
+      )
+
+      with functorch_config.patch(enable_autograd_cache=False):
+        torch._dynamo.reset()
+        counter = dynamo_testing.CompileCounterWithBackend("tpu")
+        compiled = torch.compile(
+            _interpolate_antialias, backend=counter, fullgraph=True
+        )
+
+        def run(scoped: bool) -> torch.Tensor:
+          if scoped:
+            with precision(Precision.DEFAULT):
+              return compiled(x).cpu()
+          return compiled(x).cpu()
+
+        def expected(scoped: bool) -> torch.Tensor:
+          return eager_scoped if scoped else eager_unscoped
+
+        test_utils.assert_close(
+            run(first_scoped),
+            expected(first_scoped),
+            rtol=0,
+            atol=_INTERPOLATE_ATOL,
+        )
+        self.assertEqual(counter.frame_count, 1)
+
+        test_utils.assert_close(
+            run(not first_scoped),
+            expected(not first_scoped),
+            rtol=0,
+            atol=_INTERPOLATE_ATOL,
+        )
+        self.assertEqual(counter.frame_count, 2)
+
+        # Returning to the first state reuses its compiled frame.
+        test_utils.assert_close(
+            run(first_scoped),
+            expected(first_scoped),
+            rtol=0,
+            atol=_INTERPOLATE_ATOL,
+        )
+        self.assertEqual(counter.frame_count, 2)
+    finally:
+      torch.set_float32_matmul_precision(saved)
+
+  def test_aot_autograd_cache_distinguishes_scoped_default_from_unscoped_medium(
+      self,
+  ):
+    saved = torch.get_float32_matmul_precision()
+    try:
+      torch.set_float32_matmul_precision("medium")
+      x, eager_unscoped, eager_scoped = (
+          self._interpolate_input_and_eager_outputs()
+      )
+
+      def compile_and_run(scoped: bool) -> torch.Tensor:
+        torch._dynamo.reset()
+        dynamo_utils.counters.clear()
+        compiled = torch.compile(
+            _interpolate_antialias, backend="tpu", fullgraph=True
+        )
+        if scoped:
+          with precision(Precision.DEFAULT):
+            return compiled(x).cpu()
+        return compiled(x).cpu()
+
+      def cache_hits() -> int:
+        return dynamo_utils.counters["aot_autograd"]["autograd_cache_hit"]
+
+      autograd_cache.AOTAutogradCache.clear()
+      with functorch_config.patch(enable_autograd_cache=True):
+        test_utils.assert_close(
+            compile_and_run(scoped=True),
+            eager_scoped,
+            rtol=0,
+            atol=_INTERPOLATE_ATOL,
+        )
+        self.assertEqual(cache_hits(), 0)
+
+        test_utils.assert_close(
+            compile_and_run(scoped=False),
+            eager_unscoped,
+            rtol=0,
+            atol=_INTERPOLATE_ATOL,
+        )
+        self.assertEqual(cache_hits(), 0)
+
+        # Re-running in scoped DEFAULT hits the first cache entry.
+        test_utils.assert_close(
+            compile_and_run(scoped=True),
+            eager_scoped,
+            rtol=0,
+            atol=_INTERPOLATE_ATOL,
+        )
+        self.assertEqual(cache_hits(), 1)
     finally:
       torch.set_float32_matmul_precision(saved)
 

@@ -36,11 +36,11 @@ static std::atomic<mlir::stablehlo::Precision> g_global_precision{
     mlir::stablehlo::Precision::DEFAULT};  // EXPLICIT_PRECISION_OK=global state
 
 void PySetGlobalPrecision(mlir::stablehlo::Precision precision) {
-  g_global_precision.store(precision);
+  g_global_precision.store(precision, std::memory_order_seq_cst);
 }
 
 mlir::stablehlo::Precision PyGetGlobalPrecision() {
-  return g_global_precision.load();
+  return g_global_precision.load(std::memory_order_seq_cst);
 }
 
 void PyPushPrecision(mlir::stablehlo::Precision precision) {
@@ -49,28 +49,51 @@ void PyPushPrecision(mlir::stablehlo::Precision precision) {
 
 void PyPopPrecision() { PopContextState<PrecisionContextState>(); }
 
-// Returns the current python thread's precision. It's unsafe in the sense that
-// it doesn't ensure that the precision is included in an op's cache key.
-// Precedence order:
+namespace {
+
+// The resolved precision and the precision source it came from.
+struct ResolvedPrecision {
+  mlir::stablehlo::Precision precision;
+  bool from_global;
+  bool has_explicit_context;
+};
+
+// Resolves the current python thread's precision. Precedence order:
 // 1. Thread-local `PrecisionContextState` (`with torch.tpu.precision(...):`)
-// 2. ATen `at::NoTF32Guard` (`HIGHEST` when active, without triggering the
-//    global precision performance warning)
+// 2. ATen `at::NoTF32Guard` (`HIGHEST` when active)
 // 3. Global precision setting (`PyGetGlobalPrecision()`)
-[[nodiscard]] mlir::stablehlo::Precision PyUnsafeGetPrecision() {
+[[nodiscard]] ResolvedPrecision ResolvePrecision() {
   const auto state = GetContextState<PrecisionContextState>();
   if (state.has_value()) {
-    return state.value();
+    return {state.value(), /*from_global=*/false,
+            /*has_explicit_context=*/true};
   }
   // Use `should_disable_tf32()` rather than
   // `should_disable_fp32_reduced_precision()` for compatibility with the OSS
   // pinned PyTorch release, where `should_disable_fp32_reduced_precision()` is
   // not yet defined.
   if (at::NoTF32Guard::should_disable_tf32()) {
-    return mlir::stablehlo::Precision::HIGHEST;  // EXPLICIT_PRECISION_OK=ATen
-                                                 // NoTF32Guard
+    return {mlir::stablehlo::Precision::HIGHEST,  // EXPLICIT_PRECISION_OK=ATen
+                                                  // NoTF32Guard
+            /*from_global=*/false, /*has_explicit_context=*/false};
+  }
+  return {PyGetGlobalPrecision(), /*from_global=*/true,
+          /*has_explicit_context=*/false};
+}
+
+}  // namespace
+
+// Returns the current python thread's precision (see `ResolvePrecision()`).
+// It's unsafe in the sense that it doesn't ensure that the precision is
+// included in an op's cache key. Warns once when a non-default global
+// precision is in effect.
+[[nodiscard]] mlir::stablehlo::Precision PyUnsafeGetPrecision() {
+  const ResolvedPrecision resolved = ResolvePrecision();
+  if (!resolved.from_global) {
+    return resolved.precision;
   }
 
-  const auto current_global_precision = PyGetGlobalPrecision();
+  const auto current_global_precision = resolved.precision;
 
   if (current_global_precision !=
       mlir::stablehlo::Precision::DEFAULT) {  // EXPLICIT_PRECISION_OK=root
@@ -85,6 +108,12 @@ void PyPopPrecision() { PopContextState<PrecisionContextState>(); }
   }
 
   return current_global_precision;
+}
+
+int PyGetPrecisionGuardKey() {
+  const ResolvedPrecision resolved = ResolvePrecision();
+  return (static_cast<int>(resolved.precision) << 1) |
+         static_cast<int>(resolved.has_explicit_context);
 }
 
 [[nodiscard]] mlir::stablehlo::Precision GetAndAddPrecisionTo(
