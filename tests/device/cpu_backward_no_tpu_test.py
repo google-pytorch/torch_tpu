@@ -19,6 +19,7 @@ import os
 import sys
 import time
 import traceback
+from typing import Any
 import warnings
 
 from absl.testing import absltest
@@ -26,6 +27,8 @@ import torch
 from torch._subclasses import fake_tensor
 from torch_tpu._internal import testing as tt_testing
 from torch_tpu._internal.device import _device_ops_backend
+from torch_tpu._internal.distributed import multiprocessing
+from tests import oss_utils
 
 # Initializing the TPU runtime on a host without TPUs could take ~10 minutes
 # before it failed. Failing without TPU device nodes takes milliseconds.
@@ -37,11 +40,38 @@ def _tpu_device() -> str:
   return f"{backend}:0"
 
 
-def _run_in_child(scenario: Callable[[], None]) -> int:
-  """Runs `scenario` in a forked child process and returns its exit code.
+def _scenario_worker(
+    conn: Any,
+    test_cls: type["CpuBackwardNoTpuTest"],
+    method_name: str,
+    scenario: Callable[["CpuBackwardNoTpuTest"], None],
+) -> None:
+  """Runs `scenario` in a spawned process and sends its outcome over `conn`.
 
-  The TPU runtime caches its initialization result for the whole process, and
-  this process never initializes it, so each scenario starts from scratch.
+  The TPU runtime caches its initialization result for the whole process, so
+  running each scenario in a freshly spawned process starts from scratch while
+  avoiding `os.fork()` deadlocks in multithreaded binaries.
+
+  Args:
+    conn: The sending end of a pipe to the test process.
+    test_cls: The `TestCase` subclass to instantiate for assertions.
+    method_name: A valid test method name on `test_cls`.
+    scenario: Unbound scenario method to run on the `test_cls` instance.
+  """
+  try:
+    test_case = test_cls(method_name)
+    test_case.assertFalse(tt_testing.pjrt_init_attempted())
+    scenario(test_case)
+    conn.send(("ok", None))
+  except BaseException:  # pylint: disable=broad-exception-caught
+    # Forward any failure (including SystemExit) to the parent over `conn`.
+    conn.send(("error", traceback.format_exc()))
+  finally:
+    conn.close()
+
+
+def _run_in_forked_child(scenario: Callable[[], None]) -> int:
+  """Runs `scenario` in a forked child process and returns its exit code.
 
   Args:
     scenario: The function to run. It fails by raising an exception, whose
@@ -89,13 +119,36 @@ class CpuBackwardNoTpuTest(
           "Host has VFIO/accel device files, so PjRt initialization will be "
           "attempted."
       )
-    # Scenarios run in forked children, which need a fresh TPU runtime state.
-    self.assertFalse(tt_testing.pjrt_init_attempted())
 
-  def assert_scenario_passes(self, scenario: Callable[[], None]):
-    self.assertEqual(
-        _run_in_child(scenario), 0, "scenario failed, see its traceback above"
+  def assert_scenario_passes(
+      self, scenario: Callable[["CpuBackwardNoTpuTest"], None]
+  ):
+    ctx = multiprocessing.get_context("spawn")
+    receiver, sender = ctx.Pipe(duplex=False)
+    process = ctx.Process(
+        target=_scenario_worker,
+        args=(sender, type(self), self._testMethodName, scenario),
     )
+    process.start()
+    sender.close()
+    try:
+      # Rely on the test runner's target timeout (which scales under
+      # sanitizers) rather than a hardcoded child timeout.
+      try:
+        status, payload = receiver.recv()
+      except EOFError:
+        status, payload = "crashed", None
+    finally:
+      receiver.close()
+      process.join()
+
+    if status == "crashed":
+      self.fail(
+          f"scenario exited without a result (exit code: {process.exitcode})"
+      )
+    if status != "ok":
+      self.fail(f"scenario failed:\n{payload}")
+    self.assertEqual(process.exitcode, 0)
 
   def _cpu_backward_scenario(self):
     # The autograd engine asks every registered device type for its device
@@ -112,7 +165,7 @@ class CpuBackwardNoTpuTest(
     self.assertIn("no TPU device found: ", _get_tpu_runtime_error())
 
   def test_cpu_backward_fails_tpu_init_fast(self):
-    self.assert_scenario_passes(self._cpu_backward_scenario)
+    self.assert_scenario_passes(CpuBackwardNoTpuTest._cpu_backward_scenario)
 
   def _fake_tpu_tensor_ops_scenario(self):
     # Autograd ops on fake TPU tensors (e.g. when tracing TPU code on a CPU
@@ -136,7 +189,9 @@ class CpuBackwardNoTpuTest(
     )
 
   def test_fake_tpu_tensor_ops_fail_tpu_init_fast_without_warning(self):
-    self.assert_scenario_passes(self._fake_tpu_tensor_ops_scenario)
+    self.assert_scenario_passes(
+        CpuBackwardNoTpuTest._fake_tpu_tensor_ops_scenario
+    )
 
   def _tpu_runtime_init_scenario(self):
     start = time.monotonic()
@@ -146,7 +201,7 @@ class CpuBackwardNoTpuTest(
     self.assertIn("no TPU device found: no TPU device node exists", error)
 
   def test_tpu_runtime_init_fails_fast(self):
-    self.assert_scenario_passes(self._tpu_runtime_init_scenario)
+    self.assert_scenario_passes(CpuBackwardNoTpuTest._tpu_runtime_init_scenario)
 
   def _assert_tpu_runtime_unavailable(self):
     self.assertIn("no TPU device found: ", _get_tpu_runtime_error())
@@ -156,11 +211,20 @@ class CpuBackwardNoTpuTest(
     # The TPU runtime never started, so a forked grandchild (e.g. a DataLoader
     # worker) must not be considered to be in a bad fork, and gets the same
     # error.
-    self.assertEqual(_run_in_child(self._assert_tpu_runtime_unavailable), 0)
+    self.assertEqual(
+        _run_in_forked_child(self._assert_tpu_runtime_unavailable), 0
+    )
 
   def test_fork_after_failed_tpu_runtime_init(self):
-    self.assert_scenario_passes(self._fork_scenario)
+    if not oss_utils.is_oss():
+      self.skipTest(
+          "Internal Python binaries run C++ background threads at startup, so"
+          " os.fork() risks deadlocking on allocator spinlocks; C++"
+          " pjrt_state_test verifies on_initialized_hook is not run on failed"
+          " init."
+      )
+    self.assert_scenario_passes(CpuBackwardNoTpuTest._fork_scenario)
 
 
 if __name__ == "__main__":
-  absltest.main()
+  multiprocessing.handle_test_main(absltest.main)

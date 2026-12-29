@@ -168,15 +168,21 @@ TEST(PjrtBackendTest, InitializationFailsRightAwayWithoutTpuDevice) {
   if (MayReachTpuDevice()) {
     GTEST_SKIP() << "This process may reach a TPU.";
   }
+  static bool on_initialized_hook_called = false;
+  on_initialized_hook_called = false;
   PjrtBackend& backend = PjrtBackend::GetInstance();
-  backend.SetPjRtInitializationOptions({.device_type = "tpu"});
+  backend.SetPjRtInitializationOptions(
+      {.device_type = "tpu",
+       .on_initialized_hook = []() { on_initialized_hook_called = true; }});
 
   EXPECT_THAT(
       backend.EnsureInitialized(),
       StatusIs(error::kFailedPrecondition, HasSubstr("no TPU device found")));
   EXPECT_FALSE(backend.IsTpuReachable());
   EXPECT_FALSE(backend.IsInitialized());
+  EXPECT_FALSE(on_initialized_hook_called);
 
+  backend.SetPjRtInitializationOptions({});
   backend.Shutdown();
   EXPECT_TRUE(backend.IsTpuReachable());
   EXPECT_FALSE(backend.InitAttempted());

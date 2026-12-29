@@ -56,13 +56,19 @@ torch_tpu_py_test(
 torch_tpu_py_test(
     name = "cpu_backward_no_tpu_test",
     srcs = ["cpu_backward_no_tpu_test.py"],
+    env = {
+        "IS_OSS": if_oss("1", "0"),
+    },
     main = "cpu_backward_no_tpu_test.py",
+    shard_count = 4,
     deps = [
         "//shims/absl_py/testing:absltest",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
         "//src/torch_tpu/_internal:testing",
         "//src/torch_tpu/_internal/device:_device_ops_backend",
+        "//src/torch_tpu/_internal/distributed:multiprocessing",
+        "//tests:oss_utils",
     ],
 )
 
