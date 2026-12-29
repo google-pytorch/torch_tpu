@@ -1265,6 +1265,275 @@ class FP4Test(seed_test_utils.RepeatableTest):
           out_contig.cpu().view(torch.uint8).tolist(), expected_out.tolist()
       )
 
+  def test_fp4_scaled_mm_v2_mxfp4_blockwise(self):
+    """Tests non-square MXFP4 BlockWise1x32 eager and compiled with swizzling."""
+    device = torch.device("tpu")
+    m, k_packed, n = 128, 128, 256
+    k_unpacked = 2 * k_packed  # 256 -> k_logical = 8 blocks of 32
+    k_logical = k_unpacked // 32
+
+    a_cpu = torch.randint(0, 256, (m, k_packed), dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    b_raw_cpu = torch.randint(0, 256, (n, k_packed), dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    a_f32 = quantize_utils.decode_sub_byte_tensor(a_cpu)
+    b_f32 = quantize_utils.decode_sub_byte_tensor(b_raw_cpu).t()
+
+    # Use float8_e8m0fnu block scales (exact powers of two).
+    scale_a_logical = (torch.rand(m, k_logical, dtype=torch.float32) + 0.5).to(
+        torch.float8_e8m0fnu
+    )
+    scale_b_logical = (torch.rand(k_logical, n, dtype=torch.float32) + 0.5).to(
+        torch.float8_e8m0fnu
+    )
+
+    scale_a_swiz = quantize_utils.swizzle_block_scale(scale_a_logical)
+    scale_b_swiz = quantize_utils.swizzle_block_scale(
+        scale_b_logical, transpose_rhs=True
+    )
+
+    sa_exp = (
+        scale_a_logical.float()
+        .unsqueeze(-1)
+        .expand(m, k_logical, 32)
+        .reshape(m, k_unpacked)
+    )
+    sb_exp = (
+        scale_b_logical.float()
+        .unsqueeze(1)
+        .expand(k_logical, 32, n)
+        .reshape(k_unpacked, n)
+    )
+    expected = torch.matmul(a_f32 * sa_exp, b_f32 * sb_exp).to(torch.bfloat16)
+
+    a_tpu = a_cpu.to(device)
+    b_tpu = b_raw_cpu.to(device).t()
+
+    for swizzle, sa_cpu, sb_cpu in (
+        (0, scale_a_logical, scale_b_logical),
+        (1, scale_a_swiz, scale_b_swiz),
+    ):
+      sa_tpu = sa_cpu.to(device)
+      sb_tpu = sb_cpu.to(device)
+
+      def run_mxfp4(x, y, sa, sb, swiz=swizzle):
+        # Call the ATen op directly so PyTorch 2.11 Dynamo (which omits
+        # `torch._scaled_mm_v2` from `trace_rules`) traces it with
+        # `fullgraph=True`.
+        return torch.ops.aten._scaled_mm_v2.default(
+            x,
+            y,
+            [sa],
+            [3],  # BlockWise1x32
+            [swiz],
+            [sb],
+            [3],  # BlockWise1x32
+            [swiz],
+            None,
+            torch.bfloat16,
+        )
+
+      with self.subTest(swizzle=swizzle, compiled=False):
+        out_eager = run_mxfp4(a_tpu, b_tpu, sa_tpu, sb_tpu)
+        self.assertEqual(out_eager.shape, torch.Size([m, n]))
+        utils.assert_close(
+            out_eager.cpu().float(), expected.float(), atol=2e-1, rtol=2e-2
+        )
+
+      with self.subTest(swizzle=swizzle, compiled=True):
+        torch._dynamo.reset()
+        compiled_fn = torch.compile(run_mxfp4, backend="tpu", fullgraph=True)
+        out_compiled = compiled_fn(a_tpu, b_tpu, sa_tpu, sb_tpu)
+        self.assertEqual(out_compiled.shape, torch.Size([m, n]))
+        utils.assert_close(
+            out_compiled.cpu().float(), expected.float(), atol=2e-1, rtol=2e-2
+        )
+
+  def test_fp4_optimization_barrier_eager(self):
+    """Tests optimization_barrier on contiguous, transposed, and strided FP4."""
+    device = torch.device("tpu")
+
+    def make_fp4(shape):
+      raw = torch.randint(1, 256, shape, dtype=torch.uint8)
+      return raw, raw.view(torch.float4_e2m1fn_x2).to(device)
+
+    a_even_u8, a_even = make_fp4((16, 8))
+    a_odd_u8, a_odd = make_fp4((16, 3))
+    b_even_u8, b_even = make_fp4((16, 8))
+    b_odd_u8, b_odd = make_fp4((5, 3))
+    row_unit_u8, row_unit = make_fp4((1, 3))
+    col_unit_u8, col_unit = make_fp4((4, 1))
+    bcast_t_u8, bcast_t = make_fp4((1, 3))
+    overlap_u8, overlap = make_fp4((6,))
+
+    cases = [
+        ("contiguous_odd", a_odd, a_odd_u8, False),
+        ("transposed_odd", b_odd.t(), b_odd_u8.t(), False),
+        ("trailing_unit_transposed", row_unit.t(), row_unit_u8.t(), False),
+        # (4, 1).t() has shape (1, 4), strides (1, 1), packed_dim=0; verify via
+        # .t().cpu() so D2H packs along the last dimension.
+        ("leading_unit_transposed", col_unit.t(), col_unit_u8, True),
+        (
+            "transposed_sliced_offset",
+            b_even.t()[1:4, 2:6],
+            b_even_u8.t()[1:4, 2:6],
+            False,
+        ),
+        (
+            "broadcast_transposed",
+            bcast_t.expand(4, 3).t(),
+            bcast_t_u8.expand(4, 3).t(),
+            False,
+        ),
+        (
+            "overlapping_window",
+            overlap.as_strided((3, 4), (1, 1), 0),
+            overlap_u8.as_strided((3, 4), (1, 1), 0),
+            False,
+        ),
+    ]
+
+    for name, x_tpu, expected_u8, transpose_for_d2h in cases:
+      with self.subTest(case=name):
+        (y_tpu,) = torch.tpu.ops.optimization_barrier([x_tpu])
+        self.assertEqual(y_tpu.dtype, torch.float4_e2m1fn_x2)
+        self.assertEqual(y_tpu.shape, x_tpu.shape)
+        self.assertEqual(y_tpu.stride(), x_tpu.stride())
+        self.assertEqual(y_tpu.storage_offset(), x_tpu.storage_offset())
+        self.assertNotEqual(y_tpu.data_ptr(), x_tpu.data_ptr())
+        actual = y_tpu.t() if transpose_for_d2h else y_tpu
+        self.assertEqual(
+            actual.cpu().view(torch.uint8).tolist(), expected_u8.tolist()
+        )
+
+    with self.subTest(case="empty_transposed"):
+      x_empty = torch.empty(
+          (0, 3), dtype=torch.float4_e2m1fn_x2, device=device
+      ).t()
+      (y_empty,) = torch.tpu.ops.optimization_barrier([x_empty])
+      self.assertEqual(y_empty.dtype, torch.float4_e2m1fn_x2)
+      self.assertEqual(y_empty.shape, x_empty.shape)
+      self.assertEqual(y_empty.stride(), x_empty.stride())
+      self.assertEqual(y_empty.storage_offset(), x_empty.storage_offset())
+      self.assertEqual(y_empty.cpu().shape, x_empty.shape)
+
+      # Empty 3D view with odd trailing dim must still have an even-last-dim
+      # base buffer so downstream ops like resize_() do not abort.
+      x_empty_odd = torch.empty(
+          (0, 3, 5), dtype=torch.float4_e2m1fn_x2, device=device
+      ).transpose(1, 2)
+      (y_empty_odd,) = torch.tpu.ops.optimization_barrier([x_empty_odd])
+      self.assertEqual(y_empty_odd.shape, x_empty_odd.shape)
+      self.assertEqual(y_empty_odd.stride(), x_empty_odd.stride())
+      y_empty_odd.resize_(2, 4)
+      self.assertEqual(y_empty_odd.shape, torch.Size([2, 4]))
+
+    # Trigger a kDeferAndFuse loop-detection graph break on the first window
+    # inside GetNonOverlappingWindows to verify contiguous_buffer stays pinned.
+    with self.subTest(case="overlapping_mid_window_graph_break"):
+      overlap_view = overlap.as_strided((3, 4), (1, 1), 0)
+      expected_overlap = overlap_u8.as_strided((3, 4), (1, 1), 0)
+      torch.accelerator.synchronize()
+      c_3x4 = overlap_view.contiguous()
+      (b0,) = torch.tpu.ops.optimization_barrier([c_3x4])
+      _ = b0[0:1, :].contiguous()
+      (y_gb,) = torch.tpu.ops.optimization_barrier([overlap_view])
+      self.assertEqual(
+          y_gb.cpu().view(torch.uint8).tolist(), expected_overlap.tolist()
+      )
+
+    # Repeated multi-output mixed-dtype barrier (exercises kDeferAndFuse loop
+    # detection + PinnedDeviceBufferRef + even (16, 8) / (16, 8).t() shapes).
+    with self.subTest(case="repeated_mixed_list"):
+      cur_a, cur_b = a_even, b_even.t()
+      cur_g = torch.ones((4, 4), dtype=torch.bfloat16, device=device)
+      for _ in range(12):
+        cur_b, cur_a, cur_g = torch.tpu.ops.optimization_barrier(
+            [cur_b, cur_a, cur_g + 1.0]
+        )
+      self.assertEqual(
+          cur_a.cpu().view(torch.uint8).tolist(), a_even_u8.tolist()
+      )
+      self.assertEqual(
+          cur_b.cpu().view(torch.uint8).tolist(), b_even_u8.t().tolist()
+      )
+      utils.assert_close(
+          cur_g.cpu(), torch.full((4, 4), 13.0, dtype=torch.bfloat16)
+      )
+
+  def test_fp4_optimization_barrier_compiled_fenced_scaled_mm(self):
+    """Tests torch.compile fullgraph fenced FP4 _scaled_mm_v2 loop."""
+    device = torch.device("tpu")
+    m, k_packed, n = 32, 32, 32
+    chunk_iters = 4
+    k_unpacked = 2 * k_packed
+
+    a_cpu = torch.randint(0, 256, (m, k_packed), dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    b_raw_cpu = torch.randint(0, 256, (n, k_packed), dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    a_f32 = quantize_utils.decode_sub_byte_tensor(a_cpu)
+    b_f32 = quantize_utils.decode_sub_byte_tensor(b_raw_cpu).t()
+
+    a_tpu = a_cpu.to(device)
+    b_tpu = b_raw_cpu.to(device).t()
+    scale_a_tw = torch.tensor([1.5], dtype=torch.float32, device=device)
+    scale_b_tw = torch.tensor([2.0], dtype=torch.float32, device=device)
+    expected_tw = (
+        torch.matmul(a_f32, b_f32) * scale_a_tw.cpu() * scale_b_tw.cpu()
+    ).to(torch.bfloat16)
+
+    def fenced_tw(a, b, sa, sb):
+      out = None
+      for _ in range(chunk_iters):
+        out = torch.ops.aten._scaled_mm_v2.default(
+            a, b, [sa], [0], [0], [sb], [0], [0], None, torch.bfloat16
+        )
+        a, b, out = torch.tpu.ops.optimization_barrier([a, b, out])
+      return out
+
+    with self.subTest(case="compiled_fenced_tensorwise"):
+      torch._dynamo.reset()
+      debugs = []
+      compiled_tw = torch.compile(
+          fenced_tw,
+          backend="tpu",
+          fullgraph=True,
+          options={"debug_callback": debugs.append},
+      )
+      out_tw = compiled_tw(a_tpu, b_tpu, scale_a_tw, scale_b_tw)
+      self.assertEqual(out_tw.shape, torch.Size([m, n]))
+      utils.assert_close(
+          out_tw.cpu().float(), expected_tw.float(), atol=2e-1, rtol=2e-2
+      )
+      self.assertLen(debugs, 1)
+      mlir_text = debugs[0].stablehlo_forward_text[0]
+      self.assertEqual(
+          mlir_text.count("stablehlo.optimization_barrier"), chunk_iters
+      )
+      self.assertIn(f"tensor<{m}x{k_unpacked}xf4E2M1FN>", mlir_text)
+      self.assertIn(f"tensor<{k_unpacked}x{n}xf4E2M1FN>", mlir_text)
+
+    with self.subTest(case="compiled_contiguous_fp4_odd"):
+      torch._dynamo.reset()
+      raw = torch.arange(1, 13, dtype=torch.uint8).reshape(4, 3)
+      x = raw.view(torch.float4_e2m1fn_x2).to(device)
+
+      @torch.compile(backend="tpu", fullgraph=True)
+      def passthrough(t):
+        (out,) = torch.tpu.ops.optimization_barrier([t])
+        return out
+
+      y = passthrough(x)
+      self.assertEqual(y.dtype, torch.float4_e2m1fn_x2)
+      self.assertEqual(y.shape, x.shape)
+      self.assertEqual(y.stride(), x.stride())
+      self.assertEqual(y.cpu().view(torch.uint8).tolist(), raw.tolist())
+
 
 if __name__ == "__main__":
   absltest.main()
