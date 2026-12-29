@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 #include "ATen/core/ATen_fwd.h"
@@ -29,6 +30,7 @@
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/shape.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
+#include "torch/headeronly/core/ScalarType.h"
 #include "xla/layout.h"
 
 namespace torch_tpu {
@@ -57,6 +59,32 @@ struct TpuLayout {
 // configurations to expose them as unpacked 1-byte elements with doubled
 // physical dimensions, adjusting sizes, strides, and offsets accordingly.
 absl::StatusOr<TpuLayout> ResolveTpuLayout(const at::Tensor& tensor);
+
+// Returns the logical size of `tensor` along `dim`, doubling packed
+// `float4_e2m1fn_x2` dimensions with overflow checking.
+absl::StatusOr<int64_t> UnpackedContractingSize(const at::Tensor& tensor,
+                                                int64_t dim);
+
+// Controls how `ValidateFp4KPacked` handles empty `float4_e2m1fn_x2` tensors.
+enum class EmptyFp4Policy {
+  kReject,
+  kAllow,
+};
+
+// Validates that a `float4_e2m1fn_x2` tensor is packed along contraction
+// dimension `k_dim` (negative dimensions wrap via `SafeWrapDim`, so
+// `ResolveTpuLayout` doubles the wrapped `k_dim`). Non-FP4 tensors pass
+// immediately; empty FP4 tensors pass when `empty_policy` is `kAllow` (for ops
+// that short-circuit empty GEMMs before lowering).
+absl::Status ValidateFp4KPacked(
+    const at::Tensor& tensor, std::string_view name, int64_t k_dim,
+    EmptyFp4Policy empty_policy = EmptyFp4Policy::kReject);
+
+// Validates that an output tensor with `float4_e2m1fn_x2` dtype has an even
+// trailing dimension `n` so `MakeTensor` / `AssignBufferToOutput` can pack two
+// FP4 elements per byte. Non-FP4 output dtypes pass immediately.
+absl::Status ValidateFp4OutputShape(at::ScalarType target_scalar_type,
+                                    int64_t n);
 
 // Resolves the on-device `xla::Layout` for each `Shape` in `shapes`: starts
 // from `PjRtClient::GetDefaultLayout` for the shape's dtype and dimensions, and
