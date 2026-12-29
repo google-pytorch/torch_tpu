@@ -479,6 +479,7 @@ torch_tpu_cc_library(
         ":env_vars",
         ":error_utils",
         ":fingerprint_utils",
+        ":libtpu_version",
         ":tpu_subslice_utils",
         "//csrc/pjrt:pjrt_state",
         "@com_google_absl//absl/base:no_destructor",

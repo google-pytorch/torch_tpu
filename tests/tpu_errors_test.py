@@ -12592,5 +12592,69 @@ class DeviceMeshErrorsTest(et.TpuOnlyErrorTestBase):
         torch.tpu.distributed.topology_aware_mesh(mesh_shape=(1, 1, 1))
 
 
+@absltest.skipIf(
+    utils.get_torch_version() < (2, 12),
+    "Custom AOTInductor runners require PyTorch >= 2.12.",
+)
+class AotRunnerTpuErrorsTest(et.TpuOnlyErrorTestBase):
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="missing_manifest",
+          manifest=None,
+          expected_tpu=re.compile(
+              r"failed to read package file '.*tpu_manifest\.json'"
+          ),
+      ),
+      dict(
+          testcase_name="malformed_json",
+          manifest="{",
+          expected_tpu=re.compile(r"failed to parse package manifest: .*"),
+      ),
+      dict(
+          testcase_name="unsupported_schema_version",
+          manifest="""{"schema_version": 2}""",
+          expected_tpu="""failed to parse package manifest: expected schema_version 1, got 2""",
+      ),
+      dict(
+          testcase_name="missing_runtime_info_field",
+          manifest="""{"schema_version": 1, "runtime_info": {}}""",
+          expected_tpu="""failed to parse package manifest: missing or non-integer field 'torchtpu_binary_version'""",
+      ),
+      dict(
+          testcase_name="compiled_for_another_runtime",
+          manifest=(
+              """{"schema_version": 1, "runtime_info": {"""
+              """"torchtpu_binary_version": 0, "pjrt_version": "", """
+              """"libtpu_version": "", "xla_flags": "", """
+              """"libtpu_init_args": "", "target_device_kind": "", """
+              """"num_devices": 1}}"""
+          ),
+          expected_tpu=re.compile(
+              r"the package was compiled for a different runtime:"
+              r" torchtpu_binary_version is '0' in the package and '\d+' in"
+              r" this runtime"
+          ),
+      ),
+  )
+  @et.why_tpu_only("The TPU AOTInductor runner has no GPU counterpart.")
+  def test_aot_runner_rejects_package(
+      self, manifest: str | None, expected_tpu: str | re.Pattern[str]
+  ):
+    package_dir = self.create_tempdir().full_path
+    model_dir = os.path.join(package_dir, "data", "aotinductor", "model")
+    os.makedirs(model_dir)
+    with open(os.path.join(model_dir, "model.wrapper.so"), "wb"):
+      pass
+    with open(os.path.join(model_dir, "model.wrapper_metadata.json"), "w") as f:
+      f.write('{"AOTI_DEVICE_KEY": "tpu"}')
+    if manifest is not None:
+      with open(os.path.join(model_dir, "tpu_manifest.json"), "w") as f:
+        f.write(manifest)
+
+    with et.assert_raises_message(RuntimeError, tpu=expected_tpu):
+      torch._inductor.aoti_load_package(package_dir)
+
+
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)
