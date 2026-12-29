@@ -446,6 +446,8 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
     },
     "test_accelerator": {
         "TestAccelerator": [
+            # Spawns `sys.executable`, which is None in google3 py_binary tests.
+            *_if_oss([], ["test_allocator_settings_defaults"]),
             "test_memory_stats",
         ],
     },

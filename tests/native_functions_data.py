@@ -96,6 +96,7 @@ UNREGISTERED_OPS = frozenset([
     '_nested_view_from_buffer',
     # Other unregistered operators:
     '_nnz',
+    '_philox_dropout',
     '_philox_key_fold_in',
     '_philox_key_fold_in.Tensor',
     '_philox_key_split',
@@ -144,6 +145,7 @@ UNREGISTERED_OPS = frozenset([
     '_standard_gamma',
     '_standard_gamma_grad',
     '_to_dense',
+    '_to_dtype_rounded.out',
     '_to_sparse',
     '_to_sparse.sparse_dim',
     '_to_sparse_bsc',

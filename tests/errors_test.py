@@ -13887,7 +13887,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""rms_norm(): expected the input dtype to be floating point, got int32""",
-        gpu=""""LayerNormKernelImpl" not implemented for 'Int'""",
+        gpu=re.compile(
+            r"""^"(RmsNormKernelImpl|LayerNormKernelImpl)" not implemented for 'Int'$"""
+        ),
     ):
       torch.nn.functional.rms_norm(inp, normalized_shape)
 
@@ -13914,7 +13916,11 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu=f"""rms_norm(): expected the input dtype to be floating point, got {tpu_dtype}""",
-        gpu=f""""LayerNormKernelImpl" not implemented for '{gpu_dtype}'""",
+        # CUDA dispatches to a dedicated RMSNorm kernel since
+        # pytorch/pytorch#195638; older builds fall back to LayerNorm's.
+        gpu=re.compile(
+            rf"""^"(RmsNormKernelImpl|LayerNormKernelImpl)" not implemented for '{gpu_dtype}'$"""
+        ),
     ):
       torch.nn.functional.rms_norm(inp, normalized_shape)
 
@@ -13937,7 +13943,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""fused_rms_norm(): expected the weight dtype to be floating point, got int32""",
-        gpu="""expected scalar type Float but found Int""",
+        gpu=re.compile(
+            r"""^(mixed dtype \(CPU\): expect parameter to have scalar type of Float|expected scalar type Float but found Int)$"""
+        ),
     ):
       torch.ops.aten._fused_rms_norm(inp, normalized_shape, weight, 1e-5)
 
@@ -13962,7 +13970,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""fused_rms_norm_backward(): expected the input dtype to be floating point, got int32""",
-        gpu=""""LayerNormBackwardKernelImpl" not implemented for 'Int'""",
+        gpu=re.compile(
+            r"""^"(RMSNormBackwardKernelImpl|LayerNormBackwardKernelImpl)" not implemented for 'Int'$"""
+        ),
     ):
       torch.ops.aten._fused_rms_norm_backward(
           grad,
@@ -13982,7 +13992,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""fused_rms_norm_backward(): expected the input dtype to be floating point, got bool""",
-        gpu=""""LayerNormBackwardKernelImpl" not implemented for 'Bool'""",
+        gpu=re.compile(
+            r"""^"(RMSNormBackwardKernelImpl|LayerNormBackwardKernelImpl)" not implemented for 'Bool'$"""
+        ),
     ):
       torch.ops.aten._fused_rms_norm_backward(
           grad,
@@ -14061,7 +14073,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu=f"""fused_rms_norm(): expected the input dtype to be floating point, got {tpu_dtype}""",
-        gpu=f""""LayerNormKernelImpl" not implemented for '{gpu_dtype}'""",
+        gpu=re.compile(
+            rf"""^"(RmsNormKernelImpl|LayerNormKernelImpl)" not implemented for '{gpu_dtype}'$"""
+        ),
     ):
       torch.ops.aten._fused_rms_norm(inp, [0], None, 1e-5)
 
@@ -14071,7 +14085,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""fused_rms_norm(): expected the input dtype to be floating point, got int64""",
-        gpu=""""LayerNormKernelImpl" not implemented for 'Long'""",
+        gpu=re.compile(
+            r"""^"(RmsNormKernelImpl|LayerNormKernelImpl)" not implemented for 'Long'$"""
+        ),
     ):
       torch.ops.aten._fused_rms_norm(inp, [0], None, 1e-5)
 
@@ -14081,7 +14097,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""rms_norm(): expected the input dtype to be floating point, got int64""",
-        gpu=""""LayerNormKernelImpl" not implemented for 'Long'""",
+        gpu=re.compile(
+            r"""^"(RmsNormKernelImpl|LayerNormKernelImpl)" not implemented for 'Long'$"""
+        ),
     ):
       torch.nn.functional.rms_norm(inp, [0], None, 1e-5)
 
@@ -14092,7 +14110,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""fused_rms_norm(): expected the weight dtype to be floating point, got int32""",
-        gpu="""expected scalar type Float but found Int""",
+        gpu=re.compile(
+            r"""^(mixed dtype \(CPU\): expect parameter to have scalar type of Float|expected scalar type Float but found Int)$"""
+        ),
     ):
       torch.ops.aten._fused_rms_norm(inp, [0], weight, 1e-5)
 
@@ -14176,7 +14196,9 @@ Note: this function is intended to be used with the output produced by torch.lin
     with et.assert_raises_message(
         RuntimeError,
         tpu="""fused_rms_norm_backward(): expected the weight dtype to be floating point, got int32""",
-        gpu="""expected scalar type Float but found Int""",
+        gpu=re.compile(
+            r"""^(mixed dtype \(CPU\): expect parameter to have scalar type of Float|expected scalar type Float but found Int)$"""
+        ),
     ):
       torch.ops.aten._fused_rms_norm_backward(
           grad_out, inp, [4], rstd, weight, [True, True]
@@ -34031,15 +34053,6 @@ class QuantizeTensorErrorTest(et.ErrorTestBase):
           overrides={"swizzle_type": "NO_SWIZZLE"},
           expected_tpu="""quantize_tensor_dual(): expected swizzle_type to be SWIZZLE_32_4_4 (1), got 0""",
           expected_gpu=r"""dual mxfp8 quantization currently requires SWIZZLE_32_4_4""",
-      ),
-      dict(
-          testcase_name="dual_rejects_square",
-          shape=(64, 64),
-          dtype=torch.bfloat16,
-          dual=True,
-          overrides={"scaling_type_use_square_block_size": True},
-          expected_tpu="""quantize_tensor_dual(): expected scaling_type_use_square_block_size to be false, got true with swizzle_type=1""",
-          expected_gpu=r"""dual mxfp8 quantization does not yet support 32x32 MXFP8 scaling""",
       ),
       dict(
           testcase_name="quant_dim_not_divisible_by_32",

@@ -865,6 +865,12 @@ def _tpu_quantize_meta(
   quant_format = qval._get_quant_format(
       qdata_dtype, scaling_algorithm, scaling_type
   )
+  # Mirror the TPU kernel (quantize_aten_kernels.cc), which only implements
+  # MXFP8 without outer scales; upstream validation also admits MXFP4/NVFP4.
+  torch._check_value(
+      quant_format == qval._TensorQuantFormat.MXFP8,
+      lambda: f"{op_label} on TPU supports only the MXFP8 format",
+  )
   validate_fn = (
       qval._quantize_tensor_dual_validate_inputs
       if dual
@@ -877,7 +883,13 @@ def _tpu_quantize_meta(
       swizzle_type,
       scaling_type_use_square_block_size,
   )
-  if not dual:
+  # Same order as the TPU kernel and upstream: rank, dim and swizzle first.
+  if dual:
+    torch._check_value(
+        not scaling_type_use_square_block_size,
+        lambda: "quantize_tensor_dual does not support square scaling",
+    )
+  else:
     torch._check_value(
         not scaling_type_use_square_block_size or is_swizzled,
         lambda: "compact scales do not support square scaling",

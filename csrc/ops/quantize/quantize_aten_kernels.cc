@@ -243,16 +243,21 @@ absl::StatusOr<QuantizePlan> ValidateAndPlanQuantize(
                       ValidateAndNormalizeQuantizeAxes(input.dim(), dim));
   TT_RETURN_IF_ERROR(ValidateQuantizeModeAndSwizzle(
       swizzle_type, scaling_type_use_square_block_size, mode));
-  // Only reachable through the post-#208182 schemas (see the header), which
-  // no PyTorch pinned in google3 or OSS exposes yet.
-  // TODO(b/599494065): Drop ERROR_COV_INFEASIBLE once a pinned PyTorch includes
-  // pytorch/pytorch#208182 and
-  // `test_quantize_tensor_precalculated_scale_unsupported` runs.
+  // Only reachable through the post-#208182 schemas (see the header). A 2.16
+  // build can still hit it when the OSS 2.16 wheel glue runs on a newer
+  // PyTorch, but no 2.16 test can reach it.
+  // TODO(b/599494065): Drop the branching once all pins include #208182.
+#if TT_TORCH_VERSION_GE(2, 17)
+  TT_RET_CHECK(precalculated_scale_arg.empty(), error::kInvalidArgument)
+      << "expected " << precalculated_scale_arg
+      << " to be None for MXFP quantization, got a list of tensors";
+#else
   TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=only reachable with a post-#208182
                  // PyTorch runtime.
       precalculated_scale_arg.empty(), error::kInvalidArgument)
       << "expected " << precalculated_scale_arg
       << " to be None for MXFP quantization, got a list of tensors";
+#endif  // TT_TORCH_VERSION_GE(2, 17)
 
   TT_RET_CHECK(input.size(quant_axis) % kMxfp8BlockSize == 0,
                error::kInvalidArgument)
