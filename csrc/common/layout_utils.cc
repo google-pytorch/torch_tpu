@@ -78,9 +78,9 @@ void ApplyCustomLayout(const Shape& shape, xla::Layout& layout) {
   }
   const CustomLayout& custom_layout = *shape.layout();
   if (!custom_layout.minor_to_major.empty()) {
-    *layout.mutable_minor_to_major() =
-        xla::DimensionVector(custom_layout.minor_to_major.begin(),
-                             custom_layout.minor_to_major.end());
+    layout.mutable_minor_to_major()->assign(
+        custom_layout.minor_to_major.begin(),
+        custom_layout.minor_to_major.end());
   }
   // Dynamic on-device buffers have physical tiling determined by their upper
   // bounds rather than their runtime logical dimensions, so static custom
