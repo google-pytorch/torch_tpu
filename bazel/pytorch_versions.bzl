@@ -46,6 +46,7 @@ EXTRA_PYTORCH_VERSIONS = [
     "2.13.0",
     "2.14.0",
     "2.15.0",
+    "2.16.0",
 ]
 
 # Every released PyTorch version the wheel is built against -- the default plus
@@ -63,6 +64,7 @@ WHEEL_TORCH_VERSIONS = [DEFAULT_TORCH_VERSION] + EXTRA_PYTORCH_VERSIONS
 WHEEL_TORCH_VERSIONS_BY_PYTHON = {
     "3.15": [
         "2.15.0",
+        "2.16.0",
     ],
 }
 
