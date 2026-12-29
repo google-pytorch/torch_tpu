@@ -174,7 +174,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_memleak_when_graph_input_has_tensor_attr",
             "test_tensor_set_data_cross_device",
             "test_tensor_set_data_cross_device_placeholder_metadata",
-            "test_torch_device_is_initialized",
             *_if_oss(
                 [],
                 [
