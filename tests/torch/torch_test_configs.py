@@ -888,9 +888,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
     "test_shape_ops": {
         "TestShapeOps": [
             "test_flip",
-            "test_flip_errors",
-            "test_movedim",
-            "test_movedim_invalid",
             "test_nonzero",
             "test_trace",
             "test_unfold_backward_errors",
