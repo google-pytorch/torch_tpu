@@ -40,9 +40,11 @@ import collections
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import dataclasses
+import glob
 import importlib
 import inspect
 import itertools
+import json
 import os
 import pickle
 import re
@@ -52,6 +54,7 @@ import time
 import types
 from typing import Any, Final, TypeAlias
 from unittest import mock
+import zipfile
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
@@ -72,6 +75,7 @@ from torch_tpu._internal import env_utils
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal import pallas
 from torch_tpu._internal import testing as tt_testing
+from torch_tpu._internal.aot import package as aot_package
 from torch_tpu._internal.compile import flex_attention as tpu_flex_attention
 from torch_tpu._internal.compile import split_compiler
 from torch_tpu._internal.compile import torch_tpu_compiled_executable
@@ -12590,6 +12594,393 @@ class DeviceMeshErrorsTest(et.TpuOnlyErrorTestBase):
           tpu="""topology_aware_mesh(): cannot spread mesh_shape=(1, 1, 1) over 4 slices: every axis has extent 1; pass dcn_mesh_shape explicitly to choose the split yourself""",
       ):
         torch.tpu.distributed.topology_aware_mesh(mesh_shape=(1, 1, 1))
+
+
+class _AotCounter(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.register_buffer("count", torch.zeros(3))
+
+  def forward(self, x):
+    self.count.add_(1)
+    return x + self.count
+
+
+class _AotProgram(torch.nn.Module):
+
+  def __init__(self, fn: Callable[[torch.Tensor], Any]):
+    super().__init__()
+    self._fn = fn
+
+  def forward(self, x):
+    return self._fn(x)
+
+
+def _aot_manifest(**fields) -> str:
+  """Returns the manifest of an empty package with `fields`."""
+  return json.dumps({
+      "schema_version": tpu_torch_compile.AOT_MANIFEST_SCHEMA_VERSION,
+      "model_name": "model",
+      "executable_file": "model.pjrt",
+      "runtime_info": {
+          "torchtpu_binary_version": 0,
+          "pjrt_version": "",
+          "libtpu_version": "",
+          "xla_flags": "",
+          "libtpu_init_args": "",
+          "target_device_kind": "",
+          "num_devices": 1,
+      },
+      "in_spec": "",
+      "out_spec": "",
+      **fields,
+  })
+
+
+@absltest.skipIf(
+    utils.get_torch_version() < (2, 12),
+    "Custom AOTInductor runners require PyTorch >= 2.12.",
+)
+class AotRunnerTpuErrorsTest(et.TpuOnlyErrorTestBase):
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="buffer_mutation",
+          make_module=_AotCounter,
+          expected_tpu="""aot_compile_and_package(): unsupported BUFFER_MUTATION (TensorArgument) in the signature of the program""",
+      ),
+      dict(
+          testcase_name="repeated_output",
+          make_module=lambda: _AotProgram(lambda x: (x + 1,) * 2),
+          expected_tpu="""aot_compile_and_package(): expected the program to return distinct tensors, got 1 distinct tensors for 2 outputs""",
+      ),
+      dict(
+          testcase_name="random_numbers",
+          make_module=lambda: _AotProgram(lambda x: x + torch.rand_like(x)),
+          expected_tpu="""aot_compile_and_package(): a program that draws random numbers is not supported yet""",
+      ),
+      dict(
+          testcase_name="input_mutation",
+          make_module=lambda: _AotProgram(lambda x: x.add_(1)),
+          expected_tpu="""aot_compile_and_package(): unsupported USER_INPUT_MUTATION (TensorArgument) in the signature of the program""",
+      ),
+      dict(
+          testcase_name="as_strided_of_input",
+          make_module=lambda: _AotProgram(
+              lambda x: x[1:].as_strided((2,), (1,)) + 1
+          ),
+          expected_tpu="""aot_compile_and_package(): unsupported aten.as_strided.default of an input or constant of the program""",
+      ),
+  )
+  @et.why_tpu_only("Packaging a program for TPU has no GPU counterpart.")
+  def test_aot_compile_and_package_rejects_program(
+      self,
+      make_module: Callable[[], torch.nn.Module],
+      expected_tpu: str,
+  ):
+    exported = torch.export.export(
+        make_module().to(et.device()),
+        (torch.zeros(3, device=et.device()),),
+    )
+    package_path = os.path.join(self.create_tempdir().full_path, "model.pt2")
+
+    with et.assert_raises_message(NotImplementedError, tpu=expected_tpu):
+      aot_package.aot_compile_and_package(exported, package_path=package_path)
+
+  @et.why_tpu_only("Packaging a program for TPU has no GPU counterpart.")
+  def test_aot_compile_and_package_rejects_module(self):
+    module = torch.nn.Linear(3, 3)
+
+    with et.assert_raises_message(
+        TypeError,
+        tpu="""aot_compile_and_package(): expected exported_program to be a torch.export.ExportedProgram, got Linear""",
+    ):
+      aot_package.aot_compile_and_package(module, package_path="model.pt2")
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="path_without_pt2",
+          file_name="model.zip",
+          error=ValueError,
+          expected_tpu=re.compile(
+              r"aot_compile_and_package\(\): expected package_path to end with"
+              r" '\.pt2', got '.*model\.zip'"
+          ),
+      ),
+      dict(
+          testcase_name="existing_path",
+          file_name="existing.pt2",
+          error=FileExistsError,
+          expected_tpu=re.compile(
+              r"aot_compile_and_package\(\): expected no file at package_path,"
+              r" got existing '.*existing\.pt2'"
+          ),
+      ),
+      dict(
+          testcase_name="model_name_with_separator",
+          model_name="models/first",
+          error=ValueError,
+          expected_tpu="""aot_compile_and_package(): expected model_name to be a file name, got 'models/first'""",
+      ),
+      dict(
+          testcase_name="empty_model_name",
+          model_name="",
+          error=ValueError,
+          expected_tpu="""aot_compile_and_package(): expected model_name to be a file name, got ''""",
+      ),
+      dict(
+          testcase_name="custom_obj_model_name",
+          model_name="custom_obj_model",
+          error=ValueError,
+          expected_tpu="""aot_compile_and_package(): expected model_name not to start with 'custom_obj_', got 'custom_obj_model'""",
+      ),
+  )
+  @et.why_tpu_only("Packaging a program for TPU has no GPU counterpart.")
+  def test_aot_compile_and_package_rejects_destination(
+      self,
+      error: type[Exception],
+      expected_tpu: str | re.Pattern[str],
+      file_name: str = "model.pt2",
+      model_name: str = "model",
+  ):
+    exported = torch.export.export(torch.nn.Identity(), (torch.zeros(3),))
+    directory = self.create_tempdir()
+    directory.create_file("existing.pt2")
+    package_path = os.path.join(directory.full_path, file_name)
+
+    with et.assert_raises_message(error, tpu=expected_tpu):
+      aot_package.aot_compile_and_package(
+          exported, package_path=package_path, model_name=model_name
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="missing_manifest",
+          manifest=None,
+          expected_tpu=re.compile(
+              r"failed to read package file '.*tpu_manifest\.json'"
+          ),
+      ),
+      dict(
+          testcase_name="malformed_json",
+          manifest="{",
+          expected_tpu=re.compile(r"failed to parse package manifest: .*"),
+      ),
+      dict(
+          testcase_name="unsupported_schema_version",
+          manifest="""{"schema_version": 2}""",
+          expected_tpu="""failed to parse package manifest: expected schema_version 1, got 2""",
+      ),
+      dict(
+          testcase_name="missing_runtime_info_field",
+          manifest=_aot_manifest(runtime_info={}),
+          expected_tpu="""failed to parse package manifest: missing or non-integer field 'torchtpu_binary_version'""",
+      ),
+      dict(
+          testcase_name="constant_outside_weights",
+          manifest=_aot_manifest(
+              constants=[{
+                  "name": "weight",
+                  "original_fqn": "weight",
+                  "dtype": "float32",
+                  "shape": [4],
+                  "blob_offset": 0,
+                  "blob_nbytes": 16,
+              }],
+              weights_blob_size=8,
+          ),
+          expected_tpu="""failed to parse package manifest: constants must lie inside the weights""",
+      ),
+      dict(
+          testcase_name="constant_larger_than_int64",
+          manifest=_aot_manifest(
+              constants=[{
+                  "name": "weight",
+                  "original_fqn": "weight",
+                  "dtype": "float32",
+                  "shape": [4611686018427387904, 4],
+                  "blob_offset": 0,
+                  "blob_nbytes": 16,
+              }],
+              weights_blob_size=64,
+          ),
+          expected_tpu="""failed to parse package manifest: constants must lie inside the weights""",
+      ),
+      dict(
+          testcase_name="constant_of_another_size",
+          manifest=_aot_manifest(
+              constants=[{
+                  "name": "weight",
+                  "original_fqn": "weight",
+                  "dtype": "float32",
+                  "shape": [4],
+                  "blob_offset": 0,
+                  "blob_nbytes": 8,
+              }],
+              weights_blob_size=64,
+          ),
+          expected_tpu="""failed to parse package manifest: constants must lie inside the weights""",
+      ),
+      dict(
+          testcase_name="negative_dimension",
+          manifest=_aot_manifest(
+              constants=[{
+                  "name": "weight",
+                  "original_fqn": "weight",
+                  "dtype": "float32",
+                  "shape": [-1],
+                  "blob_offset": 0,
+                  "blob_nbytes": 0,
+              }],
+              weights_blob_size=64,
+          ),
+          expected_tpu="""failed to parse package manifest: tensor dimensions must be >= 0""",
+      ),
+      dict(
+          testcase_name="unrecognized_dtype",
+          manifest=_aot_manifest(
+              constants=[{
+                  "name": "weight",
+                  "original_fqn": "weight",
+                  "dtype": "f32",
+                  "shape": [4],
+                  "blob_offset": 0,
+                  "blob_nbytes": 16,
+              }],
+              weights_blob_size=64,
+          ),
+          expected_tpu="""failed to parse package manifest: expected a dtype, got 'f32'""",
+      ),
+      dict(
+          testcase_name="negative_weights_size",
+          manifest=_aot_manifest(weights_blob_size=-1),
+          expected_tpu="""failed to parse package manifest: field 'weights_blob_size' must be an integer >= 0""",
+      ),
+      dict(
+          testcase_name="compiled_for_another_runtime",
+          manifest=_aot_manifest(),
+          expected_tpu=re.compile(
+              r"the package was compiled for a different runtime:"
+              r" torchtpu_binary_version is '0' in the package and '\d+' in"
+              r" this runtime"
+          ),
+      ),
+  )
+  @et.why_tpu_only("The TPU AOTInductor runner has no GPU counterpart.")
+  def test_aot_runner_rejects_package(
+      self, manifest: str | None, expected_tpu: str | re.Pattern[str]
+  ):
+    package_dir = self.create_tempdir().full_path
+    model_dir = os.path.join(package_dir, "data", "aotinductor", "model")
+    os.makedirs(model_dir)
+    with open(os.path.join(model_dir, "model.wrapper.so"), "wb"):
+      pass
+    with open(os.path.join(model_dir, "model.wrapper_metadata.json"), "w") as f:
+      f.write('{"AOTI_DEVICE_KEY": "tpu"}')
+    if manifest is not None:
+      with open(os.path.join(model_dir, "tpu_manifest.json"), "w") as f:
+        f.write(manifest)
+
+    with et.assert_raises_message(RuntimeError, tpu=expected_tpu):
+      torch._inductor.aoti_load_package(package_dir)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="another_model",
+          fields=dict(model_name="other"),
+          expected_tpu="""expected the manifest of model 'model' to name executable 'model.pjrt' and weights '', got model 'other', executable 'model.pjrt' and weights ''""",
+      ),
+      dict(
+          testcase_name="another_executable",
+          fields=dict(executable_file="other.pjrt"),
+          expected_tpu="""expected the manifest of model 'model' to name executable 'model.pjrt' and weights '', got model 'model', executable 'other.pjrt' and weights ''""",
+      ),
+      dict(
+          testcase_name="weights_outside_package",
+          fields=dict(
+              constants=[{
+                  "name": "weight",
+                  "original_fqn": "weight",
+                  "dtype": "float32",
+                  "shape": [4],
+                  "blob_offset": 0,
+                  "blob_nbytes": 16,
+              }],
+              weights_blob_size=64,
+          ),
+          expected_tpu="""expected the manifest of model 'model' to name executable 'model.pjrt' and weights 'model_weights.blob', got model 'model', executable 'model.pjrt' and weights ''""",
+      ),
+  )
+  @et.why_tpu_only("The TPU AOTInductor runner has no GPU counterpart.")
+  def test_aot_runner_rejects_manifest_of_another_model(
+      self, fields: Mapping[str, Any], expected_tpu: str
+  ):
+    package_dir = self.create_tempdir().full_path
+    model_dir = os.path.join(package_dir, "data", "aotinductor", "model")
+    os.makedirs(model_dir)
+    with open(os.path.join(model_dir, "model.wrapper.so"), "wb"):
+      pass
+    with open(os.path.join(model_dir, "model.wrapper_metadata.json"), "w") as f:
+      f.write('{"AOTI_DEVICE_KEY": "tpu"}')
+    with open(os.path.join(model_dir, "tpu_manifest.json"), "w") as f:
+      f.write(
+          _aot_manifest(
+              runtime_info=dict(tpu_torch_compile.get_runtime_info()),
+              **fields,
+          )
+      )
+
+    with et.assert_raises_message(RuntimeError, tpu=expected_tpu):
+      torch._inductor.aoti_load_package(package_dir)
+
+  def _package_linear(self) -> str:
+    """Returns the path of a package of a linear layer with 3 inputs."""
+    package_path = os.path.join(self.create_tempdir().full_path, "model.pt2")
+    aot_package.aot_compile_and_package(
+        torch.export.export(
+            torch.nn.Linear(3, 3).to(et.device()),
+            (torch.zeros(3, device=et.device()),),
+        ),
+        package_path=package_path,
+    )
+    return package_path
+
+  def _unpack_linear(self, name: str) -> tuple[str, str]:
+    """Unpacks `_package_linear()`: returns its directory and file `name`."""
+    package_dir = self.create_tempdir().full_path
+    with zipfile.ZipFile(self._package_linear()) as package:
+      package.extractall(package_dir)
+    (path,) = glob.glob(os.path.join(package_dir, "**", name), recursive=True)
+    return package_dir, path
+
+  @et.why_tpu_only("The TPU AOTInductor runner has no GPU counterpart.")
+  def test_aot_runner_rejects_truncated_weights(self):
+    package_dir, weights_path = self._unpack_linear("model_weights.blob")
+    os.truncate(weights_path, 16)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r"expected package file '.*model_weights\.blob' to have at least"
+            r" 128 bytes, got 16 bytes"
+        ),
+    ):
+      torch._inductor.aoti_load_package(package_dir)
+
+  @et.why_tpu_only("The TPU AOTInductor runner has no GPU counterpart.")
+  def test_aot_runner_rejects_missing_weights(self):
+    package_dir, weights_path = self._unpack_linear("model_weights.blob")
+    os.remove(weights_path)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=re.compile(
+            r"expected package file '.*model_weights\.blob' to have at least"
+            r" 128 bytes, got no such file"
+        ),
+    ):
+      torch._inductor.aoti_load_package(package_dir)
 
 
 if __name__ == "__main__":

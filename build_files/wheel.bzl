@@ -18,6 +18,8 @@ WHEEL_PY_TARGETS = [
     # go/keep-sorted start
     "//src/torch_tpu",
     "//src/torch_tpu/_internal",
+    "//src/torch_tpu/_internal/aot:init",
+    "//src/torch_tpu/_internal/aot:package",
     "//src/torch_tpu/_internal/benchmarks",
     "//src/torch_tpu/_internal/compile/dynamic:init",
     "//src/torch_tpu/_internal/compile/dynamic:view_decomposition",

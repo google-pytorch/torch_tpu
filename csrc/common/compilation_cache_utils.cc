@@ -40,6 +40,7 @@
 #include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/fingerprint_utils.h"
+#include "csrc/common/libtpu_version.h"
 #include "csrc/common/tpu_subslice_utils.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "xla/pjrt/pjrt_abi_version.h"
@@ -158,6 +159,24 @@ FingerprintType GetTorchTpuBinaryFingerprint() {
     return fingerprint;
   }();
   return fingerprint;
+}
+
+absl::StatusOr<RuntimeInfo> CollectRuntimeInfo() {
+  PjrtBackend& backend = PjrtBackend::GetInstance();
+  TT_ASSIGN_OR_RETURN(xla::PjRtClient* const client, backend.GetClient());
+  TT_ASSIGN_OR_RETURN(std::string pjrt_version, GetPjRtVersion(*client));
+  TT_ASSIGN_OR_RETURN(PjRtDeviceAttributes device,
+                      backend.GetDeviceAttributes());
+  TT_ASSIGN_OR_RETURN(const int device_count, backend.GetGlobalDeviceCount());
+  return RuntimeInfo{
+      .torchtpu_binary_version = kTorchTpuBinaryVersion,
+      .pjrt_version = std::move(pjrt_version),
+      .libtpu_version = GetLibtpuVersionString().value_or(""),
+      .xla_flags = ExpandAndGetXlaFlagsEnvVarOnce().value_or(""),
+      .libtpu_init_args = ExpandAndGetLibtpuInitArgsEnvVarOnce().value_or(""),
+      .target_device_kind = std::move(device.device_kind),
+      .num_devices = device_count,
+  };
 }
 
 absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutable(
