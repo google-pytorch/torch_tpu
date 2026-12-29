@@ -314,6 +314,7 @@ class _PendingRequests:
       other ranks and not claimed by it.
     _latest_pending_part: Pending cluster part of the latest pending request.
       None after a pending cluster part is removed.
+    _complete_pending_parts: Pending cluster parts with no missing claims.
   """
 
   def __init__(self) -> None:
@@ -323,6 +324,12 @@ class _PendingRequests:
         collections.defaultdict(set)
     )
     self._latest_pending_part: _PendingClusterPart | None = None
+    self._complete_pending_parts: set[_PendingClusterPart] = set()
+
+  @property
+  def complete_pending_parts(self) -> Collection[_PendingClusterPart]:
+    """The pending cluster parts with no missing claims."""
+    return self._complete_pending_parts
 
   @property
   def latest_pending_part(self) -> _PendingClusterPart | None:
@@ -366,6 +373,8 @@ class _PendingRequests:
       pending_part.num_missing_claims -= 1
     pending_part.waiting_states |= states_waiting_for_request_rank
     self._latest_pending_part = pending_part
+    if pending_part.is_complete():
+      self._complete_pending_parts.add(pending_part)
 
   def _find_or_create_pending_part(
       self, request: _RequestWithProcessGroupClaims
@@ -424,6 +433,9 @@ class _PendingRequests:
 
     The requests of the smaller pending cluster part move to the larger one.
     """
+    # A complete part has no missing claims, so all its member ranks are already
+    # pending. `_join` never merges one, so `_complete_pending_parts` needs no
+    # update here.
     if first is second:
       return first
     moved, into = first, second
@@ -437,6 +449,7 @@ class _PendingRequests:
   def remove_pending_part(self, pending_part: _PendingClusterPart) -> None:
     """Undoes `add_request_and_claimant` for all requests of `pending_part`."""
     self._latest_pending_part = None
+    self._complete_pending_parts.discard(pending_part)
     is_pending_part_incomplete = not pending_part.is_complete()
     for request in pending_part.requests:
       del self._pending_part_of_rank[request.rank]
@@ -1059,10 +1072,16 @@ class CollectiveHandshakeConsensus:
       # Skip the call on the fast path when nothing is pending.
       if self._pending.pending_part_of_rank:
         responses.update(self._apply_mismatch_rule(request_with_claims))
-      responses.update(self._apply_rules())
+      responses.update(self._apply_rules(self._pending.complete_pending_parts))
     else:
       self._pending.add_request_and_claimant(request_with_claims)
-      responses = self._apply_rules()
+      # No rank got a response yet, so only `latest_pending_part` can newly
+      # satisfy R2 on the first pass.
+      latest = self._pending.latest_pending_part
+      latest_complete = (
+          (latest,) if latest is not None and latest.is_complete() else ()
+      )
+      responses = self._apply_rules(latest_complete)
     # Keeps the history from growing with every rejected request.
     self._rejections.forget_rejected_parts_without_lagging_ranks()
     return responses
@@ -1119,8 +1138,14 @@ class CollectiveHandshakeConsensus:
       )
     return _RequestWithProcessGroupClaims(request, process_group_claims)
 
-  def _apply_rules(self) -> dict[int, CollectiveHandshakeResponse]:
+  def _apply_rules(
+      self, agreement_candidates: Collection[_PendingClusterPart]
+  ) -> dict[int, CollectiveHandshakeResponse]:
     """Applies R2 and R3 to the pending requests until neither applies.
+
+    Args:
+      agreement_candidates: Complete pending cluster parts to test for R2 on the
+        first pass. Subsequent passes test all complete pending parts`.
 
     Returns:
       The responses to the requests that are no longer pending, by rank.
@@ -1135,13 +1160,16 @@ class CollectiveHandshakeConsensus:
       # responses in this iteration. R2 never applies to a pending cluster part
       # that R3 applies to.
       new_responses = (
-          self._apply_agreement_rule() or self._apply_deadlock_rule()
+          self._apply_agreement_rule(agreement_candidates)
+          or self._apply_deadlock_rule()
       )
       if not new_responses:
         # No rule applies in this iteration, so nothing changes before the
         # next `submit`.
         break
       responses.update(new_responses)
+      # Responses from this pass can settle earlier waiting complete parts.
+      agreement_candidates = self._pending.complete_pending_parts
     return responses
 
   def _apply_mismatch_rule(
@@ -1172,24 +1200,22 @@ class CollectiveHandshakeConsensus:
         responses[request.rank] = self._reject(request)
     return responses
 
-  def _apply_agreement_rule(self) -> dict[int, CollectiveHandshakeResponse]:
-    """Applies R2 Agreement to the pending cluster parts.
+  def _apply_agreement_rule(
+      self, candidates: Collection[_PendingClusterPart]
+  ) -> dict[int, CollectiveHandshakeResponse]:
+    """Applies R2 Agreement to the complete pending parts in `candidates`.
 
     Returns:
       The responses to the accepted requests, by rank.
     """
+    if not candidates:
+      return {}
     if self._rejections.all_ranks_are_settled():
-      # No pending cluster part was complete when the previous `submit`
-      # returned, so only `latest_pending_part` can be complete now; removing
-      # it clears `latest_pending_part` for subsequent `_apply_rules` passes.
-      latest = self._pending.latest_pending_part
-      if latest is None or not latest.is_complete():
-        return {}
-      in_agreement = [latest]
+      in_agreement = list(candidates)
     else:
       in_agreement = [
           pending_part
-          for pending_part in self._pending.pending_parts()
+          for pending_part in candidates
           if _agreement_rule_applies(pending_part, self._rejections)
       ]
     responses: dict[int, CollectiveHandshakeResponse] = {}
