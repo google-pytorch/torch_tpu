@@ -13,16 +13,20 @@
 # limitations under the License.
 
 from collections.abc import Callable
+import operator
 from typing import Any
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import torch
+from torch._dynamo import source as dynamo_source
 from torch._functorch._aot_autograd import descriptors as _aot_descriptors
 from torch._subclasses import fake_tensor as fake_tensor_mod
 from torch.fx.experimental import symbolic_shapes
 from torch_tpu._internal.compile import _backend
 from torch_tpu._internal.compile import compiler
+from torch_tpu._internal.utils import test_utils as utils
 from tests import seed_test_utils
 
 # CPU-only test hosts do not auto-register the TPU PrivateUse1 backend name.
@@ -130,6 +134,101 @@ class CompilerHelpersTest(seed_test_utils.RepeatableTest):
       _backend._mark_pinned_host_inputs(gm, fresh_fakes, pinned_descs)  # pylint: disable=protected-access
       self.assertTrue(compiler.is_pinned_host_tensor(fresh_fakes[0]))
       self.assertFalse(compiler.is_pinned_host_tensor(fresh_fakes[1]))
+
+
+class _UnrunnableArtifact(compiler.CompiledArtifact):
+
+  def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    raise AssertionError("The test only compiles.")
+
+  def __reduce__(self):
+    return (_UnrunnableArtifact, ())
+
+
+class TpuBackendTest(seed_test_utils.RepeatableTest):
+
+  def test_static_compile_keeps_int_inputs_concrete(self):
+    # An int input that sizes a buffer: `s // 8 * 8` rows, as for an
+    # all-gather over 8 ranks.
+    graph = torch.fx.Graph()
+    s = graph.placeholder("s")
+    x = graph.placeholder("x")
+    rows = graph.call_function(
+        operator.mul, (graph.call_function(operator.floordiv, (s, 8)), 8)
+    )
+    buf = graph.call_function(torch.zeros, ((rows, 16),), {"device": "tpu"})
+    graph.output((graph.call_function(torch.add, (buf, x)),))
+    gm = torch.fx.GraphModule({}, graph)
+    # A static compile for one size, from a FakeTensorMode with a ShapeEnv.
+    fake_mode = fake_tensor_mod.FakeTensorMode(
+        shape_env=symbolic_shapes.ShapeEnv()
+    )
+    with fake_mode:
+      x_fake = torch.empty((512, 16), device="tpu")
+    lowered = []
+
+    def lower(unused_self, graph_module, *unused_args, **unused_kwargs):
+      lowered.append(graph_module)
+      return _UnrunnableArtifact()
+
+    # Only the TPU lowering is replaced; it needs a TPU.
+    with (
+        mock.patch.object(
+            compiler.StaticCompiler,
+            "_compile",
+            autospec=True,
+            side_effect=lower,
+        ),
+        torch._guards.tracing(torch._guards.TracingContext(fake_mode)),  # pylint: disable=protected-access
+    ):
+      _backend.TpuBackend()(gm, [512, x_fake])
+
+    sizes = [
+        size
+        for graph_module in lowered
+        for node in graph_module.graph.nodes
+        if isinstance(val := node.meta.get("val"), torch.Tensor)
+        for size in val.shape
+    ]
+    self.assertNotEmpty(sizes)
+    self.assertEmpty([size for size in sizes if isinstance(size, torch.SymInt)])
+
+  def test_static_compile_with_int_and_traced_real_inputs(self):
+    # An int input next to a real tensor that the TracingContext holds a
+    # symbolic context for, as Dynamo does: aot_autograd must not re-fakify
+    # that tensor with static shapes.
+    graph = torch.fx.Graph()
+    s = graph.placeholder("s")
+    x = graph.placeholder("x")
+    rows = graph.call_function(
+        operator.mul, (graph.call_function(operator.floordiv, (s, 8)), 8)
+    )
+    buf = graph.call_function(torch.zeros, ((rows, 16),))
+    graph.output((graph.call_function(torch.add, (buf, x)),))
+    gm = torch.fx.GraphModule({}, graph)
+    fake_mode = fake_tensor_mod.FakeTensorMode(
+        shape_env=symbolic_shapes.ShapeEnv()
+    )
+    x_real = torch.randn(512, 16)
+    context = torch._guards.TracingContext(fake_mode)  # pylint: disable=protected-access
+    context.tensor_to_context[x_real] = symbolic_shapes.StatefulSymbolicContext(
+        dynamic_sizes=[symbolic_shapes.DimDynamic.STATIC] * 2,
+        constraint_sizes=[None] * 2,
+        tensor_source=dynamo_source.LocalSource("x"),
+    )
+    with torch._guards.tracing(context):  # pylint: disable=protected-access
+      compiled = _backend.TpuBackend()(gm, [512, x_real])
+    utils.assert_close(compiled(512, x_real)[0], x_real)
+
+  def test_dynamo_compile_of_real_inputs(self):
+    # Dynamo hands the backend real tensors and keeps a symbolic context for
+    # each in the TracingContext, so aot_autograd must not re-fakify them with
+    # static shapes.
+    model = torch.nn.Sequential(torch.nn.Linear(8, 16), torch.nn.GELU()).eval()
+    x = torch.randn(4, 8)
+    compiled = torch.compile(model, backend=_backend.TpuBackend())
+    with torch.inference_mode():
+      utils.assert_close(compiled(x), model(x))
 
 
 if __name__ == "__main__":

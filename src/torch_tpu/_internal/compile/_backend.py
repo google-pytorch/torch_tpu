@@ -1005,11 +1005,26 @@ class TpuBackend:
       raise ValueError(
           f"`bucket_size` must be a positive integer, got {bucket_size}"
       )
+    # Matches make_backend_compiler's choice of StaticCompiler.
+    is_static = not compiler.has_dynamic_symints(example_inputs)
     # DynamicCompiler artifacts are not pickleable yet, so only static
     # compilations can participate in AOTAutogradCache.
-    serializable = cast(
-        bool, options.get("serializable", True)
-    ) and not compiler.has_dynamic_symints(example_inputs)
+    serializable = cast(bool, options.get("serializable", True)) and is_static
+    # A static compile specializes on its int inputs anyway, but aot_autograd
+    # turns each into a SymInt unless ignore_shape_env is set, and sizes
+    # computed from it then stay symbolic in the graph StaticCompiler lowers.
+    # The flag also makes aot_autograd re-fakify real tensor inputs with static
+    # shapes, which clashes with the symbolic contexts Dynamo keeps for them,
+    # so it is only set when every tensor input is already fake.
+    keep_ints_concrete = (
+        is_static
+        and any(isinstance(x, int) for x in example_inputs)
+        and all(
+            isinstance(x, torch._subclasses.fake_tensor.FakeTensor)
+            for x in example_inputs
+            if isinstance(x, torch.Tensor)
+        )
+    )
 
     debug_callback = options.get("debug_callback", None)
     if debug_callback is not None and not callable(debug_callback):
@@ -1142,6 +1157,7 @@ class TpuBackend:
               partition_fn=min_cut_rematerialization_partition,
               decompositions=_TPU_DECOMPOSITIONS,  # pyrefly: ignore[bad-argument-type]
               keep_inference_input_mutations=False,
+              ignore_shape_env=keep_ints_concrete,
           )(graph_module, example_inputs)
 
       if input_indices:
