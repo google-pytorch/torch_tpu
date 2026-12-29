@@ -64,7 +64,6 @@ _LEGACY_RAW_RAISE_MAX_COUNTS: Mapping[str, int] = types.MappingProxyType({
     "_internal/compile/torch_tpu_compiled_executable.py": 2,
     "_internal/device/_device_module.py": 24,
     "_internal/device_utils/annotations.py": 1,
-    "_internal/distributed/device_mesh.py": 11,
     "_internal/distributed/distributed.py": 6,
     "_internal/distributed/handshake.py": 15,
     "_internal/distributed/handshake_consensus.py": 4,

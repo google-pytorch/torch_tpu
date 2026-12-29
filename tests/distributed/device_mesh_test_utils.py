@@ -15,16 +15,18 @@
 """Shared fixtures for the topology-aware device mesh tests.
 
 `topology_aware_mesh` reads the job layout off the PJRT devices and hands the
-gathered device table to the pure `_rank_mesh_from_infos`, so exercising a
-multi-slice layout only requires synthesizing that table. Both
-`device_mesh_test` and `device_mesh_errors_test` drive the function that way,
-which is why these helpers live here rather than in either test.
+gathered device table to `_rank_mesh_from_infos`, so exercising a multi-slice
+layout only requires synthesizing that table. `device_mesh_test` drives
+`_rank_mesh_from_infos` directly and `tpu_errors_test` injects the synthesized
+table through `_gather_global_device_info`, which is why these helpers live here
+rather than in either test.
 """
 
 # TODO(wan): revisit DECISION (b/568593385): the gloo fixture
 # (distributed_utils.gloo_run) is not used here. topology_aware_mesh's only
 # distributed step is the PJRT device gather, which gloo cannot serve, so the
-# tests drive the pure _rank_mesh_from_infos directly instead.
+# tests synthesize the device table instead (driving _rank_mesh_from_infos
+# directly or mocking _gather_global_device_info).
 
 from torch_tpu._internal.distributed import device_mesh
 

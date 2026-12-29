@@ -49,8 +49,8 @@ import yaml
 
 # The error tests to run in coverage mode, relative to the repository root.
 # They must be data dependencies of the target that runs them.
-# TODO(wan): Add *_cov versions of tests/distributed:device_mesh_errors_test and
-# tests/distributed:handshake_errors_test, and run them in error_coverage_test.
+# TODO(wan): Add a *_cov version of tests/distributed:handshake_errors_test and
+# run it in error_coverage_test.
 _COLLECTIVE_COV_TEST_BINARY = "tests/distributed/collective_errors_test_cov"
 _SINGLE_CHIP_COV_TEST_BINARIES = (
     # go/keep-sorted start
