@@ -21,6 +21,7 @@
 #include <optional>
 #include <vector>
 
+#include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -75,6 +76,14 @@ ExtractCustomLayoutIfDifferentFromDefault(const Shape& shape);
 // `rank` dimensions, reporting invalid configurations in PyTorch terms.
 absl::Status ValidateLayoutTilingAndElementSize(const xla::Layout& layout,
                                                 int64_t rank);
+
+// Returns whether `storage_offset` is zero and every element of a tensor with
+// the given layout maps to the same memory offset as in the standard contiguous
+// layout of `shape`, i.e. the strides differ at most along size-1 dimensions
+// (or `shape` has no elements).
+[[nodiscard]] bool IsPhysicallyContiguousLayout(at::IntArrayRef shape,
+                                                at::IntArrayRef stride,
+                                                int64_t storage_offset);
 
 }  // namespace torch_tpu
 

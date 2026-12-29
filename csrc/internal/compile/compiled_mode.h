@@ -298,6 +298,12 @@ absl::StatusOr<at::Tensor> MakeConstantTensor(const at::Tensor& cpu_tensor);
 absl::Status AssignConstantTensor(const at::Tensor& cpu_src_tensor,
                                   const at::Tensor& tpu_dst_tensor);
 
+// Returns a tensor with the values of `tensor`, and with `target_strides` and
+// `target_storage_offset` as its layout.
+[[nodiscard]] at::Tensor ForceStrides(const at::Tensor& tensor,
+                                      const Dimensions& target_strides,
+                                      int64_t target_storage_offset);
+
 }  // namespace torch_tpu
 
 #endif  // TORCH_TPU_CSRC_INTERNAL_COMPILE_COMPILED_MODE_H_

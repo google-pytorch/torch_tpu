@@ -23,7 +23,9 @@
 #include <utility>
 #include <vector>
 
+#include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
+#include "absl/algorithm/container.h"
 #include "absl/log/absl_log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -220,6 +222,25 @@ absl::Status ValidateLayoutTilingAndElementSize(const xla::Layout& layout,
       << "expected element_size_in_bits of the TpuLayout to be >= 0, got "
       << layout.element_size_in_bits();
   return absl::OkStatus();
+}
+
+bool IsPhysicallyContiguousLayout(const at::IntArrayRef shape,
+                                  const at::IntArrayRef stride,
+                                  const int64_t storage_offset) {
+  if (storage_offset != 0 || shape.size() != stride.size()) {
+    return false;
+  }
+  if (absl::c_linear_search(shape, 0)) {
+    return true;
+  }
+  int64_t expected_stride = 1;
+  for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
+    if (shape[i] > 1 && stride[i] != expected_stride) {
+      return false;
+    }
+    expected_stride *= std::max<int64_t>(shape[i], 1);
+  }
+  return true;
 }
 
 }  // namespace torch_tpu
