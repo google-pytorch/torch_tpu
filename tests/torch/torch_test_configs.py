@@ -844,8 +844,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_batchnorm_train_buffer_mutation",
             "test_batchnorm_train_with_backward",
             "test_channels_last_marked_input_roundtrips",
-            "test_dynamic_shapes_runs_across_sizes",
-            "test_dynamic_shapes_shared_shape_id",
         ],
     },
     "test_prims": {
