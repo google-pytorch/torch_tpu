@@ -111,7 +111,8 @@ jobs:
         run: |
           ./requirements/compile_lock.sh \
             --python-version "${PYTHON_VERSION}" \
-            --resolution highest
+            --resolution highest \
+            --upgrade
 
       # Run the full test suite on CPU with Bazel using unpinned dependencies.
       - name: Run Bazel Tests
