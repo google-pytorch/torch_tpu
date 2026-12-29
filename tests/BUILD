@@ -324,6 +324,21 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "aot_runner_test",
+    srcs = ["aot_runner_test.py"],
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        ":seed_test_utils",
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile:tpu_torch_compile",
+        "//src/torch_tpu/_internal/export",
+        "//src/torch_tpu/_internal/utils:test_utils",
+    ],
+)
+
+torch_tpu_py_test(
     name = "compilation_mode_test",
     srcs = ["compilation_mode_test.py"],
     deps = [
