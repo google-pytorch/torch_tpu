@@ -49,9 +49,11 @@
 #include "c10/core/ScalarType.h"
 #include "c10/core/Storage.h"
 #include "c10/util/Optional.h"
+#include "csrc/aot/manifest.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/compilation.h"
 #include "csrc/common/compilation_cache.h"
+#include "csrc/common/compilation_cache_utils.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/context_manager.h"
 #include "csrc/common/context_states.h"
@@ -1659,6 +1661,11 @@ py::bytes PySerializeExecutable(
   return py::bytes(serialized);
 }
 
+RuntimeInfo PyGetRuntimeInfo() {
+  TT_ASSIGN_OR_THROW(RuntimeInfo info, CollectRuntimeInfo());
+  return info;
+}
+
 absl::StatusOr<SharedLoadedExecutableWithMetadata> LoadSerializedExecutableImpl(
     xla::PjRtClient& client, const std::string_view data,
     const std::optional<std::vector<int32_t>>& subslice_origin) {
@@ -3229,6 +3236,35 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("serialize_executable", PySerializeExecutable,
         py::arg("executable").none(false),
         "Serializes a PjRtLoadedExecutable to bytes for caching.");
+  m.attr("AOT_MANIFEST_SCHEMA_VERSION") = kAotManifestSchemaVersion;
+  PyBindClass<RuntimeInfo>(
+      m, "RuntimeInfo",
+      "Runtime properties that a serialized TPU executable depends on.")
+      .def_readonly("torchtpu_binary_version",
+                    &RuntimeInfo::torchtpu_binary_version)
+      .def_readonly("pjrt_version", &RuntimeInfo::pjrt_version)
+      .def_readonly("libtpu_version", &RuntimeInfo::libtpu_version)
+      .def_readonly("xla_flags", &RuntimeInfo::xla_flags)
+      .def_readonly("libtpu_init_args", &RuntimeInfo::libtpu_init_args)
+      .def_readonly("target_device_kind", &RuntimeInfo::target_device_kind)
+      .def_readonly("num_devices", &RuntimeInfo::num_devices)
+      .def(
+          "__iter__",
+          [](const RuntimeInfo& info) {
+            return py::iter(py::make_tuple(
+                py::make_tuple("torchtpu_binary_version",
+                               info.torchtpu_binary_version),
+                py::make_tuple("pjrt_version", info.pjrt_version),
+                py::make_tuple("libtpu_version", info.libtpu_version),
+                py::make_tuple("xla_flags", info.xla_flags),
+                py::make_tuple("libtpu_init_args", info.libtpu_init_args),
+                py::make_tuple("target_device_kind", info.target_device_kind),
+                py::make_tuple("num_devices", info.num_devices)));
+          },
+          "Yields (name, value) pairs so `dict(info)` converts to a dict.");
+  m.def("get_runtime_info", PyGetRuntimeInfo,
+        "Returns the properties of this runtime that a serialized executable "
+        "depends on.");
   m.def("load_serialized_executable", PyLoadSerializedExecutable,
         py::arg("serialized_bytes"), py::arg("subslice_origin") = py::none(),
         "Loads a PjRtLoadedExecutable from serialized bytes. "
