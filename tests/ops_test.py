@@ -1637,13 +1637,6 @@ def _skip_logspace_sample(unused_variant: OpVariant, op_input: OpInput) -> bool:
 # TODO(wan): Fix these ops and make this empty.
 SYMBOLIC_SHAPES_KNOWN_FAILURES = {
     # go/keep-sorted start
-    "nn.functional.max_pool1d": "TorchTPU's max_pool pins the channel dim",
-    "nn.functional.max_pool2d": (
-        "TorchTPU's max_pool pins the channel and spatial dims"
-    ),
-    "nn.functional.max_pool3d": (
-        "TorchTPU's max_pool pins the channel and spatial dims"
-    ),
     # go/keep-sorted end
 }
 if test_utils.get_torch_version() < (2, 17, 0):

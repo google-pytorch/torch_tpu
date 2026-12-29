@@ -19,11 +19,14 @@
 
 #include <cstdint>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "c10/core/SymInt.h"
 #include "c10/util/ArrayRef.h"
+#include "c10/util/DimVector.h"
 #include "csrc/common/dimension_types.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -127,15 +130,26 @@ absl::Status ValidatePoolingParams(int64_t spatial_dim_count,
                                    at::IntArrayRef padding,
                                    at::IntArrayRef dilation);
 
+// Symbolic counterpart to `Dimensions`.
+using SymDimensions = c10::SymDimVector;
+
+// Resolves to `Dimensions` for `int64_t` and `SymDimensions` for `c10::SymInt`.
+template <typename T>
+  requires(std::is_same_v<T, int64_t> || std::is_same_v<T, c10::SymInt>)
+using IntOrSymDimensions =
+    std::conditional_t<std::is_same_v<T, int64_t>, Dimensions, SymDimensions>;
 // Calculates the output dimensions for N-dimensional pooling operations (max
 // pool, avg pool, etc.).
 //
 // Computes spatial dimensions (D, H, W) based on kernel_size, stride, padding,
 // dilation, and ceil_mode. Handles input shapes formatted as (N, C, ...) or (C,
-// ...). Returns an error status if input_size rank is insufficient for
-// spatial_dim_count.
-absl::StatusOr<Dimensions> GetPoolingOutputSize(
-    at::IntArrayRef input_size, at::IntArrayRef kernel_size,
+// ...). Preserves symbolic dimensions when `DimT` is `c10::SymInt` without
+// specializing them; returns an error status if `input_size` rank is
+// insufficient for `spatial_dim_count`.
+template <typename DimT = int64_t>
+  requires(std::is_same_v<DimT, int64_t> || std::is_same_v<DimT, c10::SymInt>)
+absl::StatusOr<IntOrSymDimensions<DimT>> GetPoolingOutputSize(
+    c10::ArrayRef<DimT> input_size, at::IntArrayRef kernel_size,
     at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation,
     bool ceil_mode, int64_t spatial_dim_count);
 

@@ -17,10 +17,12 @@
 #ifndef TORCH_TPU_CSRC_OPS_POOLING_MAX_POOL_ATEN_KERNELS_H_
 #define TORCH_TPU_CSRC_OPS_POOLING_MAX_POOL_ATEN_KERNELS_H_
 
+#include <cstdint>
 #include <tuple>
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
+#include "csrc/common/const_tensor.h"
 
 namespace torch_tpu {
 
@@ -122,6 +124,21 @@ at::Tensor& AtenMaxPool3dWithIndicesBackwardGradInput(
     at::IntArrayRef kernel_size, at::IntArrayRef stride,
     at::IntArrayRef padding, at::IntArrayRef dilation, bool ceil_mode,
     const at::Tensor& indices, at::Tensor& grad_input);
+
+// ============================================================================
+// Meta Kernels for tpu::_max_pool*d[_backward]
+// ============================================================================
+
+// Meta implementation for `tpu::_max_pool{1,2,3}d` that preserves symbolic
+// dimensions on FakeTensors.
+[[nodiscard]] at::Tensor MetaTpuMaxPoolNd(
+    const ConstTensor& self, at::IntArrayRef kernel_size,
+    at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation,
+    bool ceil_mode, int64_t spatial_dim_count);
+
+// Meta implementation for `tpu::_max_pool{1,2,3}d_backward` that preserves
+// symbolic dimensions on FakeTensors.
+[[nodiscard]] at::Tensor MetaTpuMaxPoolBackward(const ConstTensor& self);
 
 }  // namespace torch_tpu
 

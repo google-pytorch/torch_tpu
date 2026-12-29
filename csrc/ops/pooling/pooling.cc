@@ -22,12 +22,16 @@
 #include <limits>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "ATen/core/ATen_fwd.h"
 #include "absl/log/absl_check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "c10/core/SymInt.h"
+#include "c10/core/SymIntArrayRef.h"
+#include "c10/util/ArrayRef.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/ops/op_builder_utils.h"
@@ -339,22 +343,29 @@ ReduceWindowAttributes GetReduceWindowAttributes(
 
 namespace {
 
-int64_t GetSingleDim(const int64_t in, const int64_t i,
-                     at::IntArrayRef kernel_size, at::IntArrayRef stride,
-                     at::IntArrayRef padding, at::IntArrayRef dilation,
-                     const bool ceil_mode) {
+int64_t ClampMinOne(const int64_t value) { return std::max<int64_t>(value, 1); }
+
+c10::SymInt ClampMinOne(const c10::SymInt& value) {
+  return value.max(c10::SymInt(1));
+}
+
+template <typename DimT>
+DimT GetSingleDim(const DimT& in, const int64_t i,
+                  const at::IntArrayRef kernel_size,
+                  const at::IntArrayRef stride, const at::IntArrayRef padding,
+                  const at::IntArrayRef dilation, const bool ceil_mode) {
   const int64_t k = kernel_size.size() == 1 ? kernel_size[0] : kernel_size[i];
   const int64_t s =
       stride.empty() ? k : (stride.size() == 1 ? stride[0] : stride[i]);
   const int64_t p = padding.size() == 1 ? padding[0] : padding[i];
   const int64_t d = dilation.size() == 1 ? dilation[0] : dilation[i];
-  const int64_t numerator = in + 2 * p - d * (k - 1) - 1;
+  const DimT numerator = in + 2 * p - d * (k - 1) - 1;
 
   if (!ceil_mode) {
     return numerator / s + 1;
   }
 
-  const int64_t out = (numerator + s - 1) / s + 1;
+  const DimT out = (numerator + s - 1) / s + 1;
   if ((out - 1) * s >= in + p) {
     return out - 1;
   }
@@ -411,10 +422,13 @@ absl::Status ValidatePoolingParams(const int64_t spatial_dim_count,
   return absl::OkStatus();
 }
 
-absl::StatusOr<Dimensions> GetPoolingOutputSize(
-    at::IntArrayRef input_size, at::IntArrayRef kernel_size,
-    at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation,
-    const bool ceil_mode, const int64_t spatial_dim_count) {
+template <typename DimT>
+  requires(std::is_same_v<DimT, int64_t> || std::is_same_v<DimT, c10::SymInt>)
+absl::StatusOr<IntOrSymDimensions<DimT>> GetPoolingOutputSize(
+    const c10::ArrayRef<DimT> input_size, const at::IntArrayRef kernel_size,
+    const at::IntArrayRef stride, const at::IntArrayRef padding,
+    const at::IntArrayRef dilation, const bool ceil_mode,
+    const int64_t spatial_dim_count) {
   TT_RETURN_IF_ERROR(ValidatePoolingParams(spatial_dim_count, kernel_size,
                                            stride, padding, dilation));
   const int64_t dims_num = input_size.size();
@@ -429,18 +443,30 @@ absl::StatusOr<Dimensions> GetPoolingOutputSize(
   const int64_t spatial_start_index =
       (dims_num == spatial_dim_count + 2) ? 2 : 1;
 
-  Dimensions output_size(dims_num);
-  std::copy(input_size.begin(), input_size.begin() + spatial_start_index,
-            output_size.begin());
+  IntOrSymDimensions<DimT> output_size;
+  output_size.reserve(dims_num);
+  for (int64_t i = 0; i < spatial_start_index; ++i) {
+    output_size.push_back(input_size[i]);
+  }
 
   // Calculates Spatial Dims (D, H, W).
-  for (int i = 0; i < spatial_dim_count; ++i) {
-    const int64_t in = input_size[spatial_start_index + i];
-    const int64_t out =
+  for (int64_t i = 0; i < spatial_dim_count; ++i) {
+    const DimT& in = input_size[spatial_start_index + i];
+    const DimT out =
         GetSingleDim(in, i, kernel_size, stride, padding, dilation, ceil_mode);
-    output_size[spatial_start_index + i] = std::max<int64_t>(out, 1);
+    output_size.push_back(ClampMinOne(out));
   }
   return output_size;
 }
+
+template absl::StatusOr<Dimensions> GetPoolingOutputSize<int64_t>(
+    at::IntArrayRef input_size, at::IntArrayRef kernel_size,
+    at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation,
+    bool ceil_mode, int64_t spatial_dim_count);
+
+template absl::StatusOr<SymDimensions> GetPoolingOutputSize<c10::SymInt>(
+    c10::SymIntArrayRef input_size, at::IntArrayRef kernel_size,
+    at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation,
+    bool ceil_mode, int64_t spatial_dim_count);
 
 }  // namespace torch_tpu

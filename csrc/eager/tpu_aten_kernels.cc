@@ -198,7 +198,6 @@
 #include "csrc/ops/pooling/avg_pool_aten_kernels.h"
 #include "csrc/ops/pooling/max_pool_aten_kernels.h"
 #include "csrc/ops/pooling/max_unpool_aten_kernels.h"
-#include "csrc/ops/pooling/pooling.h"
 #include "csrc/ops/prelu/prelu_aten_kernels.h"
 #include "csrc/ops/prod/prod_aten_kernels.h"
 #include "csrc/ops/put/put_aten_kernels.h"
@@ -1691,52 +1690,49 @@ TORCH_LIBRARY_IMPL(tpu, Meta, m) {
       +[](const at::Tensor& self, at::IntArrayRef kernel_size,
           at::IntArrayRef stride, at::IntArrayRef padding,
           at::IntArrayRef dilation, bool ceil_mode) -> at::Tensor {
-        TT_ASSIGN_OR_THROW(
-            auto output_size,
-            GetPoolingOutputSize(self.sizes(), kernel_size, stride, padding,
-                                 dilation, ceil_mode, 1));
-        return at::empty(output_size, self.options());
+        return MetaTpuMaxPoolNd(self, kernel_size, stride, padding, dilation,
+                                ceil_mode, /*spatial_dim_count=*/1);
       });
   ImplInternal<OpName::kMaxPool1dBackward>(
       m,
-      +[](const at::Tensor& grad_output, const at::Tensor& self,
-          at::IntArrayRef kernel_size, at::IntArrayRef stride,
-          at::IntArrayRef padding, at::IntArrayRef dilation,
-          bool ceil_mode) { return at::empty(self.sizes(), self.options()); });
+      +[](const at::Tensor& /*grad_output*/, const at::Tensor& self,
+          at::IntArrayRef /*kernel_size*/, at::IntArrayRef /*stride*/,
+          at::IntArrayRef /*padding*/, at::IntArrayRef /*dilation*/,
+          bool /*ceil_mode*/) -> at::Tensor {
+        return MetaTpuMaxPoolBackward(self);
+      });
   ImplInternal<OpName::kMaxPool2d>(
       m,
       +[](const at::Tensor& self, at::IntArrayRef kernel_size,
           at::IntArrayRef stride, at::IntArrayRef padding,
           at::IntArrayRef dilation, bool ceil_mode) -> at::Tensor {
-        TT_ASSIGN_OR_THROW(
-            auto output_size,
-            GetPoolingOutputSize(self.sizes(), kernel_size, stride, padding,
-                                 dilation, ceil_mode, 2));
-        return at::empty(output_size, self.options());
+        return MetaTpuMaxPoolNd(self, kernel_size, stride, padding, dilation,
+                                ceil_mode, /*spatial_dim_count=*/2);
       });
   ImplInternal<OpName::kMaxPool2dBackward>(
       m,
-      +[](const at::Tensor& grad_output, const at::Tensor& self,
-          at::IntArrayRef kernel_size, at::IntArrayRef stride,
-          at::IntArrayRef padding, at::IntArrayRef dilation,
-          bool ceil_mode) { return at::empty(self.sizes(), self.options()); });
+      +[](const at::Tensor& /*grad_output*/, const at::Tensor& self,
+          at::IntArrayRef /*kernel_size*/, at::IntArrayRef /*stride*/,
+          at::IntArrayRef /*padding*/, at::IntArrayRef /*dilation*/,
+          bool /*ceil_mode*/) -> at::Tensor {
+        return MetaTpuMaxPoolBackward(self);
+      });
   ImplInternal<OpName::kMaxPool3d>(
       m,
       +[](const at::Tensor& self, at::IntArrayRef kernel_size,
           at::IntArrayRef stride, at::IntArrayRef padding,
           at::IntArrayRef dilation, bool ceil_mode) -> at::Tensor {
-        TT_ASSIGN_OR_THROW(
-            auto output_size,
-            GetPoolingOutputSize(self.sizes(), kernel_size, stride, padding,
-                                 dilation, ceil_mode, 3));
-        return at::empty(output_size, self.options());
+        return MetaTpuMaxPoolNd(self, kernel_size, stride, padding, dilation,
+                                ceil_mode, /*spatial_dim_count=*/3);
       });
   ImplInternal<OpName::kMaxPool3dBackward>(
       m,
-      +[](const at::Tensor& grad_output, const at::Tensor& self,
-          at::IntArrayRef kernel_size, at::IntArrayRef stride,
-          at::IntArrayRef padding, at::IntArrayRef dilation,
-          bool ceil_mode) { return at::empty(self.sizes(), self.options()); });
+      +[](const at::Tensor& /*grad_output*/, const at::Tensor& self,
+          at::IntArrayRef /*kernel_size*/, at::IntArrayRef /*stride*/,
+          at::IntArrayRef /*padding*/, at::IntArrayRef /*dilation*/,
+          bool /*ceil_mode*/) -> at::Tensor {
+        return MetaTpuMaxPoolBackward(self);
+      });
   ImplInternal<OpName::kSparseDenseMatmul>(
       m,
       +[](const at::Tensor& row_pointers, const at::Tensor& embedding_ids,

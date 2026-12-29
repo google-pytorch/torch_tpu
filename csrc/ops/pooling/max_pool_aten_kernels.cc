@@ -33,7 +33,10 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "c10/core/ScalarType.h"
+#include "c10/core/SymIntArrayRef.h"
+#include "c10/util/ArrayRef.h"
 #include "csrc/common/cache_key.h"
+#include "csrc/common/const_tensor.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
@@ -1118,6 +1121,26 @@ at::Tensor TpuMaxPool3dBackward(const at::Tensor& grad_output,
                 ceil_mode, spatial_dim_count, std::move(param_keys)));
         return MakeTensor(std::move(grad_buf));
       });
+}
+
+at::Tensor MetaTpuMaxPoolNd(const ConstTensor& self,
+                            const at::IntArrayRef kernel_size,
+                            const at::IntArrayRef stride,
+                            const at::IntArrayRef padding,
+                            const at::IntArrayRef dilation,
+                            const bool ceil_mode,
+                            const int64_t spatial_dim_count) {
+  TT_ASSIGN_OR_THROW(const c10::SymIntArrayRef input_sizes, self.sym_sizes());
+  TT_ASSIGN_OR_THROW(
+      const SymDimensions output_size,
+      GetPoolingOutputSize(input_sizes, kernel_size, stride, padding, dilation,
+                           ceil_mode, spatial_dim_count));
+  return at::empty_symint(output_size, self.options());
+}
+
+at::Tensor MetaTpuMaxPoolBackward(const ConstTensor& self) {
+  TT_ASSIGN_OR_THROW(const c10::SymIntArrayRef input_sizes, self.sym_sizes());
+  return at::empty_symint(input_sizes, self.options());
 }
 
 }  // namespace torch_tpu

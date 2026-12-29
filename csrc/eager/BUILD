@@ -815,7 +815,6 @@ torch_tpu_cc_library(
         "//csrc/experimental/precompiled_kernels:kernel_registration",  # buildcleaner: keep
         "//csrc/common:to_string",
         "//csrc/ops/has_compatible_shallow_copy_type:has_compatible_shallow_copy_type_aten_kernels",
-        "//csrc/ops/pooling",
         "//csrc/ops/repeat_interleave:repeat_interleave_aten_kernels",
         "//csrc/ops:assertion_aten_kernels",
         "//csrc/ops:binary_aten_kernels",
