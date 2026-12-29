@@ -15,11 +15,15 @@
 """Basic single TPU tests for TPU process group backend."""
 
 import datetime
+from unittest import mock
 
 from absl import logging
 from absl.testing import absltest
+from absl.testing import parameterized
 import portpicker
 import torch
+from torch_tpu._internal.compile import tpu_torch_compile
+from torch_tpu._internal.distributed import handshake
 from torch_tpu._internal.distributed import tpu_distributed
 from tests import seed_test_utils
 
@@ -63,6 +67,42 @@ class SingleTpuPGTest(seed_test_utils.MultiProcessRepeatableTest):
     )
     self.assertTrue(torch.distributed.is_initialized())
     self.assertEqual(torch.distributed.get_backend_config(), "tpu:tpu_dist")
+
+  @parameterized.parameters(
+      tpu_torch_compile.HandshakeStage.OFF,
+      tpu_torch_compile.HandshakeStage.COMPILE_STAGE,
+      tpu_torch_compile.HandshakeStage.DISPATCH_STAGE,
+  )
+  def test_init_pg_initializes_handshake(
+      self, stage: tpu_torch_compile.HandshakeStage
+  ) -> None:
+    self.addCleanup(handshake.Handshake._reset_instances)
+    # Each process reads the stage and port environment variables only once, so
+    # they cannot select new values for each case.
+    with (
+        mock.patch.object(
+            tpu_torch_compile,
+            "get_handshake_stage_env_var_once",
+            autospec=True,
+            return_value=stage,
+        ),
+        mock.patch.object(
+            handshake,
+            "_get_validated_port",
+            autospec=True,
+            return_value=portpicker.pick_unused_port(),
+        ),
+    ):
+      torch.distributed.init_process_group(
+          backend="tpu_dist",
+          init_method=f"tcp://localhost:{portpicker.pick_unused_port()}",
+          rank=0,
+          world_size=1,
+      )
+    self.assertEqual(
+        handshake._HandshakeServer._instance is not None,
+        stage != tpu_torch_compile.HandshakeStage.OFF,
+    )
 
   def test_manual_pg(self):
     """Test manual/explicit ProcessGroup creation."""
