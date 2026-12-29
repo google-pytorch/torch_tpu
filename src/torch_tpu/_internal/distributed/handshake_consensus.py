@@ -100,9 +100,22 @@ class _ProcessGroupState:
     """Pending cluster part currently claiming this group, or None."""
     return self._pending_part
 
+  @property
+  def max_num_decided(self) -> int:
+    """The largest number of decided collectives among the ranks."""
+    return self._max_num_decided
+
   def num_decided(self, rank: int) -> int:
     """Returns the number of collectives `rank` has a response for."""
     return self._num_decided[rank]
+
+  def is_behind(self, rank: int) -> bool:
+    """Returns whether `rank` is behind another member of the process group.
+
+    A rank is *behind* when at least one peer has already received a response
+    for a later collective on this process group.
+    """
+    return self._num_decided[rank] < self._max_num_decided
 
   def advance_rank(self, rank: int, end: int) -> None:
     """Records that `rank` has a response for the collectives before `end`."""
@@ -344,6 +357,10 @@ class _PendingRequests:
   def has_request_of(self, rank: int) -> bool:
     """Returns whether `rank` has a pending request."""
     return rank in self._pending_part_of_rank
+
+  def has_pending_requests(self) -> bool:
+    """Returns whether any rank has a pending request."""
+    return bool(self._pending_part_of_rank)
 
   def add_request_and_claimant(
       self, request: _RequestWithProcessGroupClaims
@@ -624,6 +641,12 @@ class _RejectionHistory:
     self._maybe_stale_previous_parts: dict[
         _RejectedClusterPart, set[_RejectedClusterPart]
     ] = {}
+    # Process groups where a rejection left at least one member behind, keyed by
+    # member rank. May include groups whose members later caught up until all
+    # rejected parts close.
+    self._maybe_stale_rejected_groups_of_rank: dict[
+        int, set[_ProcessGroupState]
+    ] = collections.defaultdict(set)
 
   def record_rejection(self, request: _RequestWithProcessGroupClaims) -> None:
     """Records that `request` was rejected.
@@ -647,9 +670,17 @@ class _RejectionHistory:
     else:
       rejected_part = _RejectedClusterPart()
       self._rejected_parts.add(rejected_part)
-    for process_group_claim in request.process_group_claims:
-      claim = process_group_claim.claim
-      rejected_part.add_claim(process_group_claim.state, claim.start, claim.end)
+    for state, claim in request.process_group_claims:
+      rejected_part.add_claim(state, claim.start, claim.end)
+      # Record groups where `claim.end` increases `max_num_decided`, because
+      # other members are now behind on them.
+      if (
+          claim.end <= state.max_num_decided
+          or state in self._maybe_stale_rejected_groups_of_rank[rank]
+      ):
+        continue
+      for member in state.process_group.ranks:
+        self._maybe_stale_rejected_groups_of_rank[member].add(state)
     if previous_part is not None:
       self._maybe_stale_previous_parts.setdefault(rejected_part, set()).add(
           previous_part
@@ -680,6 +711,13 @@ class _RejectionHistory:
     """Returns whether `rank` is settled."""
     rejected_part = self._last_rejected_part(rank)
     return rejected_part is None or not self._has_lagging_ranks(rejected_part)
+
+  def is_behind_any_rejection(self, rank: int) -> bool:
+    """Returns whether `rank` is behind on any group with an open rejection."""
+    states = self._maybe_stale_rejected_groups_of_rank.get(rank)
+    if not states:
+      return False
+    return any(state.is_behind(rank) for state in states)
 
   def all_ranks_are_settled(self) -> bool:
     """Returns True only if every rank is settled."""
@@ -729,6 +767,7 @@ class _RejectionHistory:
     if not self._rejected_parts:
       self._maybe_stale_last_rejected_part_per_rank.clear()
       self._absorbed_into.clear()
+      self._maybe_stale_rejected_groups_of_rank.clear()
 
   def _find_active_part(
       self, part: _RejectedClusterPart
@@ -910,12 +949,13 @@ def _awaited_pending_parts_via_lagging_ranks(
   return awaited_pending_parts
 
 
-def _settled_wait_predecessors(
+def _missing_claim_wait_predecessors(
     pending: _PendingRequests,
 ) -> Mapping[_PendingClusterPart, Collection[_PendingClusterPart]]:
   """Returns reversed wait-for edges reachable from `latest_pending_part`.
 
-  When every rank is settled, waits come only from missing claims (R3 point 1).
+  When no pending rank is behind on any process group, waits between pending
+  cluster parts come only from missing claims (R3 point 1).
 
   Returns `{}` if there is no cycle.
   """
@@ -943,11 +983,11 @@ def _settled_wait_predecessors(
   return predecessors
 
 
-def _unsettled_wait_predecessors(
+def _full_wait_predecessors(
     pending: _PendingRequests,
     rejections: _RejectionHistory,
 ) -> Mapping[_PendingClusterPart, Collection[_PendingClusterPart]]:
-  """Returns the full reversed wait-for graph when some ranks are unsettled."""
+  """Returns the full reversed wait-for graph including lagging-rank edges."""
   pending_part_of_rank = pending.pending_part_of_rank
   # Direct missing-claim wait edges from R3 point 1.
   predecessors = {
@@ -976,6 +1016,7 @@ def _unsettled_wait_predecessors(
 def _deadlock_rule_applies_to(
     pending: _PendingRequests,
     rejections: _RejectionHistory,
+    has_pending_rank_behind: bool,
 ) -> Collection[_PendingClusterPart]:
   """Returns the pending cluster parts that R3 Deadlock applies to.
 
@@ -996,11 +1037,17 @@ def _deadlock_rule_applies_to(
   A pending cluster part is *deadlocked* if it waits for itself, directly or
   through other pending cluster parts. R2 can never apply to a deadlocked
   pending cluster part, so we need this rule.
+
+  Args:
+    pending: The pending requests and the pending cluster parts they form.
+    rejections: The history of the rejected requests.
+    has_pending_rank_behind: Whether any pending rank is behind on some process
+      group.
   """
-  if rejections.all_ranks_are_settled():
-    predecessors = _settled_wait_predecessors(pending)
+  if has_pending_rank_behind:
+    predecessors = _full_wait_predecessors(pending, rejections)
   else:
-    predecessors = _unsettled_wait_predecessors(pending, rejections)
+    predecessors = _missing_claim_wait_predecessors(pending)
   return _nodes_on_cycles(predecessors)
 
 
@@ -1034,6 +1081,7 @@ class CollectiveHandshakeConsensus:
     self._states: dict[ProcessGroupId, _ProcessGroupState] = {}
     self._pending = _PendingRequests()
     self._rejections = _RejectionHistory()
+    self._pending_ranks_behind_on_some_group: set[int] = set()
 
   def submit(
       self, request: CollectiveHandshakeRequest
@@ -1075,6 +1123,8 @@ class CollectiveHandshakeConsensus:
       responses.update(self._apply_rules(self._pending.complete_pending_parts))
     else:
       self._pending.add_request_and_claimant(request_with_claims)
+      if self._rejections.is_behind_any_rejection(request.rank):
+        self._pending_ranks_behind_on_some_group.add(request.rank)
       # No rank got a response yet, so only `latest_pending_part` can newly
       # satisfy R2 on the first pass.
       latest = self._pending.latest_pending_part
@@ -1231,7 +1281,11 @@ class CollectiveHandshakeConsensus:
     Returns:
       The responses to the rejected requests, by rank.
     """
-    deadlocked = _deadlock_rule_applies_to(self._pending, self._rejections)
+    deadlocked = _deadlock_rule_applies_to(
+        self._pending,
+        self._rejections,
+        has_pending_rank_behind=bool(self._pending_ranks_behind_on_some_group),
+    )
     responses: dict[int, CollectiveHandshakeResponse] = {}
     for pending_part in deadlocked:
       self._pending.remove_pending_part(pending_part)
@@ -1243,13 +1297,32 @@ class CollectiveHandshakeConsensus:
       self, request: _RequestWithProcessGroupClaims
   ) -> CollectiveHandshakeResponse:
     """Accepts `request` and returns its response."""
+    self._pending_ranks_behind_on_some_group.discard(request.rank)
     request.advance_rank()
     return _ACCEPTED_RESPONSE
+
+  def _mark_pending_members_behind(
+      self, request: _RequestWithProcessGroupClaims
+  ) -> None:
+    """Marks pending group members that fall behind when `request` rejects."""
+    if not self._pending.has_pending_requests():
+      return
+    for state, claim in request.process_group_claims:
+      if claim.end <= state.max_num_decided:
+        continue
+      for rank in state.process_group.ranks:
+        if self._pending.has_request_of(rank):
+          self._pending_ranks_behind_on_some_group.add(rank)
 
   def _reject(
       self, request: _RequestWithProcessGroupClaims
   ) -> CollectiveHandshakeResponse:
     """Rejects `request` and returns its response."""
+    self._pending_ranks_behind_on_some_group.discard(request.rank)
     self._rejections.record_rejection(request)
+    # Must run before `advance_rank()` so we can compare `claim.end` against
+    # the previous `max_num_decided`. Only groups where `max_num_decided`
+    # increases can make a pending member newly behind.
+    self._mark_pending_members_behind(request)
     request.advance_rank()
     return _REJECTED_RESPONSE

@@ -631,6 +631,78 @@ class RejectedProgramsTest(_ConsensusTestCase):
         {4: True, 6: False, 7: True},
     )
 
+  def test_pending_ranks_behind_stays_empty_for_unrelated_and_ahead_ranks(
+      self,
+  ) -> None:
+    group_0_1_2 = ProcessGroupId([0, 1, 2])
+    group_3_4 = ProcessGroupId([3, 4])
+    group_2_5 = ProcessGroupId([2, 5])
+
+    # Ranks 0 and 1 mismatch on `group_0_1_2`, leaving rank 2 behind.
+    self.assertEmpty(self.submit(0, {group_0_1_2: _Claim(0, 1, "a")}))
+    self.assertEqual(
+        self.submit(1, {group_0_1_2: _Claim(0, 1, "b")}), {0: False, 1: False}
+    )
+    # Unrelated pending ranks and fast ranks in Round 2 are not behind.
+    self.assertEmpty(self.submit(3, {group_3_4: _Claim(0, 1, "c")}))
+    self.assertEmpty(self.submit(0, {group_0_1_2: _Claim(1, 2, "r2")}))
+    self.assertEmpty(self.submit(1, {group_0_1_2: _Claim(1, 2, "r2")}))
+    self.assertEmpty(
+        self.consensus._pending_ranks_behind_on_some_group  # pylint: disable=protected-access
+    )
+
+    # Once behind rank 2 becomes pending on another group, it is tracked until
+    # it leaves pending.
+    self.assertEmpty(self.submit(2, {group_2_5: _Claim(0, 1, "d")}))
+    self.assertCountEqual(
+        self.consensus._pending_ranks_behind_on_some_group,  # pylint: disable=protected-access
+        [2],
+    )
+    self.assertEqual(
+        self.submit(5, {group_2_5: _Claim(0, 1, "d")}), {2: True, 5: True}
+    )
+    self.assertEmpty(
+        self.consensus._pending_ranks_behind_on_some_group  # pylint: disable=protected-access
+    )
+
+  def test_later_rejection_marks_already_pending_member_behind(self) -> None:
+    group_0_2 = ProcessGroupId([0, 2])
+    group_0_1 = ProcessGroupId([0, 1])
+    group_2_3 = ProcessGroupId([2, 3])
+
+    # First rejection settles ranks 0 and 2 on `group_0_2` at 1.
+    self.assertEmpty(self.submit(0, {group_0_2: _Claim(0, 1, "r1_a")}))
+    self.assertEqual(
+        self.submit(2, {group_0_2: _Claim(0, 1, "r1_b")}), {0: False, 2: False}
+    )
+    self.assertEmpty(self.submit(2, {group_2_3: _Claim(0, 1, "p2")}))
+    self.assertEmpty(self.submit(1, {group_0_1: _Claim(0, 1, "p1")}))
+    self.assertEmpty(
+        self.consensus._pending_ranks_behind_on_some_group  # pylint: disable=protected-access
+    )
+
+    # Second rejection on `group_0_2` advances rank 0 past pending rank 2.
+    self.assertEqual(
+        self.submit(
+            0,
+            {
+                group_0_1: _Claim(0, 1, "mismatch"),
+                group_0_2: _Claim(1, 2, "mismatch"),
+            },
+        ),
+        {0: False, 1: False},
+    )
+    self.assertCountEqual(
+        self.consensus._pending_ranks_behind_on_some_group,  # pylint: disable=protected-access
+        [2],
+    )
+    self.assertEqual(
+        self.submit(3, {group_2_3: _Claim(0, 1, "p2")}), {2: True, 3: True}
+    )
+    self.assertEmpty(
+        self.consensus._pending_ranks_behind_on_some_group  # pylint: disable=protected-access
+    )
+
 
 class ContractViolationsTest(seed_test_utils.RepeatableTest):
   """Requests that do not continue where the previous ones of the rank ended.
@@ -849,6 +921,29 @@ class ProcessGroupStateTest(seed_test_utils.RepeatableTest):
     self.assertFalse(self.state.has_rank_without_response_before(3))
     self.assertTrue(self.state.has_rank_without_response_before(4))
 
+  def test_max_num_decided_tracks_highest_response(self) -> None:
+    self.assertEqual(self.state.max_num_decided, 0)
+
+    self.state.advance_rank(1, 2)
+    self.assertEqual(self.state.max_num_decided, 2)
+
+    self.state.advance_rank(0, 1)
+    self.assertEqual(self.state.max_num_decided, 2)
+
+    self.state.advance_rank(0, 4)
+    self.assertEqual(self.state.max_num_decided, 4)
+
+  def test_is_behind_tracks_gap_below_max_num_decided(self) -> None:
+    self.assertFalse(self.state.is_behind(0))
+    self.assertFalse(self.state.is_behind(1))
+
+    self.state.advance_rank(1, 2)
+    self.assertTrue(self.state.is_behind(0))
+    self.assertFalse(self.state.is_behind(1))
+
+    self.state.advance_rank(0, 2)
+    self.assertFalse(self.state.is_behind(0))
+
 
 class PendingRequestsTest(seed_test_utils.RepeatableTest):
   """Tests for the pending cluster parts that the pending requests form."""
@@ -953,6 +1048,48 @@ class PendingRequestsTest(seed_test_utils.RepeatableTest):
     self.pending.remove_pending_part(complete_part)
     self.assertEmpty(self.pending.complete_pending_parts)
 
+  def test_has_pending_requests_tracks_nonempty_state(self) -> None:
+    self.assertFalse(self.pending.has_pending_requests())
+
+    self.add_request(0, [self.group_0_1])
+    self.add_request(2, [self.group_1_2])
+    self.assertTrue(self.pending.has_pending_requests())
+
+    self.pending.remove_pending_part(self.pending.pending_part_of_rank[0])
+    self.assertTrue(self.pending.has_pending_requests())
+
+    self.pending.remove_pending_part(self.pending.pending_part_of_rank[2])
+    self.assertFalse(self.pending.has_pending_requests())
+
+  def test_deadlock_rule_skips_rejection_edges_unless_pending_rank_behind(
+      self,
+  ) -> None:
+    # Rank 1 is rejected on `group_0_1` (leaving rank 0 lagging). Rank 0 pends
+    # on `group_0_1_2`, waiting for rank 1, which waits for lagging rank 0.
+    group_0_1_2 = _ProcessGroupState(ProcessGroupId([0, 1, 2]))
+    history = _RejectionHistory()
+    claim = _Claim(0, 1, "a")
+    history.record_rejection(
+        _RequestWithProcessGroupClaims(
+            _request(1, {self.group_0_1.process_group: claim}),
+            [_ProcessGroupClaim(self.group_0_1, claim)],
+        )
+    )
+    self.group_0_1.advance_rank(1, 1)
+    self.add_request(0, [group_0_1_2])
+
+    self.assertEmpty(
+        _deadlock_rule_applies_to(
+            self.pending, history, has_pending_rank_behind=False
+        )
+    )
+    self.assertCountEqual(
+        _deadlock_rule_applies_to(
+            self.pending, history, has_pending_rank_behind=True
+        ),
+        [self.pending.pending_part_of_rank[0]],
+    )
+
   def test_removed_pending_part_leaves_no_request_and_no_claimant(self) -> None:
     self.add_request(0, [self.group_0_1])
     self.add_request(2, [self.group_1_2])
@@ -994,8 +1131,10 @@ class PendingRequestsTest(seed_test_utils.RepeatableTest):
     self.assertIs(self.pending.pending_part_of_rank[1], existing_part)
 
   def deadlocked_parts(self) -> Collection[_PendingClusterPart]:
-    """Returns pending parts flagged by R3 when all ranks are settled."""
-    return _deadlock_rule_applies_to(self.pending, _RejectionHistory())
+    """Returns pending parts flagged by R3 when no pending rank is behind."""
+    return _deadlock_rule_applies_to(
+        self.pending, _RejectionHistory(), has_pending_rank_behind=False
+    )
 
   def test_settled_deadlock_when_join_closes_cycle(self) -> None:
     group_0_2 = _ProcessGroupState(ProcessGroupId([0, 2]))
@@ -1375,6 +1514,28 @@ class RejectionHistoryTest(seed_test_utils.RepeatableTest):
 
     state.advance_rank(2, 1)
     self.assertTrue(history.is_settled(0))
+
+  def test_is_behind_any_rejection_tracks_and_clears_when_settled(
+      self,
+  ) -> None:
+    history = _RejectionHistory()
+    state = _ProcessGroupState(ProcessGroupId([0, 1]))
+    self.assertFalse(history.is_behind_any_rejection(1))
+    self.assertFalse(history.is_behind_any_rejection(2))
+
+    self.reject(history, state, rank=0, start=0, end=1)
+    self.assertFalse(history.is_behind_any_rejection(0))
+    self.assertTrue(history.is_behind_any_rejection(1))
+    self.assertFalse(history.is_behind_any_rejection(2))
+
+    self.reject(history, state, rank=1, start=0, end=1)
+    self.assertFalse(history.is_behind_any_rejection(1))
+    history.forget_rejected_parts_without_lagging_ranks()
+    self.assertTrue(history.all_ranks_are_settled())
+    self.assertEmpty(
+        history._maybe_stale_rejected_groups_of_rank  # pylint: disable=protected-access
+    )
+    self.assertFalse(history.is_behind_any_rejection(1))
 
   def test_overlapping_rejections_form_one_rejected_part(self) -> None:
     history = _RejectionHistory()
