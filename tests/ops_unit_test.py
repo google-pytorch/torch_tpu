@@ -10756,6 +10756,15 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         self.assertTrue(torch.all(q_rate > 0).item())
         self.assertFalse(torch.signbit(q_rate).any().item())
 
+    if dtype == torch.float32:
+      # Verify large finite rates whose quotients fall below f32 normal min
+      # (2^-126) are clamped to float::min() rather than flushing to 0.0 on TPU.
+      q_rate = torch.empty(
+          100_000, device=tpu_device, dtype=dtype
+      ).exponential_(1e35)
+      self.assertTrue(torch.all(q_rate > 0).item())
+      self.assertFalse(torch.signbit(q_rate).any().item())
+
     # lambd = inf must still produce 0.0 (upstream PyTorch contract).
     q_inf = torch.empty(16, device=tpu_device, dtype=dtype).exponential_(
         float("inf")
@@ -10807,6 +10816,31 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     res = t.exponential_(1.0)
     self.assertEqual(res.shape, (0,))
     self.assertEqual(res.dtype, dtype)
+
+  @parameterized.named_parameters(
+      ("float32", torch.float32),
+      ("bfloat16", torch.bfloat16),
+  )
+  def test_exponential_tails(self, dtype: torch.dtype) -> None:
+    """Verifies both tails of exponential_ resolve past fp32's 2^-23 grid."""
+    gen = torch.Generator(device="tpu").manual_seed(0)
+    n_small = 0
+    q_min = float("inf")
+    q_max = 0.0
+    for _ in range(16):
+      q = torch.empty(2**24, device="tpu", dtype=dtype).exponential_(
+          generator=gen
+      )
+      n_small += int((q <= 5.4e-8).sum().item())
+      q_min = min(q_min, q.min().item())
+      q_max = max(q_max, q.max().item())
+    # Over 2^28 draws: E[n_small] ~= 14.5, and P(q_max <= 16.7) ~= 3.3e-7.
+    # 16.7 > -ln(2^-24) ~= 16.6355, verifying the upper tail beats a 24-bit grid.
+    self.assertGreater(n_small, 2)
+    self.assertLess(n_small, 50)
+    self.assertGreaterEqual(q_min, 2**-33)
+    self.assertGreater(q_max, 16.7)
+    self.assertLess(q_max, 23.0)
 
   def test_random_distribution(self):
     for dtype in [
