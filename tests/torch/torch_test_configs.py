@@ -325,10 +325,7 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
     },
     "nn/test_embedding": {
         "TestEmbeddingNNDeviceType": [
-            "test_EmbeddingBag_empty_per_sample_weights_and_offsets",
             "test_EmbeddingBag_per_sample_weights_and_new_offsets",
-            "test_EmbeddingBag_per_sample_weights_and_no_offsets",
-            "test_EmbeddingBag_per_sample_weights_and_offsets",
             "test_embedding_backward_atomic_accumulate_kernel",
             "test_embedding_bag_device",
             "test_embedding_bag_out_of_bounds_idx",
