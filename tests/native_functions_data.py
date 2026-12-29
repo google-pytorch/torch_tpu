@@ -221,7 +221,6 @@ UNREGISTERED_OPS = frozenset([
     'igamma.out',
     'igammac.out',
     'int_repr',
-    'is_set_to',
     'kthvalue.values',
     'linalg_eig',
     'linalg_eig.out',

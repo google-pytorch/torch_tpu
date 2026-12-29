@@ -110,6 +110,24 @@ class SetTest(seed_test_utils.RepeatableTest):
         stride=source.stride(),
     )
     utils.assert_close(tensor.to('cpu'), source.to('cpu'))
+    self.assertTrue(tensor.is_set_to(source))
+
+  def test_is_set_to(self):
+    """Covers TPU-specific is_set_to cases beyond upstream test_is_set_to."""
+    # Eager COW clones share device buffers via distinct StorageImpls.
+    base = torch.arange(16, dtype=torch.float32, device='tpu').reshape(4, 4)
+    self.assertFalse(base.is_set_to(base.clone()))
+
+    # Upstream test_torch.test_is_set_to omits device=device on empty tensors.
+    empty_a = torch.tensor([], device='tpu')
+    empty_b = torch.tensor([], device='tpu')
+    self.assertTrue(empty_a.is_set_to(empty_a))
+    self.assertFalse(empty_a.is_set_to(empty_b))
+
+    # Cross-device comparison returns False in both orders without raising.
+    cpu = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    self.assertFalse(base.is_set_to(cpu))
+    self.assertFalse(cpu.is_set_to(base))
 
 
 if __name__ == '__main__':

@@ -38,6 +38,7 @@
 #include "ATen/ops/empty.h"
 #include "ATen/ops/empty_like.h"
 #include "ATen/ops/empty_strided.h"
+#include "ATen/ops/is_set_to_native.h"
 #include "ATen/ops/result_type.h"
 #include "absl/log/absl_log.h"
 #include "absl/log/log.h"
@@ -830,6 +831,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kIsNan>(m, AtenIsNan);
   ImplStable<OpName::kIsNegInfOut>(m, AtenIsNegInfOut);
   ImplStable<OpName::kIsPosInfOut>(m, AtenIsPosInfOut);
+  ImplStable<OpName::kIsSetTo>(m, at::native::is_set_to);
   ImplStable<OpName::kJaggedToPaddedDenseForward>(
       m, AtenJaggedToPaddedDenseForward);
   ImplStable<OpName::kLcmOut>(m, AtenLcmOut);

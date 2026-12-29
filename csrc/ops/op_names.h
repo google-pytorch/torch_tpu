@@ -507,6 +507,7 @@ enum class OpName {
   kIsNan,
   kIsNegInfOut,
   kIsPosInfOut,
+  kIsSetTo,
   kJaggedToPaddedDenseForward,
   kLayerNorm,
   kLcmOut,
@@ -1918,6 +1919,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "isneginf.out";
     case OpName::kIsPosInfOut:
       return "isposinf.out";
+    case OpName::kIsSetTo:
+      return "is_set_to";
     case OpName::kJaggedToPaddedDenseForward:
       return "_jagged_to_padded_dense_forward";
     case OpName::kLayerNorm:

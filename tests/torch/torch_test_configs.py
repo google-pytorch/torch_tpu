@@ -961,7 +961,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_index_fill_mem_overlap": "*",
             "test_index_put_mem_overlap": "*",
             "test_invalid_shapes_grid_sampler": "*",
-            "test_is_set_to": "*",
             "test_item": {"dtypes": [torch.complex32]},
             "test_log_normal": "*",
             "test_logcumsumexp": "*",
