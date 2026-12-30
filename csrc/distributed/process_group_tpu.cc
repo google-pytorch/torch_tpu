@@ -2640,18 +2640,8 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::allgather(
                                                   input_tensor.scalar_type()));
         const std::vector<mlir::ElementType> output_dtypes(group_size,
                                                            output_dtype);
-        // When all-gathering scalars, StableHLO will return a list of shape [1]
-        // MlirOps/PjRtBuffers.
-        int64_t scalar_size[1] = {1};
-        std::vector<absl::Span<const int64_t>> output_dims;
-        output_dims.reserve(group_size);
-        for (const auto& output_tensor : output_tensor_list) {
-          if (output_tensor.dim() == 0) {
-            output_dims.push_back(scalar_size);
-          } else {
-            output_dims.push_back(output_tensor.sizes());
-          }
-        }
+        const std::vector<absl::Span<const int64_t>> output_dims(
+            group_size, input_tensor.sizes());
 
         TT_ASSIGN_OR_THROW(
             auto result_buffers,
@@ -3044,27 +3034,26 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupTpu::_reduce_scatter_base(
 
         auto& maybe_materialized_input_concat_tensor = input_concat;
 
-        auto op_builder = [reduce_op = opts.reduceOp,
-                           subgroups = replica_groups_](mlir::MlirOp input) {
-          return BuildDistributedReduceScatterShlo(input, reduce_op, subgroups);
+        const bool is_scalar_output = output.dim() == 0;
+        auto op_builder =
+            [reduce_op = opts.reduceOp, subgroups = replica_groups_,
+             is_scalar_output](
+                mlir::MlirOp input) -> absl::StatusOr<mlir::MlirOp> {
+          TT_ASSIGN_OR_RETURN(
+              mlir::MlirOp result,
+              BuildDistributedReduceScatterShlo(input, reduce_op, subgroups));
+          return is_scalar_output ? mlir::stablehlo::Reshape(result, {})
+                                  : result;
         };
 
         TT_ASSIGN_OR_THROW(auto out_dtype,
                            ConvertTo<mlir::ElementType>(output.scalar_type()));
-        // Calculate the output shape by splitting on dim=0 (our scatter
-        // dimension).
-        Dimensions out_dims =
-            CopyIntVector(maybe_materialized_input_concat_tensor.sizes());
-        size_t group_size = replica_groups_[0].size();
-        ABSL_CHECK_EQ(out_dims[0] % group_size, 0);  // CRASH_OK
-        out_dims[0] /= group_size;
-
         TT_ASSIGN_OR_THROW(
             auto result_buffer,
             DispatchOp<1>(std::move(op_builder),
                           maybe_materialized_input_concat_tensor,
                           {.out_dtype = out_dtype,
-                           .out_dims = std::move(out_dims),
+                           .out_dims = output.sizes(),
                            .op_param_cache_keys = std::move(param_keys),
                            .split_mode = GetCollectiveSplitMode(),
                            .device_assignment = device_assignment()}));

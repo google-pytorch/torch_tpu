@@ -1507,6 +1507,73 @@ class CollectiveOpsTest(continuous_test_utils.TpuMultiProcContinuousTest):
   def test_reduce_scatter_tensor_avg(self) -> None:
     _run_reduce_scatter_tensor_avg()
 
+  def test_all_gather_scalar_view_output(self) -> None:
+    output_buffer = torch.zeros(
+        self.world_size, dtype=torch.float32, device="tpu"
+    )
+    input_tensor = torch.tensor(
+        float(self.rank), dtype=torch.float32, device="tpu"
+    )
+    dist.all_gather(
+        [output_buffer[i] for i in range(self.world_size)], input_tensor
+    )
+    utils.assert_close(
+        output_buffer.cpu(), torch.arange(self.world_size, dtype=torch.float32)
+    )
+
+  def test_gather_scalar_view_output(self) -> None:
+    output_buffer = torch.zeros(
+        self.world_size, dtype=torch.float32, device="tpu"
+    )
+    gather_list = None
+    if self.rank == 0:
+      gather_list = [output_buffer[i] for i in range(self.world_size)]
+    input_tensor = torch.tensor(
+        float(self.rank), dtype=torch.float32, device="tpu"
+    )
+    dist.gather(input_tensor, gather_list=gather_list, dst=0)
+    if self.rank == 0:
+      utils.assert_close(
+          output_buffer.cpu(),
+          torch.arange(self.world_size, dtype=torch.float32),
+      )
+
+  def test_reduce_scatter_tensor_scalar_view_output(self) -> None:
+    output_buffer = torch.full(
+        (self.world_size,), -1.0, dtype=torch.float32, device="tpu"
+    )
+    input_tensor = torch.arange(
+        self.world_size, dtype=torch.float32, device="tpu"
+    )
+    dist.reduce_scatter_tensor(output_buffer[self.rank], input_tensor)
+    expected = torch.full((self.world_size,), -1.0, dtype=torch.float32)
+    expected[self.rank] = float(self.rank * self.world_size)
+    utils.assert_close(output_buffer.cpu(), expected)
+
+    # Also write to a [1] output to verify no compilation-cache collision
+    # between rank-0 and rank-1 outputs.
+    output_1d = torch.empty(1, dtype=torch.float32, device="tpu")
+    dist.reduce_scatter_tensor(output_1d, input_tensor)
+    utils.assert_close(
+        output_1d.cpu(),
+        torch.tensor([float(self.rank * self.world_size)], dtype=torch.float32),
+    )
+
+  def test_scatter_scalar_view_output(self) -> None:
+    output_buffer = torch.full(
+        (self.world_size,), -1.0, dtype=torch.float32, device="tpu"
+    )
+    scatter_list = None
+    if self.rank == 0:
+      scatter_list = [
+          torch.tensor(float(i + 1), dtype=torch.float32, device="tpu")
+          for i in range(self.world_size)
+      ]
+    dist.scatter(output_buffer[self.rank], scatter_list, src=0)
+    expected = torch.full((self.world_size,), -1.0, dtype=torch.float32)
+    expected[self.rank] = float(self.rank + 1)
+    utils.assert_close(output_buffer.cpu(), expected)
+
   @_remote_cache_case
   def test_broadcast(self) -> None:
     _run_broadcast()
