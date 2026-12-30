@@ -17,6 +17,7 @@
 #ifndef TORCH_TPU_CSRC_COMMON_COMPILATION_CACHE_UTILS_H_
 #define TORCH_TPU_CSRC_COMMON_COMPILATION_CACHE_UTILS_H_
 
+#include <cstdint>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -60,6 +61,22 @@ absl::StatusOr<std::string> GetPjRtVersion(const xla::PjRtClient& client);
 //
 // This function is memoized so that it's cheap to call this multiple times.
 [[nodiscard]] FingerprintType GetTorchTpuBinaryFingerprint();
+
+// The properties of a runtime that a serialized executable depends on. Only a
+// runtime with the same properties as the one that compiled an executable can
+// load it.
+struct RuntimeInfo {
+  int64_t torchtpu_binary_version = 0;
+  std::string pjrt_version;
+  std::string libtpu_version;
+  std::string xla_flags;
+  std::string libtpu_init_args;
+  std::string target_device_kind;
+  int64_t num_devices = 0;
+};
+
+// Returns the properties of the current runtime.
+absl::StatusOr<RuntimeInfo> CollectRuntimeInfo();
 
 // Creates the directory recursively as needed, and sets the permissions to
 // 0777 (rwxrwxrwx).

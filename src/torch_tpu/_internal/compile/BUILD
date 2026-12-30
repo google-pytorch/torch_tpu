@@ -237,9 +237,11 @@ pybind_extension(
     ],
     wrap_py_init = True,
     deps = [
+        "//csrc/aot:manifest",
         "//csrc/common:cache_key",
         "//csrc/common:compilation",
         "//csrc/common:compilation_cache",
+        "//csrc/common:compilation_cache_utils",
         "//csrc/common:compilation_spec",
         "//csrc/common:compile_options_key",
         "//csrc/common:context_manager",
