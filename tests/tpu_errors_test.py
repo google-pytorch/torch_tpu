@@ -420,6 +420,78 @@ class TpuOnlyErrorTest(et.TpuOnlyErrorTestBase):
     ):
       torch.masked_scatter(t, mask, source)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="source_numel_too_large",
+          grad_shape=(1,),
+          mask_shape=(1,),
+          sizes=[2**31],
+      ),
+      dict(
+          testcase_name="broadcast_numel_too_large",
+          grad_shape=(2**16, 1),
+          mask_shape=(1, 2**15),
+          sizes=[1],
+      ),
+  )
+  @et.why_tpu_only(
+      "TPU masked_scatter_backward uses int32 offsets. GPU supports larger"
+      " offsets."
+  )
+  def test_masked_scatter_backward_too_large(
+      self, grad_shape, mask_shape, sizes
+  ):
+    """Tests masked_scatter_backward rejects element counts larger than int32."""
+    grad = torch.zeros(grad_shape, device=et.device(), dtype=torch.float32)
+    mask = torch.zeros(mask_shape, device=et.device(), dtype=torch.bool)
+
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""masked_scatter_backward(): expected grad_output, mask, and output sizes to contain at most 2147483647 elements because masked_scatter_backward uses int32 offsets, got 2147483648""",
+    ):
+      torch.ops.aten.masked_scatter_backward(grad, mask, sizes)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="float4_e2m1fn_x2",
+          dtype=torch.float4_e2m1fn_x2,
+          dtype_name="float4_e2m1fn_x2",
+      ),
+      dict(
+          testcase_name="float8_e8m0fnu",
+          dtype=torch.float8_e8m0fnu,
+          dtype_name="float8_e8m0fnu",
+      ),
+  )
+  @et.why_tpu_only(
+      "TPU rejects packed float4_e2m1fn_x2 and zero-less float8_e8m0fnu in"
+      " masked_scatter_backward."
+  )
+  def test_masked_scatter_backward_unsupported_dtype(self, dtype, dtype_name):
+    """Tests masked_scatter_backward rejects packed sub-byte and e8m0fnu dtypes."""
+    grad = torch.empty((2, 4), device=et.device(), dtype=dtype)
+    mask = torch.zeros((2, 4), device=et.device(), dtype=torch.bool)
+
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu=f"""masked_scatter_backward(): not implemented for {dtype_name}""",
+    ):
+      torch.ops.aten.masked_scatter_backward(grad, mask, [8])
+
+  @et.why_tpu_only("Bounded dynamism is a TorchTPU feature.")
+  def test_masked_scatter_backward_dynamic_input(self):
+    """Tests masked_scatter_backward rejects bounded dynamic inputs cleanly."""
+    with execution_mode.set_eager_mode(EagerMode.DEFER_AND_FUSE):
+      grad = torch.zeros(8, 4, device=et.device(), dtype=torch.float32)
+      mask = torch.zeros(8, 4, device=et.device(), dtype=torch.bool)
+      dynamism.mark_dynamic(grad, 0, 2, 8)
+      with et.assert_raises_message(
+          NotImplementedError,
+          tpu="""masked_scatter_backward(): not implemented for inputs with dynamic dimensions""",
+      ):
+        out = torch.ops.aten.masked_scatter_backward(grad + 1, mask, [16])
+        out.cpu()
+
   @et.why_tpu_only("For testing TPU op dispatching.")
   def test_prod_with_op_dispatch_failure(self):
     """Tests that prod() bubbles up errors in op dispatching."""

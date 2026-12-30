@@ -17,9 +17,14 @@
 #ifndef TORCH_TPU_CSRC_OPS_MASKED_SCATTER_MASKED_SCATTER_ATEN_KERNELS_H_
 #define TORCH_TPU_CSRC_OPS_MASKED_SCATTER_MASKED_SCATTER_ATEN_KERNELS_H_
 
+#include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 
 namespace torch_tpu {
+
+at::Tensor AtenMaskedScatterBackward(const at::Tensor& grad_output,
+                                     const at::Tensor& mask,
+                                     at::IntArrayRef sizes);
 
 at::Tensor& AtenMaskedScatter_(at::Tensor& self, const at::Tensor& mask,
                                const at::Tensor& source);

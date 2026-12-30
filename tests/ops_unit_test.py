@@ -40016,6 +40016,217 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
           actual=actual, expected=compiled_scatter(x_cpu, m_cpu, s_cpu)
       )
 
+  def test_masked_scatter_compiled_backward_row_scatter(self):
+    """Exercises masked_scatter backward on VLM 3D row-masks."""
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+      for use_expand_as in (False, True):
+        inputs_cpu = torch.randn(2, 32, 256, dtype=dtype, requires_grad=True)
+        token_mask_cpu = torch.zeros(2, 32, 1, dtype=torch.bool)
+        token_mask_cpu[0, 3:9, 0] = True
+        token_mask_cpu[1, 10:15, 0] = True
+        source_cpu = torch.randn(11, 256, dtype=dtype, requires_grad=True)
+        grad_out_cpu = torch.randn(2, 32, 256, dtype=dtype)
+
+        def step(x, m, s, expand=use_expand_as):
+          return x.masked_scatter(m.expand_as(x) if expand else m, s)
+
+        expected_out = step(inputs_cpu, token_mask_cpu, source_cpu)
+        expected_out.backward(grad_out_cpu)
+
+        x_tpu = inputs_cpu.detach().to("tpu").requires_grad_(True)
+        s_tpu = source_cpu.detach().to("tpu").requires_grad_(True)
+        out_tpu = torch.compile(step, backend="tpu")(
+            x_tpu, token_mask_cpu.to("tpu"), s_tpu
+        )
+        out_tpu.backward(grad_out_cpu.to("tpu"))
+
+        utils.assert_close(
+            actual=out_tpu.detach().cpu(),
+            expected=expected_out.detach(),
+        )
+        utils.assert_close(
+            actual=x_tpu.grad.cpu(),
+            expected=inputs_cpu.grad,
+            rtol=0,
+            atol=0,
+        )
+        utils.assert_close(
+            actual=s_tpu.grad.cpu(),
+            expected=source_cpu.grad,
+            rtol=0,
+            atol=0,
+        )
+
+    # Eager call with a stride-0 expanded mask at a non-zero storage_offset
+    # exercises NarrowBroadcastTrailingDims (AsStrided) without CompositeOpCheck.
+    grad_eager = torch.randn(2, 8, 256, dtype=torch.float32)
+    mask_buf = torch.zeros(4, 8, 1, dtype=torch.bool)
+    mask_buf[2, 1, 0] = True
+    mask_buf[3, 4, 0] = True
+    expected_eager = torch.ops.aten.masked_scatter_backward(
+        grad_eager, mask_buf[2:].expand_as(grad_eager), [3, 256]
+    )
+    grad_eager_tpu = grad_eager.to("tpu")
+    actual_eager = torch.ops.aten.masked_scatter_backward(
+        grad_eager_tpu,
+        mask_buf.to("tpu")[2:].expand_as(grad_eager_tpu),
+        [3, 256],
+    ).cpu()
+    utils.assert_close(
+        actual=actual_eager, expected=expected_eager, rtol=0, atol=0
+    )
+
+    # Guard that the expanded row-mask backward lowers to row-folded scatter
+    # without a trailing sentinel row.
+    grad_tpu = torch.ones(1, 64, 256, dtype=torch.float32, device="tpu")
+    mask_tpu = (torch.arange(64).reshape(1, 64, 1) < 8).to("tpu")
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      grad_src = torch.ops.aten.masked_scatter_backward(
+          grad_tpu, mask_tpu.expand_as(grad_tpu), [8, 256]
+      )
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([grad_src], [grad_tpu, mask_tpu])
+    )
+    self.assertIn("stablehlo.scatter", mlir_text)
+    self.assertIn("tensor<64x256xf32>", mlir_text)
+    self.assertIn("tensor<8x256xf32>", mlir_text)
+    self.assertNotIn("tensor<16384x1xf32>", mlir_text)
+    self.assertNotIn("tensor<9x256xf32>", mlir_text)
+
+  def test_masked_scatter_backward_shapes_and_dtypes(self):
+    """Exercises compiled and direct masked_scatter_backward edge cases."""
+    compiled_bwd = torch.compile(
+        lambda g, m, sizes: torch.ops.aten.masked_scatter_backward(g, m, sizes),
+        backend="tpu",
+    )
+
+    def check_bwd(grad_cpu, mask_cpu, source_sizes, check_eager=False):
+      expected = torch.ops.aten.masked_scatter_backward(
+          grad_cpu, mask_cpu, source_sizes
+      )
+      actual = compiled_bwd(
+          grad_cpu.to("tpu"), mask_cpu.to("tpu"), source_sizes
+      ).cpu()
+      self.assertEqual(actual.dtype, grad_cpu.dtype)
+      cmp = lambda t: (
+          t.to(torch.float32) if t.dtype == torch.float8_e4m3fn else t
+      )
+      utils.assert_close(
+          actual=cmp(actual), expected=cmp(expected), rtol=0, atol=0
+      )
+      if check_eager:
+        eager_actual = torch.ops.aten.masked_scatter_backward(
+            grad_cpu.to("tpu"), mask_cpu.to("tpu"), source_sizes
+        ).cpu()
+        utils.assert_close(
+            actual=cmp(eager_actual), expected=cmp(expected), rtol=0, atol=0
+        )
+
+    for grad_shape, mask_shape, source_sizes, all_false, check_eager in [
+        # Elementwise mask (row_size == 1).
+        ((2, 3, 4), (2, 3, 4), (15,), False, False),
+        # Non-divisible source_numel peeling folded dims (16 % 12 != 0 -> 4).
+        ((2, 3, 4), (2, 1, 1), (16,), False, False),
+        # Prime source_numel peeling all folded dims to scalar (7 % 4 != 0 -> 1).
+        ((2, 4), (2, 1), (7,), False, False),
+        # K < source_numel zero-padding into multi-dimensional source shape.
+        ((3, 4), (3, 1), (5, 4), False, False),
+        # grad_output.dim() < mask.dim().
+        ((4,), (2, 4), (6,), False, False),
+        # Scalar 0D True and False masks with 0D source.
+        ((), (), (), False, False),
+        ((), (), (), True, False),
+        # Empty broadcast grad/mask with non-empty source (all-zero output).
+        ((0, 4), (0, 1), (2, 4), False, False),
+        # K == 0 (all-False mask) produces exact zeros.
+        ((2, 8, 4), (2, 8, 1), (3, 4), True, False),
+        # Empty source output (source_numel == 0 with all-False mask), eager and
+        # compiled.
+        ((2, 4), (2, 4), (0, 4), True, True),
+    ]:
+      grad_cpu = (
+          torch.arange(math.prod(grad_shape), dtype=torch.float32).reshape(
+              grad_shape
+          )
+          + 1.5
+      )
+      mask_cpu = (
+          torch.zeros(mask_shape, dtype=torch.bool)
+          if all_false
+          else torch.arange(math.prod(mask_shape)).reshape(mask_shape) % 2 == 0
+      )
+      check_bwd(grad_cpu, mask_cpu, source_sizes, check_eager=check_eager)
+
+    # Broadcast grad_output with a stride-0 expanded mask whose trailing dim
+    # defines the broadcast extent (eager and compiled).
+    grad_bcast = torch.tensor([[2.0], [5.0]], dtype=torch.float32)
+    mask_base = torch.tensor([[True], [False]], dtype=torch.bool)
+    expected_bcast = torch.ops.aten.masked_scatter_backward(
+        grad_bcast, mask_base.expand(2, 4), [6]
+    )
+    utils.assert_close(
+        actual=torch.ops.aten.masked_scatter_backward(
+            grad_bcast.to("tpu"), mask_base.to("tpu").expand(2, 4), [6]
+        ).cpu(),
+        expected=expected_bcast,
+        rtol=0,
+        atol=0,
+    )
+    compiled_bcast = torch.compile(
+        lambda g, m: torch.ops.aten.masked_scatter_backward(
+            g, m.expand(2, 4), [6]
+        ),
+        backend="tpu",
+    )
+    utils.assert_close(
+        actual=compiled_bcast(grad_bcast.to("tpu"), mask_base.to("tpu")).cpu(),
+        expected=expected_bcast,
+        rtol=0,
+        atol=0,
+    )
+
+    # Integer, boolean, complex, and float8_e4m3fn dtypes.
+    mask_2d = torch.tensor([[True, False, True], [False, True, False]])
+    base = torch.tensor([[1, -2, 3], [0, 5, -6]])
+    for dtype in (
+        torch.int32,
+        torch.int64,
+        torch.bool,
+        torch.complex64,
+        torch.float8_e4m3fn,
+    ):
+      grad_cpu = (
+          (base + 1j * base.flip(0)).to(torch.complex64)
+          if dtype == torch.complex64
+          else base.to(dtype)
+      )
+      check_bwd(grad_cpu, mask_2d, [5])
+
+    # NaN, +Inf, and -Inf in both selected and unselected rows must not poison
+    # finite selected rows or trailing zero-padded output rows.
+    grad_special = (
+        torch.tensor(
+            [
+                float("nan"),  # unselected
+                float("nan"),  # selected -> row 0
+                3.25,  # selected -> row 1
+                float("inf"),  # unselected
+                float("inf"),  # selected -> row 2
+                float("-inf"),  # selected -> row 3
+                -7.5,  # selected -> row 4
+            ],
+            dtype=torch.float32,
+        )[:, None]
+        .expand(7, 4)
+        .contiguous()
+    )
+    mask_special = torch.tensor(
+        [[False], [True], [True], [False], [True], [True], [True]]
+    )
+    check_bwd(grad_special, mask_special, [6, 4])
+
   def test_slice_scatter(self):
     # Fast-path 1: Full replacement (step == 1 && slice_len == total_len)
     t = torch.randn(4, 8)
