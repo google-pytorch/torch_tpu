@@ -354,6 +354,28 @@ absl::Status RunPostponedMaterialization() {
   }
 }
 
+void AbortPostponedMaterialization() {
+  if (IsGraphCaptureActive() || GetEagerMode() != EagerMode::kDeferAndFuse) {
+    return;
+  }
+  const auto [device_index, stream_id] = GetCurrentDeviceStreamId();
+  const bool break_requested =
+      ResumeRepeatedOpsGraphBreaks(device_index, stream_id);
+  (void)break_requested;  // VOID_CAST_OK=abort does not materialize
+}
+
+absl::Status ValidateNonOverlappingView(const TpuLayout& tpu_layout) {
+  TT_RET_CHECK(!IsOverlapping(tpu_layout.sizes, tpu_layout.strides),
+               error::kFailedPrecondition)
+      << "inplace writes to overlapping views are undefined behavior and are "
+         "not supported.\n"
+      << "Because multiple logical tensor indices point to the same buffer "
+         "elements, writes from multiple indices may overwrite each other.\n"
+      << "Please use clone() or contiguous() to copy the tensor before "
+         "writing";
+  return absl::OkStatus();
+}
+
 absl::StatusOr<OpParamCacheKeys> ComputeConstantDeviceBufferRefOpParamCacheKeys(
     absl::Span<const char> cpu_tensor_data, const Dimensions& dimensions,
     mlir::ElementType element_type) {
@@ -771,14 +793,7 @@ absl::StatusOr<DeviceBufferRef> CreateInverseViewDeviceBufferRef(
                  // have equal length
       view_dimensions.size() == view_strides.size(), error::kInvalidArgument)
       << "view dimensions and strides must have the same size.";
-  TT_RET_CHECK(!IsOverlapping(view_dimensions, view_strides),
-               error::kFailedPrecondition)
-      << "inplace writes to overlapping views are undefined behavior and are "
-         "not supported.\n"
-      << "Because multiple logical tensor indices point to the same buffer "
-         "elements, writes from multiple indices may overwrite each other.\n"
-      << "Please use clone() or contiguous() to copy the tensor before "
-         "writing";
+  TT_RETURN_IF_ERROR(internal::ValidateNonOverlappingView(tpu_layout));
 
   ABSL_VLOG(2) << "[AssignBufferToAtTensor] Assigning to non-contiguous base.";
 

@@ -54,6 +54,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/eager_mode.h"
+#include "csrc/eager/events_queue.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
@@ -63,6 +64,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
@@ -81,8 +83,11 @@ namespace torch_tpu {
 namespace {
 
 using ::absl_testing::IsOk;
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Optional;
 using ::testing::Property;
@@ -1257,12 +1262,18 @@ TEST(AutoDonateInPlaceBuffers, BaseDonationDecisions) {
     EXPECT_THAT(output_donated, ElementsAre(1, 1));
   }
   {
-    SCOPED_TRACE("Overlapping partial views are not donated to a write-back");
+    SCOPED_TRACE("Overlapping views are never donated to write-back or op");
     at::Tensor broadcast = MakeStorageAlias(base, at::kFloat, {4}, {0}, 0);
     TT_ASSERT_OK_AND_ASSIGN(auto src_buf,
                             CreateEmptyDeviceBufferRef({4}, f32_type));
     at::Tensor src = MakeTensor(std::move(src_buf));
     auto [donated, output_donated] = AutoDonate({broadcast}, {src});
+    EXPECT_TRUE(donated.empty());
+    EXPECT_THAT(output_donated, ElementsAre(0));
+
+    // Even with a matching input donor (e.g. in-place add_ or _foreach_add_),
+    // an overlapping view must not donate its base buffer.
+    std::tie(donated, output_donated) = AutoDonate({broadcast}, {broadcast});
     EXPECT_TRUE(donated.empty());
     EXPECT_THAT(output_donated, ElementsAre(0));
   }
@@ -1404,6 +1415,135 @@ TEST(DispatchOpOut, VersionBumpSkipVsBump) {
   TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef assigned_after_skip,
                           GetBaseBuffer(output));
   EXPECT_NE(assigned_after_skip, assigned_after_bump);
+}
+
+// Records the op of `ref` repeatedly, and returns whether the repeated ops
+// heuristic requested a graph break. Four records are enough: the shortest
+// sequence that the heuristic detects is 2 ops, repeated twice. Returns false
+// while graph breaks are suspended on the stream.
+bool DetectRepetitionBreak(const DeviceBufferRef& ref) {
+  bool break_detected = false;
+  for (int i = 0; i < 4; ++i) {
+    break_detected |=
+        RecordDeferredOpAndDetectRepetition(ref.device_buffer_list());
+  }
+  return break_detected;
+}
+
+TEST(DispatchOpOut,
+     OverlappingViewFailureDoesNotMutateOutputsOrSuspendGraphBreaks) {
+  constexpr auto f32_type = mlir::ElementType::F32;
+  ClearAllStreams();
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  auto cleanup = absl::MakeCleanup([prev_mode]() {
+    SetEagerMode(prev_mode);
+    ClearAllStreams();
+  });
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  internal::ScopedOpName scoped_op(OpName::kAdd);
+
+  TT_ASSERT_OK_AND_ASSIGN(auto a_buf,
+                          CreateComputedDeviceBufferRef({4, 4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(auto b_buf,
+                          CreateComputedDeviceBufferRef({4, 4}, f32_type));
+  at::Tensor a = MakeTensor(a_buf);
+  at::Tensor b = MakeTensor(b_buf);
+  at::Tensor v = MakeStorageAlias(b, at::kFloat, {4, 4}, {0, 1}, 0);
+
+  const uint32_t a_ver =
+      a.unsafeGetTensorImpl()->version_counter().current_version();
+  const uint32_t b_ver =
+      b.unsafeGetTensorImpl()->version_counter().current_version();
+
+  auto dynamic_identity = [](absl::Span<const mlir::MlirOp> inputs,
+                             mlir::MlirBuilder&) -> DynamicMlirOpResults {
+    return DynamicMlirOpResults(inputs.begin(), inputs.end());
+  };
+  const Dimensions dims = {4, 4};
+  const std::vector<mlir::ElementType> out_dtypes = {f32_type, f32_type};
+  const std::vector<absl::Span<const int64_t>> out_dims = {dims, dims};
+
+  // Multi-output autodonating dispatch where a later output is an overlapping
+  // view: must fail before mutating any output tensor or leaving repeated-ops
+  // graph breaks suspended.
+  EXPECT_THAT(
+      (DispatchOpOut<kDynamicSize, kDynamicSize>(
+          dynamic_identity, std::vector<at::Tensor>{a, v},
+          std::vector<at::Tensor>{a, v},
+          {.out_dtypes = out_dtypes,
+           .out_dims_list = out_dims,
+           .op_param_cache_keys = OpParamCacheKeys::Empty()})),
+      StatusIs(error::kFailedPrecondition, HasSubstr("overlapping views")));
+
+  EXPECT_THAT(GetBaseBuffer(a), IsOkAndHolds(a_buf));
+  EXPECT_THAT(GetBaseBuffer(b), IsOkAndHolds(b_buf));
+  EXPECT_EQ(a.unsafeGetTensorImpl()->version_counter().current_version(),
+            a_ver);
+  EXPECT_EQ(b.unsafeGetTensorImpl()->version_counter().current_version(),
+            b_ver);
+  EXPECT_TRUE(DetectRepetitionBreak(a_buf));
+}
+
+TEST(DispatchOpOut, DispatchOpFailureResumesSuspendedGraphBreaks) {
+  constexpr auto f32_type = mlir::ElementType::F32;
+  ClearAllStreams();
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kDeferAndFuse);
+  auto cleanup = absl::MakeCleanup([prev_mode]() {
+    internal::SetOpDispatchFailure("", "");
+    SetEagerMode(prev_mode);
+    ClearAllStreams();
+  });
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  internal::ScopedOpName scoped_op(OpName::kAdd);
+
+  TT_ASSERT_OK_AND_ASSIGN(auto a_buf,
+                          CreateComputedDeviceBufferRef({4, 4}, f32_type));
+  at::Tensor a = MakeTensor(a_buf);
+  at::Tensor a_view = MakeStorageAlias(a, at::kFloat, {2, 4}, {4, 1}, 0);
+  const Dimensions view_dims = {2, 4};
+  internal::SetOpDispatchFailure(std::string(ToBaseName(OpName::kAdd)),
+                                 "injected dispatch failure");
+  EXPECT_THAT(
+      DispatchOpOut<1>(
+          [](mlir::MlirOp x) -> absl::StatusOr<mlir::MlirOp> { return x; },
+          {a_view}, a_view,
+          {.out_dtype = f32_type,
+           .out_dims = view_dims,
+           .op_param_cache_keys = OpParamCacheKeys::Empty()}),
+      StatusIs(error::kInternal, HasSubstr("injected dispatch failure")));
+  EXPECT_TRUE(DetectRepetitionBreak(a_buf));
+}
+
+TEST(AssignBuffersToOutputs, RejectsResizeOverflowBeforeMutatingEarlierOutput) {
+  constexpr auto f32_type = mlir::ElementType::F32;
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+
+  TT_ASSERT_OK_AND_ASSIGN(auto a_buf,
+                          CreateComputedDeviceBufferRef({4, 4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(auto b_buf,
+                          CreateComputedDeviceBufferRef({4, 4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(auto res0_buf,
+                          CreateEmptyDeviceBufferRef({4, 4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(auto res1_buf,
+                          CreateEmptyDeviceBufferRef({4, 4}, f32_type));
+  at::Tensor a = MakeTensor(a_buf);
+  at::Tensor b = MakeTensor(b_buf);
+  // Zero-sized view with a huge storage_offset whose resize to {4, 4} overflows
+  // signed int64 byte offset arithmetic.
+  at::Tensor bad_resize_out =
+      MakeStorageAlias(b, at::kFloat, /*sizes=*/{0}, /*strides=*/{1},
+                       /*storage_offset=*/int64_t{1} << 62);
+  std::vector<DeviceBufferRef> results = {std::move(res0_buf),
+                                          std::move(res1_buf)};
+  const std::array<uint8_t, 2> autodonate = {1, 0};
+
+  EXPECT_THAT(internal::AssignBuffersToOutputs(
+                  {a, bad_resize_out}, absl::MakeSpan(results), autodonate),
+              StatusIs(error::kInvalidArgument, HasSubstr("overflows")));
+  EXPECT_THAT(GetBaseBuffer(a), IsOkAndHolds(a_buf));
+  EXPECT_THAT(GetBaseBuffer(b), IsOkAndHolds(b_buf));
 }
 
 }  // namespace

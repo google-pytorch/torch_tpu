@@ -19,6 +19,7 @@ import math
 import time
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import torch
 from torch_tpu._internal import execution_mode
 from torch_tpu._internal import sync
@@ -2688,6 +2689,78 @@ class InplaceBufferDonationTest(seed_test_utils.RepeatableTest):
             )
           self.assertEqual(p_empty.cpu().shape, (0, 8))
           self.assertEqual(v_empty.cpu().shape, (0, 8))
+
+  @parameterized.named_parameters(
+      ("defer_never", EagerMode.DEFER_NEVER),
+      ("defer_and_fuse", EagerMode.DEFER_AND_FUSE),
+  )
+  def test_foreach_inplace_on_overlapping_view_preserves_live_buffers(
+      self, mode
+  ):
+    with execution_mode.set_eager_mode(mode):
+      a = torch.ones((4, 4), device=self.device)
+      b = torch.ones((4, 4), device=self.device)
+      c = torch.ones((4, 4), device=self.device)
+      torch.accelerator.synchronize()
+
+      v = b.as_strided((4, 4), (0, 1))
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify buffer preservation
+          RuntimeError, "overlapping views"
+      ):
+        torch._foreach_add_([a, v, c], 1.0)
+
+      # Reading all tensors must succeed and reflect untouched original
+      # values; none of their buffers may have been donated or mutated.
+      expected = torch.ones((4, 4))
+      self.assertTrue(torch.equal(a.cpu(), expected))
+      self.assertTrue(torch.equal(b.cpu(), expected))
+      self.assertTrue(torch.equal(c.cpu(), expected))
+      self.assertTrue(torch.equal((b * 2).cpu(), torch.full((4, 4), 2.0)))
+
+  @parameterized.named_parameters(
+      ("defer_never", EagerMode.DEFER_NEVER),
+      ("defer_and_fuse", EagerMode.DEFER_AND_FUSE),
+  )
+  def test_batch_norm_out_on_overlapping_running_mean_preserves_live_buffers(
+      self, mode
+  ):
+    with execution_mode.set_eager_mode(mode):
+      # Not constant, so that the normalized result differs from `out`.
+      inp = torch.arange(32, dtype=torch.float32, device=self.device).reshape(
+          2, 4, 2, 2
+      )
+      out = torch.zeros_like(inp)
+      save_mean = torch.zeros(4, dtype=torch.float32, device=self.device)
+      save_invstd = torch.zeros(4, dtype=torch.float32, device=self.device)
+      mean_base = torch.ones(4, dtype=torch.float32, device=self.device)
+      running_var = torch.full(
+          (4,), 2.0, dtype=torch.float32, device=self.device
+      )
+      torch.accelerator.synchronize()
+
+      overlapping_mean = mean_base.as_strided((4,), (0,))
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=verify buffer preservation
+          RuntimeError, "overlapping views"
+      ):
+        torch.ops.aten.native_batch_norm.out(
+            inp,
+            None,
+            None,
+            overlapping_mean,
+            running_var,
+            True,
+            0.1,
+            1e-5,
+            out=out,
+            save_mean=save_mean,
+            save_invstd=save_invstd,
+        )
+
+      self.assertTrue(torch.equal(out.cpu(), torch.zeros((2, 4, 2, 2))))
+      self.assertTrue(torch.equal(save_mean.cpu(), torch.zeros(4)))
+      self.assertTrue(torch.equal(save_invstd.cpu(), torch.zeros(4)))
+      self.assertTrue(torch.equal(mean_base.cpu(), torch.ones(4)))
+      self.assertTrue(torch.equal(running_var.cpu(), torch.full((4,), 2.0)))
 
 
 if __name__ == "__main__":
