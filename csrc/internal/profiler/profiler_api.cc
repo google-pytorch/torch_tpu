@@ -29,6 +29,7 @@
 #include "csrc/common/context_states.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/pybind_error_utils.h"
+#include "pybind11/gil.h"
 #include "pybind11/pybind11.h"
 #include "tsl/platform/path.h"
 #include "tsl/profiler/lib/profiler_session.h"
@@ -131,12 +132,9 @@ absl::Status TpuProfilerServer::Stop() ABSL_LOCKS_EXCLUDED(mutex_) {
 
 absl::Status TpuProfilerSession::Start(const std::string& logdir,
                                        py::object options_obj) {
-  absl::MutexLock lock(mutex_);
-  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Covered by profiler_backend_test.py;
-                 // _impl.py guards public usage.
-      session_ == nullptr, error::kFailedPrecondition)
-      << "the profiler session has already been started";
-
+  // Parse Python options while holding the GIL and before acquiring `mutex_`,
+  // so `mutex_` is never acquired under the GIL (avoiding lock-order inversion
+  // with `Stop()`, which releases the GIL before locking `mutex_`).
   tensorflow::ProfileOptions opts = tsl::ProfilerSession::DefaultOptions();
   if (!options_obj.is_none()) {
     py::dict options = options_obj.cast<py::dict>();
@@ -153,17 +151,26 @@ absl::Status TpuProfilerSession::Start(const std::string& logdir,
   if (!logdir.empty()) {
     opts.set_repository_path(logdir);
   }
-  ABSL_LOG(INFO) << "Starting trace, logdir: " << logdir;
 
-  // Put the new session in a temporary variable first. Only update
-  // session_ if the session is successfully created. This way, if the new
-  // session has a bad status, session_ will still be null and the user
-  // can try to create a session again.
-  auto session = tsl::ProfilerSession::Create(opts);
-  TT_RETURN_IF_ERROR(session->Status()).SetPrepend()
-      << "failed to start profiler session: ";
+  {
+    py::gil_scoped_release release;
+    absl::MutexLock lock(mutex_);
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Covered by profiler_backend_test.py;
+                   // _impl.py guards public usage.
+        session_ == nullptr, error::kFailedPrecondition)
+        << "the profiler session has already been started";
+    ABSL_LOG(INFO) << "Starting trace, logdir: " << logdir;
 
-  session_ = std::move(session);
+    // Put the new session in a temporary variable first. Only update
+    // session_ if the session is successfully created. This way, if the new
+    // session has a bad status, session_ will still be null and the user
+    // can try to create a session again.
+    auto session = tsl::ProfilerSession::Create(opts);
+    TT_RETURN_IF_ERROR(session->Status()).SetPrepend()
+        << "failed to start profiler session: ";
+
+    session_ = std::move(session);
+  }
   return absl::OkStatus();
 }
 
@@ -245,13 +252,15 @@ TT_PYBIND11_MODULE(_profiler_backend, m) {
         py::arg("options") = py::none(),
         "Starts a profiler trace with the given options; fails if the trace "
         "has already been started.");
-  m.def("stop_trace", &PyStopTrace,
+  m.def("stop_trace", &PyStopTrace, py::call_guard<py::gil_scoped_release>(),
         "Stops the profiler trace and writes the trace data to the log dir; "
         "fails if the trace has not been started or has already been stopped.");
   m.def("start_profiler_server", &PyStartProfilerServer, py::arg("port"),
+        py::call_guard<py::gil_scoped_release>(),
         "Starts the profiler gRPC server on the given port; fails if the "
         "server has already been started.");
   m.def("stop_profiler_server", &PyStopProfilerServer,
+        py::call_guard<py::gil_scoped_release>(),
         "Stops the profiler gRPC server; fails if the server has not been "
         "started or has already been stopped.");
 

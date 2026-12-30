@@ -65,6 +65,20 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "profiler_backend_gil_test",
+    srcs = ["profiler_backend_gil_test.py"],
+    main = "profiler_backend_gil_test.py",
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/profiler:_profiler_backend",
+        "//tests:seed_test_utils",
+        "@pypi//portpicker",
+    ],
+)
+
+torch_tpu_py_test(
     name = "profiler_backend_test",
     srcs = ["profiler_backend_test.py"],
     main = "profiler_backend_test.py",
