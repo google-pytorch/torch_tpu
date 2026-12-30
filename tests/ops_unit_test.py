@@ -23035,6 +23035,115 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         golden_result=expected, torch_tpu_result=actual, rtol=tol, atol=tol
     )
 
+  @parameterized.named_parameters(*(
+      (
+          f"{op_name}_{case_name}",
+          op,
+          dtype,
+          lhs_vals,
+          rhs_vals,
+          stride,
+          expected,
+      )
+      for (op_name, op), (
+          case_name,
+          dtype,
+          lhs_vals,
+          rhs_vals,
+          stride,
+          expected,
+      ) in itertools.product(
+          (("dot", torch.dot), ("vdot", torch.vdot)),
+          (
+              # 300 * 300 = 90000 overflows float16 to +/-inf (-> NaN) if
+              # multiplied in float16.
+              (
+                  "f16_mul_overflow",
+                  torch.float16,
+                  (300.0, 300.0),
+                  (300.0, -300.0),
+                  1,
+                  0.0,
+              ),
+              # Stride 2048 aligns all three non-zeros into the same TPU
+              # (sublane, lane) slot; both (8192 + 1) - 8192 and
+              # 8192 + (1 - 8192) round to 0.0 if reduced in float16.
+              (
+                  "f16_sum_cancellation",
+                  torch.float16,
+                  (8192.0, 1.0, -8192.0),
+                  (1.0, 1.0, 1.0),
+                  2048,
+                  1.0,
+              ),
+              # 135/128 * 137/128 = 1.12884521484375 rounds to 1.125 in
+              # bfloat16 (yielding 0.0 instead of exact 63/16384).
+              (
+                  "bf16_mul_rounding",
+                  torch.bfloat16,
+                  (1.0546875, -1.0),
+                  (1.0703125, 1.125),
+                  1,
+                  63.0 / 16384.0,
+              ),
+              # Stride 2048 aligns all three non-zeros into the same TPU
+              # (sublane, lane) slot; both (1024 + 1) - 1024 and
+              # 1024 + (1 - 1024) round to 0.0 if reduced in bfloat16.
+              (
+                  "bf16_sum_cancellation",
+                  torch.bfloat16,
+                  (1024.0, 1.0, -1024.0),
+                  (1.0, 1.0, 1.0),
+                  2048,
+                  1.0,
+              ),
+          ),
+      )
+  ))
+  def test_dot_low_precision_accumulates_in_fp32(
+      self, op, dtype, lhs_vals, rhs_vals, stride, expected
+  ):
+    """Verifies 1D bf16/fp16 dot/vdot multiplies and sums in FP32."""
+    length = (len(lhs_vals) - 1) * stride + 1
+    lhs_cpu = torch.zeros(length, dtype=dtype)
+    rhs_cpu = torch.zeros(length, dtype=dtype)
+    lhs_cpu[::stride] = torch.tensor(lhs_vals, dtype=dtype)
+    rhs_cpu[::stride] = torch.tensor(rhs_vals, dtype=dtype)
+    out = op(lhs_cpu.to("tpu"), rhs_cpu.to("tpu"))
+    self.assertEqual(out.dtype, dtype)
+    self.assertEqual(out.shape, ())
+    self.assertEqual(out.cpu().item(), expected)
+
+  @parameterized.named_parameters(*(
+      (f"{op_name}_{mlir_dtype}", op, dtype, mlir_dtype)
+      for (op_name, op), (dtype, mlir_dtype) in itertools.product(
+          (("dot", torch.dot), ("vdot", torch.vdot)),
+          ((torch.float16, "f16"), (torch.bfloat16, "bf16")),
+      )
+  ))
+  def test_dot_low_precision_emits_f32_dot_general(self, op, dtype, mlir_dtype):
+    """Verifies 1D bf16/fp16 dot/vdot emits an f32 dot_general result."""
+    lhs = torch.ones(4, dtype=dtype, device="tpu")
+    rhs = torch.ones(4, dtype=dtype, device="tpu")
+    torch.accelerator.synchronize()
+
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      out = op(lhs, rhs)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([out], [lhs, rhs])
+    )
+
+    self.assertEqual(out.dtype, dtype)
+    self.assertIn("stablehlo.dot_general", mlir_text)
+    self.assertIn(
+        f"(tensor<4x{mlir_dtype}>, tensor<4x{mlir_dtype}>) -> tensor<f32>",
+        mlir_text,
+    )
+    self.assertRegex(
+        mlir_text,
+        rf"stablehlo\.convert\b.*:\s*\(tensor<f32>\)\s*->\s*tensor<{mlir_dtype}>",
+    )
+
   @parameterized.named_parameters(
       dict(
           testcase_name="e4m3fn_to_float32",

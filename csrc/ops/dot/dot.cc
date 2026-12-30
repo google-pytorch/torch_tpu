@@ -15,6 +15,8 @@
 #include "csrc/ops/dot/dot.h"
 
 #include "absl/status/statusor.h"
+#include "csrc/common/aten_utils.h"
+#include "csrc/common/error_utils.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -26,32 +28,36 @@ namespace torch_tpu {
 
 absl::StatusOr<mlir::MlirOp> BuildDotShlo(
     mlir::MlirOp lhs, mlir::MlirOp rhs, mlir::stablehlo::Precision precision) {
-  const mlir::RankedTensorType lhs_type = GetTensorTypeOrDie(lhs);
-  const mlir::RankedTensorType rhs_type = GetTensorTypeOrDie(rhs);
-  bool is_any_i64 = lhs_type.getElementType().isInteger(64) ||
-                    rhs_type.getElementType().isInteger(64);
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType lhs_dtype, GetElementType(lhs));
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType rhs_dtype, GetElementType(rhs));
+  const auto is_int64 = [](mlir::ElementType dtype) {
+    return dtype == mlir::ElementType::I64 || dtype == mlir::ElementType::UI64;
+  };
+  const bool is_any_i64 = is_int64(lhs_dtype) || is_int64(rhs_dtype);
+  mlir::ElementType acc_dtype = lhs_dtype;
   if (is_any_i64) {
     lhs = mlir::stablehlo::ConvertElementType(lhs, mlir::ElementType::F64);
     rhs = mlir::stablehlo::ConvertElementType(rhs, mlir::ElementType::F64);
+    acc_dtype = mlir::ElementType::F64;
+  } else {
+    TT_ASSIGN_OR_RETURN(acc_dtype, InferComputationDtype(lhs_dtype));
   }
   auto precision_config = mlir::stablehlo::PrecisionConfigAttr::get(
       &lhs.getContext(), {precision, precision});
   auto dot_dimension_numbers =
       mlir::stablehlo::getDefaultDotDimensionNumbers(lhs.getValue());
-  // Pass an explicit 0D result type: StableHLO's inferDotGeneralOp propagates
-  // the operands' #stablehlo.bounds encoding onto the 0D result, which fails
-  // the RankedTensorType bounds-length-vs-rank assertion.
-  // TODO(b/594457045): Drop the explicit result type once StableHLO's
+  // Use an explicit 0D result type both to avoid inferDotGeneralOp propagating
+  // operand #stablehlo.bounds onto a 0D scalar (which fails the bounds-length
+  // assertion) and to accumulate 16-bit floats in `acc_dtype` (F32) so XLA's
+  // 1D dot strength-reduction multiplies and reduces in F32 (matching CPU/CUDA
+  // and avoiding F16/BF16 overflow and premature rounding).
+  // TODO(b/594457045): Switch to `preferred_element_type` once StableHLO's
   // inferDotGeneralOp drops #stablehlo.bounds on 0D scalar results.
   const mlir::RankedTensorType result_type =
-      mlir::RankedTensorType::get({}, GetTensorTypeOrDie(lhs).getElementType());
+      mlir::makeTensorType(lhs.getContext(), {}, acc_dtype);
   mlir::MlirOp dot_result = mlir::stablehlo::DotGeneral(
       result_type, lhs, rhs, dot_dimension_numbers, precision_config);
-  if (is_any_i64) {
-    return mlir::stablehlo::ConvertElementType(dot_result,
-                                               lhs_type.getElementType());
-  }
-  return dot_result;
+  return CastIfNeeded(dot_result, lhs_dtype);
 }
 
 }  // namespace torch_tpu
