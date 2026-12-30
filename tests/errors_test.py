@@ -19263,15 +19263,6 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       torch.logaddexp(x, x)
 
-  def test_nansum_complex_dtype(self):
-    x = torch.ones(2, dtype=torch.complex64, device=et.device())
-    with et.assert_raises_message(
-        NotImplementedError,
-        tpu="""nansum(): not implemented for complex64""",
-        gpu=""""nansum_cuda" not implemented for 'ComplexFloat'""",
-    ):
-      torch.nansum(x)
-
   def test_nansum_integral_dtype_for_floating_input(self):
     x = torch.ones(2, device=et.device())
     with et.assert_raises_message(

@@ -38,6 +38,7 @@
 #include "csrc/ops/reductions/reductions.h"
 #include "csrc/ops/reductions/sum.h"
 #include "csrc/ops/unary_aten_kernels.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
 #include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
@@ -46,16 +47,30 @@
 namespace torch_tpu {
 namespace {
 
-// ATen sends integral inputs to sum, since they have no NaN. Its nansum
-// kernels dispatch on the result dtype and cover only floating types, so a
-// complex input or an integral dtype for a floating input is unsupported.
+// ATen sends integral inputs to sum, since they have no NaN. Its CUDA nansum
+// kernel dispatches on the result dtype and covers floating and complex types,
+// so an integral dtype for a floating input is unsupported.
 absl::Status ValidateNansumDtypes(const c10::ScalarType self_dtype,
                                   const c10::ScalarType result_dtype) {
   TT_RET_CHECK(c10::isIntegralType(self_dtype, /*includeBool=*/true) ||
-                   c10::isFloatingType(result_dtype),
+                   c10::isFloatingType(result_dtype) ||
+                   c10::isComplexType(result_dtype),
                error::kPythonNotImplementedError)
       << "not implemented for " << ToString(result_dtype);
   return absl::OkStatus();
+}
+
+// The stablehlo builders take MlirOp& and reject temporaries, so these
+// helpers name their operands.
+mlir::MlirOp IsNan(mlir::MlirOp x) {
+  return mlir::stablehlo::Compare(x, x,
+                                  mlir::stablehlo::ComparisonDirection::NE);
+}
+
+// where(is_nan, 0, x) for a real floating `x`.
+mlir::MlirOp ZeroWhere(mlir::MlirOp is_nan, mlir::MlirOp x) {
+  mlir::MlirOp zero = MakeConstantLike(x, 0.0);
+  return mlir::stablehlo::Select(is_nan, zero, x);
 }
 
 // sum(where(isnan(x), 0, x)) over `dims`.
@@ -64,12 +79,26 @@ MlirUnaryOpBuilder GetNansumBuilder(Dimensions dims,
                                     const mlir::ElementType result_dtype) {
   return [dims = std::move(dims), reduction_mode,
           result_dtype](mlir::MlirOp input) -> absl::StatusOr<mlir::MlirOp> {
-    if (IsFloatType(GetTensorTypeOrDie(input))) {
-      // The stablehlo builders take MlirOp& and reject temporaries.
-      mlir::MlirOp is_nan = mlir::stablehlo::Compare(
-          input, input, mlir::stablehlo::ComparisonDirection::NE);
-      mlir::MlirOp zero = MakeConstantLike(input, 0.0);
-      input = mlir::stablehlo::Select(is_nan, zero, input);
+    const bool real_result = !mlir::isa<mlir::ComplexType>(
+        mlir::getElementType(input.getContext(), result_dtype));
+    if (IsComplexType(GetTensorTypeOrDie(input)) && real_result) {
+      // ATen casts the input to a real result dtype, dropping the imaginary
+      // part, before it looks for NaN.
+      input = mlir::stablehlo::Real(input);
+    }
+    const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
+    if (IsComplexType(input_type)) {
+      // A complex element is NaN if either part is.
+      mlir::MlirOp real = mlir::stablehlo::Real(input);
+      mlir::MlirOp imag = mlir::stablehlo::Imag(input);
+      mlir::MlirOp real_is_nan = IsNan(real);
+      mlir::MlirOp imag_is_nan = IsNan(imag);
+      mlir::MlirOp is_nan = mlir::stablehlo::Or(real_is_nan, imag_is_nan);
+      mlir::MlirOp masked_real = ZeroWhere(is_nan, real);
+      mlir::MlirOp masked_imag = ZeroWhere(is_nan, imag);
+      input = mlir::stablehlo::Complex(masked_real, masked_imag);
+    } else if (IsFloatType(input_type)) {
+      input = ZeroWhere(IsNan(input), input);
     }
     return BuildSumShlo(input, dims, reduction_mode, result_dtype);
   };
