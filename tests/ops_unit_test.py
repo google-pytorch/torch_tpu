@@ -11527,6 +11527,92 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         ),
     )
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="float32_from_float32",
+          dst_dtype=torch.float32,
+          scalar_val=3.5,
+      ),
+      dict(
+          testcase_name="int64_from_float32",
+          dst_dtype=torch.int64,
+          scalar_val=3.5,
+      ),
+      dict(
+          testcase_name="bool_from_int64",
+          dst_dtype=torch.bool,
+          scalar_val=7,
+      ),
+  )
+  def test_fill_tensor_cpu_scalar_cross_dtype(self, dst_dtype, scalar_val):
+    cpu_scalar = torch.tensor(scalar_val, device="cpu")
+
+    def fn(x):
+      return x.clone().fill_(cpu_scalar)
+
+    compiled_fn = torch.compile(fn, backend="tpu")
+    x_cpu = torch.empty((2, 3), dtype=dst_dtype)
+    expected = fn(x_cpu)
+    utils.assert_close(fn(x_cpu.to("tpu")).cpu(), expected)
+    utils.assert_close(compiled_fn(x_cpu.to("tpu")).cpu(), expected)
+
+  def test_fill_tensor_cpu_scalar_compiled_full(self):
+    cpu_scalar = torch.tensor(3.5, device="cpu")
+
+    def fn(x):
+      return (
+          torch.full((2, 3), cpu_scalar, dtype=torch.int64, device=x.device) + x
+      )
+
+    x_cpu = torch.zeros((2, 3), dtype=torch.int64)
+    expected = fn(x_cpu)
+    compiled_fn = torch.compile(fn, backend="tpu")
+    utils.assert_close(compiled_fn(x_cpu.to("tpu")).cpu(), expected)
+
+  def test_fill_tensor_cpu_scalar(self):
+    cpu_scalar = torch.tensor(3.5, device="cpu")
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.empty(
+            (2, 3), device=device, dtype=torch.float32
+        ).fill_(cpu_scalar),
+    )
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.empty(
+            (2, 3), device=device, dtype=torch.int64
+        ).fill_(torch.tensor(7, device="cpu")),
+    )
+
+  @parameterized.named_parameters(
+      ("n2", 2),
+      ("n5", 5),
+  )
+  def test_fill_tensor_cpu_scalar_bounded_dynamic(self, n):
+    cpu_scalar = torch.tensor(3.5, device="cpu")
+    x_dyn = torch.empty((n, 3), device="tpu", dtype=torch.float32)
+    self._mark_dynamic_dim0("immediate", x_dyn)
+    x_dyn.fill_(cpu_scalar)
+    utils.assert_close(x_dyn.cpu(), torch.full((n, 3), 3.5))
+
+  def test_fill_cpu_dst_with_tpu_scalar(self):
+    tpu_scalar = torch.tensor(3.5, device="tpu")
+    cpu_dst = torch.empty((5,), device="cpu", dtype=torch.float32).fill_(
+        tpu_scalar
+    )
+    self.assertEqual(cpu_dst.device.type, "cpu")
+    utils.assert_close(cpu_dst, torch.full((5,), 3.5, dtype=torch.float32))
+
+    out_of_place = torch.fill(
+        torch.empty((5,), device="cpu", dtype=torch.float32), tpu_scalar
+    )
+    self.assertEqual(out_of_place.device.type, "cpu")
+    utils.assert_close(out_of_place, torch.full((5,), 3.5, dtype=torch.float32))
+
+    cross_dtype = torch.empty((5,), device="cpu", dtype=torch.int64).fill_(
+        tpu_scalar
+    )
+    self.assertEqual(cross_dtype.device.type, "cpu")
+    utils.assert_close(cross_dtype, torch.full((5,), 3, dtype=torch.int64))
+
   def test_fill_tensor_empty(self):
     self.assert_close_tpu_vs_cpu(
         lambda device: torch.fill(

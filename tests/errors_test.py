@@ -1983,6 +1983,51 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
     ):
       torch.fill(t, value)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="int8_out_of_range",
+          dst_dtype=torch.int8,
+          scalar_val=1000,
+          gpu_type="int8_t",
+          tpu_type="int8",
+      ),
+      dict(
+          testcase_name="float32_complex",
+          dst_dtype=torch.float32,
+          scalar_val=1.0 + 2.0j,
+          gpu_type="float",
+          tpu_type="float32",
+      ),
+      dict(
+          testcase_name="int64_nan",
+          dst_dtype=torch.int64,
+          scalar_val=float("nan"),
+          gpu_type="int64_t",
+          tpu_type="int64",
+      ),
+  )
+  def test_fill_tensor_cpu_scalar_overflow(
+      self, dst_dtype, scalar_val, gpu_type, tpu_type
+  ):
+    t = torch.empty((2,), device=et.device(), dtype=dst_dtype)
+    cpu_scalar = torch.tensor(scalar_val, device="cpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu=f"""value cannot be converted to type {gpu_type} without overflow""",
+        tpu=f"""fill_(): value cannot be converted to type {tpu_type} without overflow""",
+    ):
+      t.fill_(cpu_scalar)
+
+  def test_fill_tensor_float4_e2m1fn_x2_unsupported(self):
+    t = torch.empty((2, 4), device=et.device(), dtype=torch.float4_e2m1fn_x2)
+    val = torch.tensor(1.0 + 0.0j, device=et.device(), dtype=torch.complex64)
+    with et.assert_raises_message(
+        NotImplementedError,
+        gpu="""Casting from ComplexFloat to Float4_e2m1fn_x2 is not supported. torch.float4_e2m1fn_x2 packs two fp4 values per byte, so there is no elementwise conversion. To decode, use .view(torch.uint8) and unpack the nibbles (low 4 bits are the first element, high 4 bits the second); to encode, pack fp4 codes into torch.uint8 and .view(torch.float4_e2m1fn_x2).""",
+        tpu="""fill_(): not implemented for float4_e2m1fn_x2""",
+    ):
+      t.fill_(val)
+
   def test_fmod_tensor_with_unsupported_dtype(self):
     t = torch.tensor([1, 2, 3], device=et.device(), dtype=torch.complex64)
     other = torch.tensor([1, 2, 3], device=et.device(), dtype=torch.complex64)

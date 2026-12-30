@@ -22,8 +22,10 @@
 
 #include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
+#include "ATen/ops/empty.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
@@ -33,12 +35,15 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
+#include "csrc/ops/copy_from/copy_common.h"
+#include "csrc/ops/copy_from/tpu_to_cpu.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/op_builder_utils.h"
 #include "csrc/ops/op_names.h"
 #include "csrc/ops/unary_aten_kernels.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
+#include "torch/headeronly/core/DeviceType.h"
 #include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
@@ -68,11 +73,21 @@ absl::Status FillTensorHelper(at::Tensor& self, const at::Tensor& fill_value,
   const auto out_aten_type = self.scalar_type();
   TT_ASSIGN_OR_RETURN(mlir::ElementType out_mlir_element_type,
                       ConvertTo<mlir::ElementType>(out_aten_type));
+  TT_RET_CHECK(!IsPackedSubByteType(out_mlir_element_type),
+               error::kPythonNotImplementedError)
+      << "not implemented for " << ToString(out_aten_type);
 
-  int64_t fill_value_dims_size = fill_value.sizes().size();
-  TT_RET_CHECK(fill_value_dims_size == 0, error::kInvalidArgument)
-      << "expected value to be a 0D tensor, got " << fill_value_dims_size
-      << "D";
+  // PyTorch permits a 0D CPU scalar tensor for `fill_.Tensor` (matching CUDA
+  // and `masked_fill_.Tensor`). Validate and promote it on the host to a 0D
+  // TPU tensor.
+  at::Tensor resolved_fill_value = fill_value;
+  if (IsCpuDevice(fill_value)) {
+    PromotedScalar promoted_value = PromoteScalar(fill_value.item());
+    TT_RETURN_IF_ERROR(
+        ValidateScalarCanCast(promoted_value.scalar(), out_aten_type));
+    TT_ASSIGN_OR_RETURN(resolved_fill_value,
+                        promoted_value.GetTensor(out_aten_type));
+  }
 
   if (HasBoundedDynamicShape(self)) {
     // Broadcast to `self` rather than to its static upper-bound sizes, so that
@@ -81,12 +96,13 @@ absl::Status FillTensorHelper(at::Tensor& self, const at::Tensor& fill_value,
         [out_mlir_element_type](FixedSizeSpan<mlir::MlirOp, 2> ops)
         -> absl::StatusOr<mlir::MlirOp> {
       auto [self_op, fill_value_op] = ops;
-      TT_ASSIGN_OR_RETURN(auto result_op,
-                          CastIfNeeded(fill_value_op, out_mlir_element_type));
+      TT_ASSIGN_OR_RETURN(
+          mlir::MlirOp result_op,
+          ComplexSafeConvertElementType(fill_value_op, out_mlir_element_type));
       return BroadcastIfNeeded(result_op, self_op);
     };
     return DispatchOpOut<2>(std::move(op_builder),
-                            /*inputs=*/{self, fill_value}, self,
+                            /*inputs=*/{self, resolved_fill_value}, self,
                             {.out_dtype = out_mlir_element_type,
                              .out_dims = self.sizes(),
                              .op_param_cache_keys = std::move(param_keys)});
@@ -97,14 +113,15 @@ absl::Status FillTensorHelper(at::Tensor& self, const at::Tensor& fill_value,
   auto op_builder =
       [sizes = CopyIntVector(self.sizes()), out_mlir_element_type](
           mlir::MlirOp fill_value_op) -> absl::StatusOr<mlir::MlirOp> {
-    TT_ASSIGN_OR_RETURN(auto result_op,
-                        CastIfNeeded(fill_value_op, out_mlir_element_type));
+    TT_ASSIGN_OR_RETURN(
+        mlir::MlirOp result_op,
+        ComplexSafeConvertElementType(fill_value_op, out_mlir_element_type));
     return BroadcastIfNeeded(result_op, sizes);
   };
   TT_ASSIGN_OR_RETURN(
       auto result_buf,
       DispatchOp<1>(std::move(op_builder),
-                    /*inputs=*/{fill_value},
+                    /*inputs=*/{resolved_fill_value},
                     {.out_dtype = out_mlir_element_type,
                      .out_dims = self.sizes(),
                      .op_param_cache_keys = std::move(param_keys)}));
@@ -128,6 +145,18 @@ at::Tensor& AtenZero_(at::Tensor& self) {
 
 at::Tensor& AtenFillTensor_(at::Tensor& self, const at::Tensor& fill_value) {
   TT_KERNEL(OpName::kFill_Tensor, _, (self, fill_value), {
+    TT_CHECK_THROW(fill_value.dim() == 0, error::kInvalidArgument)
+        << "expected value to be a 0D tensor, got " << fill_value.dim() << "D";
+    if (IsCpuDevice(self)) {
+      // Copy directly to CPU instead of calling `fill_value.item()`, which
+      // dispatches `_local_scalar_dense` and trips CompositeOpCheck inside
+      // TT_KERNEL.
+      at::Tensor cpu_value =
+          at::empty({}, fill_value.options().device(c10::kCPU));
+      TT_THROW_IF_ERROR(CopyTpuToCpu(
+          fill_value, cpu_value, GetTransferSyncMode(/*non_blocking=*/false)));
+      return self.fill_(cpu_value.item());
+    }
     TT_THROW_IF_ERROR(
         FillTensorHelper(self, fill_value, OpParamCacheKeys::Empty()));
     return self;
