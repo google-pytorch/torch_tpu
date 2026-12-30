@@ -12285,6 +12285,142 @@ class CompiledExecutableErrorsTest(et.TpuOnlyErrorTestBase):
           serialized, subslice_origin=[1000, 0, 0]
       )
 
+    # `rebind_inputs` bounds and duplicate validation on construction and
+    # deserialization (including excluding the trailing implicit RNG I/O).
+    with et.assert_raises_message(
+        IndexError,
+        tpu="""make_compiled_executable(): expected rebind input index to be in [0, 1), got 1""",
+    ):
+      tpu_torch_compile.make_compiled_executable(
+          rng_result.executable, uses_rng=True, rebind_inputs=[(1, 0)]
+      )
+    with et.assert_raises_message(
+        IndexError,
+        tpu="""make_compiled_executable(): expected rebind output index to be in [0, 1), got 1""",
+    ):
+      tpu_torch_compile.make_compiled_executable(
+          rng_result.executable, uses_rng=True, rebind_inputs=[(0, 1)]
+      )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""make_compiled_executable(): duplicate rebind input index 0""",
+    ):
+      tpu_torch_compile.make_compiled_executable(
+          compile_result.executable, rebind_inputs=[(0, 0), (0, 0)]
+      )
+    with et.assert_raises_message(
+        IndexError,
+        tpu="""CompiledExecutable.deserialize(): expected rebind input index to be in [0, 1), got 1""",
+    ):
+      tpu_torch_compile.CompiledExecutable.deserialize(
+          serialized, rebind_inputs=[(1, 0)]
+      )
+    rebind_exe = tpu_torch_compile.make_compiled_executable(
+        compile_result.executable, rebind_inputs=[(0, 0)]
+    )
+    cpu_x = torch.ones(2, 2)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): expected rebind input 0 to be on tpu:0, got cpu""",
+    ):
+      rebind_exe([cpu_x])
+    with torch.inference_mode():
+      inf_x = torch.ones(2, 2, device="tpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): cannot rebind inference tensor outside InferenceMode""",
+    ):
+      rebind_exe([inf_x])
+    base_view = torch.ones(4, 2, device="tpu")
+    slice_view = base_view[2:]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): rebind input 0 must be a contiguous, non-empty, full-storage base tensor without conj or neg views""",
+    ):
+      rebind_exe([slice_view])
+    prefix_view = base_view[:2]
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): rebind input 0 must be a contiguous, non-empty, full-storage base tensor without conj or neg views""",
+    ):
+      rebind_exe([prefix_view])
+    neg_view = torch._neg_view(torch.ones(2, 2, device="tpu"))
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): rebind input 0 must be a contiguous, non-empty, full-storage base tensor without conj or neg views""",
+    ):
+      rebind_exe([neg_view])
+    empty_x = torch.empty(0, 2, device="tpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): rebind input 0 must be a contiguous, non-empty, full-storage base tensor without conj or neg views""",
+    ):
+      rebind_exe([empty_x])
+    dyn_pad = tpu_torch_compile.get_dynamic_pad_module(
+        [([1, 4], torch.int32)], [([1], [8])]
+    )
+    dyn_exe = tpu_torch_compile.make_compiled_executable(
+        dyn_pad.executable, rebind_inputs=[(0, 0)]
+    )
+    dyn_x = torch.ones(1, 4, dtype=torch.int32, device="tpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): rebind output 0 must have a static array shape""",
+    ):
+      dyn_exe([dyn_x])
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+    ):
+      fp4_ph = tpu_torch_compile.placeholder([2, 4], torch.float4_e2m1fn_x2)
+      fp4_res = tpu_torch_compile.traverse_and_compile([fp4_ph], [fp4_ph])
+      dtype_ph = tpu_torch_compile.placeholder([2, 2], torch.float32)
+      dtype_res = tpu_torch_compile.traverse_and_compile(
+          [(dtype_ph + 1.0).to(torch.int32)], [dtype_ph]
+      )
+      shape_ph = tpu_torch_compile.placeholder([2, 2], torch.float32)
+      shape_res = tpu_torch_compile.traverse_and_compile(
+          [shape_ph.reshape(4)], [shape_ph]
+      )
+      conj_ph = tpu_torch_compile.placeholder([2], torch.complex64)
+      conj_res = tpu_torch_compile.traverse_and_compile(
+          [conj_ph + 1.0], [conj_ph]
+      )
+    conj_exe = tpu_torch_compile.make_compiled_executable(
+        conj_res.executable, rebind_inputs=[(0, 0)]
+    )
+    conj_view = torch.tensor([1.0 + 1.0j, 2.0 - 1.0j], device="tpu").conj()
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): rebind input 0 must be a contiguous, non-empty, full-storage base tensor without conj or neg views""",
+    ):
+      conj_exe([conj_view])
+    fp4_exe = tpu_torch_compile.make_compiled_executable(
+        fp4_res.executable, rebind_inputs=[(0, 0)]
+    )
+    fp4_x = torch.zeros(2, 4, dtype=torch.float4_e2m1fn_x2, device="tpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): expected rebind input 0 not to have a packed sub-byte dtype, got float4_e2m1fn_x2""",
+    ):
+      fp4_exe([fp4_x])
+    dtype_exe = tpu_torch_compile.make_compiled_executable(
+        dtype_res.executable, rebind_inputs=[(0, 0)]
+    )
+    f32_x = torch.ones(2, 2, dtype=torch.float32, device="tpu")
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): expected rebind input 0 dtype to match output 0 (int32), got float32""",
+    ):
+      dtype_exe([f32_x])
+    shape_exe = tpu_torch_compile.make_compiled_executable(
+        shape_res.executable, rebind_inputs=[(0, 0)]
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""CompiledExecutable.__call__(): expected rebind input 0 shape to match output 0 ([4]), got [2, 2]""",
+    ):
+      shape_exe([f32_x])
+
 
 class TraceContextErrorsTest(et.TpuOnlyErrorTestBase):
 
@@ -12333,6 +12469,47 @@ class TraceContextErrorsTest(et.TpuOnlyErrorTestBase):
           tpu="""`donated_inputs` contains duplicate indices: [0, 0]""",
       ):
         ctx.compile([out], [ph], donated_inputs=[0, 0])
+      with et.assert_raises_message(
+          TypeError,
+          tpu="""expected `rebind_inputs` to be a sequence of (input_idx, output_idx) pairs, got set""",
+      ):
+        ctx.compile(
+            [out], [ph], rebind_inputs={(0, 0)}  # pytype: disable=wrong-arg-types
+        )
+      with et.assert_raises_message(
+          TypeError,
+          tpu="""expected each rebind_inputs entry to be a 2-element (input_idx, output_idx) sequence, got int""",
+      ):
+        ctx.compile(
+            [out], [ph], rebind_inputs=[0]  # pytype: disable=wrong-arg-types
+        )
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""expected each rebind_inputs entry to have 2 elements (input_idx, output_idx), got 3""",
+      ):
+        ctx.compile(
+            [out], [ph], rebind_inputs=[(0, 0, 0)]  # pytype: disable=wrong-arg-types
+        )
+      with et.assert_raises_message(
+          TypeError,
+          tpu="""expected rebind_inputs input index to be an int, got bool""",
+      ):
+        ctx.compile([out], [ph], rebind_inputs=[(False, 0)])
+      with et.assert_raises_message(
+          IndexError,
+          tpu="""rebind_inputs input index 1 is out of range for 1 inputs""",
+      ):
+        ctx.compile([out], [ph], rebind_inputs=[(1, 0)])
+      with et.assert_raises_message(
+          IndexError,
+          tpu="""rebind_inputs output index 1 is out of range for 1 outputs""",
+      ):
+        ctx.compile_async([out], [ph], rebind_inputs=[(0, 1)])
+      with et.assert_raises_message(
+          ValueError,
+          tpu="""`rebind_inputs` contains duplicate input index 0""",
+      ):
+        ctx.compile([out], [ph], rebind_inputs=[(0, 0), (0, 0)])
 
     with trace_context.trace_context(uses_rng=True) as rng_ctx:
       (ph_rng,) = rng_ctx.prepare_inputs([x])

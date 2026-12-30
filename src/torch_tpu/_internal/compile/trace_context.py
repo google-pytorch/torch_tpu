@@ -41,6 +41,10 @@ if TYPE_CHECKING:
       ...
 
     @property
+    def rebind_inputs(self) -> Sequence[tuple[int, int]]:
+      ...
+
+    @property
     def input_layouts(
         self,
     ) -> Sequence[tuple[Sequence[int], Sequence[Sequence[int]], int] | None]:
@@ -63,6 +67,7 @@ if TYPE_CHECKING:
         *,
         uses_rng: bool = False,
         subslice_origin: Sequence[int] | None = None,
+        rebind_inputs: Sequence[tuple[int, int]] | None = None,
     ) -> "CompiledExecutable":
       ...
 
@@ -158,6 +163,59 @@ def _validate_donated_inputs(
   return donated_list
 
 
+def _validate_rebind_inputs(
+    rebind_inputs: Sequence[tuple[int, int]] | None,
+    num_user_inputs: int,
+    num_user_outputs: int,
+) -> list[tuple[int, int]]:
+  """Validates `rebind_inputs` `(input_idx, output_idx)` pairs."""
+  if rebind_inputs is None:
+    return []
+  _require_sequence(
+      rebind_inputs,
+      "`rebind_inputs` to be a sequence of (input_idx, output_idx) pairs",
+  )
+  rebind_list: list[tuple[int, int]] = []
+  seen_inputs: set[int] = set()
+  for entry in rebind_inputs:
+    _require_sequence(
+        entry,
+        "each rebind_inputs entry to be a 2-element (input_idx, output_idx)"
+        " sequence",
+    )
+    if len(entry) != 2:
+      raise tt_errors.tt_error(
+          ValueError,
+          "expected each rebind_inputs entry to have 2 elements "
+          f"(input_idx, output_idx), got {len(entry)}",
+      )
+    input_idx, output_idx = entry
+    for idx, limit, role in (
+        (input_idx, num_user_inputs, "input"),
+        (output_idx, num_user_outputs, "output"),
+    ):
+      if isinstance(idx, bool) or not isinstance(idx, int):
+        raise tt_errors.tt_error(
+            TypeError,
+            f"expected rebind_inputs {role} index to be an int, got"
+            f" {type(idx).__name__}",
+        )
+      if idx < 0 or idx >= limit:
+        raise tt_errors.tt_error(
+            IndexError,
+            f"rebind_inputs {role} index {idx} is out of range for"
+            f" {limit} {role}s",
+        )
+    if input_idx in seen_inputs:
+      raise tt_errors.tt_error(
+          ValueError,
+          f"`rebind_inputs` contains duplicate input index {input_idx}",
+      )
+    seen_inputs.add(input_idx)
+    rebind_list.append((input_idx, output_idx))
+  return rebind_list
+
+
 @annotations.forbid_in_torch_compile(_FORBID_IN_TORCH_COMPILE_REASON)
 def _check_not_in_torch_compile() -> None:
   """Triggers TorchDynamo forbid_in_graph on `__enter__`.
@@ -242,6 +300,7 @@ class _CompileArgs:
   argument_tensors: list[torch.Tensor]
   argument_layouts: list[_PyLayout | None]
   donated_inputs: list[int]
+  rebind_inputs: list[tuple[int, int]]
   module_name: str | None
   rng_output_tensor: torch.Tensor | None
 
@@ -455,6 +514,7 @@ class TraceContext:
       outputs: Sequence[torch.Tensor],
       inputs: Sequence[torch.Tensor],
       donated_inputs: Sequence[int] | None,
+      rebind_inputs: Sequence[tuple[int, int]] | None,
       module_name: str | None,
       *,
       is_compile: bool,
@@ -470,6 +530,9 @@ class TraceContext:
     validated_donated = _validate_donated_inputs(
         donated_inputs, len(actual_inputs)
     )
+    validated_rebind = _validate_rebind_inputs(
+        rebind_inputs, len(actual_inputs), len(actual_outputs)
+    )
     rng_output_tensor = self._append_rng_tensors(
         actual_outputs, actual_inputs, is_compile=is_compile
     )
@@ -480,6 +543,7 @@ class TraceContext:
         argument_tensors=actual_inputs,
         argument_layouts=resolved_layouts,
         donated_inputs=validated_donated,
+        rebind_inputs=validated_rebind,
         module_name=_sanitize_module_name(module_name),
         rng_output_tensor=rng_output_tensor,
     )
@@ -521,7 +585,12 @@ class TraceContext:
       Human-readable StableHLO MLIR text (`str`).
     """
     args = self._prepare_compile_args(
-        outputs, inputs, donated_inputs, module_name, is_compile=False
+        outputs,
+        inputs,
+        donated_inputs,
+        rebind_inputs=None,
+        module_name=module_name,
+        is_compile=False,
     )
     mlir_module = tpu_torch_compile.build_mlir(
         result_tensors=args.result_tensors,
@@ -577,6 +646,7 @@ class TraceContext:
       inputs: Sequence[torch.Tensor],
       *,
       donated_inputs: Sequence[int] | None = None,
+      rebind_inputs: Sequence[tuple[int, int]] | None = None,
       module_name: str | None = None,
   ) -> CompiledExecutable:
     """Lowers and synchronously compiles a traced TPU graph.
@@ -586,6 +656,14 @@ class TraceContext:
       inputs: Unmutated symbolic input tensors from `ctx.prepare_inputs()`.
       donated_inputs: Optional 0-based `inputs` indices eligible for donation.
         Pass `None` to donate no inputs.
+      rebind_inputs: Optional sequence of `(input_idx, output_idx)` pairs whose
+        compiled outputs are rebound directly onto runtime `inputs[input_idx]`
+        in place and omitted from returned outputs. Each rebound input must be a
+        contiguous, non-empty, full-storage TPU base tensor (not a `conj`/`neg`
+        view or packed sub-byte dtype) matching the static output's shape and
+        dtype. Pairing with `donated_inputs` allows XLA to reuse the physical
+        HBM in place while avoiding Python-side copies or wrapper allocations.
+        Pass `None` to rebind no inputs.
       module_name: Optional MLIR module name for profiling and compiler dumps.
         Pass `None` to use the default generated module name.
 
@@ -594,7 +672,12 @@ class TraceContext:
       tensors.
     """
     args = self._prepare_compile_args(
-        outputs, inputs, donated_inputs, module_name, is_compile=True
+        outputs,
+        inputs,
+        donated_inputs,
+        rebind_inputs,
+        module_name,
+        is_compile=True,
     )
     compile_result = tpu_torch_compile.traverse_and_compile(
         result_tensors=args.result_tensors,
@@ -604,7 +687,9 @@ class TraceContext:
         module_name=args.module_name,
     )
     executable = tpu_torch_compile.make_compiled_executable(
-        compile_result.executable, uses_rng=args.uses_rng_active
+        compile_result.executable,
+        uses_rng=args.uses_rng_active,
+        rebind_inputs=args.rebind_inputs,
     )
     self._commit_rng_state(args.rng_output_tensor, is_compile=True)
     return executable
@@ -618,6 +703,7 @@ class TraceContext:
       inputs: Sequence[torch.Tensor],
       *,
       donated_inputs: Sequence[int] | None = None,
+      rebind_inputs: Sequence[tuple[int, int]] | None = None,
       module_name: str | None = None,
   ) -> concurrent.futures.Future[CompiledExecutable]:
     """Lowers a traced TPU graph and compiles it asynchronously.
@@ -630,7 +716,12 @@ class TraceContext:
       compilation completes.
     """
     args = self._prepare_compile_args(
-        outputs, inputs, donated_inputs, module_name, is_compile=True
+        outputs,
+        inputs,
+        donated_inputs,
+        rebind_inputs,
+        module_name,
+        is_compile=True,
     )
     async_result = tpu_torch_compile.async_traverse_and_compile(
         result_tensors=args.result_tensors,
@@ -641,12 +732,15 @@ class TraceContext:
     )
     self._commit_rng_state(args.rng_output_tensor, is_compile=True)
 
-    # Capture only scalar flags so the closure does not retain traced tensors.
+    # Capture only plain metadata so the closure does not retain traced tensors.
     uses_rng_active = args.uses_rng_active
+    validated_rebind = args.rebind_inputs
 
     def _build_executable() -> CompiledExecutable:
       return tpu_torch_compile.make_compiled_executable(
-          async_result.get(), uses_rng=uses_rng_active
+          async_result.get(),
+          uses_rng=uses_rng_active,
+          rebind_inputs=validated_rebind,
       )
 
     if async_result.is_ready():

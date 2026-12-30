@@ -37,6 +37,7 @@
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
 #include "absl/log/check.h"
@@ -44,6 +45,9 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "c10/core/Allocator.h"
+#include "c10/core/Device.h"
+#include "c10/core/InferenceMode.h"
 #include "c10/core/ScalarType.h"
 #include "c10/core/TensorImpl.h"
 #include "csrc/common/compilation.h"
@@ -56,6 +60,7 @@
 #include "csrc/common/shape.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
+#include "csrc/eager/current_stream.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/device_buffer_utils.h"
@@ -774,7 +779,7 @@ void CollectAliasedOrCowStorageParameters(
 template <typename TensorSpan>
 absl::flat_hash_set<int> GetNonDonatableParameters(
     const LoadedExecutableWithMetadata& executable, TensorSpan argument_tensors,
-    absl::Span<const DeviceBufferRef> argument_buffer_refs) {
+    const absl::Span<const DeviceBufferRef> argument_buffer_refs) {
   absl::flat_hash_set<int> non_donatable;
   const absl::Span<const int> donated = executable.donated_parameters();
   if (donated.empty()) {
@@ -792,14 +797,76 @@ absl::flat_hash_set<int> GetNonDonatableParameters(
   return non_donatable;
 }
 
+// Validates that `dst` can safely receive `out_shape`'s output buffer by
+// directly swapping its `c10::Storage` slot via `AssignBufferToAtTensor`.
+// Called before `EnqueueExecutable` so invalid inputs fail before any buffer
+// is donated.
+void ValidateRebindInput(const at::Tensor& dst, const xla::Shape& out_shape,
+                         const int64_t input_idx, const int64_t output_idx,
+                         const c10::DeviceIndex device_index,
+                         const absl::Span<const OutputShape> output_shapes) {
+  TT_CHECK_THROW(dst.defined() &&
+                     dst.device().type() == GetPrivateUse1DeviceType() &&
+                     dst.device().index() == device_index,
+                 error::kInvalidArgument)
+      << "expected rebind input " << input_idx << " to be on "
+      << GetPrivateUse1DeviceDebugName() << ":"
+      << static_cast<int>(device_index) << ", got "
+      << (dst.defined() ? dst.device().str() : "undefined tensor");
+  TT_CHECK_THROW(!(dst.is_inference() && !c10::InferenceMode::is_enabled()),
+                 error::kInvalidArgument)
+      << "cannot rebind inference tensor outside InferenceMode";
+  TT_ASSIGN_OR_THROW(const mlir::ElementType dst_dtype,
+                     ConvertTo<mlir::ElementType>(dst.scalar_type()));
+  TT_CHECK_THROW(!IsPackedSubByteType(dst_dtype), error::kInvalidArgument)
+      << "expected rebind input " << input_idx
+      << " not to have a packed sub-byte dtype, got "
+      << ToString(dst.scalar_type());
+  TT_CHECK_THROW(dst.has_storage() && dst.storage().data_ptr() &&
+                     !dst.is_conj() && !dst.is_neg() &&
+                     TensorHasTrivialLayout(dst) &&
+                     dst.storage().nbytes() == dst.nbytes(),
+                 error::kInvalidArgument)
+      << "rebind input " << input_idx
+      << " must be a contiguous, non-empty, full-storage base tensor without "
+         "conj or neg views";
+  TT_CHECK_THROW(
+      output_shapes.empty() && out_shape.IsArray() && out_shape.is_static(),
+      error::kInvalidArgument)
+      << "rebind output " << output_idx << " must have a static array shape";
+  TT_ASSIGN_OR_THROW(const mlir::ElementType out_dtype,
+                     ConvertTo<mlir::ElementType>(out_shape.element_type()));
+  TT_CHECK_THROW(dst_dtype == out_dtype, error::kInvalidArgument)
+      << "expected rebind input " << input_idx << " dtype to match output "
+      << output_idx << " (" << FormatElementTypeForError(out_dtype) << "), got "
+      << ToString(dst.scalar_type());
+  TT_CHECK_THROW(absl::c_equal(dst.sizes(), out_shape.dimensions()),
+                 error::kInvalidArgument)
+      << "expected rebind input " << input_idx << " shape to match output "
+      << output_idx << " (" << ToString(out_shape.dimensions()) << "), got "
+      << ToString(dst.sizes());
+}
+
 template <typename TensorSpan>
 std::vector<at::Tensor> ExecuteCompiledModelImpl(
     const SharedLoadedExecutableWithMetadata& executable,
-    TensorSpan argument_tensors, absl::Span<const OutputShape> output_shapes) {
+    TensorSpan argument_tensors,
+    const absl::Span<const OutputShape> output_shapes,
+    const absl::Span<const RebindInput> rebind_inputs = {}) {
   std::vector<Shape> dynamic_result_shapes;
   if (!output_shapes.empty()) {
     TT_ASSIGN_OR_THROW(dynamic_result_shapes,
                        GetOutputShapes(executable, output_shapes));
+  }
+  if (!rebind_inputs.empty()) {
+    const absl::Span<const xla::Shape> exec_output_shapes =
+        executable->output_shapes();
+    const c10::DeviceIndex device_index = GetCurrentDeviceIndex();
+    for (const auto& [input_idx, output_idx] : rebind_inputs) {
+      ValidateRebindInput(DerefTensor(argument_tensors[input_idx]),
+                          exec_output_shapes[output_idx], input_idx, output_idx,
+                          device_index, output_shapes);
+    }
   }
   // Get the materialized buffers for the bases of the argument tensors.
   TT_ASSIGN_OR_THROW(std::vector<DeviceBufferRef> argument_buffer_refs,
@@ -826,13 +893,27 @@ std::vector<at::Tensor> ExecuteCompiledModelImpl(
                           std::move(non_donatable_parameters)));
   }
 
-  auto num_outputs = result_buffer_refs.size();
-  std::vector<at::Tensor> output_tensors;
-  output_tensors.reserve(num_outputs);
-  for (auto& result_buffer : result_buffer_refs) {
-    output_tensors.push_back(MakeTensor(std::move(result_buffer)));
+  absl::InlinedVector<uint8_t, 128> is_rebound_output;
+  if (!rebind_inputs.empty()) {
+    is_rebound_output.assign(result_buffer_refs.size(), 0);
+    for (const auto& [input_idx, output_idx] : rebind_inputs) {
+      is_rebound_output[output_idx] = 1;
+      DeviceBufferRef result_buf = result_buffer_refs[output_idx];
+      TT_THROW_IF_ERROR(AssignBufferToAtTensor(
+          std::move(result_buf), DerefTensor(argument_tensors[input_idx])));
+    }
   }
 
+  std::vector<at::Tensor> output_tensors;
+  output_tensors.reserve(
+      is_rebound_output.empty()
+          ? result_buffer_refs.size()
+          : static_cast<size_t>(absl::c_count(is_rebound_output, 0)));
+  for (size_t i = 0; i < result_buffer_refs.size(); ++i) {
+    if (is_rebound_output.empty() || !is_rebound_output[i]) {
+      output_tensors.push_back(MakeTensor(std::move(result_buffer_refs[i])));
+    }
+  }
   return output_tensors;
 }
 
@@ -849,9 +930,11 @@ std::vector<at::Tensor> ExecuteCompiledModel(
 
 std::vector<at::Tensor> ExecuteCompiledModel(
     const SharedLoadedExecutableWithMetadata& executable,
-    absl::Span<const at::Tensor* const> argument_tensors,
-    absl::Span<const OutputShape> output_shapes) {
-  return ExecuteCompiledModelImpl(executable, argument_tensors, output_shapes);
+    const absl::Span<const at::Tensor* const> argument_tensors,
+    const absl::Span<const OutputShape> output_shapes,
+    const absl::Span<const RebindInput> rebind_inputs) {
+  return ExecuteCompiledModelImpl(executable, argument_tensors, output_shapes,
+                                  rebind_inputs);
 }
 
 absl::StatusOr<at::Tensor> MakeConstantTensor(const at::Tensor& cpu_tensor) {

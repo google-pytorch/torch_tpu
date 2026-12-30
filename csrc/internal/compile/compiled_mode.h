@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "ATen/core/ATen_fwd.h"
@@ -261,6 +262,10 @@ struct OutputShape {
   bool is_dynamic = false;
 };
 
+// `(input_idx, output_idx)` pair for in-place input buffer rebinding.
+using RebindInput =
+    std::pair<int64_t, int64_t>;  // STD_PAIR_OK=pybind11 2-tuple conversion
+
 // torch.compile integration: this is called to invoke the compiled executable
 // returned by CompileMlirExecutable, and return new Tensors with the results.
 //
@@ -274,9 +279,14 @@ struct OutputShape {
 //   argument_tensors: The argument tensors to the compiled executable.
 //   output_shapes: If non-empty, overrides the pjrt-inferred output shapes and
 //     dynamic flags.
+//   rebind_inputs: Optional `(input_idx, output_idx)` pairs rebound into
+//     `argument_tensors[input_idx]` in place and omitted from returned outputs.
+//     Each rebound input must be a contiguous, non-empty, full-storage TPU
+//     tensor (not a conj/neg view or packed sub-byte dtype) matching the
+//     static output's shape and dtype.
 //
 // Returns:
-//   The result tensors of the compiled executable.
+//   The result tensors of the compiled executable (excluding rebound outputs).
 std::vector<at::Tensor> ExecuteCompiledModel(
     const SharedLoadedExecutableWithMetadata& executable,
     absl::Span<const at::Tensor> argument_tensors,
@@ -285,7 +295,8 @@ std::vector<at::Tensor> ExecuteCompiledModel(
 std::vector<at::Tensor> ExecuteCompiledModel(
     const SharedLoadedExecutableWithMetadata& executable,
     absl::Span<const at::Tensor* const> argument_tensors,
-    absl::Span<const OutputShape> output_shapes = {});
+    absl::Span<const OutputShape> output_shapes = {},
+    absl::Span<const RebindInput> rebind_inputs = {});
 
 // Creates a TPU tensor that represents the constant value of the CPU tensor.
 // This makes a copy of the CPU tensor data.

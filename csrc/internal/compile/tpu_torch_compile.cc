@@ -2372,11 +2372,13 @@ class CompiledExecutableRunner {
   CompiledExecutableRunner(SharedLoadedExecutableWithMetadata executable,
                            std::vector<OutputShape> cached_output_shapes,
                            py::object reconstruct_fn,
-                           bool updates_default_generator_state = false)
+                           bool updates_default_generator_state = false,
+                           std::vector<RebindInput> rebind_inputs = {})
       : executable_(std::move(executable)),
         cached_output_shapes_(std::move(cached_output_shapes)),
         reconstruct_fn_(std::move(reconstruct_fn)),
-        updates_default_generator_state_(updates_default_generator_state) {
+        updates_default_generator_state_(updates_default_generator_state),
+        rebind_inputs_(std::move(rebind_inputs)) {
     // Pre-allocate the output shape metadata for the common 1-generator case so
     // `RunFast` does not allocate or copy `std::vector<OutputShape>` at
     // runtime.
@@ -2390,6 +2392,10 @@ class CompiledExecutableRunner {
       reconstructor_ptr_ =
           &reconstruct_fn_.cast<const FxOutputReconstructor&>();
     }
+  }
+
+  [[nodiscard]] const std::vector<RebindInput>& rebind_inputs() const {
+    return rebind_inputs_;
   }
 
   py::object RunFast(py::handle py_args) const {
@@ -2409,8 +2415,9 @@ class CompiledExecutableRunner {
     // Fast path for deterministic / RNG-free executables: dispatch directly to
     // PJRT and reconstruct outputs without acquiring generator locks.
     if (generators.empty()) {
-      std::vector<at::Tensor> outputs = ExecuteCompiledModel(
-          executable_, argument_tensor_ptrs, cached_output_shapes_);
+      std::vector<at::Tensor> outputs =
+          ExecuteCompiledModel(executable_, argument_tensor_ptrs,
+                               cached_output_shapes_, rebind_inputs_);
       return FormatUserOutputs(args_ptr, outputs, outputs.size());
     }
 
@@ -2481,7 +2488,7 @@ class CompiledExecutableRunner {
       }
 
       outputs = ExecuteCompiledModel(executable_, argument_tensor_ptrs,
-                                     exec_output_shapes);
+                                     exec_output_shapes, rebind_inputs_);
 
       ABSL_DCHECK_GE(outputs.size(), num_gens)
           << "ExecuteCompiledModel returned fewer outputs than "
@@ -2501,6 +2508,7 @@ class CompiledExecutableRunner {
   py::object reconstruct_fn_;
   const FxOutputReconstructor* reconstructor_ptr_ = nullptr;
   bool updates_default_generator_state_ = false;
+  std::vector<RebindInput> rebind_inputs_;
 };
 
 namespace {
@@ -2561,15 +2569,20 @@ class CompiledExecutable {
  public:
   [[nodiscard]] static std::unique_ptr<CompiledExecutable> Create(
       absl_nonnull std::shared_ptr<xla::PjRtClient> client,
-      SharedLoadedExecutableWithMetadata executable, bool uses_rng);
+      SharedLoadedExecutableWithMetadata executable, bool uses_rng,
+      std::vector<RebindInput> rebind_inputs = {});
 
   [[nodiscard]] static std::unique_ptr<CompiledExecutable> Create(
-      SharedLoadedExecutableWithMetadata executable, bool uses_rng);
+      SharedLoadedExecutableWithMetadata executable, bool uses_rng,
+      std::vector<RebindInput> rebind_inputs = {});
 
   CompiledExecutable(const CompiledExecutable&) = delete;
   CompiledExecutable& operator=(const CompiledExecutable&) = delete;
 
   [[nodiscard]] bool uses_rng() const { return uses_rng_; }
+  [[nodiscard]] const std::vector<RebindInput>& rebind_inputs() const {
+    return runner_.rebind_inputs();
+  }
 
   [[nodiscard]] std::vector<std::optional<PyLayout>> InputLayouts() const;
   [[nodiscard]] std::optional<std::vector<int32_t>> SubsliceOrigin() const;
@@ -2580,12 +2593,14 @@ class CompiledExecutable {
  private:
   CompiledExecutable(absl_nonnull std::shared_ptr<xla::PjRtClient> client,
                      SharedLoadedExecutableWithMetadata executable,
-                     const bool uses_rng, const size_t expected_input_count)
+                     const bool uses_rng, const size_t expected_input_count,
+                     std::vector<RebindInput> rebind_inputs)
       : client_(std::move(client)),
         executable_(std::move(executable)),
         runner_(executable_, /*cached_output_shapes=*/{},
                 /*reconstruct_fn=*/py::none(),
-                /*updates_default_generator_state=*/uses_rng),
+                /*updates_default_generator_state=*/uses_rng,
+                std::move(rebind_inputs)),
         uses_rng_(uses_rng),
         expected_input_count_(expected_input_count) {}
 
@@ -2600,7 +2615,8 @@ class CompiledExecutable {
 
 std::unique_ptr<CompiledExecutable> CompiledExecutable::Create(
     absl_nonnull std::shared_ptr<xla::PjRtClient> client,
-    SharedLoadedExecutableWithMetadata executable, const bool uses_rng) {
+    SharedLoadedExecutableWithMetadata executable, const bool uses_rng,
+    std::vector<RebindInput> rebind_inputs) {
   const absl::Span<const xla::Shape> output_shapes =
       executable->output_shapes();
   TT_CHECK_THROW(!output_shapes.empty(), error::kInvalidArgument)
@@ -2639,16 +2655,36 @@ std::unique_ptr<CompiledExecutable> CompiledExecutable::Create(
   if (uses_rng) {
     --expected_input_count;
   }
+  const size_t user_output_count = output_shapes.size() - (uses_rng ? 1 : 0);
+  absl::flat_hash_set<int64_t> seen_rebind_inputs;
+  seen_rebind_inputs.reserve(rebind_inputs.size());
+  for (const auto& [input_idx, output_idx] : rebind_inputs) {
+    TT_CHECK_THROW(
+        input_idx >= 0 && static_cast<size_t>(input_idx) < expected_input_count,
+        error::kPythonIndexError)
+        << "expected rebind input index to be in [0, " << expected_input_count
+        << "), got " << input_idx;
+    TT_CHECK_THROW(
+        output_idx >= 0 && static_cast<size_t>(output_idx) < user_output_count,
+        error::kPythonIndexError)
+        << "expected rebind output index to be in [0, " << user_output_count
+        << "), got " << output_idx;
+    TT_CHECK_THROW(seen_rebind_inputs.insert(input_idx).second,
+                   error::kInvalidArgument)
+        << "duplicate rebind input index " << input_idx;
+  }
   return absl::WrapUnique(
       new CompiledExecutable(std::move(client), std::move(executable), uses_rng,
-                             expected_input_count));
+                             expected_input_count, std::move(rebind_inputs)));
 }
 
 std::unique_ptr<CompiledExecutable> CompiledExecutable::Create(
-    SharedLoadedExecutableWithMetadata executable, const bool uses_rng) {
+    SharedLoadedExecutableWithMetadata executable, const bool uses_rng,
+    std::vector<RebindInput> rebind_inputs) {
   TT_ASSIGN_OR_THROW(absl_nonnull std::shared_ptr<xla::PjRtClient> client,
                      PjrtBackend::GetInstance().GetSharedClient());
-  return Create(std::move(client), std::move(executable), uses_rng);
+  return Create(std::move(client), std::move(executable), uses_rng,
+                std::move(rebind_inputs));
 }
 
 std::vector<std::optional<PyLayout>> CompiledExecutable::InputLayouts() const {
@@ -2894,6 +2930,11 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
           "Whether this executable reads and updates the TPU default RNG "
           "state.")
       .def_property_readonly(
+          "rebind_inputs",
+          [](const CompiledExecutable& self) { return self.rebind_inputs(); },
+          "List of `(input_idx, output_idx)` pairs rebound in place on "
+          "execution and omitted from returned outputs.")
+      .def_property_readonly(
           "input_layouts",
           [](const CompiledExecutable& self) { return self.InputLayouts(); },
           "Expected per-input physical device layouts for this executable.\n\n"
@@ -2922,12 +2963,13 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
           "Serializes this compiled executable to raw PJRT bytes.\n\n"
           "The returned bytes can be persisted without `pickle` and reloaded "
           "with `CompiledExecutable.deserialize()`. Callers managing their own "
-          "metadata should record `uses_rng` and `subslice_origin` alongside "
-          "the bytes.")
+          "metadata should record `uses_rng`, `subslice_origin`, and "
+          "`rebind_inputs` alongside the bytes.")
       .def_static(
           "deserialize",
           [](const py::bytes& data, const bool uses_rng,
-             const std::optional<std::vector<int32_t>>& subslice_origin)
+             const std::optional<std::vector<int32_t>>& subslice_origin,
+             std::optional<std::vector<RebindInput>> rebind_inputs)
               -> std::unique_ptr<CompiledExecutable> {
             // Acquire the shared PjRtClient once before releasing the GIL so it
             // stays alive across deserialization and is the exact client pinned
@@ -2945,12 +2987,14 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
             }
             TT_ASSIGN_OR_THROW(SharedLoadedExecutableWithMetadata loaded,
                                std::move(executable));
-            return CompiledExecutable::Create(std::move(client),
-                                              std::move(loaded), uses_rng);
+            return CompiledExecutable::Create(
+                std::move(client), std::move(loaded), uses_rng,
+                std::move(rebind_inputs).value_or(std::vector<RebindInput>{}));
           },
           py::arg("data").none(false), py::kw_only(),
           py::arg("uses_rng").noconvert() = false,
           py::arg("subslice_origin") = std::nullopt,
+          py::arg("rebind_inputs") = std::nullopt,
           "Loads a `CompiledExecutable` from raw PJRT bytes produced by "
           "`serialize()`.\n\n"
           "Args:\n"
@@ -2959,7 +3003,10 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
           "default RNG state (from `CompiledExecutable.uses_rng`).\n"
           "  subslice_origin: Optional TPU subslice chip coordinates "
           "`(x, y, z)` from `CompiledExecutable.subslice_origin`, or `None` "
-          "for the full topology.")
+          "for the full topology.\n"
+          "  rebind_inputs: Optional sequence of `(input_idx, output_idx)` "
+          "pairs (from `CompiledExecutable.rebind_inputs`) rebound in place "
+          "on execution and omitted from returned outputs.")
       .def(
           "__call__",
           [](const CompiledExecutable& self, const py::handle inputs) {
@@ -2993,11 +3040,15 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
       "torch_tpu._internal.compile.tpu_torch_compile";
   m.def(
       "make_compiled_executable",
-      [](SharedLoadedExecutableWithMetadata executable, const bool uses_rng) {
-        return CompiledExecutable::Create(std::move(executable), uses_rng);
+      [](SharedLoadedExecutableWithMetadata executable, const bool uses_rng,
+         std::optional<std::vector<RebindInput>> rebind_inputs) {
+        return CompiledExecutable::Create(
+            std::move(executable), uses_rng,
+            std::move(rebind_inputs).value_or(std::vector<RebindInput>{}));
       },
       py::arg("executable").none(false), py::kw_only(),
       py::arg("uses_rng").noconvert() = false,
+      py::arg("rebind_inputs") = std::nullopt,
       "Wraps a `LoadedExecutableWithMetadata` in a `CompiledExecutable`.");
 
   PyBindClass<MultiGeneratorLocker>(

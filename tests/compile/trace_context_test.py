@@ -424,6 +424,45 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
     test_utils.assert_close(res_no_donate.cpu(), torch.ones(4, 4) * 7.0)
     test_utils.assert_close(x.cpu(), torch.ones(4, 4) * 5.0)
 
+  def test_rebind_inputs_sync_and_async(self):
+    x = torch.ones(2, 3, device="tpu")
+    state = torch.full((2, 3), 2.0, device="tpu")
+    torch.accelerator.synchronize()
+
+    with trace_context.trace_context() as ctx:
+      ph_x, ph_state = ctx.prepare_inputs([x, state])
+      new_state = ph_state + ph_x
+      out = new_state * 3.0
+      fut_async = ctx.compile_async(
+          [out, new_state],
+          [ph_x, ph_state],
+          donated_inputs=[1],
+          rebind_inputs=[(1, 1)],
+      )
+      exe_sync = ctx.compile(
+          [out, new_state],
+          [ph_x, ph_state],
+          donated_inputs=[1],
+          rebind_inputs=[(1, 1)],
+      )
+      # Second compile_async hits the compilation cache (`is_ready()` path).
+      fut_cached = ctx.compile_async(
+          [out, new_state],
+          [ph_x, ph_state],
+          donated_inputs=[1],
+          rebind_inputs=[(1, 1)],
+      )
+
+    exe_async = fut_async.result(timeout=60.0)
+    exe_cached = fut_cached.result(timeout=60.0)
+    for step, exe in enumerate((exe_sync, exe_async, exe_cached), start=1):
+      self.assertEqual(exe.rebind_inputs, [(1, 1)])
+      outputs = exe([x, state])
+      self.assertLen(outputs, 1)
+      expected = torch.full((2, 3), 2.0 + step)
+      test_utils.assert_close(state.cpu(), expected)
+      test_utils.assert_close(outputs[0].cpu(), expected * 3.0)
+
   def test_trace_context_disables_grad_and_restores_on_exception(self):
     x = torch.ones(4, 4, device="tpu", requires_grad=True)
     prev_mode = torch.tpu.eager_mode
