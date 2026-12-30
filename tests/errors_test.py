@@ -33257,12 +33257,58 @@ class OpsErrorCoverageTest(et.ErrorTestBase):
     grid = torch.zeros((1, 2, 2, 3), device=et.device())
     with et.assert_raises_message(
         RuntimeError,
-        tpu="""grid_sampler_2d_backward(): expected 2 spatial dimensions for bicubic interpolation, got 3""",
+        tpu="""grid_sampler_2d_backward(): expected grid to have size 2 in last dimension, got grid with sizes [1, 2, 2, 3]""",
         gpu="""grid_sampler(): expected grid to have size 2 in last dimension, but got grid with sizes [1, 2, 2, 3]""",
     ):
       torch.ops.aten.grid_sampler_2d_backward(
           grad_out, inp, grid, 2, 0, False, [True, True]
       )[0].cpu()
+
+  def test_grid_sampler_2d_backward_invalid_shapes(self):
+    inp = torch.ones((1, 2, 4, 4), device=et.device())
+    grid = torch.zeros((1, 2, 2, 2), device=et.device())
+    grad_out = torch.ones((1, 2, 2, 2), device=et.device())
+
+    inp_3d = torch.ones((1, 2, 4), device=et.device())
+    grid_3d = torch.zeros((1, 2, 1), device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""grid_sampler_2d_backward(): expected 4D input and grid tensors, got input with sizes [1, 2, 4] and grid with sizes [1, 2, 1]""",
+        gpu="""grid_sampler(): expected 4D input and grid with same number of dimensions, but got input with sizes [1, 2, 4] and grid with sizes [1, 2, 1]""",
+    ):
+      torch.ops.aten.grid_sampler_2d_backward(
+          grad_out, inp_3d, grid_3d, 0, 0, False, [True, True]
+      )
+
+    grid_bad_batch = torch.zeros((2, 2, 2, 2), device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""grid_sampler_2d_backward(): expected grid and input to have same batch size, got input with sizes [1, 2, 4, 4] and grid with sizes [2, 2, 2, 2]""",
+        gpu="""grid_sampler(): expected grid and input to have same batch size, but got input with sizes [1, 2, 4, 4] and grid with sizes [2, 2, 2, 2]""",
+    ):
+      torch.ops.aten.grid_sampler_2d_backward(
+          grad_out, inp, grid_bad_batch, 0, 0, False, [True, True]
+      )
+
+    inp_empty_spatial = torch.empty((1, 2, 0, 4), device=et.device())
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""grid_sampler_2d_backward(): expected input to have non-empty spatial dimensions, got input with sizes [1, 2, 0, 4]""",
+        gpu="""grid_sampler(): expected input to have non-empty spatial dimensions, but input has sizes [1, 2, 0, 4] with dimension 2 being empty""",
+    ):
+      torch.ops.aten.grid_sampler_2d_backward(
+          grad_out, inp_empty_spatial, grid, 0, 0, False, [True, True]
+      )
+
+    grad_out_bad_batch = torch.ones((2, 2, 2, 2), device=et.device())
+    with et.assert_raises_message(
+        RuntimeError if et.is_on_tpu() else ValueError,
+        tpu="""grid_sampler_2d_backward(): expected grad_output to have sizes [1, 2, 2, 2], got grad_output with sizes [2, 2, 2, 2]""",
+        gpu="""grid_sampler(): expected grad_output to have sizes [1, 2, 2, 2] but got grad_output with sizes [2, 2, 2, 2]""",
+    ):
+      torch.ops.aten.grid_sampler_2d_backward(
+          grad_out_bad_batch, inp, grid, 0, 0, False, [True, True]
+      )
 
   def test_sdpa_cudnn_mqa_gqa_num_heads_not_divisible(self):
     q = torch.ones((1, 4, 4, 8), dtype=torch.bfloat16, device=et.device())

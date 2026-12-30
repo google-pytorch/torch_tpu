@@ -41725,6 +41725,108 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         else:
           self.assertIsNone(grid_tpu.grad)
 
+  @parameterized.named_parameters(
+      (
+          "2d_pos_oob",
+          torch.ops.aten.grid_sampler_2d_backward,
+          (1, 4, 5, 5),
+          (1, 1, 4, 2),
+          (1, 4, 1, 4),
+          4.0,
+          (slice(None), slice(None), -1, -1),
+      ),
+      (
+          "2d_neg_oob",
+          torch.ops.aten.grid_sampler_2d_backward,
+          (1, 4, 5, 5),
+          (1, 1, 4, 2),
+          (1, 4, 1, 4),
+          -4.0,
+          (slice(None), slice(None), 0, 0),
+      ),
+      (
+          "3d_pos_oob",
+          torch.ops.aten.grid_sampler_3d_backward,
+          (1, 2, 3, 4, 4),
+          (1, 1, 2, 2, 3),
+          (1, 2, 1, 2, 2),
+          4.0,
+          (slice(None), slice(None), -1, -1, -1),
+      ),
+      (
+          "3d_neg_oob",
+          torch.ops.aten.grid_sampler_3d_backward,
+          (1, 2, 3, 4, 4),
+          (1, 1, 2, 2, 3),
+          (1, 2, 1, 2, 2),
+          -4.0,
+          (slice(None), slice(None), 0, 0, 0),
+      ),
+  )
+  def test_grid_sample_backward_oob_zero_padding_inf_grad_output(
+      self, op, in_shape, grid_shape, grad_out_shape, grid_val, inf_idx
+  ):
+    inp = torch.ones(in_shape, device="tpu", dtype=torch.float32)
+    inp[inf_idx] = float("inf")
+    grid = torch.full(grid_shape, grid_val, device="tpu", dtype=torch.float32)
+    grad_out = torch.full(
+        grad_out_shape, float("inf"), device="tpu", dtype=torch.float32
+    )
+    _, grad_grid = op(grad_out, inp, grid, 0, 0, True, [True, True])
+    utils.assert_close(
+        grad_grid.cpu(),
+        torch.zeros(grid_shape, dtype=torch.float32),
+        rtol=0,
+        atol=0,
+    )
+
+  @parameterized.named_parameters(
+      (
+          "2d_batch0",
+          torch.ops.aten.grid_sampler_2d_backward,
+          (0, 4, 5, 5),
+          (0, 1, 4, 2),
+          (0, 4, 1, 4),
+      ),
+      (
+          "2d_channels0",
+          torch.ops.aten.grid_sampler_2d_backward,
+          (1, 0, 5, 5),
+          (1, 1, 4, 2),
+          (1, 0, 1, 4),
+      ),
+      (
+          "2d_grid_spatial0",
+          torch.ops.aten.grid_sampler_2d_backward,
+          (1, 4, 5, 5),
+          (1, 0, 4, 2),
+          (1, 4, 0, 4),
+      ),
+      (
+          "3d_batch0",
+          torch.ops.aten.grid_sampler_3d_backward,
+          (0, 2, 3, 4, 4),
+          (0, 1, 2, 2, 3),
+          (0, 2, 1, 2, 2),
+      ),
+  )
+  def test_grid_sample_backward_empty(self, op, in_shape, grid_shape, go_shape):
+    gi, gg = op(
+        torch.empty(go_shape, device="tpu", dtype=torch.float32),
+        torch.empty(in_shape, device="tpu", dtype=torch.float32),
+        torch.empty(grid_shape, device="tpu", dtype=torch.float32),
+        0,
+        0,
+        True,
+        [True, True],
+    )
+    utils.assert_close(
+        gi.cpu(), torch.zeros(in_shape, dtype=torch.float32), rtol=0, atol=0
+    )
+    utils.assert_close(
+        gg.cpu(), torch.zeros(grid_shape, dtype=torch.float32), rtol=0, atol=0
+    )
+
   @parameterized.product(
       in_shape=[(2, 2, 1, 4), (2, 2, 4, 1), (2, 2, 1, 1), (1, 2, 1, 3, 4)],
       align_corners=[False, True],

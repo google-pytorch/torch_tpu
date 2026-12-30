@@ -1085,6 +1085,48 @@ absl::Status ValidateInputAndPaddingMode(const at::Tensor& input,
   return absl::OkStatus();
 }
 
+// Mirrors PyTorch's `check_grid_sampler_{2d,3d}_backward`: validates rank,
+// `grid.size(-1)`, batch size, non-empty input spatial dims, and `grad_output`
+// shape. Must run before `DispatchOp` so mismatches raise synchronously
+// instead of aborting asynchronously on buffer shape mismatch.
+absl::Status ValidateGridSamplerBackwardShapes(const at::Tensor& input,
+                                               const at::Tensor& grid,
+                                               const at::Tensor& grad_output,
+                                               const int64_t spatial_dims) {
+  const int64_t expected_rank = spatial_dims + 2;
+  TT_RET_CHECK(input.dim() == expected_rank && grid.dim() == expected_rank,
+               error::kInvalidArgument)
+      << "expected " << expected_rank
+      << "D input and grid tensors, got input with sizes "
+      << ToString(input.sizes()) << " and grid with sizes "
+      << ToString(grid.sizes());
+  TT_RET_CHECK(grid.size(-1) == spatial_dims, error::kInvalidArgument)
+      << "expected grid to have size " << spatial_dims
+      << " in last dimension, got grid with sizes " << ToString(grid.sizes());
+  TT_RET_CHECK(input.size(0) == grid.size(0), error::kInvalidArgument)
+      << "expected grid and input to have same batch size, got input with "
+         "sizes "
+      << ToString(input.sizes()) << " and grid with sizes "
+      << ToString(grid.sizes());
+  for (int64_t i = 2; i < expected_rank; ++i) {
+    TT_RET_CHECK(input.size(i) > 0, error::kInvalidArgument)
+        << "expected input to have non-empty spatial dimensions, got input "
+           "with sizes "
+        << ToString(input.sizes());
+  }
+  Dimensions expected_grad_output_shape = {input.size(0), input.size(1)};
+  for (int64_t i = 1; i < expected_rank - 1; ++i) {
+    expected_grad_output_shape.push_back(grid.size(i));
+  }
+  TT_RET_CHECK(absl::MakeConstSpan(grad_output.sizes()) ==
+                   absl::MakeConstSpan(expected_grad_output_shape),
+               error::kInvalidArgument)
+      << "expected grad_output to have sizes "
+      << ToString(expected_grad_output_shape) << ", got grad_output with sizes "
+      << ToString(grad_output.sizes());
+  return absl::OkStatus();
+}
+
 // Checks for the `interpolation_mode` argument for 2D grid sampler.
 absl::Status Validate2DInterpolationMode(
     const InterpolationMode interpolation_mode) {
@@ -1374,15 +1416,22 @@ absl::Status AccumulateBilinearGradGridForCorner(
     mlir::MlirBuilder& builder, int64_t spatial_dim_size, mlir::Type calc_type,
     const std::vector<DimInfo>& dim_infos, absl::Span<const int> bits,
     mlir::MlirOp grad_output_calc, mlir::MlirOp gathered,
-    mlir::MlirOp one_tensor, mlir::MlirOp minus_one_tensor,
-    std::vector<mlir::MlirOp>& total_dl) {
+    PaddingMode padding_mode,
+    const std::vector<mlir::MlirOp>& indices_unclamped,
+    const mlir::stablehlo::Dimensions& input_shape,
+    const Dimensions& bcast_dims, mlir::MlirOp one_tensor,
+    mlir::MlirOp minus_one_tensor, std::vector<mlir::MlirOp>& total_dl) {
   auto sum_reduce_builder = [calc_type](mlir::RegionBuilder& rb) {
     mlir::stablehlo::buildReduceBody<mlir::stablehlo::AddOp>(
         calc_type, rb.getRegion(), rb.getOpBuilder());
   };
   const auto zero_scalar = MakeScalarConstant(builder, 0.0, calc_type);
-  TT_ASSIGN_OR_RETURN(const auto prod,
-                      BuildMulShlo(grad_output_calc, gathered));
+  TT_ASSIGN_OR_RETURN(auto prod, BuildMulShlo(grad_output_calc, gathered));
+  if (padding_mode == PaddingMode::kZeros) {
+    TT_ASSIGN_OR_RETURN(
+        prod, ApplyZeroPadding(builder, prod, indices_unclamped, input_shape,
+                               spatial_dim_size, calc_type, bcast_dims));
+  }
   const auto c_sum = mlir::stablehlo::Reduce(builder, {prod}, {zero_scalar},
                                              sum_reduce_builder, {1})[0];
 
@@ -1434,13 +1483,6 @@ ComputeBuildBilinearScatterIndicesForCorner(
                       GatherInterpolatedValue(builder, input_calc,
                                               current_indices, gather_config));
 
-  if (padding_mode == PaddingMode::kZeros) {
-    TT_ASSIGN_OR_RETURN(
-        gathered,
-        ApplyZeroPadding(builder, gathered, indices_unclamped, input_shape,
-                         spatial_dim_size, calc_type, bcast_dims));
-  }
-
   CornerScatterOperands corner_operands;
   if (compute_grad_input) {
     TT_ASSIGN_OR_RETURN(
@@ -1454,7 +1496,8 @@ ComputeBuildBilinearScatterIndicesForCorner(
   if (compute_grad_grid) {
     TT_RETURN_IF_ERROR(AccumulateBilinearGradGridForCorner(
         builder, spatial_dim_size, calc_type, dim_infos, bits, grad_output_calc,
-        gathered, one_tensor, minus_one_tensor, total_dl));
+        gathered, padding_mode, indices_unclamped, input_shape, bcast_dims,
+        one_tensor, minus_one_tensor, total_dl));
   }
 
   return corner_operands;
@@ -1937,7 +1980,9 @@ absl::StatusOr<std::array<mlir::MlirOp, 2>> BuildGridSamplerBicubicBackwardShlo(
   int64_t rank = input_shape.size();
   int64_t offset_dim_size = rank - spatial_dim_size;
 
-  TT_RET_CHECK(spatial_dim_size == 2, error::kInvalidArgument)
+  TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=ValidateGridSamplerBackwardShapes
+                 // validates grid.size(-1) == 2 before DispatchOp.
+      spatial_dim_size == 2, error::kInvalidArgument)
       << "expected 2 spatial dimensions for bicubic "
          "interpolation, got "
       << spatial_dim_size;
@@ -2104,18 +2149,30 @@ std::tuple<at::Tensor, at::Tensor> AtenGridSampler2dBackward(
             static_cast<InterpolationMode>(interpolation_mode);
         TT_THROW_IF_ERROR(ValidateInputAndPaddingMode(input, padding_mode));
         TT_THROW_IF_ERROR(Validate2DInterpolationMode(interpolation_mode_enum));
+        TT_THROW_IF_ERROR(ValidateGridSamplerBackwardShapes(
+            input, grid, grad_output, /*spatial_dims=*/2));
 
         TT_ASSIGN_OR_THROW(
             const auto element_type,
             ConvertTo<mlir::ElementType>(grad_output.scalar_type()));
 
         const PaddingMode pm = static_cast<PaddingMode>(padding_mode);
+        // `ValidateGridSamplerBackwardShapes` guarantees `grad_output` is empty
+        // iff `input` or `grid` is empty.
+        const bool is_empty = input.numel() == 0 || grid.numel() == 0;
 
         auto op_builder =
             [&]() -> NAryMlirOpBuilder<3, 2> {  // REF_CAPTURE_OK=called locally
-          return [align_corners, pm, interpolation_mode_enum,
-                  output_mask](FixedSizeSpan<mlir::MlirOp, 3> inputs)
+          return [align_corners, pm, interpolation_mode_enum, output_mask,
+                  is_empty](FixedSizeSpan<mlir::MlirOp, 3> inputs)
                      -> absl::StatusOr<std::array<mlir::MlirOp, 2>> {
+            if (is_empty) {
+              const mlir::Type input_element_type =
+                  GetTensorTypeOrDie(inputs[1]).getElementType();
+              return std::array<mlir::MlirOp, 2>{
+                  MakeConstantLike(inputs[1], 0.0, input_element_type),
+                  MakeConstantLike(inputs[2], 0.0, input_element_type)};
+            }
             if (interpolation_mode_enum == InterpolationMode::kNearest) {
               return BuildGridSamplerNearestBackwardShlo(
                   inputs[0], inputs[1], inputs[2], align_corners, pm,
@@ -2173,17 +2230,29 @@ std::tuple<at::Tensor, at::Tensor> AtenGridSampler3dBackward(
             static_cast<InterpolationMode>(interpolation_mode);
         TT_THROW_IF_ERROR(ValidateInputAndPaddingMode(input, padding_mode));
         TT_THROW_IF_ERROR(Validate3DInterpolationMode(interpolation_mode_enum));
+        TT_THROW_IF_ERROR(ValidateGridSamplerBackwardShapes(
+            input, grid, grad_output, /*spatial_dims=*/3));
 
         TT_ASSIGN_OR_THROW(auto element_type, ConvertTo<mlir::ElementType>(
                                                   grad_output.scalar_type()));
 
         PaddingMode pm = static_cast<PaddingMode>(padding_mode);
+        // `ValidateGridSamplerBackwardShapes` guarantees `grad_output` is empty
+        // iff `input` or `grid` is empty.
+        const bool is_empty = input.numel() == 0 || grid.numel() == 0;
 
         auto op_builder =
             [&]() -> NAryMlirOpBuilder<3, 2> {  // REF_CAPTURE_OK=called locally
-          return [align_corners, pm, interpolation_mode_enum,
-                  output_mask](FixedSizeSpan<mlir::MlirOp, 3> inputs)
+          return [align_corners, pm, interpolation_mode_enum, output_mask,
+                  is_empty](FixedSizeSpan<mlir::MlirOp, 3> inputs)
                      -> absl::StatusOr<std::array<mlir::MlirOp, 2>> {
+            if (is_empty) {
+              const mlir::Type input_element_type =
+                  GetTensorTypeOrDie(inputs[1]).getElementType();
+              return std::array<mlir::MlirOp, 2>{
+                  MakeConstantLike(inputs[1], 0.0, input_element_type),
+                  MakeConstantLike(inputs[2], 0.0, input_element_type)};
+            }
             if (interpolation_mode_enum == InterpolationMode::kNearest) {
               return BuildGridSamplerNearestBackwardShlo(
                   inputs[0], inputs[1], inputs[2], align_corners, pm,
