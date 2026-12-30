@@ -100,6 +100,7 @@ torch_tpu_cc_library(
         "//csrc/common:cache_key",
         "//csrc/common:compilation",
         "//csrc/common:compilation_cache",
+        "//csrc/common:compilation_cache_utils",
         "//csrc/common:compilation_spec",
         "//csrc/common:context_manager",
         "//csrc/common:context_states",
