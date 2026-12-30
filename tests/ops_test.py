@@ -530,6 +530,9 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.complex64: {"rtol": 1.5e-5, "atol": 3.3e-5},
         torch.float32: {"rtol": 9.8e-5, "atol": 8.1e-5},
     },
+    "logaddexp2": {
+        torch.float32: {"rtol": 1.3e-5, "atol": 6.0e-5},
+    },
     "logcumsumexp": {
         torch.bfloat16: {"atol": 3.7e-5},
         torch.float16: {"rtol": 1.2e-3, "atol": 5.9e-4},
@@ -1051,6 +1054,9 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
     "logaddexp": {
         torch.complex64: {"rtol": 1.5e-5, "atol": 3.3e-5},
         torch.float32: {"rtol": 9.8e-5, "atol": 8.1e-5},
+    },
+    "logaddexp2": {
+        torch.float32: {"rtol": 1.3e-5, "atol": 6.0e-5},
     },
     "logcumsumexp": {
         torch.bfloat16: {"atol": 3.7e-5},

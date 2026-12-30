@@ -234,11 +234,14 @@ at::Tensor& AtenLogaddexpOut(const at::Tensor& self, const at::Tensor& other,
 at::Tensor& AtenLogaddexp2Out(const at::Tensor& self, const at::Tensor& other,
                               at::Tensor& out) {
   TT_KERNEL(OpName::kLogaddexp2Out, _, (self, other, out), {
-    // ATen implements logaddexp2 only for floating-point dtypes.
-    const at::ScalarType result_type = at::result_type(self, other);
-    TT_CHECK_THROW(c10::isFloatingType(result_type),
+    // ATen implements logaddexp2 only for floating-point dtypes, and a
+    // complex `out` makes it compute in that complex dtype.
+    const at::ScalarType compute_type = c10::isComplexType(out.scalar_type())
+                                            ? out.scalar_type()
+                                            : at::result_type(self, other);
+    TT_CHECK_THROW(c10::isFloatingType(compute_type),
                    error::kPythonNotImplementedError)
-        << "not implemented for " << ToString(result_type);
+        << "not implemented for " << ToString(compute_type);
     TT_THROW_IF_ERROR(BinaryOpOut(
         self, other, out,
         [](mlir::MlirOp self_op, mlir::MlirOp other_op) {

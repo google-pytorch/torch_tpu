@@ -21272,18 +21272,24 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       torch.logaddexp2(a, b, out=out)
       return torch.logaddexp2(a, b), out
 
-    self.assert_close_tpu_vs_cpu(compute)
+    # TPU float32 exp and log1p differ from CPU by up to ~2.5e-5 relative.
+    self.assert_close_tpu_vs_cpu(compute, rtol=3e-5, atol=1e-5)
 
   def test_logaddexp2_broadcast_and_bfloat16(self):
-    def compute(device):
-      a = torch.arange(6.0, device=device).reshape(2, 3)
-      b = torch.tensor([0.5, -2.0, 3.0], device=device)
-      return (
-          torch.logaddexp2(a, b),
-          torch.logaddexp2(a.to(torch.bfloat16), b.to(torch.bfloat16)),
-      )
+    def inputs(device, dtype):
+      a = torch.arange(6.0, device=device, dtype=dtype).reshape(2, 3)
+      b = torch.tensor([0.5, -2.0, 3.0], device=device, dtype=dtype)
+      return a, b
 
-    self.assert_close_tpu_vs_cpu(compute)
+    # TPU float32 exp and log1p differ from CPU by up to ~4e-5 relative.
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.logaddexp2(*inputs(device, torch.float32)),
+        rtol=5e-5,
+        atol=1e-5,
+    )
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.logaddexp2(*inputs(device, torch.bfloat16))
+    )
 
   def test_xlogy(self):
     x_data = [0.0, 0.0, 1.0, 0.0, 2.0, -1.0]

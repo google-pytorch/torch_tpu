@@ -19272,6 +19272,16 @@ Note: this function is intended to be used with the output produced by torch.lin
     ):
       torch.logaddexp2(x, x)
 
+  def test_logaddexp2_complex_out(self):
+    x = torch.tensor([1.0, 2.0], device=et.device())
+    out = torch.empty(2, dtype=torch.complex64, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""logaddexp2(): not implemented for complex64""",
+        gpu=""""logaddexp2_cuda" not implemented for 'ComplexFloat'""",
+    ):
+      torch.logaddexp2(x, x, out=out)
+
   def test_xlogy_unsupported_complex_dtype(self):
     complex_val = torch.complex(torch.tensor(1.0), torch.tensor(1.0))
     complex_val = complex_val.to(et.device())
