@@ -19,10 +19,12 @@
 
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
+#include "absl/random/random.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "csrc/common/cache_key.h"
+#include "csrc/common/compilation.h"
 #include "csrc/common/compilation_cache_utils.h"
 #include "csrc/common/compilation_spec.h"
 #include "csrc/common/env_vars.h"
@@ -160,8 +162,12 @@ TEST_F(RemoteCacheTest, CreatesCacheDirectory) {
 }
 
 TEST_F(RemoteCacheTest, ReadFromTier3Cache) {
+  // Use a random key so concurrent runs (e.g. CI jobs across Python versions or
+  // --runs_per_test=N) don't collide on the shared remote cache path.
+  absl::BitGen bitgen;
   const CompilationCacheKey key(
-      GraphKey(ExtentlessKey(123), DimensionsKey({10})),
+      GraphKey(ExtentlessKey(absl::Uniform<uint64_t>(bitgen)),
+               DimensionsKey({10})),
       GetCompilationSpec(CompilationMode::kFastCompile).compile_options_key);
 
   // Write a cache entry file.
