@@ -13819,6 +13819,60 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         ),
     )
 
+  def test_repeat_interleave_linear_lowering(self):
+    # Variable-length repeat_interleave must lower via O(M + N) scatter + scan
+    # rather than an O(M * N) broadcast comparison matrix.
+    x = torch.arange(8, dtype=torch.float32, device="tpu")
+    repeats = torch.tensor([0, 2, 0, 0, 3, 0, 1, 0], device="tpu")
+    torch.accelerator.synchronize()
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+      out = torch.repeat_interleave(x, repeats, dim=0, output_size=6)
+    mlir_text = tpu_torch_compile.serialize_mlir_text(
+        tpu_torch_compile.build_mlir([out], [x, repeats])
+    )
+    self.assertIn("stablehlo.scatter", mlir_text)
+    self.assertNotIn("stablehlo.compare", mlir_text)
+    utils.assert_close(
+        out.cpu(),
+        torch.repeat_interleave(x.cpu(), repeats.cpu(), dim=0),
+    )
+
+    # Zero-run edge cases: leading, trailing, and consecutive interior zeros.
+    for dtype in (torch.int64, torch.int32):
+      for rep_list in (
+          [0, 0, 2, 1],
+          [2, 0, 0],
+          [0, 3, 0, 0, 2, 0],
+          [0, 0, 4, 0],
+      ):
+        r_cpu = torch.tensor(rep_list, dtype=dtype)
+        vals_cpu = torch.arange(len(rep_list), dtype=torch.float32)
+        self.assert_close_tpu_vs_cpu(
+            lambda device, v=vals_cpu, r=r_cpu: torch.repeat_interleave(
+                to(v, device=device), to(r, device=device), dim=0
+            ),
+        )
+        self.assert_close_tpu_vs_cpu(
+            lambda device, r=r_cpu: torch.repeat_interleave(
+                to(r, device=device)
+            ),
+        )
+
+    # Large variable-length input that would blow up an O(M * N) lowering.
+    g = torch.Generator().manual_seed(0)
+    n = 65536
+    r_large = torch.randint(0, 5, (n,), generator=g)
+    x_large = torch.randn(n, generator=g)
+    total = int(r_large.sum())
+    self.assert_close_tpu_vs_cpu(
+        lambda device: torch.repeat_interleave(
+            to(x_large, device=device),
+            to(r_large, device=device),
+            dim=0,
+            output_size=total,
+        ),
+    )
+
   def test_repeat_interleave_repeats_only(self):
     # `torch.repeat_interleave(repeats)` returns the index vector.
     for dtype in [torch.int64, torch.int32]:
