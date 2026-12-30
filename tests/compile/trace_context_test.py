@@ -1220,6 +1220,31 @@ class TraceContextTest(seed_test_utils.RepeatableTest):
       ):
         torch.tpu.initial_seed()
 
+  def test_get_default_layout(self):
+    t = torch.arange(16, dtype=torch.float32).reshape(4, 4).to("tpu")
+    torch.accelerator.synchronize()
+
+    default_from_size = torch.tpu.get_default_layout(t.dtype, t.shape)
+    self.assertEqual(
+        default_from_size,
+        torch.tpu.get_default_layout(torch.float32, [4, 4]),
+    )
+    self.assertEqual(
+        default_from_size,
+        tpu_torch_compile.get_default_layout(torch.float32, [4, 4]),
+    )
+    self.assertEqual(
+        default_from_size,
+        torch.tpu.get_device_layout_if_materialized(t),
+    )
+
+    custom_layout = torch.tpu.TpuLayout(minor_to_major=[0, 1])
+    with torch.tpu.LayoutContext(custom_layout):
+      w_custom = torch.arange(16, dtype=torch.float32).reshape(4, 4).to("tpu")
+    w_custom_layout = torch.tpu.get_device_layout_if_materialized(w_custom)
+    self.assertIsNotNone(w_custom_layout)
+    self.assertNotEqual(w_custom_layout, default_from_size)
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -432,17 +432,14 @@ std::optional<PyLayout> PyGetDeviceLayoutIfMaterialized(
 }
 
 PyLayout PyGetDefaultLayout(at::ScalarType dtype,
-                            const std::vector<int64_t>& shape) {  // INT_VEC_OK
-  const absl::StatusOr<xla::PjRtClient* absl_nonnull> client_or =
-      PjrtBackend::GetInstance().GetClient();
-  if (!client_or.ok()) {
-    ABSL_LOG_FIRST_N(WARNING, 1)
-        << "PyGetDefaultLayout: PjRt backend unavailable: "
-        << client_or.status();
-    return PyLayout();
-  }
-  TT_ASSIGN_OR_THROW(const xla::PrimitiveType element_type,
-                     ConvertTo<xla::PrimitiveType>(dtype));
+                            const std::vector<int64_t>& shape,  // INT_VEC_OK
+                            bool fallback_on_unavailable) {
+  TT_ASSIGN_OR_THROW(const mlir::ElementType mlir_element_type,
+                     ConvertTo<mlir::ElementType>(dtype));
+  const xla::PrimitiveType element_type =
+      ConvertTo<xla::PrimitiveType>(mlir_element_type);
+  TT_THROW_IF_ERROR(ValidateTensorByteSize(shape, mlir_element_type).status());
+
   // PyTorch packs two FP4 values per byte in the last dimension, whereas PJRT
   // expects unpacked F4E2M1FN dimensions (matching MakePlaceholder).
   absl::Span<const int64_t> xla_shape = shape;
@@ -452,8 +449,22 @@ PyLayout PyGetDefaultLayout(at::ScalarType dtype,
         << "expected tensors of float4_e2m1fn_x2 dtype to have at least 1 "
            "dimension, got 0";
     unpacked_shape = CopyIntVector(shape);
-    unpacked_shape->back() *= 2;
+    TT_ASSIGN_OR_THROW(unpacked_shape->back(),
+                       SafeMultiply(unpacked_shape->back(), int64_t{2}));
     xla_shape = *unpacked_shape;
+    TT_THROW_IF_ERROR(
+        ValidateTensorByteSize(xla_shape, mlir_element_type).status());
+  }
+
+  if (fallback_on_unavailable) {
+    const absl::StatusOr<xla::PjRtClient* absl_nonnull> client_or =
+        PjrtBackend::GetInstance().GetClient();
+    if (!client_or.ok()) {
+      ABSL_LOG_FIRST_N(WARNING, 1)
+          << "PyGetDefaultLayout: PjRt backend unavailable: "
+          << client_or.status();
+      return PyLayout();
+    }
   }
 
   TT_ASSIGN_OR_THROW(
@@ -3077,7 +3088,8 @@ TT_PYBIND11_MODULE(tpu_torch_compile, m) {
   m.def("get_non_default_device_layout", &PyGetNonDefaultDeviceLayout,
         py::arg("tensor"));
   m.def("get_default_layout", &PyGetDefaultLayout, py::arg("dtype"),
-        py::arg("shape"));
+        py::arg("shape"), py::kw_only(),
+        py::arg("fallback_on_unavailable") = true);
   m.def("is_device_shape_dynamic", &PyIsDeviceShapeDynamic, py::arg("tensor"));
   m.def("has_dynamic_shape", &PyHasDynamicShape, py::arg("tensor"),
         "Returns whether `tensor` has a dynamic shape, including through its "

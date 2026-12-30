@@ -117,3 +117,31 @@ def get_device_layout_if_materialized(
   from torch_tpu._internal.compile import tpu_torch_compile  # pylint: disable=g-import-not-at-top
 
   return tpu_torch_compile.get_device_layout_if_materialized(tensor)
+
+
+@api_annotations.experimental(
+    "Getter for the default PJRT device layout of a TPU tensor shape and dtype."
+)
+def get_default_layout(
+    dtype: torch.dtype,
+    shape: Sequence[int],
+) -> tuple[Sequence[int], Sequence[Sequence[int]], int]:
+  """Returns the default PJRT device layout for `(dtype, shape)`.
+
+  Args:
+    dtype: Element `torch.dtype` of the tensor.
+    shape: Tensor dimensions (e.g. `tensor.shape` or a sequence of ints).
+
+  Returns:
+    The `(minor_to_major, tiles, element_size_in_bits)` fields of the default
+    PJRT `TpuLayout` for `(dtype, shape)`.
+
+  Raises:
+    RuntimeError: If `dtype` or `shape` is invalid or the TPU runtime is
+      unavailable.
+  """
+  from torch_tpu._internal.compile import tpu_torch_compile  # pylint: disable=g-import-not-at-top
+
+  return tpu_torch_compile.get_default_layout(
+      dtype, list(shape), fallback_on_unavailable=False
+  )

@@ -225,6 +225,15 @@ class CpuBackwardNoTpuTest(
       )
     self.assert_scenario_passes(CpuBackwardNoTpuTest._fork_scenario)
 
+  def _get_default_layout_scenario(self):
+    with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Needs a host without a TPU.
+        RuntimeError, "no TPU device found"
+    ):
+      torch.tpu.get_default_layout(torch.float32, [4, 4])
+
+  def test_get_default_layout_raises_without_tpu(self):
+    self.assert_scenario_passes(self._get_default_layout_scenario)
+
 
 if __name__ == "__main__":
   multiprocessing.handle_test_main(absltest.main)

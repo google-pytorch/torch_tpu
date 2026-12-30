@@ -397,6 +397,10 @@ class ApiRegistryTest(seed_test_utils.RepeatableTest):
     self.assertIs(torch.tpu.TpuLayout, tpu_annotations.TpuLayout)
     self.assertIs(torch.tpu.LayoutContext, tpu_annotations.LayoutContext)
     self.assertIs(
+        torch.tpu.get_default_layout,
+        tpu_annotations.get_default_layout,
+    )
+    self.assertIs(
         torch.tpu.get_device_layout_if_materialized,
         tpu_annotations.get_device_layout_if_materialized,
     )
@@ -405,6 +409,7 @@ class ApiRegistryTest(seed_test_utils.RepeatableTest):
     for api in (
         torch.tpu.TpuLayout,
         torch.tpu.LayoutContext,
+        torch.tpu.get_default_layout,
         torch.tpu.get_device_layout_if_materialized,
     ):
       self.assertEqual(

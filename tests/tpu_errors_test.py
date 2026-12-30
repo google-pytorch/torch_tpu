@@ -2704,6 +2704,45 @@ Please use clone() or contiguous() to copy the tensor before writing""",
 
   @parameterized.named_parameters(
       dict(
+          testcase_name="negative_dim",
+          dtype=torch.float32,
+          shape=[-1, 4],
+          expected_error_message=(
+              "get_default_layout(): expected dimension sizes to be >= 0,"
+              " got [-1, 4], which contains -1"
+          ),
+      ),
+      dict(
+          testcase_name="product_overflow",
+          dtype=torch.float32,
+          shape=[1 << 40, 1 << 40],
+          expected_error_message=(
+              "get_default_layout(): product of dimension sizes"
+              " [1099511627776, 1099511627776] overflows as int64"
+          ),
+      ),
+      dict(
+          testcase_name="fp4_unpack_dim_overflow",
+          dtype=torch.float4_e2m1fn_x2,
+          shape=[1 << 62],
+          expected_error_message=(
+              "get_default_layout(): product of 4611686018427387904 and 2"
+              " overflows as int64"
+          ),
+      ),
+  )
+  @et.why_tpu_only("torch.tpu.get_default_layout is a TPU-specific layout API.")
+  def test_get_default_layout_invalid_shape(
+      self, dtype, shape, expected_error_message
+  ):
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu=expected_error_message,
+    ):
+      torch.tpu.get_default_layout(dtype, shape)
+
+  @parameterized.named_parameters(
+      dict(
           testcase_name="mismatched_padded_shapes_size",
           target_shapes=[[1, 4]],
           padded_shapes=[[1, 8], [1, 16]],

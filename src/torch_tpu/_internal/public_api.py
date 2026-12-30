@@ -153,6 +153,7 @@ _PUBLIC_MODULES: Mapping[str, ModuleSpec] = {
                 f"{_DEVICE_MODULE}:_DeviceModuleMeta.eager_mode"
             ),
             "get_amp_supported_dtype": _tpu_attr("get_amp_supported_dtype"),
+            "get_default_layout": _tpu_attr("get_default_layout"),
             "get_device_layout_if_materialized": _tpu_attr(
                 "get_device_layout_if_materialized"
             ),
