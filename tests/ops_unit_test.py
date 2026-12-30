@@ -31642,6 +31642,49 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
   def test_embedding_dense_backward_scale_grad_false_padding_idx_3(self):
     self._embedding_dense_backward(scale_grad_by_freq=False, padding_idx=3)
 
+  @parameterized.named_parameters(
+      ("bfloat16", torch.bfloat16, 1024),
+      ("float16", torch.float16, 4096),
+  )
+  def test_embedding_dense_backward_low_precision_accumulation(
+      self, dtype, num_indices
+  ):
+    """Tests fp32 accumulation for bf16/fp16 when scale_grad_by_freq=False."""
+    indices = torch.zeros(num_indices, dtype=torch.long, device="tpu")
+    grad_out = torch.ones((num_indices, 16), dtype=dtype, device="tpu")
+    grad_w = torch.ops.aten.embedding_dense_backward(
+        grad_out,
+        indices,
+        num_weights=4,
+        padding_idx=-1,
+        scale_grad_by_freq=False,
+    )
+    expected = torch.zeros((4, 16), dtype=dtype)
+    expected[0] = float(num_indices)
+    self.assertEqual(grad_w.cpu(), expected, atol=0, rtol=0)
+
+  def test_embedding_dense_backward_float16_overflow_cancellation(self):
+    """Tests fp32 accumulation prevents float16 overflow on cancelling grads."""
+    indices = torch.zeros(4, dtype=torch.long, device="tpu")
+    grad_out = torch.tensor(
+        [[50000.0], [50000.0], [-50000.0], [-50000.0]],
+        dtype=torch.float16,
+        device="tpu",
+    )
+    grad_w = torch.ops.aten.embedding_dense_backward(
+        grad_out,
+        indices,
+        num_weights=2,
+        padding_idx=-1,
+        scale_grad_by_freq=False,
+    )
+    self.assertEqual(
+        grad_w.cpu(),
+        torch.zeros((2, 1), dtype=torch.float16),
+        atol=0,
+        rtol=0,
+    )
+
   def test_addmm_zero_beta_ignores_nan_input(self):
     """torch.addmm() with zero beta should ignore NaN input."""
     nan_input_ = torch.ones(2, 2, dtype=torch.float32) * torch.nan

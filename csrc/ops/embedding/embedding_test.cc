@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string>
 
 #include "absl/status/statusor.h"
 #include "csrc/common/error_utils.h"
@@ -203,6 +204,76 @@ TEST_F(EmbeddingRenormShloTest, Complex64UsesSingleComplexScatter) {
   });
   EXPECT_EQ(complex64_scatter_count, 1);
 }
+
+enum class DenseBackwardGradDtype { kBFloat16, kFloat16, kFloat32 };
+
+class EmbeddingDenseBackwardShloTest
+    : public EmbeddingRenormShloTest,
+      public testing::WithParamInterface<DenseBackwardGradDtype> {
+ protected:
+  mlir::Type GetGradElementType() {
+    switch (GetParam()) {
+      case DenseBackwardGradDtype::kBFloat16:
+        return mlir::BFloat16Type::get(&context_);
+      case DenseBackwardGradDtype::kFloat16:
+        return mlir::Float16Type::get(&context_);
+      case DenseBackwardGradDtype::kFloat32:
+        return mlir::Float32Type::get(&context_);
+    }
+  }
+};
+
+TEST_P(EmbeddingDenseBackwardShloTest,
+       AccumulatesInFloat32WithoutScaleGradByFreq) {
+  const mlir::Type grad_elem_type = GetGradElementType();
+  mlir::func::FunctionBuilder fb(module_builder_, "main");
+  mlir::MlirOp grad_output = mlir::func::Argument(
+      fb, mlir::RankedTensorType::get({4, 8}, grad_elem_type));
+  mlir::MlirOp indices = mlir::func::Argument(
+      fb,
+      mlir::RankedTensorType::get({4}, mlir::IntegerType::get(&context_, 64)));
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      mlir::MlirOp lowered,
+      BuildEmbeddingDenseBackwardShlo(grad_output, indices,
+                                      /*num_weights=*/16,
+                                      /*padding_idx=*/-1,
+                                      /*scale_grad_by_freq=*/false));
+  mlir::func::Return(fb, lowered);
+  mlir::OwningOpRef<mlir::ModuleOp> module = module_builder_.build();
+  ASSERT_TRUE(mlir::succeeded(mlir::verify(*module)));
+
+  int f32_scatter_count = 0;
+  module->walk([&](mlir::stablehlo::ScatterOp scatter_op) {
+    const auto elem_type =
+        mlir::cast<mlir::RankedTensorType>(scatter_op.getResult(0).getType())
+            .getElementType();
+    if (elem_type.isF32()) {
+      ++f32_scatter_count;
+    }
+  });
+  EXPECT_EQ(f32_scatter_count, 1);
+  EXPECT_EQ(
+      mlir::cast<mlir::RankedTensorType>(lowered.getType()).getElementType(),
+      grad_elem_type);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    GradDtypes, EmbeddingDenseBackwardShloTest,
+    testing::Values(DenseBackwardGradDtype::kBFloat16,
+                    DenseBackwardGradDtype::kFloat16,
+                    DenseBackwardGradDtype::kFloat32),
+    [](const testing::TestParamInfo<DenseBackwardGradDtype>& info)
+        -> std::string {
+      switch (info.param) {
+        case DenseBackwardGradDtype::kBFloat16:
+          return "BFloat16";
+        case DenseBackwardGradDtype::kFloat16:
+          return "Float16";
+        case DenseBackwardGradDtype::kFloat32:
+          return "Float32";
+      }
+    });
 
 }  // namespace
 }  // namespace torch_tpu
