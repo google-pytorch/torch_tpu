@@ -101,7 +101,7 @@ TEST(DtypeTest, FormatElementTypeForErrorMlirType) {
             "unsupported dtype");
 }
 
-#if TT_HAS_FLOAT6_E2M3FN_X4
+#if TT_TORCH_VERSION_GE(2, 17)
 TEST(DtypeTest, Float6E2m3fnX4) {
   auto elem_type =
       ConvertTo<mlir::ElementType>(at::ScalarType::Float6_e2m3fn_x4);
