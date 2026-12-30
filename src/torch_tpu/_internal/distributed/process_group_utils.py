@@ -17,13 +17,23 @@
 import bisect
 import collections
 from collections.abc import Iterator, Mapping, Sequence
+import enum
 import functools
-from typing import Any
+import struct
+from typing import Any, ClassVar
 
 import torch
 import torch.distributed as dist
 from torch.utils import _pytree as pytree
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal.distributed import collective_ops
+
+
+class _ProcessGroupWireKind(enum.IntEnum):
+  """Identifies how a ProcessGroupId is encoded on the wire."""
+
+  RANGE = 0
+  RANKS = 1
 
 
 class ProcessGroupId:
@@ -35,6 +45,15 @@ class ProcessGroupId:
     world_size: Optional world size. If provided, all ranks must be in [0,
       world_size).
   """
+
+  # Binary wire layout:
+  #   header:         [kind: u8]
+  #   body (RANGE=0): [start: u32][stop: u32][step: u32]
+  #   body (RANKS=1): [num_ranks: u32][rank_0: u32]...[rank_{n-1}: u32]
+  _WIRE_HEADER: ClassVar[struct.Struct] = struct.Struct("!B")
+  _RANGE_BODY: ClassVar[struct.Struct] = struct.Struct("!III")
+  _RANKS_LEN: ClassVar[struct.Struct] = struct.Struct("!I")
+  _U32_SIZE: ClassVar[int] = struct.calcsize("!I")
 
   def __init__(
       self,
@@ -128,42 +147,80 @@ class ProcessGroupId:
       return candidate
     return None
 
-  def to_wire(self) -> Mapping[str, Any]:
-    """Returns a compact, JSON-serializable encoding of this process group.
-
-    Contiguous and evenly spaced (arithmetic-sequence) groups (e.g. the global
-    group or any 1D axis of a device mesh) are encoded as a half-open
-    `{"range": [start, stop, step]}` range, so the encoding size does not grow
-    with the number of ranks. Other groups are encoded as `{"ranks": [...]}`.
-
-    Note: The encoding is not guaranteed to be stable across TorchTPU versions.
-    """
+  @functools.cached_property
+  def _wire_bytes(self) -> bytes:
+    """Packs this process group into its binary wire format once."""
     as_range = self._as_range()
     if as_range is not None:
-      return {"range": [as_range.start, as_range.stop, as_range.step]}
-    return {"ranks": list(self.ranks)}
+      return self._WIRE_HEADER.pack(
+          _ProcessGroupWireKind.RANGE
+      ) + self._RANGE_BODY.pack(as_range.start, as_range.stop, as_range.step)
+    return (
+        self._WIRE_HEADER.pack(_ProcessGroupWireKind.RANKS)
+        + self._RANKS_LEN.pack(len(self.ranks))
+        + struct.pack(f"!{len(self.ranks)}I", *self.ranks)
+    )
+
+  def to_bytes(self) -> bytes:
+    """Returns a compact binary encoding of this process group.
+
+    Contiguous and evenly spaced groups use a fixed-size range encoding. Other
+    groups encode their rank list. The encoding is cached per instance and is
+    not stable across TorchTPU versions.
+    """
+    return self._wire_bytes
 
   @classmethod
-  def from_wire(cls, wire: Mapping[str, Any]) -> "ProcessGroupId":
-    """Decodes a ProcessGroupId produced by `to_wire`.
+  def from_bytes(cls, data: bytes | memoryview) -> "ProcessGroupId":
+    """Decodes a ProcessGroupId produced by `to_bytes`.
 
     Decoded groups are cached and shared between calls, so the O(len(ranks))
-    validation in `__init__` runs once per distinct group rather than once per
-    decoded message.
+    validation in `__init__` runs once per distinct group.
 
     Args:
-      wire: The encoding returned by `to_wire`.
+      data: Binary bytes or memoryview returned by `to_bytes`.
 
     Returns:
       The (possibly shared) decoded ProcessGroupId. Callers must not mutate it.
     """
-    if "ranks" in wire:
-      return _cached_process_group_from_ranks(tuple(wire["ranks"]))
-    return _cached_process_group_from_range(*wire["range"])
+    view = memoryview(data)
+    try:
+      (kind,) = cls._WIRE_HEADER.unpack_from(view)
+      body = view[cls._WIRE_HEADER.size :]
+      if kind == _ProcessGroupWireKind.RANGE:
+        if len(body) != cls._RANGE_BODY.size:
+          raise tt_errors.tt_error(
+              ValueError,
+              f"expected {cls._RANGE_BODY.size} bytes for range body,"
+              f" got {len(body)}",
+          )
+        start, stop, step = cls._RANGE_BODY.unpack(body)
+        return _cached_process_group_from_range(start, stop, step)
+      if kind == _ProcessGroupWireKind.RANKS:
+        (num_ranks,) = cls._RANKS_LEN.unpack_from(body)
+        ranks_body = body[cls._RANKS_LEN.size :]
+        expected_len = num_ranks * cls._U32_SIZE
+        if len(ranks_body) != expected_len:
+          raise tt_errors.tt_error(
+              ValueError,
+              f"expected {expected_len} bytes for ranks body,"
+              f" got {len(ranks_body)}",
+          )
+        ranks = struct.unpack(f"!{num_ranks}I", ranks_body)
+        return _cached_process_group_from_ranks(ranks)
+    except struct.error as e:
+      raise tt_errors.tt_error(
+          ValueError, f"truncated process group payload: {e}"
+      ) from e
+    raise tt_errors.tt_error(
+        ValueError,
+        f"expected process group kind {_ProcessGroupWireKind.RANGE} or"
+        f" {_ProcessGroupWireKind.RANKS}, got {kind}",
+    )
 
 
 # Upper bound on the number of distinct decoded process groups kept alive by
-# `ProcessGroupId.from_wire`. Each entry holds an O(len(ranks)) tuple, so the
+# `ProcessGroupId.from_bytes`. Each entry holds an O(len(ranks)) tuple, so the
 # bound caps memory if a job keeps creating ad-hoc groups. 1024 covers every
 # subgroup of a device-mesh axis whose groups have at least world_size / 1024
 # ranks (e.g. all 512 pairs of a 1024-rank job). A cache miss only costs

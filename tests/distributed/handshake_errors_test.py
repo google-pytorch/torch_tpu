@@ -14,12 +14,9 @@
 
 """Tests for distributed handshake protocol error handling."""
 
-import asyncio
-from collections.abc import Mapping
 import dataclasses
-import json
 import socket
-from typing import Any
+import struct
 from unittest import mock
 
 from absl.testing import absltest
@@ -36,10 +33,6 @@ import zmq
 _ExpectedHandshakeClaim = handshake_consensus._ExpectedHandshakeClaim
 _PendingClusterPart = handshake_consensus._PendingClusterPart
 _ProcessGroupState = handshake_consensus._ProcessGroupState
-_CollectiveHandshakeConsensus = handshake._CollectiveHandshakeConsensus
-_CollectiveHandshakeRequestZMQEnvelope = (
-    handshake._CollectiveHandshakeRequestZMQEnvelope
-)
 _ZMQClient = handshake._ZMQClient
 _ZMQServer = handshake._ZMQServer
 Handshake = handshake.Handshake
@@ -74,42 +67,47 @@ def _make_request(
 
 
 class ProcessGroupIdWireErrorsTest(seed_test_utils.RepeatableTest):
-  """Unit tests for ProcessGroupId.from_wire error handling."""
+  """Unit tests for ProcessGroupId.from_bytes error handling."""
 
   @parameterized.named_parameters(
       dict(
-          testcase_name="empty_dict",
-          wire={},
-          exc=KeyError,
-          expected_regex="range",
+          testcase_name="empty_payload",
+          payload=b"",
+          expected_regex="truncated process group payload",
       ),
       dict(
-          testcase_name="range_missing_step",
-          wire={"range": [0, 4]},
-          exc=TypeError,
-          expected_regex="missing 1 required positional argument: 'step'",
+          testcase_name="unknown_kind",
+          payload=b"\x09",
+          expected_regex="expected process group kind 0 or 1, got 9",
+      ),
+      dict(
+          testcase_name="truncated_range",
+          payload=b"\x00\x00\x00",
+          expected_regex="expected 12 bytes for range body",
+      ),
+      dict(
+          testcase_name="truncated_ranks",
+          payload=struct.pack("!BI", 1, 2) + struct.pack("!I", 0),
+          expected_regex="expected 8 bytes for ranks body",
       ),
       dict(
           testcase_name="range_zero_step",
-          wire={"range": [0, 4, 0]},
-          exc=ValueError,
+          payload=struct.pack("!BIII", 0, 0, 4, 0),
           expected_regex="arg 3 must not be zero",
       ),
       dict(
-          testcase_name="range_negative_step",
-          wire={"range": [4, 0, -1]},
-          exc=ValueError,
-          expected_regex="ranks must be sorted in ascending order",
+          testcase_name="trailing_bytes",
+          payload=struct.pack("!BIII", 0, 0, 4, 1) + b"\x00",
+          expected_regex="expected 12 bytes for range body",
       ),
   )
-  def test_from_wire_rejects_malformed_wire(
+  def test_from_bytes_rejects_malformed_payload(
       self,
-      wire: Mapping[str, Any],
-      exc: type[Exception],
+      payload: bytes,
       expected_regex: str,
   ) -> None:
-    with self.assertRaisesRegex(exc, expected_regex):
-      ProcessGroupId.from_wire(wire)
+    with self.assertRaisesRegex(ValueError, expected_regex):
+      ProcessGroupId.from_bytes(payload)
 
 
 class ProcessGroupCollectiveCountTest(seed_test_utils.RepeatableTest):
@@ -211,12 +209,28 @@ class CollectiveHandshakeRequestTest(seed_test_utils.RepeatableTest):
       )
 
   def test_from_bytes_invalid_payloads(self) -> None:
-    with self.assertRaises(json.JSONDecodeError):
-      CollectiveHandshakeRequest.from_bytes(b"invalid json")
+    with self.assertRaisesRegex(ValueError, "non-empty handshake message"):
+      handshake_messages.decode_message(b"")
+    with self.assertRaisesRegex(ValueError, "HandshakeMessageType"):
+      handshake_messages.decode_message(b"\x02")
+    with self.assertRaisesRegex(ValueError, "expected 1 byte for init"):
+      handshake_messages.decode_message(b"\x00\x00")
+    with self.assertRaisesRegex(ValueError, "truncated handshake payload"):
+      handshake_messages.decode_message(b"\x01\x00")
+    with self.assertRaisesRegex(ValueError, "expected collective message type"):
+      CollectiveHandshakeRequest.from_bytes(b"")
+    with self.assertRaisesRegex(ValueError, "expected collective message type"):
+      CollectiveHandshakeRequest.from_bytes(struct.pack("!BIII", 0, 0, 0, 0))
     with self.assertRaises(UnicodeDecodeError):
-      CollectiveHandshakeRequest.from_bytes(b"\xff\xfe")
-    with self.assertRaises(KeyError):
-      CollectiveHandshakeRequest.from_bytes(b"{}")
+      handshake_messages.decode_message(
+          struct.pack("!BIII", 1, 0, 2, 0) + b"\xff\xfe"
+      )
+    with self.assertRaisesRegex(
+        ValueError, "expected no trailing payload bytes"
+    ):
+      handshake_messages.decode_message(
+          struct.pack("!BIII", 1, 0, 0, 0) + b"\x00"
+      )
 
 
 class CollectiveHandshakeResponseTest(seed_test_utils.RepeatableTest):
@@ -242,50 +256,6 @@ class GetHandshakeTimeoutMsTest(seed_test_utils.RepeatableTest):
           "TORCH_TPU_INTERNAL_HANDSHAKE_TIMEOUT_S must be non-negative",
       ):
         _get_handshake_timeout_s()
-
-
-class CollectiveHandshakeConsensusTest(seed_test_utils.RepeatableTest):
-  """Unit tests for _CollectiveHandshakeConsensus error handling."""
-
-  def test_invalid_num_queues(self) -> None:
-    with self.assertRaisesRegex(
-        ValueError, "num_queues must be strictly positive"
-    ):
-      _CollectiveHandshakeConsensus(num_queues=0)
-    with self.assertRaisesRegex(
-        ValueError, "num_queues must be strictly positive"
-    ):
-      _CollectiveHandshakeConsensus(num_queues=-1)
-
-  def test_invalid_put_request_rank(self) -> None:
-    async def _test() -> None:
-      consensus = _CollectiveHandshakeConsensus(num_queues=4)
-      msg = _make_request(rank=0)
-      env = _CollectiveHandshakeRequestZMQEnvelope(client_id=b"c", request=msg)
-      with self.assertRaisesRegex(ValueError, r"rank \(-1\) must be in range"):
-        await consensus.put_request(-1, env)
-      with self.assertRaisesRegex(ValueError, r"rank \(4\) must be in range"):
-        await consensus.put_request(4, env)
-
-    asyncio.run(_test())
-
-  def test_invalid_get_from_ranks(self) -> None:
-    async def _test() -> None:
-      consensus = _CollectiveHandshakeConsensus(num_queues=4)
-      with self.assertRaisesRegex(
-          ValueError, "ranks must not contain duplicates"
-      ):
-        await consensus.get_from_ranks([0, 1, 0])
-      with self.assertRaisesRegex(
-          ValueError, r"rank \(-1\) in ranks must be in range"
-      ):
-        await consensus.get_from_ranks([-1, 0])
-      with self.assertRaisesRegex(
-          ValueError, r"rank \(4\) in ranks must be in range"
-      ):
-        await consensus.get_from_ranks([0, 4])
-
-    asyncio.run(_test())
 
 
 class HandshakeConsensusSubmitTest(seed_test_utils.RepeatableTest):
@@ -453,6 +423,12 @@ class ZMQServerClientTest(seed_test_utils.RepeatableTest):
     ):
       _ZMQClient(port=12345, routing_id=b"rank-1", recv_timeout_s=-1)
 
+  def test_zmq_server_recv_timeout(self) -> None:
+    server = _ZMQServer(port=portpicker.pick_unused_port(), recv_timeout_s=0)
+    self.addCleanup(server.close)
+    with self.assertRaises(zmq.Again):
+      server.recv_requests_batch()
+
   def test_zmq_server_close_idempotent_and_closed_operations(self) -> None:
     port = portpicker.pick_unused_port()
     server = _ZMQServer(port=port)
@@ -460,15 +436,10 @@ class ZMQServerClientTest(seed_test_utils.RepeatableTest):
     # Multiple close calls must be safe and idempotent
     server.close()
 
-    async def _test() -> None:
-      with self.assertRaises(zmq.ZMQError):
-        await server.recv_requests_batch()
-      with self.assertRaises(zmq.ZMQError):
-        await server.send_reply(
-            b"c0", CollectiveHandshakeResponse(success=True)
-        )
-
-    asyncio.run(_test())
+    with self.assertRaises(zmq.ZMQError):
+      server.recv_requests_batch()
+    with self.assertRaises(zmq.ZMQError):
+      server.send_reply(b"c0", CollectiveHandshakeResponse(success=True))
 
   def test_zmq_client_close_idempotent_and_closed_operations(self) -> None:
     port = portpicker.pick_unused_port()
@@ -495,27 +466,84 @@ class HandshakeServerTest(seed_test_utils.RepeatableTest):
     super().tearDown()
     handshake._HandshakeServer._reset_instance()
 
+  def test_duplicate_request_preserves_pending_client(self) -> None:
+    port = portpicker.pick_unused_port()
+    server = handshake._HandshakeServer(current_rank=0, port=port, world_size=3)
+    original = _ZMQClient(port=port, routing_id=b"original", recv_timeout_s=5)
+    self.addCleanup(original.close)
+    duplicate = _ZMQClient(port=port, routing_id=b"duplicate", recv_timeout_s=5)
+    self.addCleanup(duplicate.close)
+
+    # Rank 2's reply on the same socket proves that rank 1 is already pending.
+    request = _make_request(rank=1, participating_ranks=[0, 1])
+    original.send(request)
+    original.send(_make_request(rank=2))
+    self.assertTrue(original.recv().success)
+
+    # Send both on the second socket so the duplicate arrives before rank 0.
+    duplicate.send(request)
+    duplicate.send(_make_request(rank=0, participating_ranks=[0, 1]))
+    self.assertTrue(original.recv().success)
+    self.assertTrue(server.recv().success)
+    self.assertTrue(server._loop_thread.is_alive())
+
+  def test_rejects_unsupported_message(self) -> None:
+    server = handshake._HandshakeServer(
+        current_rank=0, port=portpicker.pick_unused_port(), world_size=1
+    )
+    # Send a type that the signature forbids to reach the fallback branch.
+    server.send("invalid")  # pyrefly: ignore[bad-argument-type]
+    server._loop_thread.join(timeout=5)
+    self.assertFalse(server._loop_thread.is_alive())
+
+    with self.assertRaisesRegex(RuntimeError, "loop failed") as recv_cm:
+      server.recv()
+    self.assertRegex(
+        str(recv_cm.exception.__cause__),
+        "unsupported handshake message type str",
+    )
+
+  def test_send_raises_after_loop_failure(self) -> None:
+    server = handshake._HandshakeServer(
+        current_rank=0, port=portpicker.pick_unused_port(), world_size=1
+    )
+    # Ignore bad-argument-type because an invalid type triggers the loop error.
+    server.send("invalid")  # pyrefly: ignore[bad-argument-type]
+    server._loop_thread.join(timeout=5)
+    self.assertFalse(server._loop_thread.is_alive())
+
+    with self.assertRaisesRegex(RuntimeError, "loop failed"):
+      server.send(handshake_messages.InitHandshakeRequest())
+
   @parameterized.named_parameters(
-      dict(testcase_name="invalid_json", payload=b"not-valid-json"),
-      dict(testcase_name="invalid_utf8", payload=b"\xff\xfe\xfd"),
-      dict(testcase_name="missing_keys", payload=b"{}"),
-      dict(testcase_name="json_list", payload=b"[]"),
+      dict(testcase_name="empty_payload", payload=b""),
+      dict(
+          testcase_name="invalid_utf8_fingerprint",
+          payload=struct.pack("!BIII", 1, 0, 2, 0) + b"\xff\xfe",
+      ),
+      dict(testcase_name="truncated_header", payload=b"\x01\x00\x00"),
+      dict(testcase_name="unknown_type", payload=b"\x02"),
+      dict(testcase_name="trailing_init_bytes", payload=b"\x00\x01"),
       dict(
           testcase_name="rank_out_of_range",
           payload=_make_request(rank=5, participating_ranks=[5]).to_bytes(),
       ),
       dict(
-          testcase_name="non_integer_rank",
+          testcase_name="unknown_pg_kind",
           payload=(
-              b'{"executable_unique_identifier": "fp", "rank": 1.5,'
-              b' "pg_collective_counts": [[{"range": [0, 2, 1]}, 0, 2]]}'
+              struct.pack("!BIII", 1, 0, 2, 1)
+              + b"fp"
+              + struct.pack("!IQQ", 1, 0, 2)
+              + b"\x09"
           ),
       ),
       dict(
           testcase_name="malformed_pg_range",
           payload=(
-              b'{"executable_unique_identifier": "fp", "rank": 0,'
-              b' "pg_collective_counts": [[{"range": [0, 2, 0]}, 0, 2]]}'
+              struct.pack("!BIII", 1, 0, 2, 1)
+              + b"fp"
+              + struct.pack("!IQQ", 13, 0, 2)
+              + struct.pack("!BIII", 0, 0, 2, 0)
           ),
       ),
       dict(
@@ -528,7 +556,15 @@ class HandshakeServerTest(seed_test_utils.RepeatableTest):
   def test_drops_invalid_request_and_keeps_serving(
       self, payload: bytes
   ) -> None:
-    """Tests that an invalid request is dropped without killing server loops."""
+    """Tests that the server drops invalid requests in debug mode."""
+    self.enter_context(
+        mock.patch.object(
+            handshake_messages,
+            "is_torch_tpu_debug_mode",
+            autospec=True,
+            return_value=True,
+        )
+    )
     port = portpicker.pick_unused_port()
     server = handshake._HandshakeServer(current_rank=0, port=port, world_size=2)
     # A raw DEALER socket lets us send arbitrary bytes. All requests, including
@@ -554,8 +590,7 @@ class HandshakeServerTest(seed_test_utils.RepeatableTest):
           CollectiveHandshakeResponse.from_bytes(sock.recv()).success
       )
       self.assertTrue(server.recv().success)
-      for task in server._get_loop_tasks():
-        self.assertFalse(task.done())
+      self.assertTrue(server._loop_thread.is_alive())
     finally:
       sock.close(linger=0)
       ctx.term()
@@ -585,28 +620,6 @@ class HandshakeTest(seed_test_utils.RepeatableTest):
         hs = Handshake(current_rank=0, coordinator_rank=0)
         with self.assertRaises(TypeError):
           hs.submit("invalid_string")  # pyrefly: ignore[bad-argument-type]
-
-  def test_submit_subgroup_not_supported(self) -> None:
-    """Tests that submitting participating_ranks != world_size raises RuntimeError."""
-    port = portpicker.pick_unused_port()
-    with mock.patch.object(dist, "get_world_size", return_value=4):
-      with mock.patch.object(
-          env,
-          "get_int_env_once",
-          return_value=port,
-      ):
-        hs = Handshake(current_rank=0, coordinator_rank=0)
-        msg = _make_request(
-            rank=0,
-            participating_ranks=[0, 1],  # len 2 != world_size 4
-            fingerprint="fp",
-            num_collectives_in_graph=2,
-            collective_count_before=0,
-        )
-        with self.assertRaisesRegex(
-            RuntimeError, "do not support subgroup communication"
-        ):
-          hs.submit(msg)
 
 
 if __name__ == "__main__":

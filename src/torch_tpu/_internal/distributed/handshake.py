@@ -12,35 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Distributed handshake protocol implementation using ZMQ and asyncio."""
+"""Distributed handshake protocol implementation using ZMQ."""
 
 import abc
-import asyncio
 import atexit
-from collections.abc import Collection, Coroutine, Iterator, Mapping, Sequence
-import concurrent.futures
+from collections.abc import Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
-import json
 import queue
+import socket
 import struct
 import threading
 import time
-from typing import Any, Final, TypeVar, cast
+from typing import Final, cast
 
 from absl import logging
 import portpicker
 import torch.distributed as dist
 from torch_tpu._internal import env
+from torch_tpu._internal import errors as tt_errors
+from torch_tpu._internal.compile import tpu_torch_compile
+from torch_tpu._internal.distributed import handshake_consensus
 from torch_tpu._internal.distributed import handshake_messages
 from torch_tpu._internal.distributed import process_group_utils
 import zmq
 from zmq import error
-import zmq.asyncio
 
 ZMQError = error.ZMQError
-
-_T = TypeVar("_T")
 
 _COORDINATOR_RANK = 0  # Default coordinator rank, can be overridden.
 # Unassigned IANA user port below Linux ephemeral ports (32768-60999),
@@ -48,6 +46,10 @@ _COORDINATOR_RANK = 0  # Default coordinator rank, can be overridden.
 # 22000-29999), and torch.distributed MASTER_PORT (29500), and above Ray worker
 # ports (10002-19999).
 _DEFAULT_HANDSHAKE_PORT: Final[int] = 21423
+# Maximum bytes drained per wakeup read. socket.recv() returns immediately with
+# whatever bytes are buffered, so a page-sized read coalesces stacked 1-byte
+# wakeups in one call (same pattern as CPython's asyncio/selector_events.py).
+_WAKEUP_DRAIN_BYTES: Final[int] = 4096
 
 
 def _get_handshake_timeout_s() -> int:
@@ -80,6 +82,8 @@ def _get_handshake_timeout_s() -> int:
 ProcessGroupId = process_group_utils.ProcessGroupId
 ProcessGroupCollectiveCount = handshake_messages.ProcessGroupCollectiveCount
 RankCollectiveCounts = handshake_messages.RankCollectiveCounts
+HandshakeMessage = handshake_messages.HandshakeMessage
+InitHandshakeRequest = handshake_messages.InitHandshakeRequest
 CollectiveHandshakeRequest = handshake_messages.CollectiveHandshakeRequest
 CollectiveHandshakeResponse = handshake_messages.CollectiveHandshakeResponse
 
@@ -87,36 +91,8 @@ CollectiveHandshakeResponse = handshake_messages.CollectiveHandshakeResponse
 def should_handshake(
     pg_to_num_collectives: Mapping[ProcessGroupId, int],
 ) -> bool:
-  """Checks whether a handshake should be performed for the given collective counts.
-
-  Returns True if there is at least one collective and the only process group
-  is the global process group. Otherwise returns False. The global process group
-  behavior is temporary, and will be generalized in the near future.
-
-  Args:
-    pg_to_num_collectives: A dictionary mapping ProcessGroupId to collective
-      count.
-
-  Returns:
-    True if handshake should be performed, False otherwise.
-  """
-  if not pg_to_num_collectives:
-    return False
-
-  world_size = dist.get_world_size()
-  global_pg = ProcessGroupId(range(world_size), world_size=world_size)
-
-  # TODO(b/542976786): We currently Handshake only on global process
-  # groups.
-  if len(pg_to_num_collectives) != 1 or global_pg not in pg_to_num_collectives:
-    logging.warning(
-        "We do not support non global PG handshakes: expected only the global"
-        " process group, got %s.",
-        list(pg_to_num_collectives.keys()),
-    )
-    return False
-
-  return True
+  """Returns whether the graph contains a collective on any process group."""
+  return any(count > 0 for count in pg_to_num_collectives.values())
 
 
 def _get_validated_port(is_coordinator: bool) -> int:
@@ -143,230 +119,11 @@ def _get_validated_port(is_coordinator: bool) -> int:
 
 
 @dataclasses.dataclass
-class _CollectiveHandshakeRequestZMQEnvelope:
-  """Envelope containing PyZMQ client routing ID and deserialized request.
-
-  Attributes:
-    client_id: Opaque routing identifier bytes automatically assigned by PyZMQ
-      ROUTER socket representing the client connection.
-    request: The deserialized CollectiveHandshakeRequest instance.
-  """
+class _HandshakeEnvelope:
+  """A decoded message and the routing ID for its reply."""
 
   client_id: bytes
-  request: CollectiveHandshakeRequest
-
-
-class _CollectiveHandshakeConsensus:
-  """Stores and manages incoming handshake requests from participating ranks.
-
-  This does not have to include the coordinator rank if it isn't participating
-  in the handshake.
-
-  Attributes:
-    _request_queues: A list of asyncio queues, one per rank, storing incoming
-      handshake requests.
-    _request_available: An asyncio event set whenever a new request is put into
-      any queue.
-  """
-
-  def __init__(self, num_queues: int) -> None:
-    """Initializes _CollectiveHandshakeConsensus.
-
-    Args:
-      num_queues: Total number of rank queues to initialize. Must be strictly
-        positive.
-
-    Raises:
-      ValueError: If num_queues is not strictly positive.
-    """
-    if num_queues <= 0:
-      raise ValueError(
-          f"num_queues must be strictly positive, got {num_queues}."
-      )
-    self._request_queues: list[
-        asyncio.Queue[_CollectiveHandshakeRequestZMQEnvelope]
-    ] = [asyncio.Queue() for _ in range(num_queues)]
-    self._request_available = asyncio.Event()
-
-  async def put_request(
-      self, rank: int, request: _CollectiveHandshakeRequestZMQEnvelope
-  ) -> None:
-    """Puts a request into the queue corresponding to the given rank.
-
-    Args:
-      rank: The rank index from which the request was received. Must be in range
-        [0, num_queues).
-      request: The request payload to enqueue.
-
-    Raises:
-      ValueError: If rank is out of range [0, num_queues).
-    """
-    if rank < 0 or rank >= len(self._request_queues):
-      raise ValueError(
-          f"rank ({rank}) must be in range [0, {len(self._request_queues)})."
-      )
-    await self._request_queues[rank].put(request)
-    self._request_available.set()
-
-  async def get_first_request(self) -> _CollectiveHandshakeRequestZMQEnvelope:
-    """Waits for and returns the first available request across all queues.
-
-    Returns:
-      The request payload from the first non-empty rank queue.
-    """
-    # We wait until there is a request available on any of the queues.
-    while not any(not q.empty() for q in self._request_queues):
-      self._request_available.clear()
-      await self._request_available.wait()
-
-    # We find which queue has the request available and get only that request.
-    first_rank = next(
-        r for r, q in enumerate(self._request_queues) if not q.empty()
-    )
-    return self._request_queues[first_rank].get_nowait()
-
-  async def get_from_ranks(
-      self, ranks: Collection[int]
-  ) -> Sequence[_CollectiveHandshakeRequestZMQEnvelope]:
-    """Awaits and returns requests from all specified ranks.
-
-    Args:
-      ranks: A collection of unique rank indices to await requests from. Each
-        rank must be in the range [0, num_queues).
-
-    Returns:
-      A list of request payloads corresponding to each rank in `ranks`, where
-      the i-th element in the returned list is the request received from the
-      i-th rank in `ranks`.
-
-    Raises:
-      ValueError: If any rank in `ranks` is out of range [0, num_queues) or if
-        `ranks` contains duplicate values.
-    """
-    if not ranks:
-      return []
-    if len(ranks) != len(set(ranks)):
-      raise ValueError(f"ranks must not contain duplicates, got {ranks}.")
-    for r in ranks:
-      if r < 0 or r >= len(self._request_queues):
-        raise ValueError(
-            f"rank ({r}) in ranks must be in range [0,"
-            f" {len(self._request_queues)})."
-        )
-    return [await self._request_queues[r].get() for r in ranks]
-
-
-class _LoopRunner:
-  """Manages a dedicated asyncio event loop running on a background thread.
-
-  Attributes:
-    _loop: The asyncio event loop running on the background thread.
-    _thread: The background daemon thread executing the event loop.
-  """
-
-  def __init__(self, thread_name: str) -> None:
-    """Initializes _LoopRunner and starts the background event loop thread.
-
-    Args:
-      thread_name: Name assigned to the background thread.
-    """
-    self._loop_started = threading.Event()
-    self._loop = asyncio.new_event_loop()
-    self._thread = threading.Thread(
-        target=self._run_loop,
-        name=thread_name,
-        daemon=True,
-    )
-    self._thread.start()
-    # We block on event loop start to ensure that the event loop is ready to
-    # accept tasks before returning.
-    self._loop_started.wait()
-
-  def _run_loop(self) -> None:
-    """Runs the asyncio event loop until stopped and cleans up pending tasks."""
-    asyncio.set_event_loop(self._loop)
-    self._loop.call_soon(self._loop_started.set)
-    try:
-      self._loop.run_forever()
-    finally:
-      # Properly shutdown the event loop.
-      try:
-        pending = [t for t in asyncio.all_tasks(self._loop) if not t.done()]
-        for task in pending:
-          task.cancel()
-        if pending:
-          self._loop.run_until_complete(
-              asyncio.gather(*pending, return_exceptions=True)
-          )
-        self._loop.run_until_complete(self._loop.shutdown_asyncgens())
-      except Exception as e:  # pylint: disable=broad-except
-        logging.warning("Error cleaning up asyncio event loop: %s", e)
-      finally:
-        asyncio.set_event_loop(None)
-        self._loop.close()
-
-  def run_coroutine_async(
-      self, coro: Coroutine[Any, Any, _T]
-  ) -> asyncio.Task[_T]:
-    """Asynchronously schedules a coroutine to run on the background event loop thread.
-
-    Args:
-      coro: The coroutine to schedule on the event loop.
-
-    Returns:
-      An asyncio.Task representing the result of the coroutine.
-    """
-    fut = asyncio.run_coroutine_threadsafe(self._create_task(coro), self._loop)
-    return fut.result()
-
-  async def _create_task(
-      self, coro: Coroutine[Any, Any, _T]
-  ) -> asyncio.Task[_T]:
-    """Helper coroutine that creates and returns an asyncio.Task on the running event loop."""
-    return self._loop.create_task(coro)
-
-  def run_coroutine(self, coro: Any, timeout_s: float | None = None) -> Any:
-    """Executes a coroutine synchronously on the background event loop thread and waits for its result.
-
-    Args:
-      coro: The coroutine to execute.
-      timeout_s: Optional maximum duration in seconds to wait for the coroutine
-        to complete.
-
-    Returns:
-      The return value of the completed coroutine.
-
-    Raises:
-      concurrent.futures.TimeoutError: If the coroutine does not complete within
-        the specified timeout.
-      Exception: Any exception raised by the executed coroutine.
-    """
-    fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
-    return fut.result(timeout=timeout_s)
-
-  def close(self, cleanup_coro: Any | None = None) -> None:
-    """Stops the event loop, runs optional cleanup, and joins the background thread.
-
-    Calling `close` multiple times is idempotent and safe (subsequent calls are
-    no-ops if the loop is already stopped).
-
-    Args:
-      cleanup_coro: Optional coroutine to execute on the event loop before
-        stopping it (e.g., to cancel and await background tasks).
-    """
-    if self._loop.is_running():
-      if cleanup_coro is not None:
-        try:
-          self.run_coroutine(cleanup_coro, timeout_s=1.0)
-        except Exception as e:  # pylint: disable=broad-except
-          logging.warning(
-              "Error executing cleanup_coro during _LoopRunner shutdown: %s", e
-          )
-      self._loop.call_soon_threadsafe(self._loop.stop)
-    elif cleanup_coro is not None:
-      cleanup_coro.close()
-    if self._thread.is_alive() and threading.current_thread() != self._thread:
-      self._thread.join(timeout=5.0)
+  message: HandshakeMessage
 
 
 class _HandshakeBackend(abc.ABC):
@@ -387,12 +144,8 @@ class _HandshakeBackend(abc.ABC):
   """
 
   @abc.abstractmethod
-  def send(self, request: CollectiveHandshakeRequest) -> None:
-    """Sends request to the backend.
-
-    Args:
-      request: The CollectiveHandshakeRequest to send to the backend.
-    """
+  def send(self, message: HandshakeMessage) -> None:
+    """Sends a message to the backend."""
 
   @abc.abstractmethod
   def recv(self) -> CollectiveHandshakeResponse:
@@ -443,16 +196,16 @@ class _ZMQServer:
   """Handles PyZMQ ROUTER socket network communication for _HandshakeServer.
 
   Example usage:
-    # Coordinator server (async):
+    # Coordinator server:
     server = _ZMQServer(port=12345)
-    envelopes = await server.recv_requests_batch()
+    envelopes = server.recv_requests_batch()
     # Process envelopes...
     for env in envelopes:
-      await server.send_reply(
+      server.send_reply(
           env.client_id, CollectiveHandshakeResponse(success=True)
       )
 
-    # Client (synchronous):
+    # Client:
     client = _ZMQClient(port=12345, routing_id=b"rank-1")
     client.send(request)
     response = client.recv()  # CollectiveHandshakeResponse(success=True)
@@ -461,7 +214,7 @@ class _ZMQServer:
 
   Attributes:
     _port: The TCP port number the server binds to.
-    _context: The zmq.asyncio.Context managing socket lifecycle.
+    _context: The zmq.Context managing socket lifecycle.
     _socket: The PyZMQ ROUTER socket listening for incoming client requests and
       sending replies.
   """
@@ -491,7 +244,8 @@ class _ZMQServer:
     self._port = port
     self._send_timeout_s = send_timeout_s
     self._recv_timeout_s = recv_timeout_s
-    self._context = zmq.asyncio.Context()
+    # Ignore missing-attribute because pyzmq exports Context dynamically.
+    self._context = zmq.Context()  # pyrefly: ignore[missing-attribute]
     self._socket = self._context.socket(zmq.ROUTER)
     # If a new client connects to the server with the same routing ID we route
     # our responses to the new client.
@@ -511,9 +265,15 @@ class _ZMQServer:
     self._socket.setsockopt(zmq.IPV6, 1)
     self._socket.bind(f"tcp://*:{self._port}")
 
+  # Ignore missing-attribute because pyzmq exports Socket dynamically.
+  @property
+  def socket(self) -> zmq.Socket:  # pyrefly: ignore[missing-attribute]
+    """The underlying ZMQ socket."""
+    return self._socket
+
   def _decode_frames(
       self, frames: Sequence[bytes]
-  ) -> _CollectiveHandshakeRequestZMQEnvelope | None:
+  ) -> _HandshakeEnvelope | None:
     """Validates and decodes a 2-frame [client_id, payload] ZMQ message."""
     if len(frames) != 2:
       logging.warning(
@@ -525,11 +285,9 @@ class _ZMQServer:
       return None
     client_id = frames[0]
     try:
-      req = CollectiveHandshakeRequest.from_bytes(frames[1])
+      message = handshake_messages.decode_message(frames[1])
     except (
         UnicodeDecodeError,
-        json.JSONDecodeError,
-        KeyError,
         TypeError,
         ValueError,
     ) as e:
@@ -539,51 +297,41 @@ class _ZMQServer:
           e,
       )
       return None
-    return _CollectiveHandshakeRequestZMQEnvelope(
-        client_id=client_id, request=req
-    )
+    return _HandshakeEnvelope(client_id, message)
 
-  async def recv_requests_batch(
-      self,
-  ) -> Sequence[_CollectiveHandshakeRequestZMQEnvelope]:
-    """Awaits one request, then non-blockingly drains any additional ready messages.
+  def recv_requests_batch(self) -> Sequence[_HandshakeEnvelope]:
+    """Waits for one request, then drains any additional ready messages.
 
     Returns:
-      A list of decoded `_CollectiveHandshakeRequestZMQEnvelope` instances.
+      The decoded messages and their routing IDs.
     """
     with _log_zmq_duration_if_exception(
         "ZMQServer.recv_requests_batch", self._recv_timeout_s
     ):
-      # Await the first message asynchronously so the event loop yields while
-      # idle when no messages have arrived yet.
-      raw_messages = [await self._socket.recv_multipart()]
+      raw_messages = [self._socket.recv_multipart()]
       # Drain any additional complete messages already buffered in the ZMQ
-      # socket without yielding to the event loop. With `NOBLOCK`, `zmq.asyncio`
-      # receives synchronously and returns an already-resolved Future. This is a
-      # common drain pattern in zmq.
+      # socket. This is a common drain pattern in zmq.
       while True:
         try:
-          raw_messages.append(
-              await self._socket.recv_multipart(flags=zmq.NOBLOCK)
-          )
+          raw_messages.append(self._socket.recv_multipart(flags=zmq.NOBLOCK))
         except error.Again:
           break
 
-    envelopes: list[_CollectiveHandshakeRequestZMQEnvelope] = []
+    envelopes: list[_HandshakeEnvelope] = []
     for frames in raw_messages:
       envelope = self._decode_frames(frames)
       if envelope is not None:
         envelopes.append(envelope)
     return envelopes
 
-  async def send_reply(
+  def send_reply(
       self, client_id: bytes, response: CollectiveHandshakeResponse
   ) -> None:
     """Sends a PyZMQ multipart reply [client_id, serialized_response] to a client rank."""
     with _log_zmq_duration_if_exception(
         "ZMQServer.send_reply", self._send_timeout_s
     ):
-      await self._socket.send_multipart([client_id, response.to_bytes()])
+      self._socket.send_multipart([client_id, response.to_bytes()])
 
   def close(self) -> None:
     """Closes the server socket and terminates the ZMQ context.
@@ -601,6 +349,40 @@ class _ZMQServer:
       self._context.term()
 
 
+class _PollableQueue:
+  """Thread-safe queue whose arrivals and wakeups can be polled with ZMQ."""
+
+  def __init__(self) -> None:
+    self._queue: queue.SimpleQueue[_HandshakeEnvelope] = queue.SimpleQueue()
+    self._receiver, self._sender = socket.socketpair()
+
+  def fileno(self) -> int:
+    """Returns the file descriptor that becomes readable on wakeup."""
+    return self._receiver.fileno()
+
+  def wake(self) -> None:
+    """Wakes a blocked poller without adding a request."""
+    self._sender.send(b"\0")
+
+  def put(self, item: _HandshakeEnvelope) -> None:
+    """Enqueues an item and wakes a blocked poller."""
+    self._queue.put(item)
+    self.wake()
+
+  def drain(self) -> Iterator[_HandshakeEnvelope]:
+    """Clears pending wakeups and yields all queued items."""
+    # Clear pending wakeups before reading the queue so any item arriving
+    # after the queue empties wakes the next poll.
+    self._receiver.recv(_WAKEUP_DRAIN_BYTES)
+    while not self._queue.empty():
+      yield self._queue.get()
+
+  def close(self) -> None:
+    """Closes the underlying wakeup sockets."""
+    self._sender.close()
+    self._receiver.close()
+
+
 class _HandshakeServer(_HandshakeBackend):
   """Singleton server backend for Handshake coordinator rank using _ZMQServer socket handler.
 
@@ -613,15 +395,12 @@ class _HandshakeServer(_HandshakeBackend):
       with worker clients.
     _world_size: Total number of ranks participating in the distributed job.
     _current_rank: The current rank of the process running this server.
-    _handshake_consensus: The _CollectiveHandshakeConsensus instance managing
-      consensus queues.
+    _local_requests: Pollable queue for coordinator requests and loop wakeups.
     _local_consensus_queue: A queue holding consensus responses for the local
       rank.
-    _loop_runner: The _LoopRunner managing the server background event loop.
-    _listen_task: The background task running _listen_loop to process client
-      requests.
-    _consensus_task: The background task running _consensus_loop to process
-      consensus requests.
+    _loop_thread: Background thread running the consensus loop. Only this thread
+      uses the ZMQ server until it exits.
+    _loop_error: Exception that stopped the consensus loop, or None.
     _closed: Whether the server has been closed.
     _initialized: Whether the server instance has been initialized.
   """
@@ -630,13 +409,12 @@ class _HandshakeServer(_HandshakeBackend):
   _instance_lock = threading.Lock()
 
   _zmq_server: _ZMQServer
-  _handshake_consensus: _CollectiveHandshakeConsensus
+  _local_requests: _PollableQueue
   _local_consensus_queue: queue.Queue[CollectiveHandshakeResponse]
   _world_size: int
   _current_rank: int
-  _loop_runner: _LoopRunner
-  _listen_task: asyncio.Task[None]
-  _consensus_task: asyncio.Task[None]
+  _loop_thread: threading.Thread
+  _loop_error: Exception | None
   _closed: bool
   _initialized: bool
 
@@ -675,85 +453,40 @@ class _HandshakeServer(_HandshakeBackend):
             port=port,
             send_timeout_s=_get_handshake_timeout_s(),
         )
-        inst._handshake_consensus = _CollectiveHandshakeConsensus(
-            num_queues=world_size
-        )
+        inst._local_requests = _PollableQueue()
         # For the coordinator rank, we don't want to send the message over the
         # network, instead we put the response directly into the queue for it to
         # be consumed by the _HandshakeServer.recv() method.
         inst._local_consensus_queue = queue.Queue()
         inst._world_size = world_size
         inst._current_rank = current_rank
-        inst._loop_runner = _LoopRunner(thread_name="HandshakeServerLoop")
-        # LINT.IfChange(server_loop_tasks)
-        inst._listen_task = inst._loop_runner.run_coroutine_async(
-            inst._listen_loop()
-        )
-        inst._consensus_task = inst._loop_runner.run_coroutine_async(
-            inst._consensus_loop()
-        )
-        # LINT.ThenChange(handshake.py:get_loop_tasks)
         inst._closed = False
+        inst._loop_error = None
+        inst._loop_thread = threading.Thread(
+            target=inst._run_consensus_loop,
+            name="HandshakeServerLoop",
+            daemon=True,
+        )
+        inst._loop_thread.start()
         inst._initialized = True
         cls._instance = inst
       return cast("_HandshakeServer", cls._instance)
 
-  # LINT.IfChange(get_loop_tasks)
-  def _get_loop_tasks(self) -> Sequence[asyncio.Task[None]]:
-    """Returns all background loop tasks managed by the server."""
-    return [self._listen_task, self._consensus_task]
-
-  # LINT.ThenChange(handshake.py:server_loop_tasks)
-
-  async def _listen_loop(self) -> None:
-    """Continuously receives requests in batches and passes them to consensus.
+  def _check_loop_error(self) -> None:
+    """Raises if the background loop failed.
 
     Raises:
-      ZMQError: If socket encounters an error while server is active.
+      RuntimeError: If the background loop failed with an exception.
     """
-    while True:
-      try:
-        envelopes = await self._zmq_server.recv_requests_batch()
-        for envelope in envelopes:
-          try:
-            await self._handshake_consensus.put_request(
-                envelope.request.rank, envelope
-            )
-          except (ValueError, TypeError) as e:
-            logging.warning(
-                "_HandshakeServer dropping request from client %r: %r",
-                envelope.client_id,
-                e,
-            )
-      except asyncio.CancelledError:
-        logging.info("_HandshakeServer _listen_loop cancelled.")
-        raise
+    if self._loop_error is not None:
+      raise tt_errors.tt_error(
+          RuntimeError, "handshake server loop failed"
+      ) from self._loop_error
 
-  def _check_loop_task_errors(self) -> None:
-    """Checks if any background loop task failed and raises the exception.
-
-    Raises:
-      RuntimeError: If any background loop task failed with an exception.
-    """
-    for task in self._get_loop_tasks():
-      if task.done() and not task.cancelled():
-        exc = task.exception()
-        if exc is not None:
-          raise RuntimeError("Handshake server loop task failed.") from exc
-
-  def send(self, request: CollectiveHandshakeRequest) -> None:
-    """Directly adds coordinator message to _CollectiveHandshakeConsensus.
-
-    Args:
-      request: Request to be added to the consensus queue.
-    """
-    self._check_loop_task_errors()
-    envelope = _CollectiveHandshakeRequestZMQEnvelope(
-        client_id=b"", request=request
-    )
-    self._loop_runner.run_coroutine(
-        self._handshake_consensus.put_request(request.rank, envelope)
-    )
+  def send(self, message: HandshakeMessage) -> None:
+    """Routes the coordinator message without a network round trip."""
+    self._check_loop_error()
+    self._local_requests.put(_HandshakeEnvelope(client_id=b"", message=message))
 
   def recv(self) -> CollectiveHandshakeResponse:
     """Awaits consensus result from the background consensus loop.
@@ -764,151 +497,135 @@ class _HandshakeServer(_HandshakeBackend):
       The CollectiveHandshakeResponse from the local response queue.
 
     Raises:
-      RuntimeError: If a background loop task failed.
-      asyncio.TimeoutError: If no response is received within the timeout.
+      RuntimeError: If the background loop failed.
+      queue.Empty: If no response arrives before the timeout.
     """
-    self._check_loop_task_errors()
+    self._check_loop_error()
     try:
       return self._local_consensus_queue.get(timeout=_get_handshake_timeout_s())
     except Exception:  # pylint: disable=broad-except
-      self._check_loop_task_errors()
+      self._check_loop_error()
       raise
 
-  async def _cleanup_coro(self) -> None:
-    """Cancels and awaits all background loop tasks."""
-    for task in self._get_loop_tasks():
-      if not task.done():
-        task.cancel()
-        try:
-          await task
-        except (asyncio.CancelledError, concurrent.futures.CancelledError) as e:
-          logging.debug("Loop task cancelled during cleanup: %s", e)
-
-  async def _reply_to_rank(
+  def _reply_to_rank(
       self, rank: int, client_id: bytes, response: CollectiveHandshakeResponse
   ) -> None:
     """Sends reply to rank (via _local_consensus_queue if coordinator, else _ZMQServer)."""
     if rank == self._current_rank:
       self._local_consensus_queue.put(response)
     else:
-      await self._zmq_server.send_reply(client_id, response)
+      self._zmq_server.send_reply(client_id, response)
 
-  async def _gather_handshake_messages(
+  def _handle_init(self, routes: set[bytes]) -> None:
+    """Tells every rank that the handshake is initialized."""
+    response = CollectiveHandshakeResponse(success=True)
+    for route in routes:
+      # The coordinator has an empty route because it does not use the socket.
+      if route:
+        self._zmq_server.send_reply(route, response)
+    # Reply to peers before the coordinator wakes up and competes for the GIL.
+    self._local_consensus_queue.put(response)
+
+  def _handle_collective(
       self,
-  ) -> tuple[Mapping[int, CollectiveHandshakeRequest], Mapping[int, bytes]]:
-    """Gathers requests and client IDs from all participating ranks for a handshake step."""
-    first_envelope = await self._handshake_consensus.get_first_request()
-    first_msg = first_envelope.request
-    received_msgs = {first_msg.rank: first_msg}
-    client_ids = {first_msg.rank: first_envelope.client_id}
-
-    remaining = set(first_msg.participating_ranks) - {first_msg.rank}
-
-    results = await self._handshake_consensus.get_from_ranks(remaining)
-    for envelope in results:
-      received_msgs[envelope.request.rank] = envelope.request
-      client_ids[envelope.request.rank] = envelope.client_id
-
-    return received_msgs, client_ids
-
-  async def _exhaust_ranks(
-      self,
-      received_msgs: Mapping[int, CollectiveHandshakeRequest],
+      envelope: _HandshakeEnvelope,
+      message: CollectiveHandshakeRequest,
+      consensus: handshake_consensus.CollectiveHandshakeConsensus,
+      client_ids: dict[int, bytes],
   ) -> None:
-    """Exhausts queues for ranks that have collective count < max collective count."""
-    # TODO(b/542976786): The handshake currently supports only the global
-    # process group. There is an explicit check against this in the invocation of the `Handshake.submit` function.
-    # The reason we do not iterate pg_collective_counts here is that this exhaustion algorithm won't be applicable to non-global process groups.
-    global_pg = ProcessGroupId(
-        range(self._world_size), world_size=self._world_size
-    )
-
-    local_count = {
-        r: m.pg_collective_counts.collective_count(global_pg)
-        for r, m in received_msgs.items()
-    }
-    target_count = max(local_count.values())
-    ranks_to_exhaust = [
-        r for r, count in local_count.items() if count < target_count
-    ]
-    false_response = CollectiveHandshakeResponse(success=False)
-
-    while ranks_to_exhaust:
-      exhaust_envelopes = await self._handshake_consensus.get_from_ranks(
-          ranks_to_exhaust
+    """Submits the request and routes each decision to its rank."""
+    # In debug mode the request caches a nonempty, sorted list of ranks.
+    if (
+        handshake_messages.is_torch_tpu_debug_mode()
+        and message.participating_ranks[-1] >= self._world_size
+    ):
+      logging.warning(
+          "Dropping handshake request with invalid ranks from client %r",
+          envelope.client_id,
       )
-      for envelope in exhaust_envelopes:
-        await self._reply_to_rank(
-            envelope.request.rank, envelope.client_id, false_response
+      return
+    try:
+      responses = consensus.submit(message)
+    except ValueError as e:
+      logging.warning(
+          "_HandshakeServer dropping request from client %r: %r",
+          envelope.client_id,
+          e,
+      )
+      return
+
+    # A submission can resolve earlier requests. Keep each route until its
+    # decision arrives. A duplicate request must not replace a pending route.
+    client_ids[message.rank] = envelope.client_id
+    # Send peer replies from this submit before the coordinator wakes and
+    # competes for the GIL. Other groups can still have pending requests.
+    for rank, response in responses.items():
+      if rank != self._current_rank:
+        self._reply_to_rank(rank, client_ids.pop(rank), response)
+    if self._current_rank in responses:
+      self._reply_to_rank(
+          self._current_rank,
+          client_ids.pop(self._current_rank),
+          responses[self._current_rank],
+      )
+
+  def _incoming_messages(self) -> Iterator[_HandshakeEnvelope]:
+    """Yields coordinator and remote requests until the server is closed."""
+    # Ignore missing-attribute because pyzmq exports Poller dynamically.
+    poller = zmq.Poller()  # pyrefly: ignore[missing-attribute]
+    wakeup_fd = self._local_requests.fileno()
+    poller.register(self._zmq_server.socket, zmq.POLLIN)
+    poller.register(wakeup_fd, zmq.POLLIN)
+    while not self._closed:
+      ready = dict(poller.poll())
+      if wakeup_fd in ready:
+        yield from self._local_requests.drain()
+      if self._zmq_server.socket in ready:
+        yield from self._zmq_server.recv_requests_batch()
+
+  def _consensus_loop(self) -> None:
+    """Passes each message to its handler in order."""
+    consensus = handshake_consensus.CollectiveHandshakeConsensus()
+    client_ids: dict[int, bytes] = {}
+    init_routes: set[bytes] = set()
+    for envelope in self._incoming_messages():
+      message = envelope.message
+      if isinstance(message, InitHandshakeRequest):
+        init_routes.add(envelope.client_id)
+        if len(init_routes) == self._world_size:
+          self._handle_init(init_routes)
+          init_routes.clear()
+      elif isinstance(message, CollectiveHandshakeRequest):
+        self._handle_collective(envelope, message, consensus, client_ids)
+      else:
+        raise tt_errors.tt_error(
+            TypeError,
+            f"unsupported handshake message type {type(message).__name__}",
         )
-        count_after = envelope.request.pg_collective_counts.collective_count(
-            global_pg
-        )
-        local_count[envelope.request.rank] = count_after
-        target_count = max(target_count, count_after)
 
-      ranks_to_exhaust = [
-          r for r, count in local_count.items() if count < target_count
-      ]
-
-  async def _consensus_loop(self) -> None:
-    """Continuously processes consensus rounds and replies to participating ranks."""
-    while True:
-      try:
-        try:
-          received_msgs, client_ids = await self._gather_handshake_messages()
-        except (ValueError, TypeError) as e:
-          logging.warning("_HandshakeServer dropping handshake request: %r", e)
-          continue
-        logging.debug("Received handshake messages: %s", received_msgs)
-        first_msg = next(iter(received_msgs.values()))
-
-        # Make consensus decision.
-        first_fp = first_msg.executable_unique_identifier
-        all_match = all(
-            m.executable_unique_identifier == first_fp
-            and m.pg_collective_counts == first_msg.pg_collective_counts
-            for m in received_msgs.values()
-        )
-        consensus_response = CollectiveHandshakeResponse(success=all_match)
-
-        # We first reply to all ranks that are not the current rank, and then we
-        # reply to the current rank.
-        # We do this to avoid GIL contention between the main thread and the loop
-        # runner thread which would cause us to wait before sending out replies
-        # to other ranks.
-        for r in received_msgs.keys():
-          if r != self._current_rank:
-            await self._reply_to_rank(
-                r, client_ids.get(r, b""), consensus_response
-            )
-        if self._current_rank in received_msgs:
-          await self._reply_to_rank(
-              self._current_rank,
-              client_ids.get(self._current_rank, b""),
-              consensus_response,
-          )
-
-        await self._exhaust_ranks(received_msgs)
-      except asyncio.CancelledError:
-        logging.info("_HandshakeServer _consensus_loop cancelled.")
-        raise
+  def _run_consensus_loop(self) -> None:
+    """Runs the consensus loop and records any failure for callers."""
+    try:
+      self._consensus_loop()
+    # Catch all exceptions at the thread boundary so callers can re-raise them.
+    except Exception as e:  # pylint: disable=broad-except
+      self._loop_error = e
 
   def close(self) -> None:
-    """Closes server sockets, background tasks, and event loop thread.
+    """Stops the background loop and closes the server sockets.
 
     Calling `close` multiple times is idempotent and safe (subsequent calls are
     no-ops).
     """
-    if getattr(self, "_closed", False):
+    if self._closed:
       return
     self._closed = True
 
-    if hasattr(self, "_loop_runner"):
-      self._loop_runner.close(cleanup_coro=self._cleanup_coro())
-
-    if hasattr(self, "_zmq_server"):
-      self._zmq_server.close()
+    # ZMQ sockets are not thread-safe, so the loop has to end before they close.
+    self._local_requests.wake()
+    self._loop_thread.join()
+    self._local_requests.close()
+    self._zmq_server.close()
 
     self._initialized = False
 
@@ -1000,10 +717,10 @@ class _ZMQClient:
     )
     self._socket.connect(f"tcp://{master_addr}:{self._port}")
 
-  def send(self, request: CollectiveHandshakeRequest) -> None:
-    """Sends serialized request synchronously to the server via PyZMQ socket."""
+  def send(self, message: HandshakeMessage) -> None:
+    """Sends a serialized message to the server."""
     with _log_zmq_duration_if_exception("ZMQClient.send", self._send_timeout_s):
-      self._socket.send(request.to_bytes())
+      self._socket.send(message.to_bytes())
 
   def recv(self) -> CollectiveHandshakeResponse:
     """Receives response synchronously from the server via PyZMQ socket."""
@@ -1082,13 +799,9 @@ class _HandshakeClient(_HandshakeBackend):
         cls._instance = inst
       return cls._instance
 
-  def send(self, request: CollectiveHandshakeRequest) -> None:
-    """Sends request synchronously to the server.
-
-    Args:
-      request: The CollectiveHandshakeRequest to send to the coordinator server.
-    """
-    self._zmq_client.send(request)
+  def send(self, message: HandshakeMessage) -> None:
+    """Sends the message synchronously to the server."""
+    self._zmq_client.send(message)
 
   def recv(self) -> CollectiveHandshakeResponse:
     """Receives response synchronously from the server via PyZMQ socket.
@@ -1145,14 +858,23 @@ class Handshake:
       self,
       current_rank: int | None = None,
       coordinator_rank: int = _COORDINATOR_RANK,
+      *,
+      world_size: int | None = None,
   ) -> None:
+    """Connects this rank to the handshake server.
+
+    Args:
+      current_rank: Global rank. Defaults to `dist.get_rank()`.
+      coordinator_rank: Rank that runs the server.
+      world_size: Number of ranks. Defaults to `dist.get_world_size()`.
+    """
     if current_rank is None:
       current_rank = dist.get_rank()
-    world_size = dist.get_world_size()
+    if world_size is None:
+      world_size = dist.get_world_size()
 
     self._current_rank = current_rank
     self._coordinator_rank = coordinator_rank
-    self._world_size = world_size
 
     with self._port_cache_lock:
       if coordinator_rank in self._port_cache:
@@ -1171,6 +893,29 @@ class Handshake:
       )
 
   @classmethod
+  def initialize_handshake(cls, rank: int, world_size: int) -> None:
+    """Initializes the handshake across the whole world.
+
+    The default process group is not initialized yet, so the caller must pass
+    the rank and the world size.
+
+    Args:
+      rank: Global rank of this process.
+      world_size: Number of ranks in the default process group.
+    """
+    if (
+        tpu_torch_compile.get_handshake_stage_env_var_once()
+        == tpu_torch_compile.HandshakeStage.OFF
+    ):
+      return
+
+    hs = cls(current_rank=rank, world_size=world_size)
+    hs._backend.send(InitHandshakeRequest())
+    tt_errors.internal_check(
+        hs._backend.recv().success, "handshake startup failed"
+    )
+
+  @classmethod
   def _reset_instances(cls) -> None:
     """Resets singleton instances and port cache for testing purposes."""
     with cls._port_cache_lock:
@@ -1185,12 +930,10 @@ class Handshake:
       msg: CollectiveHandshakeRequest object to submit for consensus.
 
     Returns:
-      True if the executable unique identifier was identical across all
-      participating ranks, else False.
+      True if consensus accepts the graph for fusion.
 
     Raises:
       TypeError: If `msg` is not a `CollectiveHandshakeRequest`.
-      RuntimeError: If subgroup communication is attempted.
       ValueError: If `_current_rank` is not in `msg.participating_ranks`.
     """
     if not isinstance(msg, CollectiveHandshakeRequest):
@@ -1198,9 +941,6 @@ class Handshake:
           "Expected msg to be CollectiveHandshakeRequest, got"
           f" {type(msg).__name__}."
       )
-
-    if len(msg.participating_ranks) != self._world_size:
-      raise RuntimeError("We currently do not support subgroup communication.")
 
     if self._current_rank not in msg.participating_ranks:
       raise ValueError(
