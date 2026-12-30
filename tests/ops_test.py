@@ -230,7 +230,7 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.float64: {"rtol": 1.5e-4, "atol": 5.7e-4},
     },
     "_foreach_acos": {
-        torch.complex64: {"rtol": 5.2e-5, "atol": 6.7e-5},
+        torch.complex64: {"rtol": 5e-5, "atol": 3e-5},
     },
     "_foreach_cos": {
         torch.complex64: {"rtol": 5.5e-6},
@@ -267,14 +267,12 @@ ACCURACY_OVERRIDES_VS_GPU = {
     },
     "_foreach_sigmoid": {
         torch.complex64: {"rtol": 1.4e-5},
-        torch.float32: {"atol": 2.7e-5},
     },
     "_foreach_tan": {
         torch.complex64: {"rtol": 3.7e-5},
     },
     "_foreach_tanh": {
         torch.complex64: {"rtol": 1.4e-4, "atol": 1.1e-5},
-        torch.float32: {"atol": 5.2e-5},
     },
     "_grouped_mm": {
         torch.float16: {"rtol": 1.1e-2, "atol": 1.2e-2},
@@ -315,7 +313,6 @@ ACCURACY_OVERRIDES_VS_GPU = {
     },
     "abs": {
         torch.complex64: {"rtol": 2.0e-6, "atol": 2.0e-6},
-        torch.float64: {"rtol": 4.7e-6, "atol": 1e-6},
     },
     "acos": {
         torch.complex64: {"rtol": 5.5e-5, "atol": 2.2e-5},
@@ -328,10 +325,6 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.int64: {"rtol": 2.8e-5},
         torch.int8: {"rtol": 2.8e-5},
         torch.uint8: {"rtol": 2.8e-5},
-    },
-    "add": {
-        torch.bfloat16: {"rtol": 1.8e-2, "atol": 1.5e-2},
-        torch.float16: {"rtol": 4.5e-3, "atol": 1.2e-3},
     },
     "addmm": {
         torch.float16: {"rtol": 1.5e-2},
@@ -363,7 +356,6 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.float32: {"rtol": 5.8e-5, "atol": 7.7e-5},
     },
     "baddbmm": {
-        torch.bfloat16: {"rtol": 1.7e-2, "atol": 1.5e-2},
         torch.complex64: {"rtol": 8.3e-2},
         torch.float16: {"rtol": 2.8e-1, "atol": 3.3e-1},
         torch.float32: {"rtol": 3.4e-1, "atol": 3.6e-1},
@@ -384,7 +376,6 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.float32: {"rtol": 5.4e-2, "atol": 7.4e-2},
     },
     "cdist": {
-        torch.bfloat16: {"atol": 2.1e-1},
         torch.float16: {"rtol": 2e-1, "atol": 3e-1},
         torch.float32: {"rtol": 5.1e-1, "atol": 3e-1},
     },
@@ -458,14 +449,13 @@ ACCURACY_OVERRIDES_VS_GPU = {
         torch.float32: {"rtol": 4.1e-6},
     },
     "lgamma": {
-        torch.bfloat16: {"rtol": 2.6e-2, "atol": 1.6e-4},
-        torch.float16: {"rtol": 1.3e-2, "atol": 1.5e-4},
-        torch.float32: {"rtol": 1.3e-2, "atol": 2.6e-4},
-        torch.int16: {"rtol": 1.3e-4, "atol": 2.3e-4},
-        torch.int32: {"rtol": 1.3e-4, "atol": 2.3e-4},
-        torch.int64: {"rtol": 1.3e-4, "atol": 2.3e-4},
-        torch.int8: {"rtol": 1.3e-4, "atol": 2.3e-4},
-        torch.uint8: {"rtol": 1.3e-4, "atol": 2.3e-4},
+        torch.float16: {"atol": 1.8e-4},
+        torch.float32: {"rtol": 1.7e-4, "atol": 1.8e-4},
+        torch.int16: {"rtol": 1.5e-4, "atol": 6.3e-5},
+        torch.int32: {"rtol": 1.5e-4, "atol": 6.3e-5},
+        torch.int64: {"rtol": 1.5e-4, "atol": 6.3e-5},
+        torch.int8: {"rtol": 1.5e-4, "atol": 6.3e-5},
+        torch.uint8: {"rtol": 1.5e-4, "atol": 6.3e-5},
     },
     "linalg.lu": {
         torch.float64: {"atol": 2.5e-6},
@@ -473,16 +463,9 @@ ACCURACY_OVERRIDES_VS_GPU = {
     "linalg.lu_factor_ex": {
         torch.float32: {"rtol": 2.5e-6, "atol": 2.4e-5},
     },
-    "linalg.qr": {
-        torch.float32: {"rtol": 1e-4, "atol": 1e-4},
-    },
     "linalg.svdvals": {
         torch.complex64: {"rtol": 5.6e-3},
         torch.float32: {"rtol": 4.9e-3},
-    },
-    "linalg.vector_norm": {
-        torch.complex64: {"rtol": 4.8e-6},
-        torch.float32: {"rtol": 4.8e-6},
     },
     "linspace": {
         torch.bfloat16: {"rtol": 9.2e-3, "atol": 9.4e-3},
@@ -538,7 +521,6 @@ ACCURACY_OVERRIDES_VS_GPU = {
     },
     "logit": {
         torch.bool: {"atol": 7.5e-5},
-        torch.float16: {"atol": 5.9e-4},
         torch.float32: {"rtol": 7.5e-5, "atol": 8.3e-5},
         torch.int16: {"atol": 7.5e-5},
         torch.int32: {"atol": 7.5e-5},
@@ -608,11 +590,11 @@ ACCURACY_OVERRIDES_VS_GPU = {
         },
     },
     "nn.functional.embedding_bag": {
-        torch.bfloat16: {"atol": 3.2e-2},
+        torch.bfloat16: {"atol": 2.4e-3},
         torch.float16: {"atol": 4e-3},
     },
     "nn.functional.group_norm": {
-        torch.bfloat16: {"rtol": 3.3e-2, "atol": 8e-2},
+        torch.bfloat16: {"atol": 2.4e-2},
     },
     "nn.functional.linear": {
         torch.bfloat16: {"atol": 4.7e-3},
@@ -874,7 +856,6 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.float32: {"rtol": 5.8e-5, "atol": 7.7e-5},
     },
     "baddbmm": {
-        torch.bfloat16: {"atol": 4.7e-3},
         torch.complex64: {"rtol": 7.7e-2},
         torch.float16: {"rtol": 2.8e-1, "atol": 3.3e-1},
         torch.float32: {"rtol": 3.4e-1, "atol": 3.6e-1},
@@ -1116,9 +1097,6 @@ ACCURACY_OVERRIDES_VS_GPU_COMPILED = {
         torch.bfloat16: {"atol": 4.7e-3},
         torch.float16: {"atol": 1.2e-3},
     },
-    "nn.functional.group_norm": {
-        torch.bfloat16: {"rtol": 2e-2, "atol": 5.7e-2},
-    },
     "nn.functional.linear": {
         torch.bfloat16: {"atol": 4.7e-3},
         torch.float16: {"rtol": 1.9e-2, "atol": 1.5e-2},
@@ -1233,12 +1211,6 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
     copy.deepcopy(ACCURACY_OVERRIDES_VS_GPU),
     {
         # go/keep-sorted start
-        "_foreach_erf": {
-            torch.float16: {"rtol": 2.5e-3, "atol": 1e-4},
-        },
-        "_foreach_erfc": {
-            torch.bfloat16: {"atol": 4.7e-3},
-        },
         "_foreach_log10": {
             torch.float16: {"rtol": 1.2e-3, "atol": 5.9e-4},
         },
@@ -1247,23 +1219,6 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
         },
         "_foreach_rsqrt": {
             torch.float32: {"rtol": 4e-6},
-        },
-        "_foreach_sigmoid": {
-            torch.float16: {"atol": 5.9e-4},
-        },
-        "_native_batch_norm_legit": {
-            torch.bfloat16: {"atol": 1.1e-2},
-            torch.float16: {"atol": 1.4e-3},
-        },
-        "_thnn_fused_gru_cell": {
-            torch.bfloat16: {"atol": 3.6e-3},
-            torch.float16: {"atol": 1.1e-3},
-            torch.float32: {"atol": 4.7e-5},
-        },
-        "_thnn_fused_lstm_cell": {
-            torch.bfloat16: {"atol": 4.7e-3},
-            torch.float16: {"atol": 5.2e-4},
-            torch.float32: {"rtol": 6.5e-6, "atol": 5e-5},
         },
         "clamp": {
             torch.bfloat16: {"atol": 6e-1},
@@ -1276,18 +1231,15 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
             torch.bfloat16: {"atol": 6e-1},
         },
         "cumprod": {
-            torch.bfloat16: {"rtol": 1.7e-1, "atol": 1.2e-2},
-            torch.float16: {"rtol": 1.8e-2, "atol": 2e-3},
+            torch.bfloat16: {"atol": 9.4e-3},
+            torch.float16: {"atol": 1.2e-3},
         },
         "einsum": {
             torch.float16: {"rtol": 2.4e-2},
             torch.float32: {"rtol": 2.3e-2},
         },
-        "erf": {
-            torch.bfloat16: {"rtol": 3.5e-2, "atol": 4.3e-4},
-        },
         "erfinv": {
-            torch.float16: {"rtol": 1.8e-3, "atol": 5.9e-3},
+            torch.float16: {"rtol": 2.1e-3},
             torch.float32: {"rtol": 5e-5, "atol": 3.1e-3},
         },
         "fmax": {
@@ -1301,60 +1253,35 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
             torch.float16: {"rtol": 4.3e-3, "atol": 5e-3},
             torch.float32: {"rtol": 5.3e-3, "atol": 4.9e-3},
         },
-        "kron": {
-            torch.float16: {"rtol": 2.8e-3, "atol": 6.3e-2},
-        },
         "ldexp": {
             torch.float32: {"rtol": 3.3e-6, "atol": 1.2e-3},
         },
-        "lerp": {
-            torch.bfloat16: {"rtol": 1.3e-1, "atol": 1.9e-1},
-            torch.float16: {"rtol": 6.6e-3, "atol": 5.9e-3},
-        },
-        "linalg.cholesky_ex": {
-            torch.float32: {"atol": 1.3e-3},
-        },
         "linalg.inv": {
-            torch.float32: {"rtol": 7.8e-2, "atol": 1.3e-2},
-            torch.float64: {"rtol": 9e-6, "atol": 2.5e-7},
+            torch.float32: {"rtol": 8.3e-3, "atol": 7.2e-3},
         },
         "linalg.lu": {
-            torch.float32: {"rtol": 7.4e-1, "atol": 3.6e-2},
             torch.float64: {"rtol": 2.3e-5, "atol": 7.6e-6},
         },
         "linalg.lu_factor_ex": {
             torch.float32: {"rtol": 2.3e-5, "atol": 4.8e-4},
             torch.float64: {"rtol": 2.1e-5, "atol": 2e-6},
         },
-        "linalg.lu_solve": {
-            torch.float32: {"rtol": 4.7e-2, "atol": 1.4e-1},
-        },
-        "linalg.qr": {
-            torch.float32: {"rtol": 9e-3, "atol": 1.5e-2},
-        },
         "linalg.solve_ex": {
-            torch.float32: {"rtol": 1.2e-1, "atol": 6e-2},
             torch.float64: {"rtol": 2.6e-6, "atol": 5.2e-6},
         },
         "linalg.svdvals": {
             torch.complex64: {"atol": 9.9e-3},
             torch.float32: {"atol": 6.6e-3},
         },
-        "linalg.vector_norm": {
-            torch.complex64: {"rtol": 1.3e-5, "atol": 1.3e-5},
-            torch.float16: {"rtol": 2.1e-3, "atol": 1.5e-3},
-            torch.float32: {"rtol": 1.6e-5, "atol": 1.6e-5},
-        },
         "log2": {
             torch.float16: {"rtol": 1.2e-3, "atol": 2.5e-4},
         },
         "log_softmax": {
-            torch.bfloat16: {"rtol": 3.5e-1, "atol": 9.8e-3},
-            torch.float16: {"rtol": 1.8e-2, "atol": 5.9e-3},
-            torch.float32: {"rtol": 8e-4, "atol": 2.6e-4},
+            torch.float16: {"atol": 1.1e-3},
+            torch.float32: {"rtol": 1.1e-4, "atol": 1.1e-4},
         },
         "logcumsumexp": {
-            torch.bfloat16: {"rtol": 7.3e-2, "atol": 3.3e-2},
+            torch.bfloat16: {"rtol": 3.8e-2, "atol": 9.4e-3},
             torch.float16: {"rtol": 9.4e-3, "atol": 4.7e-3},
             torch.float32: {"rtol": 1.4e-4, "atol": 6.5e-5},
         },
@@ -1362,10 +1289,6 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
             torch.bfloat16: {"atol": 4.7e-3},
             torch.float16: {"rtol": 3.4e-3, "atol": 4.2e-3},
             torch.float32: {"rtol": 2.9e-3, "atol": 4e-3},
-        },
-        "native_batch_norm": {
-            torch.bfloat16: {"atol": 1.1e-2},
-            torch.float16: {"atol": 1.4e-3},
         },
         "nn.functional.conv3d": {
             torch.bfloat16: {"atol": 1e-5},  # Keep PyTorch default for grad.
@@ -1384,7 +1307,7 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
             torch.float16: {"atol": 3e-4},
         },
         "nn.functional.ctc_loss": {
-            torch.float32: {"rtol": 3.6e-3, "atol": 2.2e-4},
+            torch.float32: {"rtol": 5.7e-5, "atol": 2.6e-4},
         },
         "nn.functional.grid_sample": {
             torch.bfloat16: {"rtol": 1.9e-2, "atol": 1.9e-2},
@@ -1395,7 +1318,6 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
             torch.float16: {"rtol": 1.3e-2, "atol": 3.7e-4},
         },
         "nn.functional.interpolate": {
-            torch.bfloat16: {"rtol": 2.7e-2, "atol": 7.9e-2},
             torch.float16: {"rtol": 1.8e-3, "atol": 4e-3},
         },
         "nn.functional.linear": {
@@ -1426,13 +1348,10 @@ ACCURACY_OVERRIDES_GRAD_VS_GPU: dict[
             torch.float32: {"rtol": 1.1e-5},
         },
         "prod": {
-            torch.float16: {"rtol": 1.6e-3, "atol": 9.8e-4},
+            torch.float16: {"atol": 3e-4},
         },
         "std": {
             torch.float16: {"atol": 6e-4},
-        },
-        "tan": {
-            torch.float32: {"rtol": 3.8e-6, "atol": 8.4e-3},
         },
         "tanh": {
             torch.bfloat16: {"atol": 4.7e-3},
