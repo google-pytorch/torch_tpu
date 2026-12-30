@@ -6180,9 +6180,26 @@ class TestOps(op_testing.OpInfoTestBase):
   def test_nn_functional_silu_complex(self):
     self.do_test_op("nn.functional.silu", variant_test_name="complex")
 
-  @op_testing.unimplemented_on_tpu
   def test_nn_functional_smooth_l1_loss(self):
-    self.do_test_op("nn.functional.smooth_l1_loss")
+    self.do_test_op(
+        "nn.functional.smooth_l1_loss",
+        # Upstream sample_inputs_smooth_l1_loss passes low=-2, high=0 to
+        # make_tensor, which cannot sample unsigned uint8 or bool inputs.
+        # In compiled mode, Inductor decomposes smooth_l1_loss for complex64
+        # and signed integer dtypes whereas eager CUDA and TorchTPU reject
+        # non-floating dtypes (matching test_nn_functional_mse_loss).
+        exclude_dtypes=(torch.uint8, torch.bool)
+        + _if_tpu_vs_gpu_compiled(
+            (
+                torch.complex64,
+                torch.int8,
+                torch.int16,
+                torch.int32,
+                torch.int64,
+            ),
+            (),
+        ),
+    )
 
   @op_testing.unimplemented_on_tpu
   def test_nn_functional_soft_margin_loss(self):

@@ -15104,6 +15104,99 @@ Note: this function is intended to be used with the output produced by torch.lin
           f32, small, f32, 1, grad_input=small
       )
 
+  def test_smooth_l1_loss_errors(self):
+    f32 = torch.ones(2, 2, device=et.device(), dtype=torch.float32)
+    i32 = torch.ones(2, 2, device=et.device(), dtype=torch.int32)
+    out_f32 = torch.empty(0, device=et.device(), dtype=torch.float32)
+    out_i32 = torch.empty(0, device=et.device(), dtype=torch.int32)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""smooth_l1_loss(): expected the input dtype to be floating point, got int32""",
+        gpu=""""smooth_l1_cuda" not implemented for 'Int'""",
+    ):
+      torch.ops.aten.smooth_l1_loss.out(i32, i32, 0, 1.0, out=out_i32)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""smooth_l1_loss(): unrecognized reduction mode 3""",
+        gpu=re.compile(
+            r"reduction == Reduction::Mean \|\| reduction == Reduction::Sum.*"
+        ),
+    ):
+      torch.ops.aten.smooth_l1_loss.out(f32, f32, 3, 1.0, out=out_f32)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""smooth_l1_loss(): expected beta to be >= 0, got -1""",
+        gpu="""smooth_l1_loss does not support negative values for beta.""",
+    ):
+      torch.ops.aten.smooth_l1_loss.out(f32, f32, 0, -1.0, out=out_f32)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""smooth_l1_loss(): expected beta to be >= 0, got nan""",
+        gpu="""smooth_l1_loss does not support negative values for beta.""",
+    ):
+      torch.ops.aten.smooth_l1_loss.out(f32, f32, 0, float("nan"), out=out_f32)
+
+    out_cpu = torch.empty(2, 2, device="cpu", dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""smooth_l1_loss(): expected the output tensor to be on tpu, got cpu""",
+        gpu="""Expected all tensors to be on the same device, but found at least two devices, cuda:0 and cpu!""",
+    ):
+      torch.ops.aten.smooth_l1_loss.out(f32, f32, 0, 1.0, out=out_cpu)
+
+    cpu_2x2 = torch.ones(2, 2, device="cpu", dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""smooth_l1_loss(): expected input tensor to be on tpu, got cpu""",
+        gpu="""Expected all tensors to be on the same device, but found at least two devices, cuda:0 and cpu!""",
+    ):
+      torch.ops.aten.smooth_l1_loss.out(f32, cpu_2x2, 0, 1.0, out=out_f32)
+
+    # Non-scalar CPU input with mismatched shape fails device check before shape
+    # inference on TPU (while TensorIterator checks shape before device on GPU).
+    cpu_3x3 = torch.ones(3, 3, device="cpu", dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""smooth_l1_loss(): expected input tensor to be on tpu, got cpu""",
+        gpu="""The size of tensor a (2) must match the size of tensor b (3) at non-singleton dimension 1""",
+    ):
+      torch.ops.aten.smooth_l1_loss.out(f32, cpu_3x3, 0, 1.0, out=out_f32)
+
+    small = torch.ones(1, 2, device=et.device(), dtype=torch.float32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""smooth_l1_loss(): output with shape [1, 2] doesn't match the broadcast shape of the tensor being operated on in-place, which has shape [2, 2]""",
+        gpu="""output with shape [1, 2] doesn't match the broadcast shape [2, 2]""",
+    ):
+      torch.ops.aten.smooth_l1_loss.out(small, f32, 0, 1.0, out=small)
+
+  def test_smooth_l1_loss_backward_errors(self):
+    f32 = torch.ones(2, 2, device=et.device(), dtype=torch.float32)
+    small = torch.ones(1, 2, device=et.device(), dtype=torch.float32)
+    out_cpu = torch.empty(2, 2, device="cpu", dtype=torch.float32)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""smooth_l1_loss_backward(): expected the output tensor to be on tpu, got cpu""",
+        gpu="""Expected all tensors to be on the same device, but got grad_output is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA_grad_input_smooth_l1_loss_backward_out)""",
+    ):
+      torch.ops.aten.smooth_l1_loss_backward.grad_input(
+          f32, f32, f32, 0, 1.0, grad_input=out_cpu
+      )
+
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""smooth_l1_loss_backward(): output with shape [1, 2] doesn't match the broadcast shape of the tensor being operated on in-place, which has shape [2, 2]""",
+        gpu="""output with shape [1, 2] doesn't match the broadcast shape [2, 2]""",
+    ):
+      torch.ops.aten.smooth_l1_loss_backward.grad_input(
+          f32, small, f32, 0, 1.0, grad_input=small
+      )
+
   def test_embedding_renorm_float(self):
     inp = torch.ones(3, 2, device=et.device(), dtype=torch.int64)
     indices = torch.ones(10, 2, device=et.device(), dtype=torch.int64)

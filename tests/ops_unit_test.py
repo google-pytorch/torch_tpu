@@ -44630,6 +44630,207 @@ class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
         )
         utils.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-5)
 
+  @parameterized.named_parameters(
+      ("none_beta1", 0, 1.0),
+      ("mean_beta1", 1, 1.0),
+      ("sum_beta1", 2, 1.0),
+      ("none_beta0", 0, 0.0),
+      ("mean_beta0", 1, 0.0),
+      ("sum_beta0", 2, 0.0),
+      ("none_beta_half", 0, 0.5),
+  )
+  def test_smooth_l1_loss_out_and_backward(self, reduction, beta):
+    for dtype in (torch.float32, torch.bfloat16):
+      with self.subTest(dtype=dtype):
+        x_cpu = torch.tensor([[0.0, 0.5, -0.5], [1.0, -2.0, 1.5]], dtype=dtype)
+        t_cpu = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.5]], dtype=dtype)
+        out_cpu = torch.empty(0, dtype=dtype)
+        torch.ops.aten.smooth_l1_loss.out(
+            x_cpu, t_cpu, reduction, beta, out=out_cpu
+        )
+        out_tpu = torch.empty(0, dtype=dtype, device="tpu")
+        out_ver = out_tpu._version
+        res = torch.ops.aten.smooth_l1_loss.out(
+            x_cpu.to("tpu"), t_cpu.to("tpu"), reduction, beta, out=out_tpu
+        )
+        self.assertIs(res, out_tpu)
+        self.assertEqual(out_tpu._version, out_ver + 1)
+        tol = 1e-2 if dtype == torch.bfloat16 else 1e-5
+        utils.assert_close(out_tpu.cpu(), out_cpu, rtol=tol, atol=tol)
+
+        go_cpu = (
+            torch.tensor([[1.0, -0.5, 2.0], [0.25, -1.5, 1.0]], dtype=dtype)
+            if reduction == 0
+            else torch.tensor(1.5, dtype=dtype)
+        )
+        gi_cpu = torch.empty(0, dtype=dtype)
+        torch.ops.aten.smooth_l1_loss_backward.grad_input(
+            go_cpu, x_cpu, t_cpu, reduction, beta, grad_input=gi_cpu
+        )
+        gi_tpu = torch.empty(0, dtype=dtype, device="tpu")
+        gi_ver = gi_tpu._version
+        res_gi = torch.ops.aten.smooth_l1_loss_backward.grad_input(
+            go_cpu.to("tpu"),
+            x_cpu.to("tpu"),
+            t_cpu.to("tpu"),
+            reduction,
+            beta,
+            grad_input=gi_tpu,
+        )
+        self.assertIs(res_gi, gi_tpu)
+        self.assertEqual(gi_tpu._version, gi_ver + 1)
+        gi_expected = gi_cpu.clone()
+        if beta == 0.0:
+          # PyTorch CUDA uses strict `diff < -beta` / `diff > beta`, so
+          # `diff == 0` divides `0 / 0 -> NaN` (unlike CPU's `<=` / `>=`).
+          gi_expected[x_cpu == t_cpu] = float("nan")
+        utils.assert_close(gi_tpu.cpu(), gi_expected, rtol=tol, atol=tol)
+
+  def test_smooth_l1_loss_edge_cases(self):
+    # Special values: +-0.0, +-inf, NaN, boundary |x - y| == beta.
+    x_cpu = torch.tensor(
+        [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0,
+            -2.0,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+        ],
+        dtype=torch.float32,
+    )
+    t_cpu = torch.zeros_like(x_cpu)
+    go_cpu = torch.ones_like(x_cpu)
+    for beta in (0.0, 1.0, float("inf")):
+      with self.subTest(beta=beta):
+        out_cpu = torch.empty(0, dtype=torch.float32)
+        torch.ops.aten.smooth_l1_loss.out(x_cpu, t_cpu, 0, beta, out=out_cpu)
+        out_tpu = torch.empty(0, dtype=torch.float32, device="tpu")
+        torch.ops.aten.smooth_l1_loss.out(
+            x_cpu.to("tpu"), t_cpu.to("tpu"), 0, beta, out=out_tpu
+        )
+        utils.assert_close(out_tpu.cpu(), out_cpu)
+
+        gi_cpu = torch.empty(0, dtype=torch.float32)
+        torch.ops.aten.smooth_l1_loss_backward.grad_input(
+            go_cpu, x_cpu, t_cpu, 0, beta, grad_input=gi_cpu
+        )
+        gi_tpu = torch.empty(0, dtype=torch.float32, device="tpu")
+        torch.ops.aten.smooth_l1_loss_backward.grad_input(
+            go_cpu.to("tpu"),
+            x_cpu.to("tpu"),
+            t_cpu.to("tpu"),
+            0,
+            beta,
+            grad_input=gi_tpu,
+        )
+        gi_expected = gi_cpu.clone()
+        if beta == 0.0:
+          # Match PyTorch CUDA strict `<` / `>`: `0 / 0 -> NaN` at `diff == 0`.
+          gi_expected[x_cpu == t_cpu] = float("nan")
+        elif math.isinf(beta):
+          # Match PyTorch CUDA strict `<` / `>`: `+-inf / inf -> NaN`.
+          gi_expected[torch.isinf(x_cpu)] = float("nan")
+        utils.assert_close(gi_tpu.cpu(), gi_expected)
+        if beta != 0.0:
+          self.assertTrue(
+              torch.equal(
+                  torch.signbit(gi_tpu.cpu().nan_to_num()),
+                  torch.signbit(gi_expected.nan_to_num()),
+              )
+          )
+
+    # Empty tensors for none/mean/sum (mean -> NaN, sum -> 0).
+    empty_cpu = torch.empty(0, dtype=torch.float32)
+    empty_tpu = empty_cpu.to("tpu")
+    for reduction in (0, 1, 2):
+      with self.subTest(empty_reduction=reduction):
+        out_cpu = torch.empty(0, dtype=torch.float32)
+        torch.ops.aten.smooth_l1_loss.out(
+            empty_cpu, empty_cpu, reduction, 1.0, out=out_cpu
+        )
+        out_tpu = torch.empty(0, dtype=torch.float32, device="tpu")
+        torch.ops.aten.smooth_l1_loss.out(
+            empty_tpu, empty_tpu, reduction, 1.0, out=out_tpu
+        )
+        utils.assert_close(out_tpu.cpu(), out_cpu)
+
+    # Broadcast backward with reduction="mean" divides by self.numel(), not the
+    # broadcasted diff.numel().
+    x_bcast = torch.randn(2, 1, dtype=torch.float32)
+    t_bcast = torch.randn(1, 3, dtype=torch.float32)
+    go_bcast = torch.tensor(1.7, dtype=torch.float32)
+    gi_bcast_cpu = torch.empty(0, dtype=torch.float32)
+    torch.ops.aten.smooth_l1_loss_backward.grad_input(
+        go_bcast, x_bcast, t_bcast, 1, 0.75, grad_input=gi_bcast_cpu
+    )
+    gi_bcast_tpu = torch.empty(0, dtype=torch.float32, device="tpu")
+    torch.ops.aten.smooth_l1_loss_backward.grad_input(
+        go_bcast.to("tpu"),
+        x_bcast.to("tpu"),
+        t_bcast.to("tpu"),
+        1,
+        0.75,
+        grad_input=gi_bcast_tpu,
+    )
+    utils.assert_close(gi_bcast_tpu.cpu(), gi_bcast_cpu, rtol=1e-5, atol=1e-5)
+
+    # 0-D float64 target/grad_output must not promote N-D float32 inputs.
+    x_nd_0d = torch.tensor([1e7, 2.0], dtype=torch.float32)
+    t_0d = torch.tensor(1e7 + 0.25, dtype=torch.float64)
+    out_0d_cpu = torch.empty(0, dtype=torch.float32)
+    torch.ops.aten.smooth_l1_loss.out(x_nd_0d, t_0d, 0, 0.1, out=out_0d_cpu)
+    out_0d_tpu = torch.empty(0, dtype=torch.float32, device="tpu")
+    torch.ops.aten.smooth_l1_loss.out(
+        x_nd_0d.to("tpu"), t_0d.to("tpu"), 0, 0.1, out=out_0d_tpu
+    )
+    utils.assert_close(out_0d_tpu.cpu(), out_0d_cpu, rtol=0, atol=0)
+
+    x_nd = torch.tensor([1.0, 2.0], dtype=torch.float32)
+    go_0d = torch.tensor(1e200, dtype=torch.float64)
+    gi_0d_cpu = torch.empty(0, dtype=torch.float32)
+    torch.ops.aten.smooth_l1_loss_backward.grad_input(
+        go_0d, x_nd, x_nd, 1, 1.0, grad_input=gi_0d_cpu
+    )
+    gi_0d_tpu = torch.empty(0, dtype=torch.float32, device="tpu")
+    torch.ops.aten.smooth_l1_loss_backward.grad_input(
+        go_0d.to("tpu"),
+        x_nd.to("tpu"),
+        x_nd.to("tpu"),
+        1,
+        1.0,
+        grad_input=gi_0d_tpu,
+    )
+    utils.assert_close(gi_0d_tpu.cpu(), gi_0d_cpu)
+
+    # 0-D CPU scalar paired with a TPU tensor (matching TensorIterator).
+    cpu_scalar = torch.tensor(0.5, dtype=torch.float32, device="cpu")
+    for reduction in (0, 1):
+      for self_on_cpu in (False, True):
+        with self.subTest(
+            cpu_scalar_reduction=reduction, self_on_cpu=self_on_cpu
+        ):
+          a_cpu, b_cpu = (
+              (cpu_scalar, x_nd) if self_on_cpu else (x_nd, cpu_scalar)
+          )
+          a_tpu, b_tpu = (
+              (cpu_scalar, x_nd.to("tpu"))
+              if self_on_cpu
+              else (x_nd.to("tpu"), cpu_scalar)
+          )
+          out_sc_cpu = torch.empty(0, dtype=torch.float32)
+          torch.ops.aten.smooth_l1_loss.out(
+              a_cpu, b_cpu, reduction, 1.0, out=out_sc_cpu
+          )
+          out_sc_tpu = torch.empty(0, dtype=torch.float32, device="tpu")
+          torch.ops.aten.smooth_l1_loss.out(
+              a_tpu, b_tpu, reduction, 1.0, out=out_sc_tpu
+          )
+          utils.assert_close(out_sc_tpu.cpu(), out_sc_cpu)
+
   def test_masked_select_out(self):
     x_cpu = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
     mask_cpu = torch.tensor([[True, False], [False, True]])

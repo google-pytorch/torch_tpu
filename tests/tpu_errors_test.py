@@ -9850,6 +9850,21 @@ class OpsTpuOnlyErrorCoverageTest(et.TpuOnlyErrorTestBase):
           grad_output, indices, 10, -1, False
       )
 
+  @et.why_tpu_only(
+      "PyTorch CUDA smooth_l1_loss_backward accepts int32, while TPU rejects"
+      " non-floating-point inputs."
+  )
+  def test_smooth_l1_loss_backward_int32(self):
+    i32 = torch.ones(2, 2, device=et.device(), dtype=torch.int32)
+    out_i32 = torch.empty(0, device=et.device(), dtype=torch.int32)
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""smooth_l1_loss_backward(): expected the input dtype to be floating point, got int32""",
+    ):
+      torch.ops.aten.smooth_l1_loss_backward.grad_input(
+          i32, i32, i32, 0, 1.0, grad_input=out_i32
+      )
+
 
 def _trigger_discovery_in_fresh_process(
     local_rank: int, env_overrides: Mapping[str, str | None]
