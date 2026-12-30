@@ -582,6 +582,7 @@ enum class OpName {
   kMaskedFill_Scalar,
   kMaskedFill_Tensor,
   kMaskedScale,
+  kMaskedScatterBackward,
   kMaskedScatter_,
   kMaskedSelect,
   kMaskedSelectOut,
@@ -2071,6 +2072,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "masked_fill_.Tensor";
     case OpName::kMaskedScale:
       return "_masked_scale";
+    case OpName::kMaskedScatterBackward:
+      return "masked_scatter_backward";
     case OpName::kMaskedScatter_:
       return "masked_scatter_";
     case OpName::kMaskedSelect:

@@ -15,7 +15,10 @@
 """Unit tests for index_put op."""
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import torch
+from torch_tpu._internal import execution_mode
+from torch_tpu._internal.sync import sync
 from torch_tpu._internal.utils.utils import OpTracer
 from tests import op_testing
 
@@ -1122,6 +1125,193 @@ class IndexPutTest(TorchTpuVsCpuTestBase):
       return out_noncontig_self
 
     self.assert_close_tpu_vs_cpu(fn)
+
+  def _assert_compiled_close(self, fn, *args):
+    device = torch.device("tpu")
+    actual = torch.compile(fn, backend="tpu", fullgraph=True)(
+        *(to(a, device) for a in args)
+    ).cpu()
+    self.assert_close(golden_result=fn(*args), torch_tpu_result=actual)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="2d_bf16",
+          x_shape=(5, 12),
+          mask_data=[True, False, True, False, True],
+          v_shape=(3, 12),
+          dtype=torch.bfloat16,
+      ),
+      dict(
+          testcase_name="3d_2d_mask_f32",
+          x_shape=(2, 4, 16),
+          mask_data=[[True, False, True, False], [False, True, True, True]],
+          v_shape=(5, 16),
+          dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="empty_k_val",
+          x_shape=(3, 4),
+          mask_data=[False, False, False],
+          v_shape=(0, 4),
+          dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="empty_mask",
+          x_shape=(0, 4),
+          mask_data=[],
+          v_shape=(0, 4),
+          dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="empty_self_nonzero_k",
+          x_shape=(4, 0),
+          mask_data=[True, False, True, False],
+          v_shape=(2, 0),
+          dtype=torch.float32,
+      ),
+  )
+  def test_boolean_mask_varying_values_compiled_assign(
+      self, x_shape, mask_data, v_shape, dtype
+  ):
+    """Compiled x[mask] = values across ranks, dtypes, and empty no-op paths."""
+    x_cpu = torch.arange(torch.Size(x_shape).numel(), dtype=dtype).reshape(
+        x_shape
+    )
+    mask_cpu = torch.tensor(mask_data, dtype=torch.bool)
+    v_cpu = (
+        torch.arange(torch.Size(v_shape).numel(), dtype=dtype).reshape(v_shape)
+        + 10
+    )
+
+    def fn(x, m, v):
+      out = x.clone()
+      out[m] = v
+      return out
+
+    self._assert_compiled_close(fn, x_cpu, mask_cpu, v_cpu)
+
+  def test_boolean_mask_varying_values_compiled_broadcast_and_views(self):
+    """Compiled GLM-4V mid-axis indexing, broadcasted values, and views."""
+
+    def fn_glm4v(pos_ids, mask_1d, llm_pos):
+      out = pos_ids.clone()
+      out[:, 1, mask_1d] = llm_pos
+      return out
+
+    self._assert_compiled_close(
+        fn_glm4v,
+        torch.zeros(3, 2, 8, dtype=torch.int64),
+        torch.tensor([True, True, False, True, False, False, True, False]),
+        torch.arange(12, dtype=torch.int64).reshape(3, 4) + 10,
+    )
+
+    # Broadcast values along leading and trailing unindexed dims.
+    def fn_bcast_mid(x, m, v):
+      out = x.clone()
+      out[:, m, :] = v
+      return out
+
+    self._assert_compiled_close(
+        fn_bcast_mid,
+        torch.ones(2, 4, 6, dtype=torch.float32),
+        torch.tensor([False, True, False, True]),
+        torch.tensor([[10.0], [20.0]], dtype=torch.float32),
+    )
+
+    # Non-contiguous transposed self, mask, and values.
+    def fn_transposed(x, m, v):
+      out = x.clone().t().reshape(4, 2, 3)
+      out[m.t()] = v.t()
+      return out
+
+    self._assert_compiled_close(
+        fn_transposed,
+        torch.arange(24, dtype=torch.float32).reshape(6, 4),
+        torch.tensor(
+            [[False, True, False, True], [True, False, False, False]],
+            dtype=torch.bool,
+        ),
+        (torch.arange(9, dtype=torch.float32) + 100.0).reshape(3, 3),
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="f32_leading_false_nan",
+          x_data=[[float("nan"), 1.0], [2.0, 3.0], [4.0, 5.0], [6.0, 7.0]],
+          mask_data=[False, True, False, True],
+          v_data=[[float("nan"), 10.0], [20.0, 30.0]],
+          dtype=torch.float32,
+      ),
+      dict(
+          testcase_name="bool_or",
+          x_data=[True, False, False, True],
+          mask_data=[False, True, True, True],
+          v_data=[True, False, False],
+          dtype=torch.bool,
+      ),
+  )
+  def test_boolean_mask_varying_values_compiled_accumulate(
+      self, x_data, mask_data, v_data, dtype
+  ):
+    """Compiled accumulate=True with leading-False (-1 clamp) and bool OR."""
+
+    def fn(x, m, v):
+      out = x.clone()
+      return out.index_put_((m,), v, accumulate=True)
+
+    self._assert_compiled_close(
+        fn,
+        torch.tensor(x_data, dtype=dtype),
+        torch.tensor(mask_data, dtype=torch.bool),
+        torch.tensor(v_data, dtype=dtype),
+    )
+
+  def test_boolean_mask_varying_values_eager_modes_and_debug_checks(self):
+    """Verifies sync-free deferred execution and debug-check count parity."""
+    device = torch.device("tpu")
+    x_cpu = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    mask_cpu = torch.tensor([True, False, True, False], dtype=torch.bool)
+    vals_cpu = torch.arange(10, 18, dtype=torch.float32).reshape(2, 4)
+    expected = x_cpu.clone()
+    expected[mask_cpu] = vals_cpu
+
+    # Under INTERNAL_DEFER_ALL, deferred inputs must remain unmaterialized
+    # across boolean-mask index_put_ (proving no D2H sync occurred).
+    with execution_mode.set_eager_mode(
+        execution_mode._EagerMode.INTERNAL_DEFER_ALL  # pylint: disable=protected-access
+    ):
+      x_tpu = torch.arange(16, dtype=torch.float32, device=device).reshape(4, 4)
+      mask_tpu = torch.arange(4, device=device) % 2 == 0
+      vals_tpu = torch.arange(
+          10, 18, dtype=torch.float32, device=device
+      ).reshape(2, 4)
+      x_tpu[mask_tpu] = vals_tpu
+      self.assertFalse(sync.is_materializing(x_tpu))
+      self.assertFalse(sync.is_materialized(x_tpu))
+      self.assertFalse(sync.is_materialized(mask_tpu))
+    self.assert_close(golden_result=expected, torch_tpu_result=x_tpu.cpu())
+
+    # Under DEFER_NEVER_AND_LAUNCH_BLOCKING (debug checks enabled), eager mode
+    # retains runtime K mismatch errors while torch.compile still traces
+    # without host sync.
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode.DEFER_NEVER_AND_LAUNCH_BLOCKING
+    ):
+      x_err = to(x_cpu, device)
+      mask_err = to(mask_cpu, device)
+      bad_vals = torch.ones(3, 4, dtype=torch.float32, device=device)
+      with self.assertRaisesRegex(  # ASSERT_RAISES_OK=Verifies debug eager mode retains runtime count check.
+          RuntimeError,
+          r"cannot be broadcast to indexing result of shape \[2, 4\]",
+      ):
+        x_err[mask_err] = bad_vals
+
+      def compiled_assign(x, m, v):
+        out = x.clone()
+        out[m] = v
+        return out
+
+      self._assert_compiled_close(compiled_assign, x_cpu, mask_cpu, vals_cpu)
 
 
 if __name__ == "__main__":

@@ -485,6 +485,10 @@ REGISTRATION_OVERRIDES = frozenset([
     # masked_fill_.
     'masked_fill.Scalar',
     'masked_fill.Tensor',
+    # masked_scatter_backward is registered to lower directly to static-shape
+    # StableHLO, overriding PyTorch's CompositeExplicitAutograd masked_select
+    # decomposition which requires device-to-host synchronization.
+    'masked_scatter_backward',
     # mish_backward is registered to lower directly to a single fused StableHLO
     # kernel (BuildMishBackwardShlo), overriding the default decomposition.
     'mish_backward',

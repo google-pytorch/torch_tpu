@@ -2039,8 +2039,11 @@ torch_tpu_py_test(
         ":op_testing",
         "//csrc/eager:tpu_aten_kernels",
         "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
         "//shims/torch:pytorch",
         "//src/torch_tpu",
+        "//src/torch_tpu/_internal/execution_mode",
+        "//src/torch_tpu/_internal/sync:sync_lib",
         "//src/torch_tpu/_internal/utils",
     ],
 )

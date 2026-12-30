@@ -15,6 +15,7 @@
 #include "csrc/ops/index_put/index_put_aten_kernels.h"
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -34,6 +35,7 @@
 #include "absl/strings/str_join.h"
 #include "absl/types/span.h"
 #include "c10/core/Device.h"
+#include "csrc/common/aten_utils.h"
 #include "csrc/common/cache_key.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/dtype.h"
@@ -41,8 +43,12 @@
 #include "csrc/common/fixed_size_span.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
+#include "csrc/common/warnings.h"
+#include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
+#include "csrc/ops/cumsum/cumsum.h"
+#include "csrc/ops/index_select/index_select.h"
 #include "csrc/ops/index_utils.h"
 #include "csrc/ops/macros/kernel.h"
 #include "csrc/ops/nonzero/nonzero_aten_kernels.h"
@@ -336,6 +342,69 @@ absl::StatusOr<mlir::MlirOp> BuildIndexPutSelectShlo(
   return ApplySelect(self, mask, index_start_dim, values, accumulate);
 }
 
+// Lowers single-boolean-mask `index_put_` when `values` varies across the K
+// selected positions using an i32 prefix sum of the flattened mask and
+// `BuildIndexSelectShlo` so no device-to-host synchronization is required.
+absl::StatusOr<mlir::MlirOp> BuildIndexPutGatheredValuesShlo(
+    mlir::MlirOp self, mlir::MlirOp mask, mlir::MlirOp values,
+    const int64_t index_start_dim, const bool accumulate) {
+  const mlir::RankedTensorType self_type = GetTensorTypeOrDie(self);
+  const mlir::RankedTensorType mask_type = GetTensorTypeOrDie(mask);
+  const mlir::RankedTensorType values_type = GetTensorTypeOrDie(values);
+  TT_RET_CHECK(self_type.hasStaticShape() && mask_type.hasStaticShape() &&
+                   values_type.hasStaticShape(),
+               error::kPythonNotImplementedError)
+      << "not implemented for inputs with dynamic dimensions";
+
+  if (self_type.getNumElements() == 0 || values_type.getNumElements() == 0) {
+    return self;
+  }
+
+  const int64_t self_rank = self_type.getRank();
+  const int64_t mask_rank = mask_type.getRank();
+  const int64_t target_rank = self_rank - mask_rank + 1;
+  const int64_t values_masked_dim =
+      index_start_dim - (target_rank - values_type.getRank());
+  const int64_t m_numel = mask_type.getNumElements();
+
+  // Keep gather offsets in i32: TPU vector registers cannot materialize i64
+  // prefix sums. `BuildCumsumShlo` converts `PRED` to `I32` internally.
+  // False lanes get -1 (before the first True) or repeat the previous index;
+  // `stablehlo.gather` clamps -1 to 0, and `stablehlo.select` discards False
+  // lanes below.
+  mlir::MlirOp flat_mask =
+      mask_rank == 1 ? mask : stablehlo::Reshape(mask, {m_numel});
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp prefix_sum,
+                      BuildCumsumShlo(0, mlir::ElementType::I32, flat_mask));
+  mlir::MlirOp gather_idx = stablehlo::Subtract(
+      prefix_sum, MakeConstantLike(prefix_sum, static_cast<int32_t>(1)));
+
+  // Gather `values` along its masked axis before broadcasting so replicated
+  // leading/trailing dimensions are not materialized inside the gather.
+  mlir::MlirOp gathered =
+      BuildIndexSelectShlo(values, values_masked_dim, gather_idx);
+  Dimensions flat_self_shape = CopyIntVector(self_type.getShape());
+  flat_self_shape[index_start_dim] = m_numel;
+  flat_self_shape.erase(flat_self_shape.begin() + index_start_dim + 1,
+                        flat_self_shape.begin() + index_start_dim + mask_rank);
+  TT_ASSIGN_OR_RETURN(gathered, BroadcastIfNeeded(gathered, flat_self_shape));
+  if (mask_rank != 1) {
+    gathered = stablehlo::Reshape(self_type, gathered);
+  }
+
+  Indices mask_broadcast_dims;
+  mask_broadcast_dims.reserve(mask_rank);
+  for (int64_t i = 0; i < mask_rank; ++i) {
+    mask_broadcast_dims.push_back(index_start_dim + i);
+  }
+  TT_ASSIGN_OR_RETURN(mask, BroadcastIfNeeded(mask, self, mask_broadcast_dims));
+  if (accumulate) {
+    gathered = IsBooleanType(self_type) ? stablehlo::Or(self, gathered)
+                                        : stablehlo::Add(self, gathered);
+  }
+  return stablehlo::Select(mask, gathered, self);
+}
+
 // Returns the positions of the non-zero elements of `mask` on `device`, with
 // shape (L, mask.dim()). A CPU `mask` is evaluated on the host, which avoids a
 // TPU nonzero and its device-to-host sync for the data-dependent output size.
@@ -575,6 +644,77 @@ absl::Status IndexPutWithBooleanMask(const at::Tensor& self,
                            .op_param_cache_keys = std::move(param_keys)});
 }
 
+// Lowers single-boolean-mask `index_put_` without host synchronization when
+// `values` varies across the masked dimension (requires
+// `!ShouldRunHostDebugChecks()`, `mask.dim() > 0`, and `!mask.is_cpu()`).
+absl::Status IndexPutWithBooleanMaskGather(const at::Tensor& self,
+                                           const IndexEntry& mask_entry,
+                                           const at::Tensor& values,
+                                           const bool accumulate) {
+  TT_ASSIGN_OR_RETURN(const mlir::ElementType elem_type,
+                      ConvertTo<mlir::ElementType>(self.scalar_type()));
+  // TPU unpacks the last dim of packed sub-byte dtypes, which mismatches the
+  // PyTorch-size shape checks and masked-dim reshape.
+  TT_RET_CHECK(!IsPackedSubByteType(elem_type),
+               error::kPythonNotImplementedError)
+      << "not implemented for " << ToString(elem_type);
+  if (accumulate) {
+    TT_RETURN_IF_ERROR(ValidateNotLowPrecisionFloat(self));
+  }
+
+  const int64_t index_start_dim = mask_entry.indexed_dim;
+  const at::Tensor& mask_ref = mask_entry.tensor;
+  const int64_t target_rank = self.dim() - mask_ref.dim() + 1;
+  const int64_t rank_offset = target_rank - values.dim();
+  const int64_t k_val =
+      (values.dim() <= target_rank && index_start_dim >= rank_offset)
+          ? values.size(index_start_dim - rank_offset)
+          : 1;
+  TT_RETURN_IF_ERROR(
+      GetValuesBroadcastShape(self, values, {k_val}, index_start_dim,
+                              index_start_dim + mask_ref.dim() - 1)
+          .status());
+  TT_RET_CHECK(k_val <= mask_ref.numel(), error::kInvalidArgument)
+      << "expected values along the masked dimension to have at most "
+      << mask_ref.numel() << " elements, got " << k_val;
+  TT_RET_CHECK(mask_ref.numel() <= std::numeric_limits<int32_t>::max(),
+               error::kPythonNotImplementedError)
+      << "expected mask to contain at most "
+      << std::numeric_limits<int32_t>::max()
+      << " elements because index_put_ uses int32 gather offsets, got "
+      << mask_ref.numel();
+
+  TT_ASSIGN_OR_RETURN(  // ERROR_COV_INFEASIBLE=the op creates cache keys
+                        // successfully.
+      auto param_keys,
+      TT_MAKE_OP_PARAM_CACHE_KEYS(accumulate, index_start_dim));
+  auto index_op_builder =
+      [accumulate, index_start_dim](FixedSizeSpan<mlir::MlirOp, 3> inputs) {
+        auto& [self_op, mask_op, values_op] = inputs;
+        return BuildIndexPutGatheredValuesShlo(self_op, mask_op, values_op,
+                                               index_start_dim, accumulate);
+      };
+
+  TT_RETURN_IF_ERROR(DispatchOpOut<3>(
+      std::move(index_op_builder), {self, mask_ref, values}, self,
+      {.out_dtype = elem_type,
+       .out_dims = at::IntArrayRef(self.sizes()),
+       .op_param_cache_keys = std::move(param_keys)}));
+
+  // When `mask_ref.numel() == 0`, `k_val` is already checked to be 0, so the
+  // count matches statically.
+  if (mask_ref.numel() > 0 && AllowsHostSyncValidation()) {
+    TT_WARN_ONCE(
+        WarningCategory::kCorrectness,
+        "Unlike PyTorch on CUDA or CPU, TorchTPU doesn't by default check "
+        "that the masked dimension of values matches the number of True "
+        "entries in mask in index_put_(). Set the "
+        "TORCH_TPU_ENABLE_DEBUG_CHECKS environment variable to \"1\" to "
+        "enable this check, which incurs a performance penalty.");
+  }
+  return absl::OkStatus();
+}
+
 absl::Status IndexPut(const at::Tensor& self,
                       absl::Span<const IndexEntry> entries,
                       const at::Tensor& values, const bool accumulate) {
@@ -695,16 +835,24 @@ absl::Status IndexPutHelper(
   TT_ASSIGN_OR_RETURN(std::vector<IndexEntry> entries,
                       ParseIndexEntries(self, indices_list_opt));
 
-  if (entries.size() == 1 && entries[0].is_mask &&
-      CanUseSelectWithValues(self, values, entries[0])) {
-    // For scenarios where the indices contain a boolean mask and values can be
-    // broadcast to self without varying across the masked dimensions, we can
-    // use the more efficient stablehlo.select to implement the index_put
-    // operation without host synchronization.
-    //
-    // self[mask] = broadcastable_value
-    //
-    return IndexPutWithBooleanMask(self, entries[0], values, accumulate);
+  if (entries.size() == 1 && entries[0].is_mask) {
+    if (CanUseSelectWithValues(self, values, entries[0])) {
+      // For scenarios where the indices contain a boolean mask and values can
+      // be broadcast to self without varying across the masked dimensions, we
+      // can use the more efficient stablehlo.select to implement the index_put
+      // operation without host synchronization.
+      //
+      // self[mask] = broadcastable_value
+      //
+      return IndexPutWithBooleanMask(self, entries[0], values, accumulate);
+    }
+    // CPU masks (host `at::nonzero`), 0-D masks (`numel == 1`), and debug-check
+    // mode (exact True-count validation) stay on `IndexPut`.
+    if (!ShouldRunHostDebugChecks() && entries[0].tensor.dim() > 0 &&
+        !entries[0].tensor.is_cpu()) {
+      return IndexPutWithBooleanMaskGather(self, entries[0], values,
+                                           accumulate);
+    }
   }
   return IndexPut(self, entries, values, accumulate);
 }
