@@ -40,9 +40,13 @@ int64_t GetDeviceVmemCapacityBytes() {
         capacity = 67043328;
       } else if (device_kind == "TPU7" || device_kind == "TPU7x" ||
                  device_kind == "TPU 7" || device_kind == "TPU 7x" ||
-                 device_kind == "TPU8i" || device_kind == "TPU8t" ||
-                 device_kind == "TPU 8i" || device_kind == "TPU 8t") {
+                 device_kind == "TPU8t" || device_kind == "TPU 8t") {
         capacity = 67043328;
+      } else if (device_kind == "TPU8i" || device_kind == "TPU 8i" ||
+                 device_kind == "TPU v8i") {
+        // 192 MiB physical VMEM minus 2 MiB SparseCore carve-out and 16 KiB
+        // XLA reserved scratch = 194,544 KiB (~189.98 MiB).
+        capacity = 199213056;
       }
     }
     return capacity;
