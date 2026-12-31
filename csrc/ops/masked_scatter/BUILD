@@ -37,6 +37,7 @@ torch_tpu_cc_library(
         "//csrc/eager:op_dispatcher",
         "//csrc/ops:op_builder_utils",
         "//csrc/ops:op_names",
+        "//csrc/ops/as_strided:as_strided_aten_kernels",
         "//csrc/ops/copy_from:copy_common",
         "//csrc/ops/copy_from:tpu_to_cpu",
         "//csrc/ops/cumsum",

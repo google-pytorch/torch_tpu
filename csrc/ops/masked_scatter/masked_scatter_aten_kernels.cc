@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "ATen/ExpandUtils.h"
+#include "ATen/core/ATen_fwd.h"
 #include "ATen/core/TensorBody.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -38,6 +39,7 @@
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/graph_capture_state.h"
 #include "csrc/eager/op_dispatcher.h"
+#include "csrc/ops/as_strided/as_strided_aten_kernels.h"
 #include "csrc/ops/copy_from/copy_common.h"
 #include "csrc/ops/copy_from/tpu_to_cpu.h"
 #include "csrc/ops/cumsum/cumsum.h"
@@ -299,8 +301,14 @@ absl::StatusOr<mlir::MlirOp> BuildMaskedScatterShlo(mlir::MlirOp input,
 // composite `masked_scatter` expands the mask to the shape of the tensor it
 // scatters into, hiding that one mask element covers a whole row;
 // `BuildMaskedScatterShlo` needs the stride zero dimensions back at size one.
-at::Tensor NarrowBroadcastTrailingDims(const at::Tensor& mask) {
-  at::Tensor narrowed = mask;
+// Uses `AsStrided` directly instead of `at::Tensor::slice` to avoid nested
+// ATen dispatch inside `TT_KERNEL`.
+absl::StatusOr<at::Tensor> NarrowBroadcastTrailingDims(const at::Tensor& mask) {
+  if (!IsPrivateUse1Device(mask)) {
+    return mask;
+  }
+  Dimensions narrowed_sizes = CopyIntVector(mask.sizes());
+  bool narrowed = false;
   for (int64_t dim = mask.dim() - 1; dim >= 0; --dim) {
     if (mask.size(dim) <= 1) {
       continue;
@@ -308,9 +316,14 @@ at::Tensor NarrowBroadcastTrailingDims(const at::Tensor& mask) {
     if (mask.stride(dim) != 0) {
       break;
     }
-    narrowed = narrowed.slice(dim, /*start=*/0, /*end=*/1);
+    narrowed_sizes[dim] = 1;
+    narrowed = true;
   }
-  return narrowed;
+  if (!narrowed) {
+    return mask;
+  }
+  return AsStrided(mask, at::IntArrayRef(narrowed_sizes), mask.strides(),
+                   mask.storage_offset());
 }
 
 // Validates that `source` has at least as many elements as the number of `True`
@@ -417,7 +430,8 @@ at::Tensor& AtenMaskedScatter_(at::Tensor& self, const at::Tensor& mask,
         << " elements because masked_scatter_ uses int32 source offsets, got "
         << self.numel();
 
-    const at::Tensor narrowed_mask = NarrowBroadcastTrailingDims(mask);
+    TT_ASSIGN_OR_THROW(const at::Tensor narrowed_mask,
+                       NarrowBroadcastTrailingDims(mask));
     TT_THROW_IF_ERROR(ValidateSourceSize(self, narrowed_mask, source));
 
     TT_ASSIGN_OR_THROW(auto param_keys, *OpParamCacheKeysBuilder());
