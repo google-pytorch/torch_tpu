@@ -6057,6 +6057,86 @@ class TpuVsGpuErrorTest(et.ErrorTestBase):
       else:
         torch.masked_scatter(t, mask, source)
 
+  def test_masked_scatter_backward_invalid_mask_dtype(self):
+    device = et.device()
+    grad = torch.randn(2, 3, device=device, dtype=torch.float32)
+    mask_int = torch.ones(2, 3, device=device, dtype=torch.int32)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu="""masked_select: expected BoolTensor for mask""",
+        tpu="""masked_scatter_backward(): expected Boolean tensor for mask, got int32""",
+    ):
+      torch.ops.aten.masked_scatter_backward(grad, mask_int, [6])
+
+  def test_masked_scatter_backward_negative_size(self):
+    device = et.device()
+    grad = torch.randn(2, 3, device=device, dtype=torch.float32)
+    mask = torch.ones(2, 3, device=device, dtype=torch.bool)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu="""invalid shape dimension -2 at index 0 of shape [-2, 3]""",
+        tpu="""masked_scatter_backward(): expected dimension sizes to be >= 0, got -2""",
+    ):
+      torch.ops.aten.masked_scatter_backward(grad, mask, [-2, 3])
+
+  def test_masked_scatter_backward_shape_mismatch(self):
+    device = et.device()
+    grad = torch.randn(2, 3, device=device, dtype=torch.float32)
+    mask = torch.ones(4, 3, device=device, dtype=torch.bool)
+
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu="""The size of tensor a (4) must match the size of tensor b (2) at non-singleton dimension 0""",
+        tpu="""masked_scatter_backward(): could not infer broadcast shape for shapes [2, 3] and [4, 3] -- PyTorch failed with: The size of tensor a (2) must match the size of tensor b (4) at non-singleton dimension 0""",
+    ):
+      torch.ops.aten.masked_scatter_backward(grad, mask, [6])
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="cpu_grad_empty_out",
+          grad_on_cpu=True,
+          mask_on_cpu=False,
+          gpu_msg="""Expected all tensors to be on the same device, but got mask is on cuda:0, different from other tensors on cpu (when checking argument in method wrapper_CUDA__masked_select)""",
+      ),
+      dict(
+          testcase_name="cpu_mask_empty_out",
+          grad_on_cpu=False,
+          mask_on_cpu=True,
+          gpu_msg="""Expected all tensors to be on the same device, but got mask is on cpu, different from other tensors on cuda:0 (when checking argument in method wrapper_CUDA__masked_select)""",
+      ),
+  )
+  def test_masked_scatter_backward_cpu_operand(
+      self, grad_on_cpu, mask_on_cpu, gpu_msg
+  ):
+    device = et.device()
+    grad = torch.ones(
+        2, 3, device="cpu" if grad_on_cpu else device, dtype=torch.float32
+    )
+    mask = torch.zeros(
+        2, 3, device="cpu" if mask_on_cpu else device, dtype=torch.bool
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu=gpu_msg,
+        tpu="""masked_scatter_backward(): expected tensor to be on tpu, got cpu""",
+    ):
+      torch.ops.aten.masked_scatter_backward(grad, mask, [0])
+
+  def test_masked_scatter_backward_insufficient_source_elements(self):
+    device = et.device()
+    grad = torch.ones(4, device=device, dtype=torch.float32)
+    mask = torch.tensor(
+        [True, False, True, True], device=device, dtype=torch.bool
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        gpu="""shape '[2]' is invalid for input of size 3""",
+        tpu="""masked_scatter_backward(): expected source to have at least 3 elements for the number of True values in mask, got 2""",
+    ):
+      torch.ops.aten.masked_scatter_backward(grad, mask, [2])
+
   def test_arange_zero_step(self):
     with et.assert_raises_message(
         RuntimeError,
