@@ -720,12 +720,10 @@ TEST(GetSingleDeviceTpuBoundsTest, Returns3DBoundsWhenNoSupportedTpuIsPresent) {
   ScopedFakeHardwareDir fake;
   EXPECT_EQ(GetSingleDeviceTpuBounds(fake.pci_devices_dir()),
             (TpuSpec::Topology{1, 1, 1}));
-  EXPECT_EQ(GetSingleDeviceTpuBoundsString(fake.pci_devices_dir()), "1,1,1");
   const std::string nonexistent_dir =
       absl::StrCat(fake.pci_devices_dir(), "/nonexistent");
   EXPECT_EQ(GetSingleDeviceTpuBounds(nonexistent_dir),
             (TpuSpec::Topology{1, 1, 1}));
-  EXPECT_EQ(GetSingleDeviceTpuBoundsString(nonexistent_dir), "1,1,1");
 }
 
 TEST(GetSingleDeviceTpuBoundsTest,
@@ -736,8 +734,6 @@ TEST(GetSingleDeviceTpuBoundsTest,
                       /*vfio_exposed=*/false);
     EXPECT_EQ(GetSingleDeviceTpuBounds(fake.pci_devices_dir()),
               (TpuSpec::Topology{1, 1, 1}))
-        << device_id;
-    EXPECT_EQ(GetSingleDeviceTpuBoundsString(fake.pci_devices_dir()), "1,1,1")
         << device_id;
   }
 }
@@ -754,8 +750,6 @@ TEST(GetSingleDeviceTpuBoundsTest,
     EXPECT_EQ(
         GetSingleDeviceTpuBounds<std::vector<int32_t>>(fake.pci_devices_dir()),
         (std::vector<int32_t>{1, 1, 1, 1}))
-        << device_id;
-    EXPECT_EQ(GetSingleDeviceTpuBoundsString(fake.pci_devices_dir()), "1,1,1,1")
         << device_id;
   }
 }

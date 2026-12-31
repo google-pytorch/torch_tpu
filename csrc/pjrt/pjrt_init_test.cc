@@ -24,6 +24,7 @@
 #include "csrc/common/env_vars.h"
 #include "csrc/common/error_utils.h"
 #include "csrc/common/status_test_utils.h"
+#include "csrc/common/tpu_hardware.h"
 #include "csrc/pjrt/pjrt_state.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -36,6 +37,7 @@ namespace {
 
 using absl_testing::IsOkAndHolds;
 using absl_testing::StatusIs;
+using testing::AnyOf;
 using testing::ExitedWithCode;
 using testing::HasSubstr;
 
@@ -50,7 +52,8 @@ class PjRtInitTest : public testing::Test {
 };
 
 // Initializes the PJRT TPU backend in single-device mode, verifies that the
-// runtime sees 1 addressable and 1 global device, and shuts down the backend.
+// runtime sees 1 global device (and 1 or devices_per_chip addressable devices
+// under 3D chip bounds), and shuts down the backend.
 void VerifySingleDevicePjRtInit() {
   PjrtBackend::GetInstance().SetPjRtInitializationOptions(
       {.device_type = "tpu"});
@@ -58,7 +61,17 @@ void VerifySingleDevicePjRtInit() {
   TT_ASSERT_OK_AND_ASSIGN(xla::PjRtClient * client,
                           PjrtBackend::GetInstance().GetClient());
   ASSERT_NE(client, nullptr);
-  EXPECT_EQ(client->addressable_device_count(), 1);
+  const TpuSpec* const spec = TpuSpec::Get();
+  const int devices_per_chip =
+      spec != nullptr ? static_cast<int>(spec->devices_per_chip) : 1;
+  EXPECT_THAT(client->addressable_device_count(), AnyOf(1, devices_per_chip));
+  TT_ASSERT_OK_AND_ASSIGN(
+      const int addressable_count,
+      PjrtBackend::GetInstance().GetAddressableDeviceCount());
+  EXPECT_EQ(addressable_count, 1);
+  TT_ASSERT_OK_AND_ASSIGN(const int visible_count,
+                          PjrtBackend::GetInstance().GetVisibleDeviceCount());
+  EXPECT_GE(visible_count, addressable_count);
   TT_ASSERT_OK_AND_ASSIGN(int device_count,
                           PjrtBackend::GetInstance().GetGlobalDeviceCount());
   EXPECT_EQ(device_count, 1);

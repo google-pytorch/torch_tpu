@@ -193,11 +193,6 @@ template <typename Bounds = TpuSpec::Topology>
       spec != nullptr ? static_cast<int32_t>(spec->devices_per_chip) : 1);
 }
 
-// Returns the comma-separated single-device TPU bounds string ("1,1,1,1" or
-// "1,1,1") for the TPU generation attached under `pci_devices_dir`.
-[[nodiscard]] std::string GetSingleDeviceTpuBoundsString(
-    std::string_view pci_devices_dir = "/sys/bus/pci/devices");
-
 // Returns whether any device node through which libtpu could reach a TPU
 // exists:
 // - a VFIO group node `<dev_dir>/vfio/<number>` (not the container node

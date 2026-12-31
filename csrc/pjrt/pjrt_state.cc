@@ -16,7 +16,6 @@
 
 #include "csrc/pjrt/pjrt_state.h"
 
-#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -380,8 +379,13 @@ absl::Status PjrtBackend::InitializeInternal() {
   device_ = addressable_devices[0];
   device_type_ = device_type;
   global_device_count_ = world_size;
-  visible_device_count_ = static_cast<int>(std::max<int64_t>(
-      visible_device_count, static_cast<int64_t>(addressable_devices.size())));
+  // Preserve positive pre-init device_count() in single-device 3D chip mode,
+  // where addressable_devices.size() can exceed visible_device_count. Fall back
+  // to 1 in single-device mode so visible_device_count_ stays >= usable count.
+  const int64_t fallback_device_count =
+      world_size == 1 ? 1 : static_cast<int64_t>(addressable_devices.size());
+  visible_device_count_ = static_cast<int>(
+      visible_device_count > 0 ? visible_device_count : fallback_device_count);
   global_device_id_ = device_->global_device_id().value();
   return absl::OkStatus();
 }
@@ -460,6 +464,15 @@ absl::StatusOr<int> PjrtBackend::GetVisibleDeviceCount() {
       client_ != nullptr, error::kInternal)
       << "PjRt client is not initialized";
   return visible_device_count_;
+}
+
+absl::StatusOr<int> PjrtBackend::GetAddressableDeviceCount() {
+  TT_ASSIGN_OR_RETURN(const int global_device_count, GetGlobalDeviceCount());
+  if (global_device_count == 1) {
+    return 1;
+  }
+  TT_ASSIGN_OR_RETURN(xla::PjRtClient* const client, GetClient());
+  return client->addressable_device_count();
 }
 
 absl::StatusOr<int> PjrtBackend::GetGlobalDeviceId() {

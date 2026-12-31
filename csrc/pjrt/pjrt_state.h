@@ -188,10 +188,17 @@ class PjrtBackend {
   // Returns the global device count. Triggers lazy initialization if needed.
   absl::StatusOr<int> GetGlobalDeviceCount() ABSL_LOCKS_EXCLUDED(mutex_);
 
-  // Returns GetVisibleTpuDeviceCount() at initialization, or the addressable
-  // device count if larger. In distributed mode (WORLD_SIZE > 1), returns PJRT
-  // addressable device count. Triggers lazy initialization if needed.
+  // Returns GetVisibleTpuDeviceCount() when positive at initialization. When
+  // <= 0, falls back to 1 in single-device mode (WORLD_SIZE unset or 1) or the
+  // PJRT addressable device count in distributed mode. Triggers lazy
+  // initialization if needed.
   absl::StatusOr<int> GetVisibleDeviceCount() ABSL_LOCKS_EXCLUDED(mutex_);
+
+  // Returns the number of PJRT addressable devices usable by this process. In
+  // single-device mode (WORLD_SIZE unset or 1), returns 1 even when 3D chip
+  // bounds expose multiple addressable devices, because PjrtBackend only uses
+  // addressable_devices[0]. Triggers lazy initialization if needed.
+  absl::StatusOr<int> GetAddressableDeviceCount() ABSL_LOCKS_EXCLUDED(mutex_);
 
   // Returns the global ID of the current device. Triggers lazy initialization
   // if needed.
