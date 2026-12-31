@@ -468,7 +468,7 @@ def _normalize_cond_output(cond_out: Any, device: torch.device) -> torch.Tensor:
   )
 
 
-class _LiftFreshConstantMode(_python_dispatch.TorchDispatchMode):
+class LiftFreshConstantMode(_python_dispatch.TorchDispatchMode):
   """Lifts inline `torch.tensor(..., device=...)` literals into constants."""
 
   # PyTorch pops this mode around `__torch_dispatch__`, so returning
@@ -478,6 +478,20 @@ class _LiftFreshConstantMode(_python_dispatch.TorchDispatchMode):
   def __init__(self, device: torch.device):
     super().__init__()
     self._device = device
+    self._prev_only_lift_cpu = False
+
+  def __enter__(self):
+    # Override _only_lift_cpu_tensors to False on TPU because PyTorch < 2.12
+    # FakeTensorMode sets it to True. Otherwise lift_fresh runs on a CPU tensor
+    # and we do not lift it as a TPU constant.
+    super().__enter__()
+    self._prev_only_lift_cpu = torch._C._only_lift_cpu_tensors()
+    torch._C._set_only_lift_cpu_tensors(False)
+    return self
+
+  def __exit__(self, exc_type, exc_val, exc_tb):
+    torch._C._set_only_lift_cpu_tensors(self._prev_only_lift_cpu)
+    return super().__exit__(exc_type, exc_val, exc_tb)
 
   def __torch_dispatch__(self, func, types, args=(), kwargs=None):
     del types
@@ -515,7 +529,7 @@ def _trace_subgraph(
       rng_gen
   )
   try:
-    with _LiftFreshConstantMode(torch.device("tpu", device_index)):
+    with LiftFreshConstantMode(torch.device("tpu", device_index)):
       raw_out = _run_subgraph(fn, traced_args)
   finally:
     tpu_torch_compile.swap_isolated_export_mode_generator(prev_isolated_gen)

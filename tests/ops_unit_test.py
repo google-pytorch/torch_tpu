@@ -38434,12 +38434,6 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
     ):
       self.skipTest("PyTorch flex_attention does not support out_dtype.")
     if compiled:
-      self.skipTest(
-          "torch.compile on upstream flex_attention fails during FX lowering"
-          " because inline `torch.tensor(-inf)` literals inside the HOP are"
-          " not lifted into constants."
-      )
-    if compiled:
       torch._dynamo.reset()
     q, k, v = (
         torch.randn(1, 2, 128, 64, device="tpu", dtype=torch.bfloat16)
@@ -38461,6 +38455,25 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         atol=2e-2,
         rtol=2e-2,
     )
+
+  def test_flex_attention_with_score_mod_bwd_compiled(self):
+    torch._dynamo.reset()
+    q, k, v, grad_out = (
+        torch.randn(1, 1, 16, 16, dtype=torch.bfloat16) for _ in range(4)
+    )
+
+    def run(device):
+      inputs = [t.detach().to(device).requires_grad_(True) for t in (q, k, v)]
+      if torch.device(device).type == "tpu":
+        out = torch.compile(flex_attention.flex_attention, backend="tpu")(
+            *inputs, score_mod=lambda score, *_: score
+        )
+      else:
+        out = torch.nn.functional.scaled_dot_product_attention(*inputs)
+      out.backward(grad_out.to(device))
+      return (out, *(t.grad for t in inputs))
+
+    self.assert_close_tpu_vs_cpu(run, atol=2e-2, rtol=2e-2)
 
   def test_flex_attention_out_dtype_older_pytorch_compat(self):
     def old_flex_attention(

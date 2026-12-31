@@ -107,7 +107,9 @@ torch_tpu_py_library(
     name = "flex_attention_redirect",
     srcs = ["flex_attention_redirect.py"],
     deps = [
+        ":while_loop",
         "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal/execution_mode",
         "//src/torch_tpu/_internal/utils:annotations",
     ],
 )

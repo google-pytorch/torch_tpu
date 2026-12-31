@@ -24,6 +24,7 @@ attention kernel. Everything else falls back to upstream's eager math path.
 # pylint: disable=protected-access
 
 from collections.abc import MutableSequence, Sequence
+import contextlib
 import dis
 import functools
 import inspect
@@ -33,10 +34,28 @@ from typing import Any, NamedTuple
 import weakref
 
 import torch
+from torch._higher_order_ops.flex_attention import flex_attention as flex_attention_hop
 from torch._higher_order_ops.flex_attention import flex_attention_backward
 from torch.nn.attention import flex_attention
 import torch.nn.functional as F
+from torch_tpu._internal import execution_mode
+from torch_tpu._internal.compile import while_loop
 from torch_tpu._internal.utils import annotations
+
+
+def _maybe_lift_fresh_constants(device: torch.device):
+  """Lifts inline TPU tensor literals to constants during FX compilation."""
+  if device.type != "tpu":
+    return contextlib.nullcontext()
+
+  if (
+      execution_mode.eager_mode
+      != execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
+  ):
+    return contextlib.nullcontext()
+
+  return while_loop.LiftFreshConstantMode(device)
+
 
 _LEAF_TYPES = frozenset((
     int,
@@ -603,11 +622,18 @@ def patch() -> None:
   flex_attention._validate_device = _validate_device
 
   dispatch_key = torch._C.DispatchKey.CompositeExplicitAutograd
+  original_fwd = flex_attention_hop.py_kernels.pop(dispatch_key)
+
+  @flex_attention_hop.py_impl(dispatch_key)
+  def _sdpa_dense_forward(query, key, value, *args, **kwargs):
+    with _maybe_lift_fresh_constants(query.device):
+      return original_fwd(query, key, value, *args, **kwargs)
+
   original_bwd = flex_attention_backward.py_kernels.pop(dispatch_key)
 
   @flex_attention_backward.py_impl(dispatch_key)
   def _sdpa_dense_backward(query, key, value, *args, **kwargs):
-    with query.device:
+    with query.device, _maybe_lift_fresh_constants(query.device):
       return original_bwd(query, key, value, *args, **kwargs)
 
   flex_attention.flex_attention = _wrap_flex_attention(
