@@ -9976,20 +9976,22 @@ Supported combinations for non-constant padding:
         ):
           op([t])
 
-  def test_erf_unsupported_complex(self):
-    for dtype in [torch.complex64, torch.complex128]:
+  def test_erf_and_erfc_unsupported_complex(self):
+    for op, dtype in itertools.product(
+        [torch.erf, torch.erfc], [torch.complex64, torch.complex128]
+    ):
       t = torch.randn(2, 2, dtype=dtype, device=et.device())
       with et.assert_raises_message(
           RuntimeError,
           tpu=re.compile(
-              r"erf(\.out)?\(\): expected self not to be complex, got"
-              r" complex(64|128)"
+              r"(erf|erf\.out|erfc|erfc\.out)\(\): expected self not to be"
+              r" complex, got complex(64|128)"
           ),
           gpu=re.compile(
               r".*not implemented for ('ComplexFloat'|'ComplexDouble')"
           ),
       ):
-        torch.erf(t)
+        op(t)
 
   def test_erfinv_unsupported_complex(self):
     for dtype in [torch.complex64, torch.complex128]:

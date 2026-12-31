@@ -26354,6 +26354,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
       ("cos_out", torch.cos, (1,)),
       ("cosh_out", torch.cosh, (1,)),
       ("erf_out", torch.erf, (1,)),
+      ("erfc_out", torch.erfc, (1,)),
       ("erfinv_out", torch.erfinv, (0,)),
       ("exp_out", torch.exp, (1,)),
       ("exp2_out", torch.exp2, (16,)),
@@ -26427,6 +26428,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
   @parameterized.named_parameters(
       ("cos_out", torch.cos),
       ("erf_out", torch.erf),
+      ("erfc_out", torch.erfc),
       ("erfinv_out", torch.erfinv),
       ("lgamma_out", torch.lgamma),
       ("sigmoid_out", torch.sigmoid),
@@ -26463,6 +26465,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     with set_default_dtype(torch.float32):
       torch.cos(x_f32, out=out_f32).cpu()
       torch.erf(x_f32, out=out_f32).cpu()
+      torch.erfc(x_f32, out=out_f32).cpu()
       torch.erfinv(x_f32, out=out_f32).cpu()
       torch.lgamma(x_f32, out=out_f32).cpu()
       torch.sigmoid(x_f32, out=out_f32).cpu()
@@ -26473,6 +26476,7 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         with set_default_dtype(default_dtype):
           torch.cos(x_f32, out=out_f32).cpu()
           torch.erf(x_f32, out=out_f32).cpu()
+          torch.erfc(x_f32, out=out_f32).cpu()
           torch.erfinv(x_f32, out=out_f32).cpu()
           torch.lgamma(x_f32, out=out_f32).cpu()
           torch.sigmoid(x_f32, out=out_f32).cpu()

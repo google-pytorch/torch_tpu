@@ -563,6 +563,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   ImplStable<OpName::kEqual>(m, AtenEqual);
   ImplStable<OpName::kErfInvOut>(m, AtenErfInvOut);
   ImplStable<OpName::kErfOut>(m, AtenErfOut);
+  ImplStable<OpName::kErfcOut>(m, AtenErfcOut);
   ImplStable<OpName::kExp2Out>(m, AtenExp2Out);
   ImplStable<OpName::kExpM1Out>(m, AtenExpm1Out);
   ImplStable<OpName::kExpOut>(m, AtenExpOut);
