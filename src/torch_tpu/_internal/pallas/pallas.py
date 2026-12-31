@@ -38,6 +38,7 @@ import torch.distributed as dist
 import torch.library
 from torch_tpu._internal.device import _device_ops_backend
 from torch_tpu._internal.distributed import device_mesh
+from torch_tpu._internal.distributed import tpu_distributed
 from torch_tpu._internal.pallas import _compat
 from torch_tpu._internal.pallas import tpu_torch_pallas
 from torch_tpu._internal.pallas._mock_device import _PallasDevice
@@ -1870,14 +1871,26 @@ def _get_pallas_mesh(
       if process_group is not None
       else world_size
   )
-  devices = [
-      _PallasDevice(
-          id=pg_devs[i] if (pg_devs and i < len(pg_devs)) else i,
-          process_index=i,
-          device_kind=dev_name,
-      )
-      for i in range(group_size)
-  ]
+  physical_devices = {
+      device.id: device
+      for device in tpu_distributed.global_device_attributes()
+  }
+  devices = []
+  for i in range(group_size):
+    device_id = pg_devs[i] if (pg_devs and i < len(pg_devs)) else i
+    physical = physical_devices.get(device_id)
+    # Physical topology follows device IDs, independently of process rank.
+    devices.append(
+        _PallasDevice(
+            id=device_id,
+            process_index=i,
+            device_kind=dev_name,
+            coords=physical.coords if physical is not None else None,
+            core_on_chip=(
+                physical.core_on_chip if physical is not None else None
+            ),
+        )
+    )
 
   if mesh_shape is not None:
     mesh_devices = np.array(devices).reshape(mesh_shape)

@@ -54,12 +54,18 @@ class _PallasDevice:
       platform: str = "tpu",
       id: int = 0,
       process_index: int = 0,
+      coords: Sequence[int] | None = None,
+      core_on_chip: int | None = None,
   ):
     self.device_kind = device_kind
     self.num_cores = num_cores
     self.platform = platform
     self.id = id
     self.process_index = process_index
+    if coords is not None:
+      self.coords = tuple(coords)
+    if core_on_chip is not None:
+      self.core_on_chip = core_on_chip
     self.client = _MOCK_CLIENT
 
   def __repr__(self) -> str:
