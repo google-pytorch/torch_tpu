@@ -144,32 +144,6 @@ def _forward_param_spec(target_fn: Any) -> tuple[Set[str], bool] | None:
     return _inspect_params.__wrapped__(key)
 
 
-def _config_supports_static_cache(cfg: Any) -> bool:
-  """Returns whether transformers can build a `StaticCache` for every layer.
-
-  `config.layer_types` is authoritative: `StaticCache` dispatches each entry
-  through `cache_utils.STATIC_LAYER_TYPE_MAPPING`, which covers full/sliding/
-  chunked attention as well as linear-attention and hybrid (SSM) layers. Testing
-  membership there rather than against a hand-maintained allowlist keeps hybrid
-  architectures (Jamba, FalconH1, Bamba, Zamba, Nemotron-H, ...) on statically
-  shaped caches, and stops this check from rotting as transformers grows new
-  layer types.
-
-  Args:
-    cfg: The (text) model config to inspect.
-
-  Returns:
-    True if a static cache layer exists for every declared layer type.
-  """
-  layer_types = getattr(cfg, "layer_types", None)
-  if not isinstance(layer_types, (list, tuple)) or not layer_types:
-    return True
-  mapping = getattr(cache_utils, "STATIC_LAYER_TYPE_MAPPING", None)
-  if not mapping:
-    return True
-  return all(layer_type in mapping for layer_type in layer_types)
-
-
 def _make_dynamic_cache(model_config: Any) -> cache_utils.DynamicCache:
   """Builds a `DynamicCache`, preserving per-layer types when possible.
 
@@ -649,11 +623,12 @@ class DecodeStepper(common.BaseStepper):
     )
 
     # Determine if the model architecture natively supports StaticCache.
-    # Models with recurrent / SSM state (e.g. Mamba, RecurrentGemma, RWKV, xLSTM)
-    # or non-attention layers do not use standard StaticCache.
-    supports_static = getattr(self._model, "_supports_static_cache", None)
-    if supports_static is None and hasattr(self._model, "config"):
-      supports_static = getattr(cfg, "_supports_static_cache", None)
+    # Models in _RECURRENT_MODEL_TYPES (e.g. Mamba, RecurrentGemma, RWKV, xLSTM)
+    # do not use standard StaticCache.
+    supports_static = bool(
+        getattr(self._model, "_supports_static_cache", True)
+        and getattr(cfg, "_supports_static_cache", True)
+    )
 
     if _safe_get(cfg, "alibi") or model_type == "bloom":
       # ALiBi attention models (such as Bloom and Falcon with alibi=True) do not
@@ -665,8 +640,6 @@ class DecodeStepper(common.BaseStepper):
       # so a StaticCache buys nothing; DynamicCache with crop-based rollback is
       # the cheaper and better-exercised path for them.
       supports_static = False
-    elif supports_static is None:
-      supports_static = _config_supports_static_cache(cfg)
 
     if not self.dynamism and supports_static:
       try:
