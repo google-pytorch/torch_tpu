@@ -31,6 +31,11 @@ const at::Tensor& AtenResize_(
     const at::Tensor& self_const, c10::IntArrayRef size,
     c10::optional<at::MemoryFormat> memory_format_opt);
 
+// Validates that `self` can be resized to `size` without mutating any tensor or
+// storage state.
+absl::Status ValidateResizeTensor(const at::Tensor& self,
+                                  c10::IntArrayRef size);
+
 // Resizes the target tensor to the given size, preserving its storage_offset.
 //
 // After resizing, the tensor's metadata is updated to be contiguous.

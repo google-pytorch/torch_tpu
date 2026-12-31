@@ -141,6 +141,19 @@ absl::Status ClearCapturedDeferredStorages(
 absl::Status ValidateStorageResizableDuringGraphCapture(
     const c10::Storage& storage);
 
+// Returns an error if a graph capture is active in the process and `storage`
+// cannot be read (see GetBaseBuffer()): in addition to the write restrictions
+// below, a storage that capture has not accessed yet must not have a dynamic
+// shape. Unlike an actual read, this doesn't install a placeholder.
+absl::Status ValidateStorageReadableDuringGraphCapture(
+    const c10::Storage& storage);
+
+// Returns an error if a graph capture is active in the process and `storage`
+// cannot be written (wrong capture stream, copy-on-write storage, non-owning
+// storage, or a capture-tracked storage accessed from an FX sub-trace).
+absl::Status ValidateStorageWritableDuringGraphCapture(
+    const c10::Storage& storage);
+
 // Returns true if a graph capture is active in the process and `storage` is
 // already tracked by that capture (either as a pre-existing storage that has
 // been accessed during capture or as a storage created during capture).

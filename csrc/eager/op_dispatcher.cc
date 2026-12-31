@@ -51,9 +51,11 @@
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/device_buffer_utils.h"
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/graph_capture_state.h"
+#include "csrc/eager/graph_capture_storage.h"
 #include "csrc/eager/storage_slot.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/macros/kernel.h"
@@ -309,16 +311,10 @@ bool CoversPackedBase(const at::Tensor& out, const DeviceBufferRef& base_buf,
 // Returns true if writing `out` reads `base_buf` in a view-inversion
 // write-back: `out` covers only part of `base_buf`, as a full write replaces
 // (or permutes) the result directly (see AssignBufferToAtTensor). Packed
-// sub-byte bases and overlapping views (which CreateInverseViewDeviceBufferRef
-// rejects) are not written back.
+// sub-byte bases are not written back.
 bool IsWrittenBackIntoBase(const at::Tensor& out, mlir::ElementType out_dtype,
                            const DeviceBufferRef& base_buf) {
   if (IsPackedSubByteType(base_buf.element_type())) {
-    return false;
-  }
-  const absl::StatusOr<TpuLayout> tpu_layout = ResolveTpuLayout(out);
-  if (!tpu_layout.ok() ||
-      IsOverlapping(tpu_layout->sizes, tpu_layout->strides)) {
     return false;
   }
   const auto out_bits =
@@ -329,11 +325,23 @@ bool IsWrittenBackIntoBase(const at::Tensor& out, mlir::ElementType out_dtype,
   return out_bits.ok() && base_bits.ok() && *out_bits < *base_bits;
 }
 
+// Returns true if `tensor` can be written in place through its view layout.
+// Other layouts are rejected by AssignBufferToAtTensor.
+bool HasNonOverlappingLayout(const at::Tensor& tensor) {
+  if (tensor.is_contiguous()) {
+    return true;
+  }
+  const absl::StatusOr<TpuLayout> tpu_layout = ResolveTpuLayout(tensor);
+  return tpu_layout.ok() &&
+         !IsOverlapping(tpu_layout->sizes, tpu_layout->strides);
+}
+
 // Returns how the base buffer of `out` can be donated, if the dispatch
 // produces a result of `out_dtype` and shape `destination_dims` for it.
 BaseDonation GetBaseDonation(const at::Tensor& out, mlir::ElementType out_dtype,
                              at::IntArrayRef destination_dims) {
-  if (!IsWrittenInPlace(out, out_dtype, destination_dims)) {
+  if (!IsWrittenInPlace(out, out_dtype, destination_dims) ||
+      !HasNonOverlappingLayout(out)) {
     return BaseDonation::kNone;
   }
   // Note: We explicitly guard the base buffer checks with
@@ -494,6 +502,8 @@ void FilterCowDonatedIndices(const absl::Span<const at::Tensor> inputs,
 //    upcast to UI8.
 // 4. Packed sub-byte types (e.g. `float4_e2m1fn_x2`): the output is contiguous
 //    and covers its whole storage buffer.
+// 5. Layout: the output's view layout is resolvable and non-overlapping, since
+//    the write is rejected otherwise and would leave the base donated.
 //
 // The base buffer is then donated in one of two ways:
 // - To the op, through an input donor (IsMatchingInputDonor), which must:
@@ -580,6 +590,40 @@ bool CanDonateBaseToWriteBack(const at::Tensor& out,
              BaseDonation::kToOpOrWriteBack;
 }
 
+absl::Status ValidateOutputForAssignment(const at::Tensor& output,
+                                         const DeviceBufferRef& result_buffer) {
+  TT_RETURN_IF_ERROR(PeekBaseBuffer(output).status());
+  const std::optional<Dimensions> logical_dims =
+      ToTorchSizes(result_buffer.dimensions(), result_buffer.element_type());
+  // Ops never produce such a result (see AssignBufferToOutput).
+  ABSL_CHECK(logical_dims.has_value());  // CRASH_OK
+  const bool same_shape = output.sizes() == *logical_dims;
+  if (same_shape) {
+    TT_ASSIGN_OR_RETURN(const TpuLayout tpu_layout, ResolveTpuLayout(output));
+    if (result_buffer.num_elements() > 0 && !output.is_contiguous()) {
+      TT_RETURN_IF_ERROR(internal::ValidateNonOverlappingView(tpu_layout));
+    }
+  } else {
+    TT_RETURN_IF_ERROR(ValidateResizeTensor(output, *logical_dims));
+  }
+  if (result_buffer.num_elements() == 0) {
+    // Assigning an empty result doesn't access the storage.
+    return absl::OkStatus();
+  }
+  // Any other write than a contiguous overwrite of the whole storage also reads
+  // the base buffer (see AssignBufferToAtTensor). Resized outputs are always
+  // contiguous.
+  const bool is_contiguous_overwrite =
+      output.storage_offset() == 0 &&
+      output.storage().nbytes() == result_buffer.size_bytes() &&
+      (!same_shape || output.is_contiguous()) && !output.is_conj();
+  if (!is_contiguous_overwrite) {
+    TT_RETURN_IF_ERROR(
+        ValidateStorageReadableDuringGraphCapture(output.storage()));
+  }
+  return ValidateStorageWritableDuringGraphCapture(output.storage());
+}
+
 absl::Status AssignBufferToOutput(const at::Tensor& output,
                                   DeviceBufferRef result_buffer,
                                   const bool enable_autodonation,
@@ -616,6 +660,15 @@ absl::Status AssignBuffersToOutputs(
     absl::Span<const uint8_t> enable_autodonation) {
   ABSL_CHECK_EQ(outputs.size(), result_buffers.size())  // CRASH_OK
       << "Mismatch between number of output tensors and result buffers.";
+  // Validate all outputs before mutating any output storage, so a failure on a
+  // later output cannot leave an earlier output holding a multi-output op whose
+  // donated inputs were never replaced.
+  if (outputs.size() > 1) {
+    for (size_t i = 0; i < outputs.size(); ++i) {
+      TT_RETURN_IF_ERROR(
+          ValidateOutputForAssignment(outputs[i], result_buffers[i]));
+    }
+  }
   for (size_t i = 0; i < outputs.size(); ++i) {
     TT_RETURN_IF_ERROR(AssignBufferToOutput(
         outputs[i], std::move(result_buffers[i]), enable_autodonation[i]));

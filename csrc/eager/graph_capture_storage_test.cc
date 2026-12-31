@@ -52,6 +52,7 @@
 #include "csrc/eager/eager_mode.h"
 #include "csrc/eager/events_queue.h"
 #include "csrc/eager/graph_capture_state.h"
+#include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/storage_slot.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/op_builder_utils.h"
@@ -411,7 +412,156 @@ TEST(GraphCaptureStorageTest, RejectsDynamicShapesDuringCapture) {
     const absl::Status status = GetBuffer(tensor).status();
     EXPECT_EQ(status.code(), error::kPythonNotImplementedError);
     EXPECT_THAT(status.message(), testing::HasSubstr("dynamic shape"));
+    EXPECT_THAT(ValidateStorageReadableDuringGraphCapture(tensor.storage()),
+                absl_testing::StatusIs(error::kPythonNotImplementedError,
+                                       testing::HasSubstr("dynamic shape")));
+    // A full overwrite doesn't read the old contents.
+    EXPECT_THAT(ValidateStorageWritableDuringGraphCapture(tensor.storage()),
+                absl_testing::IsOk());
   }
+}
+
+TEST(GraphCaptureStorageTest, ValidatesStorageAccessWithoutTrackingIt) {
+  using absl_testing::IsOk;
+  using absl_testing::IsOkAndHolds;
+  using absl_testing::StatusIs;
+  using testing::HasSubstr;
+  using testing::IsEmpty;
+
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+  constexpr auto f32_type = mlir::ElementType::F32;
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef owned_buf,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef cow_buf,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  const at::Tensor owned = MakeTensor(owned_buf);
+  const at::Tensor borrowed = MakeBorrowingTensor(owned);
+  const at::Tensor cow = MakeTensor(cow_buf);
+  const c10::intrusive_ptr<c10::StorageImpl> cow_clone =
+      c10::impl::cow::lazy_clone_storage(*cow.storage().unsafeGetStorageImpl());
+  ASSERT_NE(cow_clone, nullptr);
+
+  // Everything is accessible outside of a capture.
+  for (const at::Tensor& tensor : {owned, borrowed, cow}) {
+    EXPECT_THAT(ValidateStorageReadableDuringGraphCapture(tensor.storage()),
+                IsOk());
+    EXPECT_THAT(ValidateStorageWritableDuringGraphCapture(tensor.storage()),
+                IsOk());
+  }
+
+  const DeviceStreamId capture_stream{
+      .device_index = 0, .stream_id = NextStreamId(/*device_index=*/0)};
+  const uint64_t capture_id = BeginTestGraphCapture(capture_stream);
+  absl::Cleanup end_tracking = [capture_id] {
+    EndGraphCaptureStorageTracking(capture_id);
+    EndActiveGraphCapture();
+  };
+
+  // Accesses from another stream than the capture stream are rejected.
+  EXPECT_THAT(ValidateStorageReadableDuringGraphCapture(owned.storage()),
+              StatusIs(error::kPythonNotImplementedError));
+  EXPECT_THAT(ValidateStorageWritableDuringGraphCapture(owned.storage()),
+              StatusIs(error::kPythonNotImplementedError));
+
+  const StreamId prev_stream = ExchangeCurrentStreamId(
+      capture_stream.device_index, capture_stream.stream_id);
+  const absl::Cleanup restore_stream = [capture_stream, prev_stream] {
+    ExchangeCurrentStreamId(capture_stream.device_index, prev_stream);
+  };
+  EXPECT_THAT(ValidateStorageReadableDuringGraphCapture(owned.storage()),
+              IsOk());
+  EXPECT_THAT(ValidateStorageWritableDuringGraphCapture(owned.storage()),
+              IsOk());
+  EXPECT_THAT(ValidateStorageReadableDuringGraphCapture(cow.storage()),
+              StatusIs(error::kPythonNotImplementedError,
+                       HasSubstr("cannot read a copy-on-write")));
+  EXPECT_THAT(ValidateStorageWritableDuringGraphCapture(cow.storage()),
+              StatusIs(error::kPythonNotImplementedError,
+                       HasSubstr("cannot write to a copy-on-write")));
+  EXPECT_THAT(ValidateStorageReadableDuringGraphCapture(borrowed.storage()),
+              StatusIs(error::kPythonNotImplementedError,
+                       HasSubstr("non-owning storage")));
+  EXPECT_THAT(ValidateStorageWritableDuringGraphCapture(borrowed.storage()),
+              StatusIs(error::kPythonNotImplementedError,
+                       HasSubstr("non-owning storage")));
+
+  // Validation neither replaced the buffers nor tracked the storages.
+  EXPECT_THAT(PeekBaseBuffer(owned), IsOkAndHolds(owned_buf));
+  EXPECT_THAT(PeekBaseBuffer(cow), IsOkAndHolds(cow_buf));
+  std::move(end_tracking).Cancel();
+  const CapturedGraphStorages captured =
+      EndGraphCaptureStorageTracking(capture_id);
+  EndActiveGraphCapture();
+  EXPECT_THAT(captured.placeholder_to_storage, IsEmpty());
+  EXPECT_THAT(captured.writes, IsEmpty());
+}
+
+TEST(GraphCaptureStorageTest, AssignBuffersToOutputsValidatesBeforeWriting) {
+  using absl_testing::IsOk;
+  using absl_testing::IsOkAndHolds;
+  using absl_testing::StatusIs;
+  using testing::HasSubstr;
+
+  ScopedPythonContextCapturer capturer(OpName::kAdd);
+  const EagerMode prev_mode = GetEagerMode();
+  SetEagerMode(EagerMode::kInternalDeferAll);
+  const auto cleanup_mode =
+      absl::MakeCleanup([prev_mode]() { SetEagerMode(prev_mode); });
+  constexpr auto f32_type = mlir::ElementType::F32;
+
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef first_buf,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(DeviceBufferRef dynamic_buf,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  ASSERT_THAT(dynamic_buf.MarkDynamic(0, 2, 8), IsOk());
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef empty_buf,
+                          CreateEmptyDeviceBufferRef({0}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef result_4,
+                          CreateEmptyDeviceBufferRef({4}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef result_2,
+                          CreateEmptyDeviceBufferRef({2}, f32_type));
+  TT_ASSERT_OK_AND_ASSIGN(const DeviceBufferRef result_0,
+                          CreateEmptyDeviceBufferRef({0}, f32_type));
+
+  const at::Tensor first = MakeTensor(first_buf);
+  const at::Tensor dynamic_base = MakeTensor(dynamic_buf);
+  const at::Tensor dynamic_view(c10::make_intrusive<c10::TensorImpl>(
+      c10::Storage(dynamic_base.storage()), dynamic_base.key_set(),
+      dynamic_base.dtype()));
+  dynamic_view.unsafeGetTensorImpl()->set_sizes_contiguous({2});
+  dynamic_view.unsafeGetTensorImpl()->set_storage_offset(1);
+  const at::Tensor empty_cow = MakeTensor(empty_buf);
+  const c10::intrusive_ptr<c10::StorageImpl> cow_clone =
+      c10::impl::cow::lazy_clone_storage(
+          *empty_cow.storage().unsafeGetStorageImpl());
+  ASSERT_NE(cow_clone, nullptr);
+
+  const uint64_t capture_id = BeginTestGraphCapture(GetCurrentDeviceStreamId());
+  const absl::Cleanup end_tracking = [capture_id] {
+    EndGraphCaptureStorageTracking(capture_id);
+    EndActiveGraphCapture();
+  };
+  const std::vector<uint8_t> no_donation = {0, 0};
+
+  // A partial write reads its base, which must not have a dynamic shape.
+  std::vector<DeviceBufferRef> results = {result_4, result_2};
+  EXPECT_THAT(
+      internal::AssignBuffersToOutputs({first, dynamic_view},
+                                       absl::MakeSpan(results), no_donation),
+      StatusIs(error::kPythonNotImplementedError, HasSubstr("dynamic shape")));
+  EXPECT_THAT(PeekBaseBuffer(first), IsOkAndHolds(first_buf));
+
+  // An empty result doesn't access the storage, so copy-on-write is allowed.
+  results = {result_4, result_0};
+  EXPECT_THAT(internal::AssignBuffersToOutputs(
+                  {first, empty_cow}, absl::MakeSpan(results), no_donation),
+              IsOk());
+  EXPECT_THAT(PeekBaseBuffer(first), IsOkAndHolds(result_4));
 }
 
 TEST(GraphCaptureStorageTest, RejectsNonOwningStoragesDuringCapture) {
@@ -1191,6 +1341,19 @@ TEST(GraphCaptureStorageTest, FxSubTraceRejectsTrackedStorageAccessesOnly) {
           created_during_capture.storage()),
       StatusIs(error::kFailedPrecondition,
                HasSubstr("cannot use a tensor accessed by a graph capture")));
+  EXPECT_THAT(
+      ValidateStorageReadableDuringGraphCapture(preexisting_tracked.storage()),
+      StatusIs(error::kFailedPrecondition,
+               HasSubstr("cannot use a tensor accessed by a graph capture")));
+  EXPECT_THAT(
+      ValidateStorageReadableDuringGraphCapture(fx_placeholder->storage()),
+      IsOk());
+  EXPECT_THAT(
+      ValidateStorageWritableDuringGraphCapture(preexisting_tracked.storage()),
+      StatusIs(error::kFailedPrecondition,
+               HasSubstr("cannot use a tensor accessed by a graph capture")));
+  EXPECT_THAT(ValidateStorageWritableDuringGraphCapture(fx_local.storage()),
+              IsOk());
   EXPECT_THAT(
       ReplaceStorageDataPtr(preexisting_tracked.storage(),
                             MakeDataPtr(write_buf, /*device_idx=*/0)),
