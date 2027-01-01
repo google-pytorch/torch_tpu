@@ -222,13 +222,17 @@ jobs:
         env:
           RBE_REGION: ${{ inputs.rbe_region || 'auto' }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          # Set the RBE_CENTRAL1_PERCENT repo variable to 0 to keep every PR
-          # in us-west1, e.g. during a us-central1 TPU stockout.
-          CENTRAL1_PERCENT: ${{ vars.RBE_CENTRAL1_PERCENT || '50' }}
+          # Default to 100% us-central1 while us-west1-c 4-chip TPU v5e capacity
+          # is stocked out (TODO: restore '50' once us-west1 recovers). Set
+          # RBE_CENTRAL1_PERCENT=0 to keep runs in us-west1 if needed.
+          CENTRAL1_PERCENT: ${{ vars.RBE_CENTRAL1_PERCENT || '100' }}
         run: |
           region="$RBE_REGION"
           if [[ "$region" == "auto" ]]; then
-            if [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] && [[ "$CENTRAL1_PERCENT" =~ ^[0-9]+$ ]] && (( (10#$PR_NUMBER * 61) % 100 < 10#$CENTRAL1_PERCENT )); then
+            if [[ "$CENTRAL1_PERCENT" =~ ^[0-9]+$ ]] && (
+              (( 10#$CENTRAL1_PERCENT >= 100 )) ||
+              ( [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] && (( (10#$PR_NUMBER * 61) % 100 < 10#$CENTRAL1_PERCENT )) )
+            ); then
               region="us-central1"
             else
               region="us-west1"
