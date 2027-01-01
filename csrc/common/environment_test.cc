@@ -357,6 +357,69 @@ TEST(EnvironmentDeathTest,
       ExitedWithCode(0), "");
 }
 
+TEST(EnvironmentDeathTest,
+     InitializeDistributedEnvironmentUsesExplicitSliceRank) {
+  struct Case {
+    std::string_view initial_devs;
+    std::string_view devices_per_host;
+    int slice_rank;
+    std::string_view expected_task_id;
+    std::string_view expected_dev;
+  };
+  for (const Case& tc : {
+           Case{"", "8", 1, "1", "1"},
+           Case{"0", "8", 1, "1", "0"},
+           Case{"", "4", 5, "5", "1"},
+           Case{"", "", 0, "0", "0"},
+       }) {
+    EXPECT_EXIT(
+        {
+          SafeUnsetEnv<kCloudTpuTaskIdEnvVar>();
+          SafeUnsetEnv<kTpuVisibleChipsEnvVar>();
+          if (tc.devices_per_host.empty()) {
+            SafeUnsetEnv<kTorchTpuDevicesPerHostEnvVar>();
+          } else {
+            SafeSetEnv<kTorchTpuDevicesPerHostEnvVar>(
+                std::string(tc.devices_per_host));
+          }
+          if (tc.initial_devs.empty()) {
+            SafeUnsetEnv<kTpuVisibleDevicesEnvVar>();
+          } else {
+            SafeSetEnv<kTpuVisibleDevicesEnvVar>(std::string(tc.initial_devs));
+          }
+
+          DistributedWorkerConfiguration config = GetDefaultDistWorkerConfig();
+          config.sb_addrs = "h0:1,h0:2,h0:3,h0:4,h1:1,h1:2,h1:3,h1:4";
+          config.slice_rank = tc.slice_rank;
+
+          ABSL_CHECK_OK(InitializeDistributedEnvironment(config));
+          ABSL_CHECK_STREQ(std::getenv(kCloudTpuTaskIdEnvVar),
+                           tc.expected_task_id.data());
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleDevicesEnvVar),
+                           tc.expected_dev.data());
+          ABSL_CHECK_STREQ(std::getenv(kTpuVisibleChipsEnvVar),
+                           tc.expected_dev.data());
+          _exit(0);
+        },
+        ExitedWithCode(0), "");
+  }
+}
+
+TEST(EnvironmentDeathTest,
+     InitializeDistributedEnvironmentRejectsOutOfRangeSliceRank) {
+  EXPECT_EXIT(
+      {
+        DistributedWorkerConfiguration config = GetDefaultDistWorkerConfig();
+        config.sb_addrs = "host0:1234,host1:1234";
+        config.slice_rank = 2;
+
+        const absl::Status status = InitializeDistributedEnvironment(config);
+        ABSL_CHECK(absl::IsInvalidArgument(status)) << status;
+        _exit(0);
+      },
+      ExitedWithCode(0), "");
+}
+
 // SliceBuilder addresses of one slice made of two hosts with four processes
 // each.
 constexpr char kTwoHostSliceAddresses[] =

@@ -17,6 +17,7 @@
 #include <chrono>  // NOLINT - needed for pybind11 integration
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -43,13 +44,48 @@ namespace torch_tpu {
 //
 namespace {
 
-// This function will be registered as the TPU distributed backend init
-// function (see `torch.distributed.Backend.register_backend`) and called by
-// pytorch when the user calls `torch.distributed.init_process_group()`.
+// Direct constructor for independent TPU process groups (such as
+// custom-store process groups).
 c10::intrusive_ptr<c10d::Backend> MakeProcessGroup(
     c10::intrusive_ptr<c10d::Store> store, int rank, int size,
-    std::chrono::duration<float>& timeout) {
-  return c10::make_intrusive<ProcessGroupTpu>(store, rank, size);
+    std::chrono::duration<float>& /*timeout*/) {
+  return c10::make_intrusive<ProcessGroupTpu>(
+      std::move(store), rank, size, ProcessGroupTpu::GroupKind::kIndependent);
+}
+
+// Registered as the TPU c10d backend creator via
+// `torch.distributed.Backend.register_backend(..., extended_api=True)`.
+// Classifies default WORLD, SPMD world subgroups, and independent process
+// groups (such as `new_group(..., use_local_synchronization=True)`).
+c10::intrusive_ptr<c10d::Backend> MakeC10dProcessGroup(
+    pybind11::handle dist_backend_opts, pybind11::handle /*pg_options*/) {
+  // PyTorch passes an empty `global_ranks_in_group` only for the default WORLD.
+  const bool is_default_world =
+      pybind11::len(dist_backend_opts.attr("global_ranks_in_group")) == 0;
+  const std::string group_id =
+      dist_backend_opts.attr("group_id").cast<std::string>();
+  // Standard SPMD `new_group`, `new_subgroups`, and `DeviceMesh` assign
+  // sequential decimal IDs (`str(_world.group_count)`), whereas
+  // `new_group(..., use_local_synchronization=True)` assigns a 40-char
+  // SHA-1 hex digest.
+  constexpr std::string::size_type kSha1HexDigestLen = 40;
+  const bool is_sequential_group_id =
+      !group_id.empty() && group_id.size() < kSha1HexDigestLen &&
+      group_id.find_first_not_of("0123456789") == std::string::npos;
+
+  ProcessGroupTpu::GroupKind kind = ProcessGroupTpu::GroupKind::kIndependent;
+  if (is_default_world) {
+    kind = ProcessGroupTpu::GroupKind::kDefaultWorld;
+  } else if (is_sequential_group_id) {
+    kind = ProcessGroupTpu::GroupKind::kWorldSubgroup;
+  }
+
+  auto store =
+      dist_backend_opts.attr("store").cast<c10::intrusive_ptr<c10d::Store>>();
+  const int rank = dist_backend_opts.attr("group_rank").cast<int>();
+  const int size = dist_backend_opts.attr("group_size").cast<int>();
+  return c10::make_intrusive<ProcessGroupTpu>(std::move(store), rank, size,
+                                              kind);
 }
 
 std::vector<int64_t> GetRankToDeviceId(  // INT_VEC_OK
@@ -112,6 +148,7 @@ TT_PYBIND11_MODULE(tpu_distributed, m) {
   // Custom distributed backend initialization happens from the Python side,
   // so we need to expose this init function.
   m.def("create_process_group", &MakeProcessGroup);
+  m.def("create_process_group", &MakeC10dProcessGroup);
   m.def("rank_to_device_id", &GetRankToDeviceId);
 
   // We expose these as helper functions on the Python side

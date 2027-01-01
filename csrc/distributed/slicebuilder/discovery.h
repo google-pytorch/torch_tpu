@@ -31,10 +31,13 @@ struct DistributedWorkerConfiguration {
   int local_rank;
   int world_size;
   std::string sb_addrs;
-  // This is also contained in `sb_addrs` (at index `rank`), but we keep it
-  // here for convenience.
+  // This is also contained in `sb_addrs` (at index
+  // `slice_rank.value_or(rank % len(sb_addrs))`), kept here for convenience.
   std::string sb_port;
   std::string topology;
+  // Explicit zero-based index into `sb_addrs` from TORCH_TPU_SLICE_RANK, if
+  // set.
+  std::optional<int> slice_rank;
 };
 
 // Extracts the port from `<host>:<port>` or `[<ipv6>]:<port>`, or returns

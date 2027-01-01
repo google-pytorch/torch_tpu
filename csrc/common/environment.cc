@@ -17,6 +17,7 @@
 #include "csrc/common/environment.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -289,10 +290,32 @@ absl::Status InitializeDistributedEnvironment(
            << "expected RANK to be >= 0, got " << config.rank;
   }
   std::vector<std::string> addresses = absl::StrSplit(config.sb_addrs, ',');
-  const int slice_rank = config.rank % static_cast<int>(addresses.size());
+  const int slice_rank = config.slice_rank.value_or(
+      config.rank % static_cast<int>(addresses.size()));
+  if (slice_rank < 0 || slice_rank >= static_cast<int>(addresses.size())) {
+    return TT_ERROR(  // ERROR_COV_INFEASIBLE=Validated earlier in
+                      // GetDistributedWorkerConfiguration(); covered in C++
+                      // environment_test.
+               error::kInvalidArgument)
+           << "expected slice_rank to be in [0, " << addresses.size()
+           << "), got " << slice_rank;
+  }
   SafeSetEnv<kCloudTpuTaskIdEnvVar>(absl::StrCat(slice_rank));
 
-  SelectVisibleDevice(absl::StrCat(config.local_rank));
+  int64_t default_device = config.local_rank;
+  if (config.slice_rank.has_value()) {
+    // Prefer TORCH_TPU_DEVICES_PER_HOST over GetTpuDeviceCount() because
+    // GetTpuDeviceCount() only scans VFIO devices and returns 0 on /dev/accel
+    // hosts.
+    int64_t host_device_count =
+        GetIntegerEnvOnce<kTorchTpuDevicesPerHostEnvVar>().value_or(0);
+    if (host_device_count <= 0) {
+      host_device_count = GetTpuDeviceCount();
+    }
+    default_device =
+        host_device_count > 0 ? (slice_rank % host_device_count) : slice_rank;
+  }
+  SelectVisibleDevice(absl::StrCat(default_device));
 
   const std::vector<std::string> topology_dims =
       absl::StrSplit(config.topology, ',');

@@ -57,26 +57,36 @@ std::optional<std::string_view> ParseAddressPort(std::string_view addr) {
   return addr.substr(colon + 1);
 }
 
-static absl::Status ValidateRequiredDistributedEnvVars() {
-  std::vector<std::string> missing_torchrun_vars;
+static std::vector<std::string> CollectMissingTorchrunEnvVars() {
+  std::vector<std::string> missing;
   if (!GetIntegerEnvOnce<kRankEnvVar>().has_value()) {
-    missing_torchrun_vars.push_back(kRankEnvVar);
+    missing.push_back(kRankEnvVar);
   }
   if (!GetIntegerEnvOnce<kLocalRankEnvVar>().has_value()) {
-    missing_torchrun_vars.push_back(kLocalRankEnvVar);
+    missing.push_back(kLocalRankEnvVar);
   }
   if (!GetIntegerEnvOnce<kWorldSizeEnvVar>().has_value()) {
-    missing_torchrun_vars.push_back(kWorldSizeEnvVar);
+    missing.push_back(kWorldSizeEnvVar);
   }
   if (!GetEnvOnce<kMasterAddrEnvVar>().has_value()) {
-    missing_torchrun_vars.push_back(kMasterAddrEnvVar);
+    missing.push_back(kMasterAddrEnvVar);
   }
   if (!GetIntegerEnvOnce<kMasterPortEnvVar>().has_value()) {
-    missing_torchrun_vars.push_back(kMasterPortEnvVar);
+    missing.push_back(kMasterPortEnvVar);
   }
+  return missing;
+}
+
+static absl::Status ValidateRequiredDistributedEnvVars(
+    const std::optional<int> explicit_slice_rank) {
+  const std::vector<std::string> missing_torchrun_vars =
+      explicit_slice_rank.has_value() ? std::vector<std::string>{}
+                                      : CollectMissingTorchrunEnvVars();
+  const std::optional<std::string>& sb_addrs =
+      GetEnvOnce<kTorchTpuSlicebuilderAddressesEnvVar>();
 
   std::vector<std::string> missing_tpu_vars;
-  if (!GetEnvOnce<kTorchTpuSlicebuilderAddressesEnvVar>().has_value()) {
+  if (!sb_addrs.has_value()) {
     missing_tpu_vars.push_back(kTorchTpuSlicebuilderAddressesEnvVar);
   }
   if (!GetEnvOnce<kTorchTpuTopologyEnvVar>().has_value()) {
@@ -113,20 +123,9 @@ static absl::Status ValidateRequiredDistributedEnvVars() {
 
 absl::StatusOr<DistributedWorkerConfiguration>
 GetDistributedWorkerConfiguration() {
-  TT_RETURN_IF_ERROR(ValidateRequiredDistributedEnvVars());
-
-  TT_ASSIGN_OR_RETURN(const int rank,
-                      (GetRequiredIntegerEnvOnce<kRankEnvVar>()));
-  TT_ASSIGN_OR_RETURN(const int local_rank,
-                      (GetRequiredIntegerEnvOnce<kLocalRankEnvVar>()));
-
-  // Get the master address from the environment variables.
-  std::string master_addr;
-  TT_ASSIGN_OR_RETURN(master_addr, GetRequiredEnvOnce<kMasterAddrEnvVar>());
-
-  // Get the world size from the environment variables.
-  TT_ASSIGN_OR_RETURN(const int world_size,
-                      (GetRequiredIntegerEnvOnce<kWorldSizeEnvVar>()));
+  const std::optional<int> explicit_slice_rank =
+      GetIntegerEnvOnce<kTorchTpuSliceRankEnvVar>();
+  TT_RETURN_IF_ERROR(ValidateRequiredDistributedEnvVars(explicit_slice_rank));
 
   // Get the slice builder addresses from the environment variables.
   TT_ASSIGN_OR_RETURN(
@@ -138,12 +137,28 @@ GetDistributedWorkerConfiguration() {
            << "the " << kTorchTpuSlicebuilderAddressesEnvVar
            << " environment variable must not be empty";
   }
+  const std::vector<std::string> addresses = absl::StrSplit(sb_addrs, ',');
+  const int num_addresses = static_cast<int>(addresses.size());
+
+  if (explicit_slice_rank.has_value()) {
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=covered in C++ discovery_test.
+        *explicit_slice_rank >= 0 && *explicit_slice_rank < num_addresses,
+        error::kFailedPrecondition)
+        << "expected " << kTorchTpuSliceRankEnvVar << " to be in [0, "
+        << num_addresses << "), got " << *explicit_slice_rank;
+  }
+
+  const int rank = GetIntegerEnvOnce<kRankEnvVar>().value_or(
+      explicit_slice_rank.value_or(0));
   if (rank < 0) {
     return TT_ERROR(error::kFailedPrecondition)
            << "expected environment variable RANK to be >= 0, got " << rank;
   }
-  std::vector<std::string> addresses = absl::StrSplit(sb_addrs, ',');
-  int slice_rank = rank % static_cast<int>(addresses.size());
+  const int slice_rank = explicit_slice_rank.value_or(rank % num_addresses);
+  const int local_rank =
+      GetIntegerEnvOnce<kLocalRankEnvVar>().value_or(slice_rank);
+  const int world_size =
+      GetIntegerEnvOnce<kWorldSizeEnvVar>().value_or(num_addresses);
 
   // Get the local port.
   const std::string& my_addr = addresses[slice_rank];
@@ -153,7 +168,7 @@ GetDistributedWorkerConfiguration() {
            << "expected the " << kTorchTpuSlicebuilderAddressesEnvVar
            << " environment variable to be in the '<host>:<port>' or "
               "'[<ipv6>]:<port>' format for rank "
-           << rank << ", got '" << my_addr << "'";
+           << slice_rank << ", got '" << my_addr << "'";
   }
   std::string sb_port(*parsed_port);
 
@@ -168,6 +183,7 @@ GetDistributedWorkerConfiguration() {
       .sb_addrs = sb_addrs,
       .sb_port = sb_port,
       .topology = topology,
+      .slice_rank = explicit_slice_rank,
   };
 
   ABSL_LOG(INFO) << "DistributedWorkerConfiguration: "
