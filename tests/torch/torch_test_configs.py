@@ -562,9 +562,7 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
         "TestFakeTensorDevice": [
             "test_aten_set_data_multi_device",
             "test_conv_mismatched_device_error_matches_eager",
-            "test_gru",
             "test_index_put_error",
-            "test_lstm",
             # Calls aten::upsample_trilinear3d.out, which is not yet implemented for TPU.
             "test_upsample_channels_last_small_channels",
             "test_upsample_channels_last_view_with_size1_batch",
