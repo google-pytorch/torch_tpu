@@ -64,6 +64,19 @@ absl::StatusOr<mlir::MlirOp> BuildSoftplusShlo(mlir::MlirOp input_op,
   return mlir::stablehlo::Select(compare_gt_threshold, input_bcast, result);
 }
 
+// Evaluates sigmoid via 1 / (1 + exp(-x)) for F32 to avoid the shifted-tanh
+// approximation error of stablehlo::Logistic on TPU.
+mlir::MlirOp BuildSigmoidF32(mlir::MlirOp x) {
+  if (GetElementTypeOrDie(x) != mlir::ElementType::F32) {
+    return mlir::stablehlo::Logistic(x);
+  }
+  mlir::MlirOp one = MakeConstantLike(x, 1.0);
+  mlir::MlirOp neg_x = mlir::stablehlo::Neg(x);
+  mlir::MlirOp exp_neg_x = mlir::stablehlo::Exp(neg_x);
+  mlir::MlirOp denom = mlir::stablehlo::Add(one, exp_neg_x);
+  return mlir::stablehlo::Div(one, denom);
+}
+
 absl::StatusOr<mlir::MlirOp> BuildSoftplusBackwardShlo(
     mlir::MlirOp grad_output_op, mlir::MlirOp input_op, mlir::MlirOp beta_op,
     mlir::MlirOp threshold_op) {
@@ -71,11 +84,11 @@ absl::StatusOr<mlir::MlirOp> BuildSoftplusBackwardShlo(
       (auto [grad_output_bcast, input_bcast, beta_bcast, threshold_bcast]),
       ApplyBroadcastIfNeeded(grad_output_op, input_op, beta_op, threshold_op));
 
-  // grad_output * z / (z + 1.0), where z = (x * beta).exp()
-  // Here we use StableHLO.LogisticOp, where Logistic(z) = z / (z + 1.0)
-  auto beta_x = mlir::stablehlo::Mul(input_bcast, beta_bcast);
-  auto sigmoid_beta_x = mlir::stablehlo::Logistic(beta_x);
-  auto grad_scaled = mlir::stablehlo::Mul(grad_output_bcast, sigmoid_beta_x);
+  // grad_output * sigmoid(x * beta).
+  mlir::MlirOp beta_x = mlir::stablehlo::Mul(input_bcast, beta_bcast);
+  mlir::MlirOp sigmoid_beta_x = BuildSigmoidF32(beta_x);
+  mlir::MlirOp grad_scaled =
+      mlir::stablehlo::Mul(grad_output_bcast, sigmoid_beta_x);
 
   // Threshold judgment: beta * x > threshold
   // If the condition is met, reverts to the linear function

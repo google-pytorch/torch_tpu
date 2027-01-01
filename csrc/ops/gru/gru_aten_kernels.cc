@@ -713,9 +713,19 @@ GruStepResults ComputeGruStep(
                                             {batch, 3 * hidden}, {1, 1});
 
   // Step 3: Vectorized sigmoid over [B, 2*H] evaluating reset and update gates
-  // simultaneously
+  // simultaneously. For F32, use 1 / (1 + exp(-x)) to avoid the shifted-tanh
+  // approximation error of stablehlo::Logistic on TPU.
   mlir::MlirOp pre_rz = mlir::stablehlo::Add(i_rz, h_rz);
-  mlir::MlirOp rz = mlir::stablehlo::Logistic(pre_rz);
+  mlir::MlirOp rz = [&]() -> mlir::MlirOp {
+    if (GetElementTypeOrDie(pre_rz) != mlir::ElementType::F32) {
+      return mlir::stablehlo::Logistic(pre_rz);
+    }
+    mlir::MlirOp one = MakeConstantLike(pre_rz, 1.0);
+    mlir::MlirOp neg_pre_rz = mlir::stablehlo::Neg(pre_rz);
+    mlir::MlirOp exp_neg = mlir::stablehlo::Exp(neg_pre_rz);
+    mlir::MlirOp denom = mlir::stablehlo::Add(one, exp_neg);
+    return mlir::stablehlo::Div(one, denom);
+  }();
 
   mlir::MlirOp resetgate =
       mlir::stablehlo::Slice(rz, {0, 0}, {batch, hidden}, {1, 1});
