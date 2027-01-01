@@ -520,17 +520,47 @@ torch_tpu_cc_library(
         ":decomposition",
         ":strided_layout",
         "//csrc/common:dimension_types",
+        "//csrc/common:dtype",
         "//csrc/common:error_utils",
+        "//csrc/common:layout_utils",
         "//csrc/common:to_string",
         "//csrc/common:utils",
         "//csrc/eager:device_buffer",
         "//csrc/eager:device_buffer_utils",
         "//csrc/eager:tensor_to_buffer",
         "//shims/torch:aten_headers",
+        "//shims/torch/c10/core:base_headers",
+        "//shims/torch/c10/util:base_headers",
+        "//shims/torch/torch/headeronly:torch_headeronly",
         "@com_google_absl//absl/log:absl_log",
-        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
+        "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
+    ],
+)
+
+torch_tpu_cc_test(
+    name = "contiguous_to_view_test",
+    srcs = ["contiguous_to_view_test.cc"],
+    exec_properties = {
+        "cpp_link.mem": "16g",  # Needed for asan.
+    },
+    requires_libtpu = True,
+    deps = [
+        ":contiguous_to_view",
+        "//csrc/common:dimension_types",
+        "//csrc/common:error_utils",
+        "//csrc/common:oss_test_main",
+        "//csrc/common:status_test_utils",
+        "//csrc/eager:device_buffer",
+        "//csrc/eager:device_buffer_utils",
+        "//csrc/eager:eager_mode",
+        "//csrc/eager:tensor_to_buffer",
+        "//csrc/ops:op_names",
+        "//csrc/ops:python_context",
+        "//shims/torch:aten_headers",
+        "//shims/torch/c10/core:base_headers",
+        "@stablehlo//stablehlo/integrations/cpp/builder:attr_type_builder_util",
     ],
 )
 

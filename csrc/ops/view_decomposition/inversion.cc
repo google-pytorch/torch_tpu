@@ -864,11 +864,17 @@ std::vector<InverseViewStage> InvertAndPartition(StridedLayout& base_layout,
   std::vector<InverseViewStage> stages;
   stages.push_back(InverseViewStage());
   for (auto i = 0; i < base_to_view.size(); ++i) {
-    if (i == 0 && !preserve_base &&
-        std::holds_alternative<ReshapePrimitive>(base_to_view[i])) {
+    const auto* reshape = std::get_if<ReshapePrimitive>(&base_to_view[i]);
+    if (i == 0 && !preserve_base && reshape != nullptr &&
+        (!IsPackedSubByteType(final_shape.dtype()) ||
+         (!reshape->new_sizes.empty() &&
+          reshape->new_sizes.back() % TorchPackingFactor(final_shape.dtype()) ==
+              0))) {
       // An initial reshape can be folded into the base transform, since it
       // retains contiguity. This also changes the expected final shape, so
-      // skip this if we're preserving the base shape.
+      // skip this if we're preserving the base shape or if folding would
+      // produce a trailing dimension not divisible by the sub-byte packing
+      // factor.
       UpdateLayout(base_layout, base_to_view[i]);
       final_shape.dimensions().clear();
       for (const auto& dim : base_layout.strided_dims) {

@@ -104,6 +104,7 @@ TEST(LayoutUtilsTest, ResolveTpuLayout_StandardTensor_Success) {
   EXPECT_EQ(layout.strides, Strides({3, 1}));
   EXPECT_EQ(layout.storage_offset, 0);
   EXPECT_EQ(layout.element_type, mlir::ElementType::F32);
+  EXPECT_EQ(layout.packed_dim, std::nullopt);
 }
 
 TEST(LayoutUtilsTest, ResolveTpuLayout_StandardTensorZeroDim_Success) {
@@ -114,6 +115,7 @@ TEST(LayoutUtilsTest, ResolveTpuLayout_StandardTensorZeroDim_Success) {
   EXPECT_EQ(layout.strides, Strides({}));
   EXPECT_EQ(layout.storage_offset, 0);
   EXPECT_EQ(layout.element_type, mlir::ElementType::F32);
+  EXPECT_EQ(layout.packed_dim, std::nullopt);
 }
 
 TEST(LayoutUtilsTest, ResolveTpuLayout_FP4Tensor_Success) {
@@ -126,6 +128,7 @@ TEST(LayoutUtilsTest, ResolveTpuLayout_FP4Tensor_Success) {
   EXPECT_EQ(layout.strides, Strides({6, 1}));
   EXPECT_EQ(layout.storage_offset, 0);
   EXPECT_EQ(layout.element_type, mlir::ElementType::F4E2M1FN);
+  EXPECT_EQ(layout.packed_dim, 1);
 }
 
 TEST(LayoutUtilsTest, ResolveTpuLayout_FP4TensorWithOffset_Success) {
@@ -139,6 +142,7 @@ TEST(LayoutUtilsTest, ResolveTpuLayout_FP4TensorWithOffset_Success) {
   EXPECT_EQ(layout.strides, Strides({16, 1}));
   EXPECT_EQ(layout.storage_offset, 18);
   EXPECT_EQ(layout.element_type, mlir::ElementType::F4E2M1FN);
+  EXPECT_EQ(layout.packed_dim, 1);
 }
 
 TEST(LayoutUtilsTest, ResolveTpuLayout_FP4TensorTransposed_Success) {
@@ -151,6 +155,7 @@ TEST(LayoutUtilsTest, ResolveTpuLayout_FP4TensorTransposed_Success) {
   EXPECT_EQ(layout.strides, Strides({1, 8}));
   EXPECT_EQ(layout.storage_offset, 0);
   EXPECT_EQ(layout.element_type, mlir::ElementType::F4E2M1FN);
+  EXPECT_EQ(layout.packed_dim, 0);
 
   auto unit_trailing =
       at::empty({1, 4}, at::TensorOptions().dtype(at::kFloat4_e2m1fn_x2)).t();
@@ -158,6 +163,7 @@ TEST(LayoutUtilsTest, ResolveTpuLayout_FP4TensorTransposed_Success) {
   TT_ASSERT_OK_AND_ASSIGN(auto unit_layout, ResolveTpuLayout(unit_trailing));
   EXPECT_EQ(unit_layout.sizes, Dimensions({4, 2}));
   EXPECT_EQ(unit_layout.strides, Strides({2, 1}));
+  EXPECT_EQ(unit_layout.packed_dim, 1);
 
   auto unit_leading_transposed =
       at::empty({4, 1}, at::TensorOptions().dtype(at::kFloat4_e2m1fn_x2)).t();
@@ -165,12 +171,14 @@ TEST(LayoutUtilsTest, ResolveTpuLayout_FP4TensorTransposed_Success) {
                           ResolveTpuLayout(unit_leading_transposed));
   EXPECT_EQ(unit_leading_layout.sizes, Dimensions({2, 4}));
   EXPECT_EQ(unit_leading_layout.strides, Strides({1, 2}));
+  EXPECT_EQ(unit_leading_layout.packed_dim, 0);
 
   auto both_unit =
       at::empty({1, 1}, at::TensorOptions().dtype(at::kFloat4_e2m1fn_x2)).t();
   TT_ASSERT_OK_AND_ASSIGN(auto both_unit_layout, ResolveTpuLayout(both_unit));
   EXPECT_EQ(both_unit_layout.sizes, Dimensions({1, 2}));
   EXPECT_EQ(both_unit_layout.strides, Strides({2, 1}));
+  EXPECT_EQ(both_unit_layout.packed_dim, 1);
 }
 
 TEST(LayoutUtilsTest, ResolveTpuLayout_ZeroDimFP4Tensor_ReturnsError) {
@@ -289,6 +297,84 @@ TEST(LayoutUtilsTest, ExtractCustomLayoutOmitsTilesForDynamicShape) {
                           ExtractCustomLayoutIfDifferentFromDefault(shape));
   const CustomLayout untiled{.minor_to_major = {0, 1}};
   EXPECT_EQ(layout, untiled);
+}
+
+TEST(LayoutUtilsTest, UnpackedContractingSizeDoublesOnlyFp4) {
+  const auto fp4 =
+      at::empty({4, 16}, at::TensorOptions().dtype(at::kFloat4_e2m1fn_x2));
+  const auto fp8 =
+      at::empty({4, 16}, at::TensorOptions().dtype(at::kFloat8_e4m3fn));
+  TT_ASSERT_OK_AND_ASSIGN(const int64_t fp4_k, UnpackedContractingSize(fp4, 1));
+  TT_ASSERT_OK_AND_ASSIGN(const int64_t fp8_k, UnpackedContractingSize(fp8, 1));
+  EXPECT_EQ(fp4_k, 32);
+  EXPECT_EQ(fp8_k, 16);
+}
+
+TEST(LayoutUtilsTest, ValidateFp4KPacked2DAnd3D) {
+  const auto fp4_opts = at::TensorOptions().dtype(at::kFloat4_e2m1fn_x2);
+
+  // Non-FP4 tensors pass regardless of layout.
+  const auto fp8 =
+      at::empty({4, 16}, at::TensorOptions().dtype(at::kFloat8_e4m3fn));
+  EXPECT_TRUE(ValidateFp4KPacked(fp8, "self", /*k_dim=*/0).ok());
+
+  // 2D valid and invalid K-packing.
+  const auto mat_row = at::empty({4, 16}, fp4_opts);
+  const auto mat_col = at::empty({8, 16}, fp4_opts).t();
+  EXPECT_TRUE(ValidateFp4KPacked(mat_row, "self", /*k_dim=*/1).ok());
+  EXPECT_EQ(ValidateFp4KPacked(mat_row, "mat2", /*k_dim=*/0).code(),
+            error::kInvalidArgument);
+  EXPECT_TRUE(ValidateFp4KPacked(mat_col, "mat2", /*k_dim=*/0).ok());
+  EXPECT_EQ(ValidateFp4KPacked(mat_col, "self", /*k_dim=*/1).code(),
+            error::kInvalidArgument);
+
+  // 3D valid and invalid K-packing.
+  const auto b3_row = at::empty({2, 4, 16}, fp4_opts);
+  const auto b3_col = at::empty({2, 8, 16}, fp4_opts).transpose(-1, -2);
+  EXPECT_TRUE(ValidateFp4KPacked(b3_row, "self", /*k_dim=*/2).ok());
+  EXPECT_EQ(ValidateFp4KPacked(b3_row, "mat2", /*k_dim=*/1).code(),
+            error::kInvalidArgument);
+  EXPECT_TRUE(ValidateFp4KPacked(b3_col, "mat2", /*k_dim=*/1).ok());
+  EXPECT_EQ(ValidateFp4KPacked(b3_col, "self", /*k_dim=*/2).code(),
+            error::kInvalidArgument);
+
+  // Negative k_dim wraps via SafeWrapDim; out-of-range k_dim returns
+  // IndexError.
+  EXPECT_TRUE(ValidateFp4KPacked(mat_row, "self", /*k_dim=*/-1).ok());
+  EXPECT_TRUE(ValidateFp4KPacked(mat_col, "mat2", /*k_dim=*/-2).ok());
+  EXPECT_EQ(ValidateFp4KPacked(mat_row, "self", /*k_dim=*/2).code(),
+            error::kIndexError);
+  EXPECT_EQ(ValidateFp4KPacked(mat_row, "self", /*k_dim=*/-3).code(),
+            error::kIndexError);
+
+  // Empty tensors: kReject rejects non-K-packed empty tensors while still
+  // allowing properly K-packed transposed empty tensors; kAllow skips empty
+  // layout validation.
+  const auto empty_2d_row = at::empty({16, 0}, fp4_opts);
+  const auto empty_2d_col = at::empty({0, 16}, fp4_opts).t();
+  EXPECT_EQ(ValidateFp4KPacked(empty_2d_row, "mat2", /*k_dim=*/0,
+                               EmptyFp4Policy::kReject)
+                .code(),
+            error::kInvalidArgument);
+  EXPECT_TRUE(ValidateFp4KPacked(empty_2d_row, "mat2", /*k_dim=*/0,
+                                 EmptyFp4Policy::kAllow)
+                  .ok());
+  EXPECT_TRUE(ValidateFp4KPacked(empty_2d_col, "mat2", /*k_dim=*/0,
+                                 EmptyFp4Policy::kReject)
+                  .ok());
+
+  const auto empty_3d_row = at::empty({2, 16, 0}, fp4_opts);
+  const auto empty_3d_col = at::empty({2, 0, 16}, fp4_opts).transpose(-1, -2);
+  EXPECT_EQ(ValidateFp4KPacked(empty_3d_row, "mat2", /*k_dim=*/1,
+                               EmptyFp4Policy::kReject)
+                .code(),
+            error::kInvalidArgument);
+  EXPECT_TRUE(ValidateFp4KPacked(empty_3d_row, "mat2", /*k_dim=*/1,
+                                 EmptyFp4Policy::kAllow)
+                  .ok());
+  EXPECT_TRUE(ValidateFp4KPacked(empty_3d_col, "mat2", /*k_dim=*/1,
+                                 EmptyFp4Policy::kReject)
+                  .ok());
 }
 
 }  // namespace

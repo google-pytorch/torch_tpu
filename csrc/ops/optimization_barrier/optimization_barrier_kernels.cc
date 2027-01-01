@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -31,8 +32,8 @@
 #include "absl/types/span.h"
 #include "csrc/common/autograd_utils.h"
 #include "csrc/common/cache_key.h"
-#include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/layout_utils.h"
 #include "csrc/eager/device_buffer.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/ops/macros/kernel.h"
@@ -121,16 +122,18 @@ std::vector<at::Tensor> TorchTpuOptimizationBarrier(at::TensorList self) {
     };
 
     std::vector<at::Tensor> inputs(self.begin(), self.end());
+    std::vector<TpuLayout> input_layouts;
     std::vector<mlir::ElementType> out_dtypes;
     std::vector<absl::Span<const int64_t>> out_dims_list;
+    input_layouts.reserve(inputs.size());
     out_dtypes.reserve(inputs.size());
     out_dims_list.reserve(inputs.size());
 
     for (const auto& input : inputs) {
-      TT_ASSIGN_OR_THROW(const auto output_dtype,
-                         ConvertTo<mlir::ElementType>(input.scalar_type()));
-      out_dtypes.push_back(output_dtype);
-      out_dims_list.push_back(input.sizes());
+      TT_ASSIGN_OR_THROW(TpuLayout layout, ResolveTpuLayout(input));
+      out_dtypes.push_back(layout.element_type);
+      input_layouts.push_back(std::move(layout));
+      out_dims_list.push_back(input_layouts.back().sizes);
     }
 
     DispatchOpOptions<kDynamicSize> options = {
@@ -142,13 +145,22 @@ std::vector<at::Tensor> TorchTpuOptimizationBarrier(at::TensorList self) {
                        (DispatchOp<kDynamicSize, kDynamicSize>(
                            std::move(op_builder), inputs, std::move(options))));
 
+    // Pin the multi-output buffer list across ContiguousToView so an early
+    // materialization (e.g., loop-detection graph break in kDeferAndFuse)
+    // cannot flush the barrier node before remaining outputs get tensors.
+    std::optional<PinnedDeviceBufferRef> pin;
+    if (result_buffers.size() > 1) {
+      pin.emplace(result_buffers[0]);
+    }
+
     std::vector<at::Tensor> result;
     result.reserve(result_buffers.size());
-    for (auto i = 0; i < result_buffers.size(); ++i) {
+    for (size_t i = 0; i < result_buffers.size(); ++i) {
       TT_ASSIGN_OR_THROW(
           result.emplace_back(),
           ContiguousToView(std::move(result_buffers[i]), inputs[i].strides(),
-                           inputs[i].storage_offset()));
+                           inputs[i].storage_offset(),
+                           input_layouts[i].packed_dim));
     }
 
     return result;

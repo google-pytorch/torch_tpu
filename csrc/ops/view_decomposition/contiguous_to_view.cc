@@ -17,6 +17,7 @@
 #include "csrc/ops/view_decomposition/contiguous_to_view.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -24,11 +25,17 @@
 
 #include "ATen/core/TensorBody.h"
 #include "absl/log/absl_log.h"
-#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "c10/core/DispatchKey.h"
+#include "c10/core/DispatchKeySet.h"
+#include "c10/core/ScalarTypeToTypeMeta.h"
+#include "c10/core/TensorImpl.h"
+#include "c10/util/intrusive_ptr.h"
 #include "csrc/common/dimension_types.h"
+#include "csrc/common/dtype.h"
 #include "csrc/common/error_utils.h"
+#include "csrc/common/layout_utils.h"
 #include "csrc/common/to_string.h"
 #include "csrc/common/utils.h"
 #include "csrc/eager/device_buffer.h"
@@ -36,10 +43,29 @@
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/view_decomposition/decomposition.h"
 #include "csrc/ops/view_decomposition/strided_layout.h"
+#include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
+#include "torch/headeronly/core/ScalarType.h"
 
 namespace torch_tpu {
 
 namespace {
+
+// Wraps `base_buffer` in an `at::Tensor` with explicit PyTorch sizes, strides,
+// and storage offset without assuming packing along the last dimension.
+at::Tensor MakeTensorWithLayout(DeviceBufferRef base_buffer,
+                                absl::Span<const int64_t> sizes,
+                                absl::Span<const int64_t> strides,
+                                const int64_t storage_offset) {
+  const at::ScalarType dtype =
+      ConvertTo<at::ScalarType>(base_buffer.element_type());
+  at::Tensor tensor(c10::make_intrusive<c10::TensorImpl>(
+      MakeStorage(std::move(base_buffer)),
+      c10::DispatchKeySet(c10::DispatchKey::PrivateUse1),
+      c10::scalarTypeToTypeMeta(dtype)));
+  tensor.unsafeGetTensorImpl()->set_sizes_and_strides(sizes, strides,
+                                                      storage_offset);
+  return tensor;
+}
 
 // Helper struct to sort dimensions by stride while preserving the original
 // index and size of each dimension.
@@ -151,74 +177,88 @@ struct NonOverlappingWindow {
 };
 
 // Returns the full set of non-overlapping windows that can be read from the
-// `contiguous_buffer`, and written to a tensor with the
-// given `target_strides`, so that the final tensor will have the same logical
-// values as the `contiguous_buffer` but with the given `target_strides` and
-// `target_storage_offset`.
+// `contiguous_buffer`, and written to a buffer with the given
+// `unpacked_strides` and `unpacked_storage_offset`, so that the final tensor
+// will have the same logical values as `contiguous_buffer`.
 //
 // WARNING: Each window is internally non-overlapping, allowing for a
 // non-ambiguous write, but 2 different windows may write to the same output
-// tensor element. It is expected that all locations in `contiguous_buffer`
-// which are overlapping have the same value; if they do not, the result will
-// have a "last write wins" behavior.
+// element. It is expected that all locations in `contiguous_buffer` which are
+// overlapping have the same value; if they do not, the result will have a
+// "last write wins" behavior.
 //
-// Precondition: contiguous_buffer.dimensions().size() == target_strides.size().
+// Precondition: contiguous_buffer.dimensions().size() ==
+//               unpacked_strides.size().
 absl::StatusOr<std::vector<NonOverlappingWindow>> GetNonOverlappingWindows(
-    DeviceBufferRef contiguous_buffer, absl::Span<const int64_t> target_strides,
-    int64_t target_storage_offset) {
-  // Set up the properties which are constant across all windows.
-  // Find which specific dimensions are overlapping.
+    DeviceBufferRef contiguous_buffer,
+    absl::Span<const int64_t> unpacked_strides,
+    const int64_t unpacked_storage_offset) {
+  const Dimensions unpacked_dims =
+      CopyIntVector(contiguous_buffer.dimensions());
+  const mlir::ElementType element_type = contiguous_buffer.element_type();
   const Indices overlapping_axes =
-      GetOverlappingAxes(contiguous_buffer.dimensions(), target_strides);
+      GetOverlappingAxes(unpacked_dims, unpacked_strides);
   const Dimensions non_overlapping_window_shape = GetNonOverlappingWindowShape(
-      contiguous_buffer.dimensions(), target_strides, overlapping_axes);
-  const Strides read_strides =
-      GetStrides(MakeContiguousBaseLayout(contiguous_buffer.dimensions()));
-  const at::Tensor duplicated_tensor = MakeTensor(std::move(contiguous_buffer));
+      unpacked_dims, unpacked_strides, overlapping_axes);
 
-  // Output value.
-  std::vector<NonOverlappingWindow> non_overlapping_windows;
+  if (overlapping_axes.empty() &&
+      non_overlapping_window_shape == unpacked_dims) {
+    // Fast path for non-overlapping, non-broadcast views (e.g., transposes and
+    // slices): pass the contiguous buffer directly without synthesizing a
+    // redundant view op.
+    return std::vector<NonOverlappingWindow>{
+        {.window_value = std::move(contiguous_buffer),
+         .write_storage_offset = unpacked_storage_offset}};
+  }
+
+  const Strides read_strides =
+      GetStrides(MakeContiguousBaseLayout(unpacked_dims));
+
+  // Keep `contiguous_buffer` pinned across multi-window reads so a
+  // `kDeferAndFuse` loop-detection graph break on an earlier window cannot
+  // flush it as an unmaterialized `kUsed` intermediate before later windows
+  // read it.
+  std::optional<PinnedDeviceBufferRef> pin;
+  if (!overlapping_axes.empty()) {
+    pin.emplace(contiguous_buffer);
+  }
 
   // Iterate over all unique combinations of overlapping element indices.
-  // This is similar to an i,j,k, ... loop but where we have a variable number
-  // of nested loops.
-  // So our element tuples are like (0, 0, ...), (1, 0, ...) ... (n, 0, ...),
-  // then (0, 1, ...) through (0, m, ...  ), then (1, 0, ... ) to (1, m, ...),
-  // etc up until (n, m, ...) when we are done.
-  Indices overlapping_elements;
-  overlapping_elements.resize(overlapping_axes.size(), 0);
+  std::vector<NonOverlappingWindow> non_overlapping_windows;
+  Indices overlapping_elements(overlapping_axes.size(), 0);
   while (true) {
     ABSL_VLOG(3) << "Indexing with " << ToString(overlapping_elements)
                  << " for overlapping axes " << ToString(overlapping_axes);
-    // For each window, we read a slice out of a contiguous / flattened value
-    // tensor, and then we write it into a slice of a differently-strided
-    // output tensor.
     int64_t read_storage_offset = 0;
-    int64_t write_storage_offset = target_storage_offset;
-    for (auto i = 0; i < overlapping_axes.size(); ++i) {
-      const auto axis = overlapping_axes[i];
+    int64_t write_storage_offset = unpacked_storage_offset;
+    for (size_t i = 0; i < overlapping_axes.size(); ++i) {
+      const int64_t axis = overlapping_axes[i];
       read_storage_offset += read_strides[axis] * overlapping_elements[i];
-      write_storage_offset += target_strides[axis] * overlapping_elements[i];
+      write_storage_offset += unpacked_strides[axis] * overlapping_elements[i];
     }
-    // Create a new at::TensorImpl that points to the same c10::Storage,
-    // then update the layout metadata to represent the window.
-    at::Tensor window_tensor = duplicated_tensor.alias();
-    window_tensor.unsafeGetTensorImpl()->set_sizes_and_strides(
-        non_overlapping_window_shape, read_strides, read_storage_offset);
+    const TpuLayout window_layout{
+        .sizes = non_overlapping_window_shape,
+        .strides = read_strides,
+        .storage_offset = read_storage_offset,
+        .element_type = element_type,
+    };
     ABSL_VLOG(3) << "Reading from window of shape "
-                 << ToString(window_tensor.sizes()) << ", strides "
-                 << ToString(window_tensor.strides()) << ", at offset "
+                 << ToString(window_layout.sizes) << ", strides "
+                 << ToString(window_layout.strides) << ", at offset "
                  << read_storage_offset;
-    TT_ASSIGN_OR_RETURN(DeviceBufferRef window_value, GetBuffer(window_tensor));
+    TT_ASSIGN_OR_RETURN(DeviceBufferRef window_value,
+                        CreateViewDeviceBufferRef(
+                            contiguous_buffer, window_layout,
+                            /*view_is_conj=*/false, DonateBase::kDoNotDonate));
     non_overlapping_windows.push_back(
         NonOverlappingWindow{.window_value = std::move(window_value),
                              .write_storage_offset = write_storage_offset});
 
     // Advance to the next set of overlapping elements.
     bool done = true;
-    for (auto i = 0; i < overlapping_axes.size(); ++i) {
+    for (size_t i = 0; i < overlapping_axes.size(); ++i) {
       const int64_t axis = overlapping_axes[i];
-      if (++overlapping_elements[i] < duplicated_tensor.size(axis)) {
+      if (++overlapping_elements[i] < unpacked_dims[axis]) {
         done = false;
         break;
       }
@@ -231,36 +271,38 @@ absl::StatusOr<std::vector<NonOverlappingWindow>> GetNonOverlappingWindows(
   return non_overlapping_windows;
 }
 
-// Repeatedly writes the values of each non-overlapping window to the output
-// tensor.
-//
-// The output tensor will be modified in place.
-absl::Status WriteWindowsToTensor(
-    const at::Tensor& output_tensor, absl::Span<const int64_t> target_strides,
+// Repeatedly writes the values of each non-overlapping window into
+// `base_buffer`, returning the updated base buffer.
+absl::StatusOr<DeviceBufferRef> WriteWindowsToBuffer(
+    DeviceBufferRef base_buffer, absl::Span<const int64_t> unpacked_strides,
     std::vector<NonOverlappingWindow> non_overlapping_windows) {
+  const mlir::ElementType element_type = base_buffer.element_type();
   for (auto& window : non_overlapping_windows) {
-    // Take a view of the correct destination slice in the output tensor.
-    at::Tensor writable_window = output_tensor;  // intentional copy
-    writable_window.unsafeGetTensorImpl()->set_sizes_and_strides(
-        window.window_value.dimensions(), target_strides,
-        window.write_storage_offset);
-
-    // Copy the window values into the output tensor slice.
+    const TpuLayout write_layout{
+        .sizes = CopyIntVector(window.window_value.dimensions()),
+        .strides = CopyIntVector(unpacked_strides),
+        .storage_offset = window.write_storage_offset,
+        .element_type = element_type,
+    };
     ABSL_VLOG(3) << "Writing into window of shape "
-                 << ToString(window.window_value.dimensions()) << ", strides "
-                 << ToString(target_strides) << ", at offset "
-                 << window.write_storage_offset;
-    TT_RETURN_IF_ERROR(AssignBufferToAtTensor(std::move(window.window_value),
-                                              writable_window));
+                 << ToString(write_layout.sizes) << ", strides "
+                 << ToString(write_layout.strides) << ", at offset "
+                 << write_layout.storage_offset;
+    TT_ASSIGN_OR_RETURN(
+        base_buffer,
+        CreateInverseViewDeviceBufferRef(
+            std::move(base_buffer), std::move(window.window_value),
+            write_layout, /*view_is_conj=*/false, /*donate_base=*/false));
   }
-  return absl::OkStatus();
+  return base_buffer;
 }
 
 }  // namespace
 
 absl::StatusOr<at::Tensor> ContiguousToView(
     DeviceBufferRef contiguous_buffer, absl::Span<const int64_t> target_strides,
-    int64_t target_storage_offset) {
+    const int64_t target_storage_offset,
+    const std::optional<int64_t> packed_dim) {
   // Check argument validity.
   TT_RET_CHECK(contiguous_buffer.dimensions().size() == target_strides.size(),
                error::kInvalidArgument)
@@ -272,54 +314,89 @@ absl::StatusOr<at::Tensor> ContiguousToView(
          "got "
       << target_storage_offset;
 
-  if (contiguous_buffer.num_elements() == 0) {
-    Dimensions target_dims = CopyIntVector(contiguous_buffer.dimensions());
-    at::Tensor output_tensor = MakeTensor(std::move(contiguous_buffer));
-    output_tensor.unsafeGetTensorImpl()->set_sizes_and_strides(
-        target_dims, target_strides, target_storage_offset);
-    return output_tensor;
+  const mlir::ElementType element_type = contiguous_buffer.element_type();
+  const int64_t packing_factor = TorchPackingFactor(element_type);
+  const Dimensions unpacked_dims =
+      CopyIntVector(contiguous_buffer.dimensions());
+  Dimensions packed_dims = unpacked_dims;
+  Strides unpacked_strides = CopyIntVector(target_strides);
+  int64_t unpacked_storage_offset = target_storage_offset;
+
+  if (packing_factor > 1) {
+    TT_RET_CHECK(  // ERROR_COV_INFEASIBLE=Callers pass packed_dim from a
+                   // validated TpuLayout for packed sub-byte tensors
+        packed_dim.has_value() && *packed_dim >= 0 &&
+            *packed_dim < static_cast<int64_t>(unpacked_dims.size()) &&
+            unpacked_dims[*packed_dim] % packing_factor == 0 &&
+            target_strides[*packed_dim] == 1,
+        error::kInvalidArgument)
+        << "expected valid stride-1 packed_dim for packed dtype "
+        << ToString(element_type) << ", got " << ToString(packed_dim);
+
+    const int64_t dim = *packed_dim;
+    packed_dims[dim] /= packing_factor;
+    for (int64_t& stride : unpacked_strides) {
+      TT_ASSIGN_OR_RETURN(stride, SafeMultiply(stride, packing_factor));
+    }
+    unpacked_strides[dim] = 1;
+    TT_ASSIGN_OR_RETURN(unpacked_storage_offset,
+                        SafeMultiply(unpacked_storage_offset, packing_factor));
   }
 
-  if (target_storage_offset == 0 &&
-      GetStrides(MakeContiguousBaseLayout(contiguous_buffer.dimensions())) ==
-          target_strides) {
+  if (contiguous_buffer.num_elements() == 0) {
+    if (packing_factor > 1 && unpacked_dims.back() % packing_factor != 0) {
+      TT_ASSIGN_OR_RETURN(contiguous_buffer,
+                          CreateZeroSizeDeviceBufferRef({0}, element_type));
+    }
+    return MakeTensorWithLayout(std::move(contiguous_buffer), packed_dims,
+                                target_strides, target_storage_offset);
+  }
+
+  if (unpacked_storage_offset == 0 &&
+      GetStrides(MakeContiguousBaseLayout(unpacked_dims)) == unpacked_strides) {
     ABSL_VLOG(2) << "[ContiguousToView] Buffer is already contiguous, no op";
     // The target view is a contiguous base. Lift directly into output tensor.
-    return MakeTensor(std::move(contiguous_buffer));
+    return MakeTensorWithLayout(std::move(contiguous_buffer), packed_dims,
+                                target_strides, target_storage_offset);
   }
 
-  // Create an empty contiguous base tensor to serve as the new storage.
+  // Create an empty contiguous base buffer to serve as the new storage.
   StridedLayout target_view_layout{
-      .storage_offset = target_storage_offset,
+      .storage_offset = unpacked_storage_offset,
   };
-  for (auto i = 0; i < contiguous_buffer.dimensions().size(); ++i) {
+  for (size_t i = 0; i < unpacked_dims.size(); ++i) {
     target_view_layout.strided_dims.push_back(
-        {.size = contiguous_buffer.dimensions()[i],
-         .stride = target_strides[i]});
+        {.size = unpacked_dims[i], .stride = unpacked_strides[i]});
   }
   TT_ASSIGN_OR_RETURN(Dimensions target_contiguous_base_shape,
                       GetContiguousBaseShape(target_view_layout));
+  if (packing_factor > 1 &&
+      target_contiguous_base_shape.back() % packing_factor != 0) {
+    TT_ASSIGN_OR_RETURN(const int64_t total_elements,
+                        NumElements(target_contiguous_base_shape));
+    target_contiguous_base_shape = {total_elements};
+  }
   TT_ASSIGN_OR_RETURN(
-      DeviceBufferRef empty_contiguous_base,
-      CreateEmptyDeviceBufferRef(target_contiguous_base_shape,
-                                 contiguous_buffer.element_type()));
-  at::Tensor output_tensor = MakeTensor(std::move(empty_contiguous_base));
+      DeviceBufferRef output_base_buffer,
+      CreateEmptyDeviceBufferRef(target_contiguous_base_shape, element_type));
 
-  // Get the non-overlapping windows to write to the output tensor.
+  // Get the non-overlapping windows to write to the output buffer.
   // If the output tensor is non-overlapping, or only has simple broadcasts,
   // there will only be one window.
   TT_ASSIGN_OR_RETURN(
       std::vector<NonOverlappingWindow> non_overlapping_windows,
-      GetNonOverlappingWindows(contiguous_buffer, target_strides,
-                               target_storage_offset));
+      GetNonOverlappingWindows(std::move(contiguous_buffer), unpacked_strides,
+                               unpacked_storage_offset));
 
-  // Write the non-overlapping windows to the output tensor.
-  TT_RETURN_IF_ERROR(WriteWindowsToTensor(output_tensor, target_strides,
-                                          std::move(non_overlapping_windows)));
+  // Write the non-overlapping windows to the output base buffer.
+  TT_ASSIGN_OR_RETURN(
+      output_base_buffer,
+      WriteWindowsToBuffer(std::move(output_base_buffer), unpacked_strides,
+                           std::move(non_overlapping_windows)));
 
-  // Apply the target view to the output tensor.
-  output_tensor.unsafeGetTensorImpl()->set_sizes_and_strides(
-      contiguous_buffer.dimensions(), target_strides, target_storage_offset);
+  at::Tensor output_tensor =
+      MakeTensorWithLayout(std::move(output_base_buffer), packed_dims,
+                           target_strides, target_storage_offset);
   ABSL_VLOG(1) << "[ContiguousToView] Successfully created view of shape "
                << ToString(output_tensor.sizes()) << ", strides "
                << ToString(output_tensor.strides()) << ", at offset "

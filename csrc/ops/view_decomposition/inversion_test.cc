@@ -1712,5 +1712,31 @@ TEST(ComputeInverseViewOperation, InvertConjReal) {
   EXPECT_TRUE(inverse_view_operation.stages[0].inverse.empty());
 }
 
+TEST(ComputeInverseViewOperation,
+     PackedSubByteDoesNotFoldOddTrailingReshapeIntoFinalShape) {
+  // Equivalent to writing an unpacked FP4 view of shape {6, 1} (from (1, 3).t()
+  // or (1, 3).expand(4, 3).t() window) into a contiguous base of shape {6}.
+  // With preserve_base=false, folding Reshape({6} -> {6, 1}) into final_shape
+  // would yield an odd trailing dimension, violating the FP4 base invariant.
+  const Dimensions contiguous_base_shape = {6};
+  const StridedLayout view_layout = {
+      .strided_dims = {{.size = 6, .stride = 1}, {.size = 1, .stride = 6}},
+      .storage_offset = 0};
+
+  TT_ASSERT_OK_AND_ASSIGN(
+      auto inverse_view_operation,
+      ComputeInverseViewOperation(contiguous_base_shape,
+                                  mlir::ElementType::F4E2M1FN, view_layout,
+                                  mlir::ElementType::F4E2M1FN,
+                                  /*is_conj=*/false, /*preserve_base=*/false));
+  EXPECT_TRUE(inverse_view_operation.base_transform.empty());
+  EXPECT_EQ(inverse_view_operation.final_shape,
+            Shape({6}, mlir::ElementType::F4E2M1FN));
+  ASSERT_EQ(inverse_view_operation.stages.size(), 1);
+  EXPECT_EQ(inverse_view_operation.stages[0].inverse,
+            InverseViewSequence(
+                {ReshapePrimitive{.base_sizes = {6, 1}, .new_sizes = {6}}}));
+}
+
 }  // namespace
 }  // namespace torch_tpu

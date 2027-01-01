@@ -26,8 +26,8 @@ torch_tpu_cc_library(
     deps = [
         "//csrc/common:autograd_utils",
         "//csrc/common:cache_key",
-        "//csrc/common:dtype",
         "//csrc/common:error_utils",
+        "//csrc/common:layout_utils",
         "//csrc/eager:device_buffer",
         "//csrc/eager:op_dispatcher",
         "//csrc/ops:op_builder_utils",

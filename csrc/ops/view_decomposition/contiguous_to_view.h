@@ -18,6 +18,7 @@
 #define TORCH_TPU_CSRC_OPS_VIEW_DECOMPOSITION_CONTIGUOUS_TO_VIEW_H_
 
 #include <cstdint>
+#include <optional>
 
 #include "ATen/core/TensorBody.h"
 #include "absl/status/statusor.h"
@@ -56,9 +57,15 @@ namespace torch_tpu {
 // and just returns the contiguous buffer (wrapping it in an at::Tensor).
 // In the case where the target strides are non-overlapping (permitting simple
 // broadcasts), this will perform a single write operation (see inversion.cc).
+//
+// For packed sub-byte dtypes (e.g., `float4_e2m1fn_x2`), `contiguous_buffer`
+// holds unpacked elements, `target_strides` and `target_storage_offset` are in
+// PyTorch packed element units, and `packed_dim` must specify the dimension
+// along which elements are packed.
 absl::StatusOr<at::Tensor> ContiguousToView(
     DeviceBufferRef contiguous_buffer, absl::Span<const int64_t> target_strides,
-    int64_t target_storage_offset);
+    int64_t target_storage_offset,
+    std::optional<int64_t> packed_dim = std::nullopt);
 
 }  // namespace torch_tpu
 
