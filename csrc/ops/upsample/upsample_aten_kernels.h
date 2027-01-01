@@ -105,6 +105,17 @@ at::Tensor& AtenUpsampleNearestExact3dOut(const at::Tensor& self,
                                           std::optional<double> scale_d,
                                           at::Tensor& out);
 
+at::Tensor& AtenUpsampleTrilinear3dOut(
+    const at::Tensor& self, at::IntArrayRef output_size, bool align_corners,
+    std::optional<double> scales_d, std::optional<double> scales_h,
+    std::optional<double> scales_w, at::Tensor& out);
+
+at::Tensor& AtenUpsampleTrilinear3dBackwardGradInput(
+    const at::Tensor& grad_output, at::IntArrayRef output_size,
+    at::IntArrayRef input_size, bool align_corners,
+    std::optional<double> scales_d, std::optional<double> scales_h,
+    std::optional<double> scales_w, at::Tensor& grad_input);
+
 }  // namespace torch_tpu
 
 #endif  // TORCH_TPU_CSRC_OPS_UPSAMPLE_UPSAMPLE_ATEN_KERNELS_H_
