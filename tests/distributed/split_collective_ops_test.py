@@ -19,6 +19,7 @@ from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import torch
 from torch import distributed as dist
 from torch.distributed import _functional_collectives as funcol
@@ -790,6 +791,82 @@ def run_rank_variable_dead_collective_test():
   )
 
 
+def run_rank_variable_tpu_collective_test(name: str) -> None:
+  """Tests a TPU-only collective whose result only rank 0 reads."""
+  rank = dist.get_rank()
+  world_size = dist.get_world_size()
+  # Row i is the operand of rank i. Rank 0 doubles its row in `func`.
+  rows = torch.arange(1, world_size**2 + 1, dtype=torch.int32)
+  rows = rows.reshape(world_size, world_size)
+  x = rows[rank].tpu()
+  rows[0] *= 2
+
+  offsets = torch.arange(world_size, dtype=torch.int32).tpu()
+  sizes = torch.ones_like(offsets)
+  ragged_args = (
+      torch.zeros_like(x),
+      offsets,
+      sizes,
+      torch.full_like(offsets, rank),
+      sizes,
+      dist.group.WORLD.group_name,
+  )
+  collective, expected = {
+      "ragged_all_to_all": (
+          lambda x: torch.tpu.ops.ragged_all_to_all(x, *ragged_args),
+          rows[:, 0],
+      ),
+      "all_gather": (
+          lambda x: torch.tpu.ops.all_gather_dim(x, 0),
+          rows.flatten(),
+      ),
+      "reduce_scatter": (
+          lambda x: torch.tpu.ops.reduce_scatter_dim(x, 0),
+          rows.sum(dim=0, dtype=torch.int32)[:1],
+      ),
+  }[name]
+
+  def func(x):
+    if rank == 0:
+      return collective(x * 2) + 1
+    collective(x)
+    return x
+
+  actual, children = _compile_and_get_split_children(func, x)
+
+  # Every rank runs the collective, and in a program of its own: on rank 0
+  # between the multiplication and the addition.
+  assert len(children) == (
+      3 if rank == 0 else 1
+  ), f"Got {len(children)} programs on rank {rank}"
+  assert name in children[len(children) // 2].submod.mlir_text
+  utils.assert_close(actual.cpu(), expected + 1 if rank == 0 else rows[rank])
+
+
+def run_unread_tpu_collectives_training_test() -> None:
+  """Tests that unread TPU-only collectives run in the forward graph only."""
+
+  def func(x):
+    torch.tpu.ops.all_gather_dim(x, 0)
+    torch.tpu.ops.all_gather_dim(x, 0)
+    return x * x
+
+  compiled = torch.compile(func, backend="tpu", options={"serializable": False})
+  x = torch.ones(2, device="tpu", requires_grad=True)
+
+  with _record_split_submodule_ops() as split_graphs:
+    compiled(x).sum().backward()
+
+  utils.assert_close(x.grad.cpu(), torch.full((2,), 2.0))
+  forward, backward = split_graphs
+  collective = ["tpu._all_gather_dim.default"]
+  # PyTorch merges equal calls in training graphs before 2.14.
+  merges_calls = utils.parse_version(torch.__version__) < (2, 14, 0)
+  assert forward.count(collective) == (1 if merges_calls else 2), forward
+  # The backward has `x` as an input, so it could run the collectives again.
+  assert collective not in backward, backward
+
+
 class _DummyCompiledExecutable(CompiledArtifact):
 
   def __init__(self, gm):
@@ -873,6 +950,16 @@ class SplitCollectiveOpsTest(continuous_test_utils.TpuMultiProcContinuousTest):
 
   def test_rank_variable_dead_collective(self):
     run_rank_variable_dead_collective_test()
+
+  @parameterized.named_parameters(
+      (name, name)
+      for name in ("ragged_all_to_all", "all_gather", "reduce_scatter")
+  )
+  def test_rank_variable_tpu_collective(self, name: str):
+    run_rank_variable_tpu_collective_test(name)
+
+  def test_unread_tpu_collectives_training(self):
+    run_unread_tpu_collectives_training_test()
 
 
 if __name__ == "__main__":

@@ -249,6 +249,9 @@ void ProcessDeferredOpEvent(
       // The first time a constant tensor is read by a later op, we insert
       // it into the execution order, but not as an output as we don't want to
       // materialize it unless the user explicitly asks for it.
+      // TODO(salkan): Run the constants of a distributed op in an earlier
+      // program. If only some ranks pass one, their programs differ. Measure
+      // the cost of the extra program first.
       ABSL_VLOG(3) << "[ProcessDeferredOpEvent] Constant buffer "
                    << input_device_buffer_list << " is read by "
                    << device_buffer_list.get() << "("
@@ -457,7 +460,14 @@ void ApplyCorePinning(
   for (auto& traversal : traversals) {
     if (traversal->execution_order().size() == 1) {
       auto deferred_op = traversal->execution_order()[0]->deferred_op();
-      if (deferred_op != nullptr && IsDistributedOp(deferred_op->op_name())) {
+      // `torch.tpu.ops.ragged_all_to_all` stays unpinned: XLA reshapes its 1D
+      // and 2D inputs, and some 8-bit and 16-bit reshapes do not compile for
+      // the SparseCore.
+      // TODO(salkan): Leave an uneven `dist.all_to_all` or
+      // `dist.all_to_all_single` unpinned too. They build the same XLA op.
+      if (deferred_op != nullptr && IsDistributedOp(deferred_op->op_name()) &&
+          deferred_op->op_name() != OpName::kRaggedAllToAll &&
+          deferred_op->op_name() != OpName::kRaggedAllToAllOut) {
         traversal->SetCorePinningMode(CorePinningMode::kSparseCore);
       }
     }

@@ -135,6 +135,7 @@ static absl::StatusOr<DeviceBufferRef> RaggedAllToAllCommon(
       {.out_dtype = out_dtype,
        .out_dims = CopyIntVector(output.sizes()),
        .op_param_cache_keys = std::move(param_keys),
+       .split_mode = GetCollectiveSplitMode(),
        .device_assignment = pg->device_assignment()});
 }
 
@@ -218,7 +219,7 @@ at::Tensor& AtenRaggedAllToAllOut(
     const at::Tensor& input_offsets, const at::Tensor& send_sizes,
     const at::Tensor& output_offsets, const at::Tensor& recv_sizes,
     std::string_view process_group_name, at::Tensor& out) {
-  TT_KERNEL(OpName::kRaggedAllToAll, param_keys,
+  TT_KERNEL(OpName::kRaggedAllToAllOut, param_keys,
             (operand, output, input_offsets, send_sizes, output_offsets,
              recv_sizes, process_group_name, out),
             {

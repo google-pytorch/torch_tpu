@@ -39,6 +39,7 @@ COLLECTIVE_OPS = (
 # torch.ops.tpu attributes at import time.
 _TPU_COLLECTIVE_NAMES = frozenset({
     "tpu::_all_gather_dim",
+    "tpu::_ragged_all_to_all",
     "tpu::_reduce_scatter_dim",
 })
 
@@ -51,3 +52,19 @@ def is_collective_op(op: object) -> bool:
   default = getattr(op, "default", None)
   schema = getattr(default, "_schema", None)
   return schema is not None and schema.name in _TPU_COLLECTIVE_NAMES
+
+
+def keep_unread_tpu_collectives() -> None:
+  """Keeps PyTorch from removing TPU collectives whose result is not read.
+
+  The other ranks run the collective and need this rank to join. PyTorch marks
+  the `wait_tensor` of its own collectives as side-effecting for this. The
+  TPU-only collectives have no `wait_tensor`, so the ops themselves are marked.
+  From PyTorch 2.14 on, this also keeps PyTorch from merging equal calls. Call
+  this after TorchTPU's C++ schemas are registered.
+  """
+  for name in _TPU_COLLECTIVE_NAMES:
+    op = getattr(torch.ops.tpu, name.removeprefix("tpu::"))
+    # `torch.library._register_effectful_op` would wrap the op in another call,
+    # which `is_collective_op` does not recognize.
+    torch.fx.node.has_side_effect(op.default)

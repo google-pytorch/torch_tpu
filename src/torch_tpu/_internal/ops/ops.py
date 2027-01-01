@@ -342,6 +342,10 @@ def ragged_all_to_all(
   at row `output_offsets[j]` (as seen by the sender). `recv_sizes[j]` is the
   number of rows that this rank receives from rank `j`.
 
+  The shape of `operand` must be the same on every rank, and so must the shape
+  of `output`. Pad them if needed. Otherwise, rows can be written to the wrong
+  place without an error.
+
   This op is differentiable with respect to `operand` when `out` is not given.
 
   Args:

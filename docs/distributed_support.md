@@ -85,9 +85,9 @@ Handshake decides for any other `torch.compile` graphs.
 <!-- mdformat on -->
 
 Inside a fused program (`@torch.tpu.distributed.spmd_safe` in `DEFER_AND_FUSE`
-mode, or `torch.compile`), XLA eliminates any collective whose output is never
-read on every rank, such as an in-place collective immediately overwritten by
-`zero_()`. That collective does not communicate and its `Work` completes without
+mode, or `torch.compile`), XLA can eliminate a collective whose output no rank
+reads, such as an in-place collective immediately overwritten by `zero_()`. An
+eliminated collective does not communicate and its `Work` completes without
 waiting for peer ranks, so do not use an unread collective to synchronize ranks.
 
 #### Using `@torch.tpu.distributed.spmd_safe`
