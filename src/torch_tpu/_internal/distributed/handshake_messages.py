@@ -14,17 +14,21 @@
 
 """Messages of the distributed handshake protocol.
 
-Ranks send a `CollectiveHandshakeRequest` per compiled graph with collectives
-and receive a `CollectiveHandshakeResponse`.
+Ranks send an `InitHandshakeRequest` at startup and a
+`CollectiveHandshakeRequest`
+for each compiled graph with collectives.
 """
 
 from collections.abc import ItemsView, Iterator, KeysView, Mapping, Sequence, ValuesView
 import dataclasses
+import enum
 import functools
 import json
+import struct
 from typing import Any, ClassVar
 
 from torch_tpu._internal import env
+from torch_tpu._internal import errors as tt_errors
 from torch_tpu._internal.distributed import process_group_utils
 
 ProcessGroupId = process_group_utils.ProcessGroupId
@@ -335,6 +339,27 @@ class RankCollectiveCounts:
     return self._pg_to_count[key].collective_count_after
 
 
+class HandshakeMessageType(enum.IntEnum):
+  """Identifies the message type on the wire."""
+
+  INIT = 0
+  COLLECTIVE = 1
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class InitHandshakeRequest:
+  """Announces that a rank connected to the handshake server."""
+
+  _WIRE_BYTES: ClassVar[bytes] = bytes([HandshakeMessageType.INIT])
+
+  def to_bytes(self) -> bytes:
+    """Encodes the startup request as a single binary type byte."""
+    return self._WIRE_BYTES
+
+
+_INIT_REQUEST = InitHandshakeRequest()
+
+
 class CollectiveHandshakeRequest:
   """Request payload for collective handshake consensus.
 
@@ -345,6 +370,14 @@ class CollectiveHandshakeRequest:
     rank: The rank sending this handshake request. Has to be a member of
       participating_ranks.
   """
+
+  # Binary wire layout:
+  #   header:   [type: u8=1][rank: u32][fp_len: u32][num_pgs: u32]
+  #   fp_bytes: UTF-8 executable_unique_identifier
+  #   entries:  num_pgs entries of
+  #             [pg_len: u32][before: u64][in_graph: u64][ProcessGroupId bytes]
+  _HEADER_STRUCT: ClassVar[struct.Struct] = struct.Struct("!BIII")
+  _PG_ENTRY_HEADER: ClassVar[struct.Struct] = struct.Struct("!IQQ")
 
   def __init__(
       self,
@@ -365,8 +398,6 @@ class CollectiveHandshakeRequest:
       ValueError: If `rank` is negative or, when debug checks are enabled, if
         `participating_ranks` is empty or does not contain `rank`.
     """
-    # TODO(b/542976786): We currently Handshake only on global process
-    # groups.
     if rank < 0:
       raise ValueError(f"rank must be non-negative, got {rank}.")
 
@@ -409,7 +440,7 @@ class CollectiveHandshakeRequest:
     return sorted(set().union(*pgs))
 
   def to_bytes(self) -> bytes:
-    """Serializes CollectiveHandshakeRequest to JSON UTF-8 encoded bytes.
+    """Serializes CollectiveHandshakeRequest to compact binary bytes.
 
     `participating_ranks` is derived from the process groups and is not sent.
 
@@ -418,53 +449,98 @@ class CollectiveHandshakeRequest:
     TorchTPU versions.
 
     Returns:
-      JSON UTF-8 encoded bytes representing the request.
+      Binary bytes representing the request.
     """
-    return json.dumps({
-        "executable_unique_identifier": self.executable_unique_identifier,
-        "pg_collective_counts": [
-            [
-                pg.to_wire(),
-                count.collective_count_before,
-                count.num_collectives_in_graph,
-            ]
-            for pg, count in self.pg_collective_counts.items()
-        ],
-        "rank": self.rank,
-    }).encode("utf-8")
+    fp_bytes = self.executable_unique_identifier.encode("utf-8")
+    chunks = [
+        self._HEADER_STRUCT.pack(
+            HandshakeMessageType.COLLECTIVE,
+            self.rank,
+            len(fp_bytes),
+            len(self.pg_collective_counts),
+        ),
+        fp_bytes,
+    ]
+    for pg, count in self.pg_collective_counts.items():
+      pg_bytes = pg.to_bytes()
+      chunks.append(
+          self._PG_ENTRY_HEADER.pack(
+              len(pg_bytes),
+              count.collective_count_before,
+              count.num_collectives_in_graph,
+          )
+      )
+      chunks.append(pg_bytes)
+    return b"".join(chunks)
 
   @classmethod
-  def from_bytes(cls, data: bytes) -> "CollectiveHandshakeRequest":
-    """Deserializes CollectiveHandshakeRequest from JSON UTF-8 encoded bytes.
+  def _decode_head(cls, data: memoryview) -> tuple[int, int, int, memoryview]:
+    """Decodes the leading collective header and returns the remaining body."""
+    msg_type, rank, fp_len, num_pgs = cls._HEADER_STRUCT.unpack_from(data)
+    if msg_type != HandshakeMessageType.COLLECTIVE:
+      raise tt_errors.tt_error(
+          ValueError,
+          f"expected collective message type {HandshakeMessageType.COLLECTIVE},"
+          f" got {msg_type}",
+      )
+    return rank, fp_len, num_pgs, data[cls._HEADER_STRUCT.size :]
 
-    Args:
-      data: JSON UTF-8 encoded bytes representing a CollectiveHandshakeRequest.
+  @classmethod
+  def _decode_body(
+      cls, body: memoryview, rank: int, fp_len: int, num_pgs: int
+  ) -> "CollectiveHandshakeRequest":
+    """Decodes the fingerprint and process group entries from `body`."""
+    if len(body) < fp_len:
+      raise tt_errors.tt_error(
+          ValueError,
+          f"expected {fp_len} bytes for fingerprint, got {len(body)}",
+      )
+    fingerprint = bytes(body[:fp_len]).decode("utf-8")
+    remaining = body[fp_len:]
 
-    Returns:
-      A deserialized CollectiveHandshakeRequest instance.
+    pg_to_count: dict[ProcessGroupId, ProcessGroupCollectiveCount] = {}
+    for _ in range(num_pgs):
+      pg_len, before, num_in_graph = cls._PG_ENTRY_HEADER.unpack_from(remaining)
+      remaining = remaining[cls._PG_ENTRY_HEADER.size :]
+      if len(remaining) < pg_len:
+        raise tt_errors.tt_error(
+            ValueError,
+            f"expected {pg_len} bytes for process group, got {len(remaining)}",
+        )
+      pg = ProcessGroupId.from_bytes(remaining[:pg_len])
+      remaining = remaining[pg_len:]
+      pg_to_count[pg] = ProcessGroupCollectiveCount(
+          collective_count_before=before,
+          num_collectives_in_graph=num_in_graph,
+      )
 
-    Raises:
-      UnicodeDecodeError: If data is not valid UTF-8.
-      json.JSONDecodeError: If data is not valid JSON.
-      KeyError: If required fields are missing from the deserialized JSON
-        object.
-      ValueError: If deserialized values fail parameter validation in
-        __init__.
-    """
-    obj = json.loads(data.decode("utf-8"))
-    pg_to_count = {}
-    for wire_pg, before, num_in_graph in obj["pg_collective_counts"]:
-      pg_to_count[ProcessGroupId.from_wire(wire_pg)] = (
-          ProcessGroupCollectiveCount(
-              collective_count_before=before,
-              num_collectives_in_graph=num_in_graph,
-          )
+    if remaining:
+      raise tt_errors.tt_error(
+          ValueError,
+          f"expected no trailing payload bytes, got {len(remaining)}",
       )
     return cls(
         pg_collective_counts=RankCollectiveCounts(pg_to_count),
-        executable_unique_identifier=obj["executable_unique_identifier"],
-        rank=obj["rank"],
+        executable_unique_identifier=fingerprint,
+        rank=rank,
     )
+
+  @classmethod
+  def from_bytes(cls, data: bytes) -> "CollectiveHandshakeRequest":
+    """Builds a collective request from binary wire bytes."""
+    if not data:
+      raise tt_errors.tt_error(
+          ValueError,
+          f"expected collective message type {HandshakeMessageType.COLLECTIVE},"
+          " got None",
+      )
+    try:
+      rank, fp_len, num_pgs, body = cls._decode_head(memoryview(data))
+      return cls._decode_body(body, rank, fp_len, num_pgs)
+    except struct.error as e:
+      raise tt_errors.tt_error(
+          ValueError, f"truncated handshake payload: {e}"
+      ) from e
 
   def __repr__(self) -> str:
     return (
@@ -473,6 +549,29 @@ class CollectiveHandshakeRequest:
         f"executable_unique_identifier={self.executable_unique_identifier!r}, "
         f"rank={self.rank!r})"
     )
+
+
+HandshakeMessage = InitHandshakeRequest | CollectiveHandshakeRequest
+
+
+def decode_message(data: bytes) -> HandshakeMessage:
+  """Decodes a binary handshake message according to its leading type byte."""
+  if not data:
+    raise tt_errors.tt_error(
+        ValueError, "expected non-empty handshake message, got b''"
+    )
+  message_type = data[0]
+  if message_type == HandshakeMessageType.INIT:
+    if len(data) != 1:
+      raise tt_errors.tt_error(
+          ValueError, f"expected 1 byte for init message, got {len(data)}"
+      )
+    return _INIT_REQUEST
+  if message_type == HandshakeMessageType.COLLECTIVE:
+    return CollectiveHandshakeRequest.from_bytes(data)
+  raise tt_errors.tt_error(
+      ValueError, f"unknown HandshakeMessageType: {message_type}"
+  )
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

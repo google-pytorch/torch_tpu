@@ -413,30 +413,39 @@ class ProcessGroupIdTest(seed_test_utils.RepeatableTest):
       dict(testcase_name="same_span_irregular", ranks=[0, 2, 3, 6]),
       dict(testcase_name="irregular", ranks=[0, 2, 5]),
   )
-  def test_to_wire_and_from_wire(self, ranks: Sequence[int]) -> None:
+  def test_to_bytes_and_from_bytes(self, ranks: Sequence[int]) -> None:
     pg = ProcessGroupId(ranks)
-    self.assertEqual(ProcessGroupId.from_wire(pg.to_wire()), pg)
+    self.assertEqual(ProcessGroupId.from_bytes(pg.to_bytes()), pg)
 
-  def test_to_wire_range_is_constant_size(self) -> None:
+  def test_to_bytes_range_is_constant_size(self) -> None:
     self.assertEqual(
-        ProcessGroupId(range(4096)).to_wire(), {"range": [0, 4096, 1]}
+        len(ProcessGroupId(range(4096)).to_bytes()),
+        len(ProcessGroupId(range(4)).to_bytes()),
     )
     self.assertEqual(
-        ProcessGroupId(range(2, 4096, 8)).to_wire(), {"range": [2, 4091, 8]}
+        len(ProcessGroupId(range(2, 4096, 8)).to_bytes()),
+        len(ProcessGroupId(range(4)).to_bytes()),
     )
 
-  def test_to_wire_irregular_uses_ranks(self) -> None:
-    self.assertEqual(ProcessGroupId([0, 2, 5]).to_wire(), {"ranks": [0, 2, 5]})
+  def test_to_bytes_irregular_grows_with_ranks(self) -> None:
+    small = ProcessGroupId([0, 2, 5]).to_bytes()
+    large = ProcessGroupId([0, 2, 5, 9, 14]).to_bytes()
+    self.assertGreater(len(large), len(small))
+
+  def test_from_bytes_accepts_memoryview(self) -> None:
+    pg = ProcessGroupId([0, 2, 5])
+    encoded = pg.to_bytes()
+    self.assertEqual(ProcessGroupId.from_bytes(memoryview(encoded)), pg)
 
   @parameterized.named_parameters(
       dict(testcase_name="contiguous", ranks=range(16)),
       dict(testcase_name="arithmetic", ranks=range(1, 64, 4)),
       dict(testcase_name="irregular", ranks=[0, 2, 5]),
   )
-  def test_from_wire_shares_instances(self, ranks: Sequence[int]) -> None:
-    wire = ProcessGroupId(ranks).to_wire()
+  def test_from_bytes_shares_instances(self, ranks: Sequence[int]) -> None:
+    encoded = ProcessGroupId(ranks).to_bytes()
     self.assertIs(
-        ProcessGroupId.from_wire(wire), ProcessGroupId.from_wire(wire)
+        ProcessGroupId.from_bytes(encoded), ProcessGroupId.from_bytes(encoded)
     )
 
   @parameterized.named_parameters(
