@@ -218,25 +218,10 @@ class ActiveCaptureStorage {
         !HasActiveCaptureLocked()) {
       return internal::GetStorageSlot(storage);
     }
-    if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
-      DeviceBufferRef& slot = internal::GetStorageSlot(storage);
-      // Reject reads of capture-tracked tensors during FX sub-traces, while
-      // still allowing compile-mode placeholders (e.g. scan body operands)
-      // created before entering `kInternalCompileFxGraph`.
-      if (IsStorageTrackedLocked(storage) && !slot.is_placeholder()) {
-        return TensorAccessedByGraphCaptureError();
-      }
-      return slot;
-    }
-    TT_RETURN_IF_ERROR(
-        ValidateCaptureStreamForDevice(*state_, storage.device().index()));
-    TT_RET_CHECK(!c10::impl::cow::is_cow_data_ptr(storage.data_ptr()),
-                 error::kPythonNotImplementedError)
-        << "cannot read a copy-on-write tensor storage while capturing a "
-           "graph";
-    TT_RETURN_IF_ERROR(ValidateOwningStorageForCapture(storage));
+    TT_RETURN_IF_ERROR(ValidateStorageReadableLocked(storage));
     DeviceBufferRef& slot = internal::GetStorageSlot(storage);
-    if (!IsTrackedLocked(storage, slot)) {
+    if (GetEagerMode() != EagerMode::kInternalCompileFxGraph &&
+        !IsTrackedLocked(storage, slot)) {
       TT_ASSIGN_OR_RETURN(DeviceBufferRef placeholder,
                           CreateCaptureInputPlaceholderLocked(slot));
       TrackPreexistingLocked(storage, slot, placeholder);
@@ -258,19 +243,10 @@ class ActiveCaptureStorage {
     if (!HasActiveCaptureLocked()) {
       return std::move(buffer_ref);
     }
+    TT_RETURN_IF_ERROR(ValidateStorageWritableLocked(storage));
     if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
-      if (IsStorageTrackedLocked(storage)) {
-        return TensorAccessedByGraphCaptureError();
-      }
       return std::move(buffer_ref);
     }
-    TT_RETURN_IF_ERROR(
-        ValidateCaptureStreamForDevice(*state_, storage.device().index()));
-    TT_RET_CHECK(!c10::impl::cow::is_cow_data_ptr(storage.data_ptr()),
-                 error::kPythonNotImplementedError)
-        << "cannot write to a copy-on-write tensor storage while capturing a "
-           "graph";
-    TT_RETURN_IF_ERROR(ValidateOwningStorageForCapture(storage));
     DeviceBufferRef& slot = internal::GetStorageSlot(storage);
     if (!IsTrackedLocked(storage, slot)) {
       TrackPreexistingLocked(storage, slot, /*placeholder=*/std::nullopt);
@@ -278,6 +254,20 @@ class ActiveCaptureStorage {
     dropped_buffer.emplace(
         internal::ReplaceSlotBuffer(slot, std::move(buffer_ref)));
     return std::nullopt;
+  }
+
+  absl::Status ValidateStorageReadable(const c10::Storage& storage)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    return HasActiveCaptureLocked() ? ValidateStorageReadableLocked(storage)
+                                    : absl::OkStatus();
+  }
+
+  absl::Status ValidateStorageWritable(const c10::Storage& storage)
+      ABSL_LOCKS_EXCLUDED(mu_) {
+    absl::MutexLock lock(mu_);
+    return HasActiveCaptureLocked() ? ValidateStorageWritableLocked(storage)
+                                    : absl::OkStatus();
   }
 
   absl::Status ValidateMakeDataPtr(const c10::DeviceIndex device_idx)
@@ -423,6 +413,53 @@ class ActiveCaptureStorage {
                ? IsTrackedLocked(storage, *slot)
                : state_->created_impls.contains(storage.unsafeGetStorageImpl());
   }
+  // Runs the checks of a tracked read (see ReadStorageSlot) without installing
+  // a placeholder.
+  absl::Status ValidateStorageReadableLocked(const c10::Storage& storage) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+      // Reject reads of capture-tracked tensors during FX sub-traces, while
+      // still allowing compile-mode placeholders (e.g. scan body operands)
+      // created before entering `kInternalCompileFxGraph`.
+      if (IsStorageTrackedLocked(storage) &&
+          !internal::GetStorageSlot(storage).is_placeholder()) {
+        return TensorAccessedByGraphCaptureError();
+      }
+      return absl::OkStatus();
+    }
+    TT_RETURN_IF_ERROR(
+        ValidateCaptureStreamForDevice(*state_, storage.device().index()));
+    TT_RET_CHECK(!c10::impl::cow::is_cow_data_ptr(storage.data_ptr()),
+                 error::kPythonNotImplementedError)
+        << "cannot read a copy-on-write tensor storage while capturing a "
+           "graph";
+    TT_RETURN_IF_ERROR(ValidateOwningStorageForCapture(storage));
+    const DeviceBufferRef& slot = internal::GetStorageSlot(storage);
+    TT_RET_CHECK(IsTrackedLocked(storage, slot) ||
+                     !MayHaveDynamicShapeInDeferredGraph(slot),
+                 error::kPythonNotImplementedError)
+        << "cannot capture a graph over a tensor with a dynamic shape";
+    return absl::OkStatus();
+  }
+
+  // Runs the checks of a tracked write (see TryWriteDuringCapture) without
+  // modifying the storage.
+  absl::Status ValidateStorageWritableLocked(const c10::Storage& storage) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    if (GetEagerMode() == EagerMode::kInternalCompileFxGraph) {
+      return IsStorageTrackedLocked(storage)
+                 ? TensorAccessedByGraphCaptureError()
+                 : absl::OkStatus();
+    }
+    TT_RETURN_IF_ERROR(
+        ValidateCaptureStreamForDevice(*state_, storage.device().index()));
+    TT_RET_CHECK(!c10::impl::cow::is_cow_data_ptr(storage.data_ptr()),
+                 error::kPythonNotImplementedError)
+        << "cannot write to a copy-on-write tensor storage while capturing a "
+           "graph";
+    return ValidateOwningStorageForCapture(storage);
+  }
+
   absl::Status ValidateStorageResizableLocked(const c10::Storage& storage) const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     if (state_->created_impls.contains(storage.unsafeGetStorageImpl())) {
@@ -442,9 +479,6 @@ class ActiveCaptureStorage {
 
   absl::StatusOr<DeviceBufferRef> CreateCaptureInputPlaceholderLocked(
       const DeviceBufferRef& slot) const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    TT_RET_CHECK(!MayHaveDynamicShapeInDeferredGraph(slot),
-                 error::kPythonNotImplementedError)
-        << "cannot capture a graph over a tensor with a dynamic shape";
     // Placeholders represent fixed-shape storage slots at replay time.
     Shape placeholder_shape(CopyIntVector(slot.dimensions()),
                             slot.element_type());
@@ -711,6 +745,22 @@ absl::Status ValidateStorageResizableDuringGraphCapture(
     return absl::OkStatus();
   }
   return GetActiveCaptureStorage().ValidateStorageResizable(storage);
+}
+
+absl::Status ValidateStorageReadableDuringGraphCapture(
+    const c10::Storage& storage) {
+  if (ABSL_PREDICT_TRUE(!internal::IsGraphCaptureStorageTrackingActive())) {
+    return absl::OkStatus();
+  }
+  return GetActiveCaptureStorage().ValidateStorageReadable(storage);
+}
+
+absl::Status ValidateStorageWritableDuringGraphCapture(
+    const c10::Storage& storage) {
+  if (ABSL_PREDICT_TRUE(!internal::IsGraphCaptureStorageTrackingActive())) {
+    return absl::OkStatus();
+  }
+  return GetActiveCaptureStorage().ValidateStorageWritable(storage);
 }
 
 bool IsStorageTrackedByActiveGraphCapture(const c10::Storage& storage) {

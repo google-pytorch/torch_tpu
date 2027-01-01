@@ -18,6 +18,7 @@
 #define TORCH_TPU_CSRC_EAGER_DEVICE_BUFFER_UTILS_H_
 
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -100,6 +101,48 @@ absl::StatusOr<std::vector<DeviceBufferRef>> CreateDeferredDeviceBufferList(
 // Must be called once all the ops of the sequence have been created and their
 // results have been assigned to their destination tensors.
 absl::Status RunPostponedMaterialization();
+
+// Aborts postponed materialization when a dispatch with
+// `allow_materialization = false` fails before RunPostponedMaterialization().
+// In kDeferAndFuse, resumes repeated-ops graph breaks on the current stream
+// without triggering materialization, so the stream is not left permanently
+// suspended.
+void AbortPostponedMaterialization();
+
+// RAII guard for dispatches that postpone eager materialization
+// (`allow_materialization = false`). Call `Run()` once all outputs have been
+// assigned; if destroyed without calling `Run()` (e.g. on an error return),
+// calls `AbortPostponedMaterialization()` so repeated-ops graph breaks are not
+// left suspended.
+class ScopedPostponedMaterialization {
+ public:
+  explicit ScopedPostponedMaterialization(const bool active)
+      : active_(active) {}
+  ScopedPostponedMaterialization(const ScopedPostponedMaterialization&) =
+      delete;
+  ScopedPostponedMaterialization& operator=(
+      const ScopedPostponedMaterialization&) = delete;
+
+  ~ScopedPostponedMaterialization() {
+    if (active_) {
+      AbortPostponedMaterialization();
+    }
+  }
+
+  absl::Status Run() {
+    if (!std::exchange(active_, false)) {
+      return absl::OkStatus();
+    }
+    return RunPostponedMaterialization();
+  }
+
+ private:
+  bool active_;
+};
+
+// Returns an error if the strided view layout has overlapping memory locations,
+// which makes in-place writes undefined behavior.
+absl::Status ValidateNonOverlappingView(const TpuLayout& tpu_layout);
 
 // Computes the OpParamCacheKeys for CreateConstantDeviceBufferRefImpl.
 absl::StatusOr<OpParamCacheKeys> ComputeConstantDeviceBufferRefOpParamCacheKeys(
