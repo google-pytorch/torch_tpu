@@ -290,7 +290,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
     "nn/test_convolution": {
         "TestConvolutionNNDevice": [
             "test_Conv2d_depthwise_naive_groups",
-            "test_Conv2d_inconsistent_types_on_accelerator_without_cudnn",
             "test_Conv2d_size_1_kernel",
             "test_Conv3d_depthwise_naive_groups",
             "test_ConvTranspose2d_size_1_kernel",
@@ -302,7 +301,6 @@ TEST_EXCLUSIONS: Final[_TestExclusions] = {
             "test_conv2d_vs_scipy",
             # TODO(b/587476687): Re-enable once conv preserves channels_last_3d.
             "test_conv3d_ndhwc",
-            "test_conv3d_same_padding_backward",
             "test_conv3d_vs_scipy",
             "test_conv_backend",
             "test_conv_empty_channel",
