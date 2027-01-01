@@ -44,11 +44,13 @@ absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildDistributedAllGatherShlo(
   const auto input_element_type = input_type.getElementType();
   auto input_shape = input_type.getShape();
 
-  // XLA requires tensors for all_gather, so if inputs are scalars wrap them
-  // as single-element tensors. The dispatch code will insert a reshape
-  // from single-element tensors back to scalars if needed.
+  // XLA requires non-scalar tensors for all_gather, so wrap scalars as
+  // single-element tensors. `kList` reshapes each slice back to a scalar;
+  // `kConcat` leaves the gathered shape as `[group_size]`; `kStack` yields
+  // `[group_size, 1]` (callers like `_allgather_base` use `kConcat` instead).
+  const bool is_scalar = input_shape.empty();
   Dimensions scalar_dim_storage;
-  if (input_shape.empty()) {
+  if (is_scalar) {
     scalar_dim_storage = {1};
     input_shape = llvm::ArrayRef<int64_t>(scalar_dim_storage);
     input = mlir::stablehlo::Reshape(input, input_shape);
@@ -106,8 +108,10 @@ absl::StatusOr<mlir::SmallVector<mlir::MlirOp>> BuildDistributedAllGatherShlo(
       for (int i = 0; i < group_size; ++i) {
         start_indices[0] = i * dim0_size;
         limit_indices[0] = (i + 1) * dim0_size;
-        results.push_back(mlir::stablehlo::Slice(
-            gather_output, start_indices, limit_indices, stride_indices));
+        mlir::MlirOp slice = mlir::stablehlo::Slice(
+            gather_output, start_indices, limit_indices, stride_indices);
+        results.push_back(is_scalar ? mlir::stablehlo::Reshape(slice, {})
+                                    : slice);
       }
       return results;
     }
