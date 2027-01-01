@@ -471,9 +471,11 @@ c10::intrusive_ptr<c10d::Work> MakeCollectiveWork(
   TT_ASSIGN_OR_THROW(const std::vector<DeviceBufferRef> buffers,
                      GetBaseBuffers(result_tensors));
   const DeviceStreamId stream = GetCurrentDeviceStreamId();
-  if (!IsDeferNeverMode(eager_mode)) {
+  if (!IsDeferNeverMode(eager_mode) || IsGraphCaptureActive()) {
     // A deferred collective starts like any deferred op: at the next flush of
-    // its stream, or when its Work needs its completion.
+    // its stream, or when its Work needs its completion. During graph capture,
+    // keep collectives deferred in all eager modes to avoid invalidating the
+    // active capture.
     return c10::make_intrusive<TpuWork>(std::move(result_tensors), rank,
                                         op_type, stream, std::nullopt, buffers);
   }

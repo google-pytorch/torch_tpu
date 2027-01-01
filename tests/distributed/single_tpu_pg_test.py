@@ -18,8 +18,10 @@ import datetime
 
 from absl import logging
 from absl.testing import absltest
+from absl.testing import parameterized
 import portpicker
 import torch
+import torch_tpu  # noqa: F401  # pylint: disable=unused-import
 from torch_tpu._internal.distributed import tpu_distributed
 from tests import seed_test_utils
 
@@ -89,6 +91,45 @@ class SingleTpuPGTest(seed_test_utils.MultiProcessRepeatableTest):
     coords = tpu_distributed.local_device_coords()
     logging.info("local_device_coords: %s", coords)
     self.assertIsInstance(coords, list)
+
+  @absltest.skipIf(
+      not hasattr(torch.accelerator, "Graph"),
+      "torch.accelerator.Graph requires PyTorch >= 2.12.",
+  )
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="defer_never",
+          eager_mode=torch.tpu.EagerMode.DEFER_NEVER,
+      ),
+      dict(
+          testcase_name="defer_never_and_launch_blocking",
+          eager_mode=torch.tpu.EagerMode.DEFER_NEVER_AND_LAUNCH_BLOCKING,
+      ),
+  )
+  def test_async_collective_graph_capture_under_defer_never(self, eager_mode):
+    """Tests async collective capture/replay under DEFER_NEVER eager modes."""
+    torch.distributed.init_process_group(
+        backend="tpu_dist",
+        init_method=f"tcp://localhost:{portpicker.pick_unused_port()}",
+        rank=0,
+        world_size=1,
+    )
+    x = torch.ones(4, dtype=torch.float32, device="tpu")
+    stream = torch.tpu.Stream()
+    g = torch.accelerator.Graph()
+    with torch.tpu.set_eager_mode(eager_mode):
+      with torch.tpu.stream(stream):
+        with g:
+          x.add_(1.0)
+          work = torch.distributed.all_reduce(
+              x, op=torch.distributed.ReduceOp.SUM, async_op=True
+          )
+          work.wait()
+        self.assertEqual(x.cpu().tolist(), [1.0, 1.0, 1.0, 1.0])
+        g.replay()
+        self.assertEqual(x.cpu().tolist(), [2.0, 2.0, 2.0, 2.0])
+        g.replay()
+        self.assertEqual(x.cpu().tolist(), [3.0, 3.0, 3.0, 3.0])
 
 
 if __name__ == "__main__":
