@@ -2120,6 +2120,7 @@ torch_tpu_cc_test(
     ),
     deps = [
         ":cache_key",
+        ":compilation",
         ":compilation_cache_utils",
         ":compilation_spec",
         ":env_vars",
@@ -2129,6 +2130,7 @@ torch_tpu_cc_test(
         "//csrc/pjrt:pjrt_state",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/log:absl_log",
+        "@com_google_absl//absl/random",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
