@@ -262,31 +262,52 @@ absl::StatusOr<MlirOpResults<3>> BuildBatchNormBackwardInference(
   return {{grad_input, grad_weight, grad_bias}};
 }
 
-// Normalizes `input` with its batch statistics. Returns the output in input
-// precision, and the batch mean and biased batch variance in `acc_dtype`.
-MlirOpResults<3> BuildBatchNormTrainingWithVariance(
-    mlir::MlirOp input, mlir::MlirOp weight, mlir::MlirOp bias, double eps,
-    mlir::ElementType acc_dtype) {
+// Normalizes `input` with its batch statistics using centered two-pass variance
+// E[(X - E[X])^2] to avoid E[X^2] - E[X]^2 cancellation in floating point.
+// Returns the output in input precision, and the batch mean and biased batch
+// variance in `acc_dtype`.
+absl::StatusOr<MlirOpResults<3>> BuildBatchNormTrainingWithVariance(
+    mlir::MlirOp input, mlir::MlirOp weight, mlir::MlirOp bias,
+    const double eps, const mlir::ElementType acc_dtype) {
+  const mlir::RankedTensorType input_type = GetTensorTypeOrDie(input);
   const mlir::ElementType input_dtype = GetElementTypeOrDie(input);
+  const Dimensions reduce_dims =
+      GetBatchDimensions(input_type.getRank(), kTorchFeaturesDimensionIndex);
 
   // Promotion to accumulation precision.
   input = mlir::stablehlo::ConvertElementType(input, acc_dtype);
   weight = mlir::stablehlo::ConvertElementType(weight, acc_dtype);
   bias = mlir::stablehlo::ConvertElementType(bias, acc_dtype);
 
-  auto outputs = mlir::stablehlo::BatchNormTraining(
-      input, weight, bias, llvm::APFloat(static_cast<float>(eps)),
-      kTorchFeaturesDimensionIndex);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp sum, BuildSumShlo(input, reduce_dims));
+  const mlir::Type stats_elem_type = GetTensorTypeOrDie(sum).getElementType();
+  mlir::MlirOp n = GetNumElements(input, stats_elem_type, reduce_dims);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp n_bcast, BroadcastIfNeeded(n, sum));
+  mlir::MlirOp output_mean = mlir::stablehlo::Div(sum, n_bcast);
 
-  // Output tensor needs to be in input precision.
-  auto output_tensor =
-      mlir::stablehlo::ConvertElementType(outputs[0], input_dtype);
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp mean_bcast,
+      BroadcastIfNeeded(output_mean, input, {kTorchFeaturesDimensionIndex}));
+  mlir::MlirOp centered = mlir::stablehlo::Subtract(input, mean_bcast);
+  mlir::MlirOp centered_sq = mlir::stablehlo::Mul(centered, centered);
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp sq_diff_sum,
+                      BuildSumShlo(centered_sq, reduce_dims));
+  mlir::MlirOp output_variance = mlir::stablehlo::Div(sq_diff_sum, n_bcast);
 
-  // Stats outputs need to be in acc_dtype (F32) for PyTorch compatibility.
-  auto output_mean = mlir::stablehlo::ConvertElementType(outputs[1], acc_dtype);
-  auto output_variance =
-      mlir::stablehlo::ConvertElementType(outputs[2], acc_dtype);
-  return {output_tensor, output_mean, output_variance};
+  mlir::MlirOp inv_std = ComputeInvStd(output_variance, eps);
+  mlir::MlirOp scale = mlir::stablehlo::Mul(weight, inv_std);
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp scale_bcast,
+      BroadcastIfNeeded(scale, input, {kTorchFeaturesDimensionIndex}));
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp bias_bcast,
+      BroadcastIfNeeded(bias, input, {kTorchFeaturesDimensionIndex}));
+  mlir::MlirOp scaled = mlir::stablehlo::Mul(centered, scale_bcast);
+  mlir::MlirOp normalized = mlir::stablehlo::Add(scaled, bias_bcast);
+  mlir::MlirOp output_tensor =
+      mlir::stablehlo::ConvertElementType(normalized, input_dtype);
+
+  return MlirOpResults<3>{output_tensor, output_mean, output_variance};
 }
 
 // Returns (1 - momentum) * running_stat + momentum * batch_stat, computed in
@@ -443,8 +464,9 @@ absl::StatusOr<MlirOpResults<3>> BuildBatchNorm(
                : MakeConstant(builder, 0.0, input_dtype, {num_features});
 
   if (training) {
-    auto [output_tensor, output_mean, output_variance] =
-        BuildBatchNormTrainingWithVariance(input, weight, bias, eps, acc_dtype);
+    TT_ASSIGN_OR_RETURN((auto [output_tensor, output_mean, output_variance]),
+                        BuildBatchNormTrainingWithVariance(input, weight, bias,
+                                                           eps, acc_dtype));
     auto output_inverted_variance = ComputeInvStd(output_variance, eps);
     return {{output_tensor, output_mean, output_inverted_variance}};
 
@@ -498,8 +520,9 @@ absl::StatusOr<MlirOpResults<5>> BuildBatchNormTrainingAndUpdateStats(
       bias_opt ? *bias_opt
                : MakeConstant(builder, 0.0, input_dtype, {num_features});
 
-  auto [output_tensor, output_mean, output_variance] =
-      BuildBatchNormTrainingWithVariance(input, weight, bias, eps, acc_dtype);
+  TT_ASSIGN_OR_RETURN(
+      (auto [output_tensor, output_mean, output_variance]),
+      BuildBatchNormTrainingWithVariance(input, weight, bias, eps, acc_dtype));
   auto output_inverted_variance = ComputeInvStd(output_variance, eps);
 
   // Like PyTorch, update running_var with the unbiased batch variance,
