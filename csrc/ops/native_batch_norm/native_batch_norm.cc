@@ -289,6 +289,17 @@ absl::StatusOr<MlirOpResults<3>> BuildBatchNormTrainingWithVariance(
       mlir::MlirOp mean_bcast,
       BroadcastIfNeeded(output_mean, input, {kTorchFeaturesDimensionIndex}));
   mlir::MlirOp centered = mlir::stablehlo::Subtract(input, mean_bcast);
+
+  // Correct the rounding error of the first mean, which depends on the order
+  // in which the reduction adds the elements.
+  TT_ASSIGN_OR_RETURN(mlir::MlirOp residual_sum,
+                      BuildSumShlo(centered, reduce_dims));
+  mlir::MlirOp correction = mlir::stablehlo::Div(residual_sum, n_bcast);
+  TT_ASSIGN_OR_RETURN(
+      mlir::MlirOp correction_bcast,
+      BroadcastIfNeeded(correction, input, {kTorchFeaturesDimensionIndex}));
+  output_mean = mlir::stablehlo::Add(output_mean, correction);
+  centered = mlir::stablehlo::Subtract(centered, correction_bcast);
   mlir::MlirOp centered_sq = mlir::stablehlo::Mul(centered, centered);
   TT_ASSIGN_OR_RETURN(mlir::MlirOp sq_diff_sum,
                       BuildSumShlo(centered_sq, reduce_dims));
