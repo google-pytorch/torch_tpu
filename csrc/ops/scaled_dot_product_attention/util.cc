@@ -149,11 +149,14 @@ kiln::Tile ApplyStructuredMask(kiln::Tile s, kiln::Scalar row_block,
                                kiln::Scalar col_block,
                                const FlashAttnConfig& config, const Tiling& t,
                                int64_t row_offset, int64_t col_offset,
-                               QueryTailMasking query_tail_masking) {
+                               QueryTailMasking query_tail_masking,
+                               const CausalMasking causal_masking) {
+  const bool causal =
+      config.is_causal && causal_masking == CausalMasking::kMask;
   const bool ragged_q = query_tail_masking == QueryTailMasking::kMask &&
                         config.q_sequence_length % t.qt != 0;
   const bool ragged_kv = config.kv_sequence_length % t.kt != 0;
-  if (!config.is_causal && !ragged_q && !ragged_kv) {
+  if (!causal && !ragged_q && !ragged_kv) {
     return s;
   }
 
@@ -174,7 +177,7 @@ kiln::Tile ApplyStructuredMask(kiln::Tile s, kiln::Scalar row_block,
   auto also = [&](kiln::Tile m) {  // REF_CAPTURE_OK=called locally
     valid = valid ? (*valid & m) : m;
   };
-  if (config.is_causal) {
+  if (causal) {
     also(row >= col);
   }
   if (ragged_q) {
@@ -189,16 +192,20 @@ kiln::Tile ApplyStructuredMask(kiln::Tile s, kiln::Scalar row_block,
 kiln::Tile ComputeLogits(kiln::Tile q, kiln::Tile k,
                          std::optional<kiln::VmemRef> bias_ref,
                          kiln::Scalar row_block, kiln::Scalar col_block,
-                         const FlashAttnConfig& config, const Tiling& tiling) {
+                         const FlashAttnConfig& config, const Tiling& tiling,
+                         const int64_t row_offset, const int64_t col_offset,
+                         const CausalMasking causal_masking) {
   kiln::Tile s =
       kiln::Dot(q, k, {.transpose_rhs = true, .precision = config.precision}) *
       (config.scale * kLog2e);
   if (bias_ref) {
-    kiln::Tile bias = LoadBias(*bias_ref, config, /*row_offset=*/0, tiling.qt,
-                               /*col_offset=*/0, tiling.kt);
+    const kiln::Tile bias = LoadBias(*bias_ref, config, row_offset, q.dims()[0],
+                                     col_offset, k.dims()[0]);
     s += bias * kLog2e;
   }
-  return ApplyStructuredMask(s, row_block, col_block, config, tiling);
+  return ApplyStructuredMask(s, row_block, col_block, config, tiling,
+                             row_offset, col_offset, QueryTailMasking::kMask,
+                             causal_masking);
 }
 
 kiln::Tile DropoutKeepMask(const FlashAttnConfig& config, const Tiling& tiling,
@@ -206,9 +213,7 @@ kiln::Tile DropoutKeepMask(const FlashAttnConfig& config, const Tiling& tiling,
                            kiln::Scalar row_block, kiln::Scalar col_block,
                            kiln::SmemRef seed_ref, int64_t row_offset,
                            int64_t col_offset, int64_t rows, int64_t cols) {
-  const int64_t mask_rows = rows > 0 ? rows : tiling.qt;
-  const int64_t mask_cols = cols > 0 ? cols : tiling.kt;
-  const kiln::Shape i32_shape = kiln::i32(mask_rows, mask_cols);
+  const kiln::Shape i32_shape = kiln::i32(rows, cols);
 
   // 1. The Philox {seed_lo, seed_hi, offset_lo, offset_hi} words.
   kiln::Scalar seed_lo = kiln::Load(seed_ref(0));

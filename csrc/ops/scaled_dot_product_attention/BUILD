@@ -180,6 +180,7 @@ torch_tpu_cc_library(
         ":util",
         "//csrc/common:error_utils",
         "//csrc/internal/mosaic/kiln",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/log:absl_log",
         "@com_google_absl//absl/status:statusor",
     ],
