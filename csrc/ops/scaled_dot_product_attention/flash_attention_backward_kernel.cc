@@ -95,8 +95,7 @@ void EmitDkvStep(const FlashAttnConfig& config, const Tiling& tiling,
                  std::optional<kiln::SmemRef> seed_ref, kiln::VmemRef q_ref,
                  kiln::VmemRef k_ref, kiln::VmemRef v_ref, kiln::VmemRef do_ref,
                  kiln::VmemRef lse_ref, kiln::VmemRef di_ref,
-                 std::optional<kiln::VmemRef> bias_ref, kiln::VmemRef dk_ref,
-                 kiln::VmemRef dv_ref, kiln::VmemRef dk_acc,
+                 std::optional<kiln::VmemRef> bias_ref, kiln::VmemRef dk_acc,
                  kiln::VmemRef dv_acc, int64_t head_group, kiln::Scalar qi,
                  kiln::Scalar ki) {
   kiln::DType dt = config.element_type;
@@ -121,12 +120,8 @@ void EmitDkvStep(const FlashAttnConfig& config, const Tiling& tiling,
   kiln::Tile dk_step =
       kiln::Dot(g.ds, q, {.transpose_lhs = true, .precision = precision}) *
       config.scale;
-  kiln::Tile dk = kiln::Load(dk_acc) + dk_step;
-  kiln::Store(dk_acc, dk);
-  kiln::Tile dv = kiln::Load(dv_acc) + dv_step;
-  kiln::Store(dv_acc, dv);
-  kiln::Store(dk_ref(0, 0), dk);
-  kiln::Store(dv_ref(0, 0), dv);
+  kiln::Store(dk_acc, kiln::Load(dk_acc) + dk_step);
+  kiln::Store(dv_acc, kiln::Load(dv_acc) + dv_step);
 }
 
 void EmitDqStep(const FlashAttnConfig& config, const Tiling& tiling,
@@ -246,14 +241,23 @@ absl::StatusOr<kiln::Kernel> CreateBackwardDkvKernel(
                        [&] {  // REF_CAPTURE_OK=called synchronously
                          EmitDkvStep(config, tiling, seed_ref, q_ref, k_ref,
                                      v_ref, do_ref, lse_ref, di_ref, bias_ref,
-                                     dk_ref, dv_ref, dk_acc, dv_acc, head_group,
-                                     qi, ki);
+                                     dk_acc, dv_acc, head_group, qi, ki);
                        });
             } else {
               EmitDkvStep(config, tiling, seed_ref, q_ref, k_ref, v_ref, do_ref,
-                          lse_ref, di_ref, bias_ref, dk_ref, dv_ref, dk_acc,
-                          dv_acc, head_group, qi, ki);
+                          lse_ref, di_ref, bias_ref, dk_acc, dv_acc, head_group,
+                          qi, ki);
             }
+
+            // Store at the last reduction step, outside the causal guard: with
+            // kv_len > q_len, KV blocks above the diagonal of every q block
+            // are never visited but must still write zero gradients.
+            kiln::If(
+                (qi == num_q_blocks - 1) & (head_in_group == head_group - 1),
+                [&] {  // REF_CAPTURE_OK=called synchronously
+                  kiln::Store(dk_ref(0, 0), kiln::Load(dk_acc));
+                  kiln::Store(dv_ref(0, 0), kiln::Load(dv_acc));
+                });
           }));
 
   ABSL_VLOG(1) << "Backward dKV kernel:\n" << kiln::ToString(kernel);
