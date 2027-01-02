@@ -31681,6 +31681,41 @@ Please use clone() or contiguous() to copy the tensor before writing""",
       ):
         fn()
 
+  def test_kaiser_window_errors(self):
+    with self.subTest("negative_window_length"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""kaiser_window(): expected window_length to be >= 0, got -1""",
+          gpu="""kaiser_window requires non-negative window_length, got window_length=-1""",
+      ):
+        torch.kaiser_window(-1, device=et.device())
+
+    with self.subTest("non_floating_dtype"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""kaiser_window(): expected floating point or complex dtype, got int64""",
+          gpu=re.compile(
+              r"""kaiser_window expects floating point dtypes, got: TensorOptions\(dtype=long( int)?, device=cuda, layout=Strided \(default\), requires_grad=false \(default\), pinned_memory=false, memory_format=\(nullopt\)\)"""
+          ),
+      ):
+        torch.kaiser_window(5, dtype=torch.int64, device=et.device())
+
+    with self.subTest("pin_memory"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""kaiser_window(): only dense CPU tensors can be pinned""",
+          gpu="""Only dense CPU tensors can be pinned""",
+      ):
+        torch.kaiser_window(5, device=et.device(), pin_memory=True)
+
+    with self.subTest("complex_dtype"):
+      with et.assert_raises_message(
+          RuntimeError,
+          tpu="""kaiser_window(): not implemented for complex64""",
+          gpu=""""kaiser_window_cuda" not implemented for 'ComplexFloat'""",
+      ):
+        torch.kaiser_window(5, dtype=torch.complex64, device=et.device())
+
   def test_linear_errors(self):
     with self.subTest("0d_input"):
       inp = torch.tensor(1.0, dtype=torch.float32, device=et.device())

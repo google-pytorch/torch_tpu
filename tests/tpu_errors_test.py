@@ -697,12 +697,28 @@ Please use clone() or contiguous() to copy the tensor before writing""",
         ("new_zeros", lambda: t.new_zeros((2, 3), dtype=torch.complex32)),
         ("new_ones", lambda: t.new_ones((2, 3), dtype=torch.complex32)),
         ("new_full", lambda: t.new_full((2, 3), 1.0, dtype=torch.complex32)),
+        (
+            "kaiser_window",
+            lambda: torch.kaiser_window(
+                1, dtype=torch.complex32, device=et.device()
+            ),
+        ),
     ):
       with et.assert_raises_message(
           NotImplementedError,
           tpu=f"""{op_name}(): TorchTPU does not yet support dtype complex32""",
       ):
         fn()
+
+  @et.why_tpu_only(
+      "Low-precision float4_e2m1fn_x2 is rejected before shortcut."
+  )
+  def test_kaiser_window_float4_unsupported(self):
+    with et.assert_raises_message(
+        NotImplementedError,
+        tpu="""kaiser_window(): not implemented for float4_e2m1fn_x2""",
+    ):
+      torch.kaiser_window(1, dtype=torch.float4_e2m1fn_x2, device=et.device())
 
   @et.why_tpu_only(
       "TPU stores each float4_e2m1fn_x2 element as two unpacked values along"

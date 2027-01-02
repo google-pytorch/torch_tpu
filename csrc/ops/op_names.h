@@ -509,6 +509,9 @@ enum class OpName {
   kIsPosInfOut,
   kIsSetTo,
   kJaggedToPaddedDenseForward,
+  kKaiserWindow,
+  kKaiserWindowBeta,
+  kKaiserWindowPeriodic,
   kLayerNorm,
   kLcmOut,
   kLdexpOut,
@@ -1925,6 +1928,12 @@ ToString(  // NOLINT(google-readability-function-size)
       return "is_set_to";
     case OpName::kJaggedToPaddedDenseForward:
       return "_jagged_to_padded_dense_forward";
+    case OpName::kKaiserWindow:
+      return "kaiser_window";
+    case OpName::kKaiserWindowBeta:
+      return "kaiser_window.beta";
+    case OpName::kKaiserWindowPeriodic:
+      return "kaiser_window.periodic";
     case OpName::kLayerNorm:
       return "layer_norm";
     case OpName::kLcmOut:
