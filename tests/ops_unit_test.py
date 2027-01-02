@@ -32375,59 +32375,78 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
     self.assert_close_tpu_vs_cpu(fn, rtol=1e-5, atol=1e-5)
 
   @parameterized.product(
-      input_dtype=(torch.bfloat16, torch.float16),
+      dtype_pair=(
+          (torch.bfloat16, torch.float32),
+          (torch.float16, torch.float32),
+          (torch.float32, torch.bfloat16),
+          (torch.float32, torch.float16),
+      ),
       params=("weight_and_bias", "weight", "bias"),
   )
-  def test_layer_norm_mixed_dtype(self, input_dtype, params):
-    """Tests layer_norm with a reduced-precision input and float32 params.
+  def test_layer_norm_mixed_dtype(self, dtype_pair, params):
+    """Tests layer_norm with mismatched input and affine parameter dtypes.
 
-    This happens e.g. under torch.autocast, where a Linear layer produces a
-    bfloat16 activation that feeds a LayerNorm with float32 parameters. Like
-    PyTorch CPU, the output has the input dtype and mean/rstd are float32.
+    Reduced-precision inputs with float32 params occur e.g. under
+    torch.autocast, while float32 inputs with reduced-precision params occur
+    when a model keeps LayerNorm weights in bfloat16/float16. The output has
+    the input dtype and mean/rstd are float32. PyTorch CPU rejects
+    non-float32 params with a float32 input, so the CPU reference casts those
+    params to float32.
 
     Args:
-      input_dtype: The dtype of the input.
-      params: Which float32 affine parameters to pass.
+      dtype_pair: (input_dtype, param_dtype) pair to test.
+      params: Which affine parameters to pass.
     """
-    x = torch.randn(4, 3, 32).to(input_dtype)
-    weight = torch.randn(32) if params != "bias" else None
-    bias = torch.randn(32) if params != "weight" else None
+    input_dtype, param_dtype = dtype_pair
+    x = torch.randn(4, 3, 32, dtype=input_dtype)
+    weight = torch.randn(32, dtype=param_dtype) if params != "bias" else None
+    bias = torch.randn(32, dtype=param_dtype) if params != "weight" else None
 
     def fn(device):
-      return torch.ops.aten.native_layer_norm(
-          to(x, device), [32], to(weight, device), to(bias, device), 1e-5
-      )
+      x_d, weight_d, bias_d = to((x, weight, bias), device)
+      if device == "cpu" and param_dtype != torch.float32:
+        weight_d = weight_d.float() if weight_d is not None else None
+        bias_d = bias_d.float() if bias_d is not None else None
+      return torch.ops.aten.native_layer_norm(x_d, [32], weight_d, bias_d, 1e-5)
 
     self.assert_close_tpu_vs_cpu(fn)
 
   @parameterized.product(
-      input_dtype=(torch.bfloat16, torch.float16),
+      dtype_pair=(
+          (torch.bfloat16, torch.float32),
+          (torch.float16, torch.float32),
+          (torch.float32, torch.bfloat16),
+          (torch.float32, torch.float16),
+      ),
       params=("weight_and_bias", "weight", "bias"),
   )
-  def test_layer_norm_backward_mixed_dtype(self, input_dtype, params):
-    """Tests native_layer_norm_backward with float32 params.
+  def test_layer_norm_backward_mixed_dtype(self, dtype_pair, params):
+    """Tests native_layer_norm_backward with mismatched input and param dtypes.
 
     Calls the op directly rather than through autograd, which would silently
     cast parameter gradients to the parameter dtype. The input gradient must
     have the input dtype, and the parameter gradients the parameter dtypes.
 
     PyTorch CPU accumulates the parameter gradients in the input dtype and
-    rejects a float32 bias without a weight, so the reference is computed in
-    float32 on CPU.
+    rejects non-float32 params with a float32 input or a float32 bias without a
+    weight, so the reference is computed in float32 on CPU and cast back.
 
     Args:
-      input_dtype: The dtype of the input and output gradient.
-      params: Which float32 affine parameters to pass.
+      dtype_pair: (input_dtype, param_dtype) pair to test.
+      params: Which affine parameters to pass.
     """
+    input_dtype, param_dtype = dtype_pair
     x = torch.randn(4, 3, 32).to(input_dtype)
     dy = torch.randn(4, 3, 32).to(input_dtype)
-    weight = torch.randn(32) if params != "bias" else None
-    bias = torch.randn(32) if params != "weight" else None
+    weight = torch.randn(32, dtype=param_dtype) if params != "bias" else None
+    bias = torch.randn(32, dtype=param_dtype) if params != "weight" else None
 
     def fn(device):
       x_d, dy_d, weight_d, bias_d = to((x, dy, weight, bias), device)
       if device == "cpu":
         x_d, dy_d = x_d.float(), dy_d.float()
+        weight_d = weight_d.float() if weight_d is not None else None
+        bias_d = bias_d.float() if bias_d is not None else None
       _, mean, rstd = torch.ops.aten.native_layer_norm(
           x_d, [32], weight_d, bias_d, 1e-5
       )
@@ -32445,10 +32464,22 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
       )
       if device == "cpu":
         grad_input = grad_input.to(input_dtype)
+        grad_weight = (
+            grad_weight.to(param_dtype) if grad_weight is not None else None
+        )
+        grad_bias = grad_bias.to(param_dtype) if grad_bias is not None else None
       grads = (grad_input, grad_weight, grad_bias)
       return tuple(grad for grad in grads if grad is not None)
 
-    self.assert_close_tpu_vs_cpu(fn)
+    expected = fn("cpu")
+    actual = to(fn("tpu"), "cpu")
+    self.assert_close(golden_result=expected[0], torch_tpu_result=actual[0])
+    # XLA can propagate the bfloat16 output conversion into the batch reduction
+    # for parameter gradients, matching test_layer_norm_backward_comprehensive.
+    tol = {"rtol": 2e-2, "atol": 2e-2} if param_dtype == torch.bfloat16 else {}
+    self.assert_close(
+        golden_result=expected[1:], torch_tpu_result=actual[1:], **tol
+    )
 
   def test_layer_norm_backward_bias_dtype_change(self):
     """Tests calls of the backward op that differ only in the bias dtype.
