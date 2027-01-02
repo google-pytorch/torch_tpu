@@ -34,52 +34,8 @@
 #include "csrc/ops/op_names.h"
 #include "stablehlo/integrations/cpp/builder/AttrTypeBuilderUtil.h"
 #include "stablehlo/integrations/cpp/builder/MlirBuilder.h"
-#include "stablehlo/integrations/cpp/builder/StablehloBuilder.h"
 
 namespace torch_tpu {
-
-namespace {
-
-absl::StatusOr<mlir::MlirOp> BuildRollShlo(mlir::MlirOp input,
-                                           at::IntArrayRef shifts,
-                                           at::IntArrayRef dims) {
-  auto input_type = GetTensorTypeOrDie(input);
-  Dimensions input_dims = CopyIntVector(input_type.getShape());
-  Strides strides(input_dims.size(), 1);
-  mlir::MlirBuilder& builder = input.getBuilder();
-
-  mlir::MlirOp result = input;
-
-  // Apply a 1-D roll to each dimension.
-  for (int i = 0; i < dims.size(); ++i) {
-    int64_t dim = dims[i];
-    int64_t dim_size = input_dims[dim];
-    if (dim_size == 0) continue;
-    int64_t shift = shifts[i];
-    int64_t normalized_shift = (shift % dim_size + dim_size) % dim_size;
-    if (normalized_shift == 0) continue;
-
-    // For this particular dimension, we want:
-    //   [ a_0 ... a_n | b_0 ... b_n ] -> [ b_0 ... b_n | a_0 ... a_n ]
-    //                 ^
-    //             split_point
-    int64_t split_point = dim_size - normalized_shift;
-    Indices a_start(input_dims.size(), 0);
-    Indices a_end = input_dims;
-    a_end[dim] = split_point;
-    Indices b_start(input_dims.size(), 0);
-    b_start[dim] = split_point;
-    Indices b_end = input_dims;
-
-    auto a = mlir::stablehlo::Slice(result, a_start, a_end, strides);
-    auto b = mlir::stablehlo::Slice(result, b_start, b_end, strides);
-    result = mlir::stablehlo::Concatenate(builder, {b, a}, dim);
-  }
-
-  return result;
-}
-
-}  // namespace
 
 at::Tensor AtenRoll(const at::Tensor& self, at::IntArrayRef shifts,
                     at::IntArrayRef dims) {
@@ -113,7 +69,7 @@ at::Tensor AtenRoll(const at::Tensor& self, at::IntArrayRef shifts,
 
     auto op_builder = [shifts_vec, normalized_dims](
                           mlir::MlirOp input) -> absl::StatusOr<mlir::MlirOp> {
-      return BuildRollShlo(input, shifts_vec, normalized_dims);
+      return Roll(input, shifts_vec, normalized_dims);
     };
 
     TT_ASSIGN_OR_THROW(
