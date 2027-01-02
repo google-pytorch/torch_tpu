@@ -3949,6 +3949,38 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
     # Relax tolerances because we are running in BF16 on TPU for performance.
     self.assert_close_tpu_vs_cpu(run_backward, rtol=6e-2, atol=4e-2)
 
+  def test_batch_norm_and_instance_norm_large_mean_offset(self):
+    """Centered variance avoids E[X^2] - E[X]^2 cancellation at high means."""
+    torch.manual_seed(0)
+    x_cpu = torch.randn(1, 4, 8, 8, 8, dtype=torch.float32) + 1e4
+    x_f64 = x_cpu.double()
+
+    bn_tpu = torch.nn.functional.batch_norm(
+        x_cpu.to("tpu"), None, None, training=True, eps=1e-5
+    )
+    bn_ref = torch.nn.functional.batch_norm(
+        x_f64, None, None, training=True, eps=1e-5
+    ).float()
+    self.assert_close(
+        golden_result=bn_ref, torch_tpu_result=bn_tpu, rtol=1e-4, atol=2e-3
+    )
+
+    norm_cpu = torch.nn.InstanceNorm3d(4, affine=True, eps=1e-5).eval()
+    norm_ref = (
+        torch.nn.InstanceNorm3d(4, affine=True, eps=1e-5).double().eval()
+    )
+    norm_ref.load_state_dict(
+        {k: v.double() for k, v in norm_cpu.state_dict().items()}
+    )
+    inorm_tpu = norm_cpu.to("tpu")(x_cpu.to("tpu"))
+    inorm_ref = norm_ref(x_f64).float()
+    self.assert_close(
+        golden_result=inorm_ref,
+        torch_tpu_result=inorm_tpu,
+        rtol=1e-4,
+        atol=2e-3,
+    )
+
   @parameterized.product(
       shape=[(2, 4, 8, 8), (4, 3, 16), (2, 5, 4, 4, 4)],
       dtype=[torch.float32, torch.bfloat16],
