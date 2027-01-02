@@ -224,6 +224,55 @@ else:
   print("\n❌ No trace files found. Check profiler configuration.")
 ```
 
+### Compare two ways to gather complete rows
+
+When a cache read dominates a trace, check whether every channel in a row
+uses the same index. For a contiguous cache of shape `[batch, time, width]`,
+you can express this read with either a broadcast index or a single index
+per row. Profile both forms on your target hardware.
+
+```python
+import torch
+
+
+def expanded_gather(cache, positions):
+  indices = positions.unsqueeze(-1).expand(-1, -1, cache.shape[-1])
+  return cache.gather(1, indices)
+
+
+def select_rows(cache, positions):
+  batch, capacity, width = cache.shape
+  offsets = torch.arange(batch, device=positions.device)[:, None] * capacity
+  rows = (positions + offsets).flatten()
+  return cache.view(-1, width).index_select(0, rows).view(*positions.shape, width)
+
+
+# Generate identical inputs for both compiled functions.
+batch, capacity, width, count = 4, 16384, 512, 2051
+rng = torch.Generator().manual_seed(42)
+host = torch.randint(-128, 128, (batch, capacity, width), dtype=torch.int8,
+                     generator=rng)
+positions = torch.randint(capacity, (batch, count), generator=rng)
+expected = host[torch.arange(batch)[:, None], positions]
+cache, positions = host.to("tpu"), positions.to("tpu")
+functions = [torch.compile(fn, backend="tpu", fullgraph=True)
+             for fn in (expanded_gather, select_rows)]
+for fn in functions:
+  torch.testing.assert_close(fn(cache, positions).cpu(), expected)
+```
+
+After warmup, capture each function in a separate profile with the same
+inputs. Synchronize with `torch.accelerator.synchronize(cache.device)` before
+ending each capture. In XProf, inspect the gather fusion's duration, index
+shape, and slice sizes. At this shape the expanded expression addresses
+4,200,448 elements and the row expression addresses 8,204 rows. The compiler
+can transform either expression. The source shapes alone cannot tell you how
+many bytes crossed HBM. Check full cache-read latency separately if the
+application also gathers scales or dequantizes the selected rows.
+
+This comparison assumes in-range positions and a common index for every
+channel. Per-channel positions require different indexing semantics.
+
 ## 7. Kernel profiling (Fine-grained performance counters)
 
 Kernel profiling enables the collection of fine-grained hardware performance
