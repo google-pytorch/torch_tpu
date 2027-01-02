@@ -22,7 +22,9 @@
 #include <vector>
 
 #include "ATen/core/TensorBody.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/absl_log.h"
+#include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "csrc/common/dimension_types.h"
 #include "csrc/common/error_utils.h"
@@ -30,6 +32,7 @@
 #include "csrc/common/pybind_error_utils.h"
 #include "csrc/eager/device_assignment.h"
 #include "csrc/eager/device_buffer.h"
+#include "csrc/eager/eager_mode.h"
 #include "csrc/eager/op_dispatcher.h"
 #include "csrc/eager/tensor_to_buffer.h"
 #include "csrc/ops/custom_kernels.h"
@@ -186,6 +189,30 @@ std::vector<at::Tensor> PyCallCustomKernel(
         // jax.buffer_donor if they are leaf inputs to the MLIR module.
         options.donated_indices.assign(donate_argnums.begin(),
                                        donate_argnums.end());
+        // Don't donate a buffer that another live tensor still reads: another
+        // storage sharing it (e.g. a shallow `clone()` of the argument) or
+        // another input of this call aliasing it (the same tensor passed
+        // twice, or a view of it). Donating it would delete that tensor's
+        // data. In-place ATen ops get the same rule from CreateDeferred's
+        // `live_data_ptrs() == 1` check, which custom kernels bypass, and
+        // compiled programs skip such buffers at execution.
+        if (SupportsInplaceBufferDonation(GetEagerMode())) {
+          absl::erase_if(options.donated_indices, [&inputs](const int64_t idx) {
+            if (idx < 0 || static_cast<size_t>(idx) >= inputs.size() ||
+                !inputs[idx].defined()) {
+              return false;
+            }
+            const at::Tensor& donated = inputs[idx];
+            for (size_t j = 0; j < inputs.size(); ++j) {
+              if (j != static_cast<size_t>(idx) && inputs[j].defined() &&
+                  inputs[j].is_alias_of(donated)) {
+                return true;
+              }
+            }
+            const absl::StatusOr<DeviceBufferRef> base = GetBaseBuffer(donated);
+            return base.ok() && base->live_data_ptrs() > 1;
+          });
+        }
 
         TT_ASSIGN_OR_THROW(
             std::vector<DeviceBufferRef> results,
