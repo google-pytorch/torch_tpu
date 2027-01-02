@@ -10054,6 +10054,133 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
         golden_result=golden_result, torch_tpu_result=tpu_result.cpu()
     )
 
+  @parameterized.named_parameters(
+      {"testcase_name": "float16", "dtype": torch.float16},
+      {"testcase_name": "bfloat16", "dtype": torch.bfloat16},
+      {"testcase_name": "float32", "dtype": torch.float32},
+      {"testcase_name": "float64", "dtype": torch.float64},
+  )
+  def test_copysign_signbit_edge_cases(self, dtype: torch.dtype):
+    inf = float("inf")
+    nan = float("nan")
+    sub = torch.finfo(dtype).smallest_normal * 0.5
+    a = torch.tensor(
+        [
+            0.0,
+            -0.0,
+            0.0,
+            -0.0,
+            -0.0,
+            -0.0,
+            inf,
+            -inf,
+            nan,
+            -nan,
+            3.0,
+            -3.0,
+            sub,
+            -sub,
+        ],
+        dtype=dtype,
+    )
+    b = torch.tensor(
+        [
+            -0.0,
+            0.0,
+            -1.0,
+            1.0,
+            -1.0,
+            -0.0,
+            -1.0,
+            1.0,
+            -1.0,
+            1.0,
+            -nan,
+            nan,
+            -0.0,
+            0.0,
+        ],
+        dtype=dtype,
+    )
+    expected = torch.copysign(a, b)
+    actual_tpu = torch.copysign(a.to("tpu"), b.to("tpu"))
+    actual = actual_tpu.cpu()
+    self.assertEqual(torch.isnan(actual), torch.isnan(expected))
+    self.assertEqual(torch.isinf(actual), torch.isinf(expected))
+    if dtype in (torch.float16, torch.float32):
+      self.assertEqual(actual.abs(), expected.abs(), rtol=0, atol=0)
+    else:
+      # bf16 (FTZ) and f64 (DF64 f32 limbs) may flush subnormals to zero.
+      self.assertEqual(actual[:-2].abs(), expected[:-2].abs(), rtol=0, atol=0)
+      sub_actual = actual[-2:].abs()
+      self.assertTrue(
+          torch.logical_or(
+              sub_actual == 0, sub_actual == expected[-2:].abs()
+          ).all()
+      )
+    if dtype == torch.float16:
+      # XLA:TPU canonicalizes f16 NaNs to positive quiet NaN when
+      # packing/unpacking f16, so sign bits involving f16 NaNs are not
+      # preserved.
+      no_nan = ~(torch.isnan(a) | torch.isnan(b))
+      self.assertEqual(
+          torch.signbit(actual[no_nan]), torch.signbit(expected[no_nan])
+      )
+      self.assertEqual(
+          torch.signbit(actual_tpu).cpu()[no_nan],
+          torch.signbit(expected[no_nan]),
+      )
+    else:
+      self.assertEqual(torch.signbit(actual), torch.signbit(expected))
+      if dtype == torch.bfloat16:
+        # On-device torch.signbit unpacks bf16, canonicalizing -NaN to +0x7FC0.
+        non_nan = ~torch.isnan(expected)
+        self.assertEqual(
+            torch.signbit(actual_tpu).cpu()[non_nan],
+            torch.signbit(expected[non_nan]),
+        )
+      else:
+        self.assertEqual(
+            torch.signbit(actual_tpu).cpu(), torch.signbit(expected)
+        )
+    chained = torch.copysign(
+        torch.tensor(3.0, dtype=dtype, device="tpu"),
+        torch.copysign(
+            torch.tensor(-0.0, dtype=dtype, device="tpu"),
+            torch.tensor(1.0, dtype=dtype, device="tpu"),
+        ),
+    ).cpu()
+    self.assertEqual(chained, torch.tensor(3.0, dtype=dtype), rtol=0, atol=0)
+    self.assertFalse(torch.signbit(chained).item())
+
+  def test_copysign_f64_compiled_sign_preservation(self):
+    # Compiled constant -0.0 and -nan must preserve negative signs without
+    # triggering TOTALORDER constant-folding bugs.
+    x_pos = torch.tensor([3.0], dtype=torch.float64, device="tpu")
+    for sign_const in (-0.0, -float("nan")):
+      res = torch.compile(
+          lambda t, s=sign_const: torch.copysign(t, s),
+          backend="tpu",
+          dynamic=False,
+      )(x_pos).cpu()
+      self.assertEqual(
+          res, torch.tensor([-3.0], dtype=torch.float64), rtol=0, atol=0
+      )
+      self.assertTrue(torch.signbit(res).item())
+
+    # Compiled copysign(zeros_like(y), y) for negative y must keep negate
+    # unfrozen past TargetIndependentOptimization so DF64 gets (-0.0f, -0.0f).
+    y_neg = torch.tensor([-2.0], dtype=torch.float64, device="tpu")
+    zero_res = torch.compile(
+        lambda y: torch.copysign(torch.zeros_like(y), y),
+        backend="tpu",
+        dynamic=False,
+    )(y_neg).cpu()
+    self.assertEqual(
+        zero_res, torch.tensor([-0.0], dtype=torch.float64), rtol=0, atol=0
+    )
+    self.assertTrue(torch.signbit(zero_res).item())
+
   def test_clamp_manual(self):
     x = torch.tensor([[0, -1], [-2, -3]])
     min_ = torch.tensor([0, 1])
@@ -39727,7 +39854,7 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         # torch.hypot,  # TODO: Uncomment once operator is added.
         torch.atan2,
         # torch.nextafter,  # TODO: Uncomment once operator is added.
-        # torch.copysign,  # TODO: Uncomment once operator is added.
+        torch.copysign,
         torch.ldexp,  # not in tpu_aten_kernels, but native_functions.yaml
         # indicates this is a decomposed op.
     ]

@@ -152,6 +152,7 @@ enum class OpName {
   kCopyFromAndResize,
   kCopySparseToSparse_,
   kCopy_,
+  kCopysignOut,
   kCosOut,
   kCoshOut,
   kCountNonzeroDimIntList,
@@ -1211,6 +1212,8 @@ ToString(  // NOLINT(google-readability-function-size)
       return "copy_sparse_to_sparse_";
     case OpName::kCopy_:
       return "copy_";
+    case OpName::kCopysignOut:
+      return "copysign.out";
     case OpName::kCosOut:
       return "cos.out";
     case OpName::kCoshOut:
