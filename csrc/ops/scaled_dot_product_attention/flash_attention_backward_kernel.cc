@@ -205,7 +205,9 @@ absl::StatusOr<kiln::Kernel> CreateBackwardDkvKernel(
           for (int64_t d : dims) idx[d] = 0;
           return idx;
         });
-    bias_spec = kiln::InSpec{BiasBlockShape(config, tiling, dt), bias_map};
+    bias_spec = kiln::InSpec{
+        BiasBlockShape(config, tiling, config.bias_element_type.value_or(dt)),
+        bias_map};
   }
 
   // ---------------------------------------------------------------------------
@@ -303,7 +305,8 @@ absl::StatusOr<kiln::Kernel> CreateBackwardDqKernel(
           kiln::InSpec{dt(1, 1, qt, d_vo), q_map},        // dO
           kiln::InSpec{kiln::f32(1, 1, 1, qt), aux_map},  // lse
           kiln::InSpec{kiln::f32(1, 1, 1, qt), aux_map},  // di
-          AttnBiasSpec(config, tiling, dt),               //
+          AttnBiasSpec(config, tiling,
+                       config.bias_element_type.value_or(dt)),  //
           // The forward output is part of the calling convention (see
           // CreateFlashAttentionBackwardKernel) but is not needed here: di is
           // computed outside the kernel.

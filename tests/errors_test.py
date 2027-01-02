@@ -33336,6 +33336,63 @@ class OpsErrorCoverageTest(et.ErrorTestBase):
           q, k, v, None, False, 0.0, False, False, scale=None
       )[0].cpu()
 
+  def test_sdpa_cudnn_unsupported_attn_bias_dtype(self):
+    q = torch.ones((1, 2, 4, 8), dtype=torch.bfloat16, device=et.device())
+    k = torch.ones((1, 2, 4, 8), dtype=torch.bfloat16, device=et.device())
+    v = torch.ones((1, 2, 4, 8), dtype=torch.bfloat16, device=et.device())
+    bias = torch.zeros((1, 1, 4, 4), dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError if et.is_on_tpu() else RuntimeError,
+        tpu="""scaled_dot_product_cudnn_attention(): expected attn_bias dtype to be float32 or bfloat16, got int32""",
+        gpu="""cuDNN SDPA got attn_bias of unsupported dtype Int, expected one of float, half, bfloat16.""",
+    ):
+      torch.ops.aten._scaled_dot_product_cudnn_attention(
+          q, k, v, bias, False, 0.0, False, False, scale=None
+      )[0].cpu()
+
+  def test_sdpa_cudnn_backward_unsupported_attn_bias_dtype(self):
+    q = torch.ones((1, 2, 4, 8), dtype=torch.bfloat16, device=et.device())
+    k = torch.ones((1, 2, 4, 8), dtype=torch.bfloat16, device=et.device())
+    v = torch.ones((1, 2, 4, 8), dtype=torch.bfloat16, device=et.device())
+    grad_out = torch.ones_like(q)
+    (
+        out,
+        lse,
+        cum_seq_q,
+        cum_seq_k,
+        max_q,
+        max_k,
+        philox_seed,
+        philox_offset,
+        _,
+    ) = torch.ops.aten._scaled_dot_product_cudnn_attention(
+        q, k, v, None, True, 0.0, False, False, scale=None
+    )
+    bias = torch.zeros((1, 1, 4, 4), dtype=torch.int32, device=et.device())
+    with et.assert_raises_message(
+        NotImplementedError if et.is_on_tpu() else RuntimeError,
+        tpu="""scaled_dot_product_cudnn_attention_backward(): expected attn_bias dtype to be float32 or bfloat16, got int32""",
+        gpu="""cuDNN SDPA got attn_bias of unsupported dtype Int, expected one of float, half, bfloat16.""",
+    ):
+      torch.ops.aten._scaled_dot_product_cudnn_attention_backward(
+          grad_out,
+          q,
+          k,
+          v,
+          out,
+          lse,
+          philox_seed,
+          philox_offset,
+          bias,
+          cum_seq_q,
+          cum_seq_k,
+          max_q,
+          max_k,
+          0.0,
+          False,
+          scale=None,
+      )[0].cpu()
+
   def test_copy_from_0d_float4(self):
     fp4 = (
         torch.tensor([0x11], dtype=torch.uint8)

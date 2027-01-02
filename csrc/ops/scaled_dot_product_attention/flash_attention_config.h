@@ -29,6 +29,8 @@ namespace torch_tpu {
 // Configuration for the flash attention kernel.
 struct FlashAttnConfig {
   kiln::DType element_type = kiln::bf16;
+  // Element type of the attention bias. Defaults to `element_type` when unset.
+  std::optional<kiln::DType> bias_element_type = std::nullopt;
   int64_t batch_size;
   int64_t num_heads;
   int64_t kv_num_heads;

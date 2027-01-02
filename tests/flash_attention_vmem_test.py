@@ -43,6 +43,7 @@ def _make_sdpa_inputs(
     has_mask: bool,
     mask_q_broadcast: bool,
     requires_grad: bool,
+    mask_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
   shape_q = (1, _NUM_HEADS, q_len, head_dim)
   shape_kv = (1, _NUM_HEADS, kv_len, head_dim)
@@ -59,7 +60,7 @@ def _make_sdpa_inputs(
     mask_q_len = 1 if mask_q_broadcast else q_len
     attn_mask = torch.zeros(
         (1, 1, mask_q_len, kv_len),
-        dtype=dtype,
+        dtype=mask_dtype or dtype,
         device="tpu",
     )
   else:
@@ -145,6 +146,18 @@ class FlashAttentionVmemTest(seed_test_utils.RepeatableTest):
           has_mask=True,
           mask_q_broadcast=True,
       ),
+      # Exercises mask_elem_size = 4 vs 2 crossing the 64 MiB TPU v5e limit
+      # with a multi-block KV grid so Mosaic keeps the mask double-buffered.
+      dict(
+          testcase_name="bf16_default_2048x5120_f32_mask",
+          q_len=2048,
+          kv_len=5120,
+          head_dim=128,
+          precision=torch.tpu.Precision.DEFAULT,
+          dtype=torch.bfloat16,
+          has_mask=True,
+          mask_dtype=torch.float32,
+      ),
   )
   def test_forward_fits_scoped_vmem(
       self,
@@ -157,6 +170,7 @@ class FlashAttentionVmemTest(seed_test_utils.RepeatableTest):
       mask_q_broadcast: bool = False,
       is_causal: bool = False,
       dropout_p: float = 0.0,
+      mask_dtype: torch.dtype | None = None,
   ):
     q, k, v, attn_mask = _make_sdpa_inputs(
         q_len,
@@ -166,6 +180,7 @@ class FlashAttentionVmemTest(seed_test_utils.RepeatableTest):
         has_mask=has_mask,
         mask_q_broadcast=mask_q_broadcast,
         requires_grad=False,
+        mask_dtype=mask_dtype,
     )
     with (
         torch.tpu.precision(precision),
@@ -262,6 +277,18 @@ class FlashAttentionVmemTest(seed_test_utils.RepeatableTest):
           precision=torch.tpu.Precision.HIGHEST,
           has_mask=True,
       ),
+      # Exercises mask_elem_size = 4 vs 2 crossing the 64 MiB TPU v5e limit
+      # in backward (60.9 MiB assumed vs 73.4 MiB actual).
+      dict(
+          testcase_name="bf16_default_2560_f32_mask",
+          q_len=2560,
+          kv_len=2560,
+          head_dim=128,
+          precision=torch.tpu.Precision.DEFAULT,
+          dtype=torch.bfloat16,
+          has_mask=True,
+          mask_dtype=torch.float32,
+      ),
   )
   def test_backward_fits_scoped_vmem(
       self,
@@ -274,6 +301,7 @@ class FlashAttentionVmemTest(seed_test_utils.RepeatableTest):
       mask_q_broadcast: bool = False,
       is_causal: bool = False,
       dropout_p: float = 0.0,
+      mask_dtype: torch.dtype | None = None,
   ):
     q, k, v, attn_mask = _make_sdpa_inputs(
         q_len,
@@ -283,6 +311,7 @@ class FlashAttentionVmemTest(seed_test_utils.RepeatableTest):
         has_mask=has_mask,
         mask_q_broadcast=mask_q_broadcast,
         requires_grad=True,
+        mask_dtype=mask_dtype,
     )
     with (
         torch.tpu.precision(precision),

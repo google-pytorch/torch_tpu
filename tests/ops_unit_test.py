@@ -36950,6 +36950,51 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
     finally:
       torch.set_float32_matmul_precision(prev_prec)
 
+  def test_sdpa_flash_bf16_with_f32_mask(self):
+    """Tests bf16 FlashAttention forward and backward with an fp32 attn_mask."""
+    batch, heads, seq, head_dim = 1, 4, 512, 128
+    torch.manual_seed(0)
+    q = torch.randn(batch, heads, seq, head_dim, dtype=torch.bfloat16)
+    k = torch.randn(batch, heads, seq, head_dim, dtype=torch.bfloat16)
+    v = torch.randn(batch, heads, seq, head_dim, dtype=torch.bfloat16)
+    grad_out = torch.randn(batch, heads, seq, head_dim, dtype=torch.bfloat16)
+    # Add a large constant offset (ULP=4 in bf16 vs ~6e-5 in f32) so any
+    # accidental truncation of the mask to bf16 fails the accuracy check.
+    mask = 1000.0 + torch.randn(1, 1, seq, seq, dtype=torch.float32)
+
+    q_ref, k_ref, v_ref = (
+        t.float().detach().requires_grad_(True) for t in (q, k, v)
+    )
+    out_ref = torch.nn.functional.scaled_dot_product_attention(
+        q_ref, k_ref, v_ref, attn_mask=mask
+    )
+    out_ref.backward(grad_out.float())
+
+    q_tpu, k_tpu, v_tpu = (
+        t.to("tpu").detach().requires_grad_(True) for t in (q, k, v)
+    )
+    with torch.nn.attention.sdpa_kernel(
+        torch.nn.attention.SDPBackend.FLASH_ATTENTION
+    ):
+      out_tpu = torch.nn.functional.scaled_dot_product_attention(
+          q_tpu, k_tpu, v_tpu, attn_mask=mask.to("tpu")
+      )
+      out_tpu.backward(grad_out.to("tpu"))
+
+    for name, expected, actual in (
+        ("out", out_ref, out_tpu),
+        ("q_grad", q_ref.grad, q_tpu.grad),
+        ("k_grad", k_ref.grad, k_tpu.grad),
+        ("v_grad", v_ref.grad, v_tpu.grad),
+    ):
+      with self.subTest(name):
+        self.assert_close(
+            golden_result=expected,
+            torch_tpu_result=actual.detach().cpu().float(),
+            rtol=5e-2,
+            atol=5e-2,
+        )
+
   @parameterized.named_parameters(
       # (q_seq, kv_seq, head_dim) -> expected backend with default settings.
       (

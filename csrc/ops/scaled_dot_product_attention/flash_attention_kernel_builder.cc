@@ -164,8 +164,10 @@ int64_t VmemArrayBytes(int64_t rows, int64_t cols, int64_t elem_size) {
 struct TileVmemParams {
   int64_t qk_head_dim;
   int64_t vo_head_dim;
-  // Bytes per element of q, k, v, the output and the mask.
+  // Bytes per element of q, k, v, and the output.
   int64_t elem_size;
+  // Bytes per element of the mask. Must be set when `has_mask` is true.
+  int64_t mask_elem_size = 0;
   bool has_mask = false;
   // Whether the mask is broadcast along the query / key sequence (e.g. a
   // [B, 1, 1, S] key padding mask), which makes its blocks a single row /
@@ -181,8 +183,13 @@ int64_t MaskBlockBytes(const TileVmemParams& params, int64_t qt, int64_t kt) {
   if (!params.has_mask) {
     return 0;
   }
+  ABSL_CHECK_GT(  // CRASH_OK=mask_elem_size must be set when has_mask is true.
+      params.mask_elem_size, 0)
+      << "Expected mask_elem_size > 0 when has_mask is true. This is a "
+         "TorchTPU bug.";
   return VmemArrayBytes(params.mask_q_broadcast ? 1 : qt,
-                        params.mask_kv_broadcast ? 1 : kt, params.elem_size);
+                        params.mask_kv_broadcast ? 1 : kt,
+                        params.mask_elem_size);
 }
 
 // Number of 128-lane head-dim chunks, capped at 2 for the multi-pass allowance.
@@ -375,12 +382,12 @@ bool HasData(const std::optional<at::Tensor>& tensor) {
   return tensor.has_value() && tensor->defined() && tensor->numel() > 0;
 }
 
-absl::Status ValidateDtype(at::ScalarType dtype) {
+absl::Status ValidateDtype(at::ScalarType dtype, std::string_view name) {
   if (dtype == at::kFloat || dtype == at::kBFloat16) {
     return absl::OkStatus();
   }
   return TT_ERROR(error::kPythonNotImplementedError)
-         << "expected query dtype to be float32 or bfloat16, got "
+         << "expected " << name << " dtype to be float32 or bfloat16, got "
          << ToString(dtype);
 }
 
@@ -454,9 +461,10 @@ Tiling CreateTiling(mlir::MlirOp query, mlir::MlirOp key, mlir::MlirOp value,
           GetContractPrecision(is_f32, precision).has_value(),
   };
   if (attn_bias.has_value()) {
+    const auto mask_type = GetTensorTypeOrDie(*attn_bias);
+    params.mask_elem_size = mask_type.getElementType().isF32() ? 4 : 2;
     // As in CreateFlashAttnConfig, size-1 dims of the mask are broadcast.
-    const llvm::ArrayRef<int64_t> mask_shape =
-        GetTensorTypeOrDie(*attn_bias).getShape();
+    const llvm::ArrayRef<int64_t> mask_shape = mask_type.getShape();
     const int64_t mask_rank = mask_shape.size();
     params.mask_q_broadcast = mask_rank < 2 || mask_shape[mask_rank - 2] == 1;
     params.mask_kv_broadcast = mask_rank < 1 || mask_shape[mask_rank - 1] == 1;
@@ -551,6 +559,11 @@ absl::StatusOr<FlashAttnConfig> CreateFlashAttnConfig(
   config.has_attn_bias = attn_bias.has_value();
 
   if (config.has_attn_bias) {
+    TT_ASSIGN_OR_RETURN(const mlir::ElementType bias_element_type,
+                        GetElementType(*attn_bias));
+    TT_ASSIGN_OR_RETURN(const kiln::DType bias_dtype,
+                        ToKilnDType(bias_element_type));
+    config.bias_element_type = bias_dtype;
     llvm::ArrayRef<int64_t> shape = GetTensorTypeOrDie(*attn_bias).getShape();
     llvm::SmallVector<int64_t, 4> flattened_shape;
     if (shape.size() > 4) {
@@ -629,10 +642,13 @@ CreateFlashAttentionKernelImpl(const at::Tensor& query, const at::Tensor& key,
                                const std::optional<at::Tensor>& attn_bias,
                                bool is_causal, std::optional<double> scale,
                                double dropout_p, bool return_lse) {
-  TT_RETURN_IF_ERROR(ValidateDtype(query.scalar_type()));
+  TT_RETURN_IF_ERROR(ValidateDtype(query.scalar_type(), "query"));
 
   int rank = query.ndimension();
   const bool has_attn_bias = HasData(attn_bias);
+  if (has_attn_bias) {
+    TT_RETURN_IF_ERROR(ValidateDtype(attn_bias->scalar_type(), "attn_bias"));
+  }
   const bool has_dropout = dropout_p > 0.0;
 
   TT_ASSIGN_OR_RETURN(const auto out_dtype,
@@ -850,10 +866,13 @@ CreateFlashAttentionBackwardKernel(
     bool is_causal, double dropout_p,
     const std::optional<at::Tensor>& philox_seed,
     const std::optional<at::Tensor>& philox_offset) {
-  TT_RETURN_IF_ERROR(ValidateDtype(query.scalar_type()));
+  TT_RETURN_IF_ERROR(ValidateDtype(query.scalar_type(), "query"));
 
   int rank = query.ndimension();
   const bool has_attn_bias = HasData(attn_bias);
+  if (has_attn_bias) {
+    TT_RETURN_IF_ERROR(ValidateDtype(attn_bias->scalar_type(), "attn_bias"));
+  }
   const bool has_dropout = dropout_p > 0.0;
 
   TT_ASSIGN_OR_RETURN(const auto out_dtype,
