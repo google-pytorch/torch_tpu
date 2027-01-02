@@ -42143,6 +42143,38 @@ class OpsGradUnitTest(TorchTpuVsCpuTestBase):
         atol=1e-4,
     )
 
+  def test_f32_sigmoid_gate_precision(self):
+    """F32 softplus backward, GRU, and LSTM match exp-based sigmoid precision."""
+    torch.manual_seed(0)
+    x_cpu = torch.randn(1, 8, 16, 16, dtype=torch.float32) * 3.0
+    x_ref = x_cpu.double().requires_grad_(True)
+    torch.nn.functional.softplus(x_ref).sum().backward()
+    x_tpu = x_cpu.to("tpu").requires_grad_(True)
+    torch.nn.functional.softplus(x_tpu).sum().backward()
+    self.assert_close(
+        golden_result=x_ref.grad.float(),
+        torch_tpu_result=x_tpu.grad,
+        rtol=5e-6,
+        atol=5e-6,
+    )
+
+    rnn_x = torch.randn(4, 2, 8, dtype=torch.float32)
+    for cls in (torch.nn.GRU, torch.nn.LSTM):
+      mod_cpu = cls(8, 8).eval()
+      mod_ref = cls(8, 8).double().eval()
+      mod_ref.load_state_dict(
+          {k: v.double() for k, v in mod_cpu.state_dict().items()}
+      )
+      with torch.no_grad(), torch.tpu.precision(torch.tpu.Precision.HIGHEST):
+        out_tpu, _ = mod_cpu.to("tpu")(rnn_x.to("tpu"))
+        out_ref, _ = mod_ref(rnn_x.double())
+      self.assert_close(
+          golden_result=out_ref.float(),
+          torch_tpu_result=out_tpu,
+          rtol=5e-6,
+          atol=5e-6,
+      )
+
 
 class OpTestingFrameworkTest(op_testing.OpInfoTestBase):
   """Tests for the op_testing framework itself."""

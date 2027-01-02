@@ -670,9 +670,19 @@ LstmStepResults ComputeLstmStep(
   mlir::MlirOp g_pre = mlir::stablehlo::Slice(gates, {0, 3 * hidden},
                                               {batch, 4 * hidden}, {1, 1});
 
-  // Vectorized non-linearities: single Logistic over [B, 3*H] and single Tanh
-  // over [B, H]
-  mlir::MlirOp ifo_act = mlir::stablehlo::Logistic(ifo_pre);
+  // Vectorized non-linearities: single sigmoid over [B, 3*H] and single Tanh
+  // over [B, H]. For F32, use 1 / (1 + exp(-x)) to avoid the shifted-tanh
+  // approximation error of stablehlo::Logistic on TPU.
+  mlir::MlirOp ifo_act = [&]() -> mlir::MlirOp {
+    if (GetElementTypeOrDie(ifo_pre) != mlir::ElementType::F32) {
+      return mlir::stablehlo::Logistic(ifo_pre);
+    }
+    mlir::MlirOp one = MakeConstantLike(ifo_pre, 1.0);
+    mlir::MlirOp neg_ifo_pre = mlir::stablehlo::Neg(ifo_pre);
+    mlir::MlirOp exp_neg = mlir::stablehlo::Exp(neg_ifo_pre);
+    mlir::MlirOp denom = mlir::stablehlo::Add(one, exp_neg);
+    return mlir::stablehlo::Div(one, denom);
+  }();
   mlir::MlirOp cellgate = mlir::stablehlo::Tanh(g_pre);
 
   // Unpack individual gate activations from [B, 3*H]
