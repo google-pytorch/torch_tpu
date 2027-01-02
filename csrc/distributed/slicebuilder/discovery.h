@@ -35,6 +35,7 @@ struct DistributedWorkerConfiguration {
   // here for convenience.
   std::string sb_port;
   std::string topology;
+  std::optional<int> slice_rank = std::nullopt;
 };
 
 // Extracts the port from `<host>:<port>` or `[<ipv6>]:<port>`, or returns
