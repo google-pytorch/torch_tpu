@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -202,7 +203,6 @@ absl::StatusOr<at::ScalarType> ResolveCatTargetDtype(
 
 struct CatDispatchPlan {
   int64_t wrapped_dim;
-  at::ScalarType target_dtype;
   mlir::ElementType output_dtype;
   int64_t packing_factor;
   Dimensions output_dims;
@@ -298,7 +298,6 @@ absl::StatusOr<CatDispatchPlan> PlanCatDispatch(
 
   return CatDispatchPlan{
       .wrapped_dim = shape_info.wrapped_dim,
-      .target_dtype = target_dtype,
       .output_dtype = output_dtype,
       .packing_factor = packing_factor,
       .output_dims = std::move(shape_info.output_dims),
@@ -345,19 +344,18 @@ absl::Status AssignZeroSizeCatOutput(const CatDispatchPlan& plan,
   return AssignBufferToAtTensor(std::move(result_buf), out);
 }
 
-std::vector<at::Tensor> BuildPromotedCatInputs(
-    const at::ITensorListRef& tensors, const CatDispatchPlan& plan) {
-  std::vector<at::Tensor> promoted_tensors;
-  promoted_tensors.reserve(tensors.size());
+std::vector<at::Tensor> BuildCatInputs(const at::ITensorListRef& tensors,
+                                       const CatDispatchPlan& plan) {
+  std::vector<at::Tensor> cat_inputs;
+  cat_inputs.reserve(tensors.size());
   for (const at::Tensor& tensor : tensors) {
     // Skip 1D tensors with size (0,). They don't contribute to the output.
     // They will cause mlir::stablehlo::ConcatenateOp() to crash.
     if (tensor.dim() == 1 && tensor.size(0) == 0) continue;
-    promoted_tensors.push_back(plan.use_packed_byte_cat
-                                   ? tensor.view(at::kByte)
-                                   : tensor.toType(plan.target_dtype));
+    cat_inputs.push_back(plan.use_packed_byte_cat ? tensor.view(at::kByte)
+                                                  : tensor);
   }
-  return promoted_tensors;
+  return cat_inputs;
 }
 
 absl::Status CatOutImpl(const at::ITensorListRef& tensors, const int64_t dim,
@@ -368,8 +366,7 @@ absl::Status CatOutImpl(const at::ITensorListRef& tensors, const int64_t dim,
     return AssignZeroSizeCatOutput(plan, out);
   }
 
-  std::vector<at::Tensor> promoted_tensors =
-      BuildPromotedCatInputs(tensors, plan);
+  std::vector<at::Tensor> cat_inputs = BuildCatInputs(tensors, plan);
 
   ABSL_VLOG(1) << "[AtenCat] Inferred output shape: ["
                << absl::StrJoin(plan.output_dims, ",") << "]";
@@ -402,16 +399,21 @@ absl::Status CatOutImpl(const at::ITensorListRef& tensors, const int64_t dim,
   };
 
   if (!plan.use_packed_byte_output) {
+    const std::optional<mlir::ElementType> computation_dtype =
+        plan.use_packed_byte_cat
+            ? std::nullopt
+            : std::optional<mlir::ElementType>(plan.output_dtype);
     return DispatchOpOut<kDynamicSize>(
-        std::move(cat_op_builder), promoted_tensors, out,
+        std::move(cat_op_builder), cat_inputs, out,
         {.out_dtype = plan.dispatch_out_dtype,
          .out_dims = plan.dispatch_out_dims,
+         .computation_dtype = computation_dtype,
          .op_param_cache_keys = std::move(param_keys)});
   }
 
   TT_ASSIGN_OR_RETURN(
       DeviceBufferRef result_buf,
-      DispatchOp<kDynamicSize>(std::move(cat_op_builder), promoted_tensors,
+      DispatchOp<kDynamicSize>(std::move(cat_op_builder), cat_inputs,
                                {.out_dtype = plan.dispatch_out_dtype,
                                 .out_dims = plan.dispatch_out_dims,
                                 .op_param_cache_keys = std::move(param_keys)}));

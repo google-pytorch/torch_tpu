@@ -9480,6 +9480,37 @@ class OpsUnitTest(TorchTpuVsCpuTestBase):
 
     self.assert_close_tpu_vs_cpu(fn)
 
+  def test_cat_mixed_dtype_single_dispatch(self):
+    a_cpu = torch.randn(3, 11, dtype=torch.float32)
+    b_cpu = torch.randn(5, 11, dtype=torch.bfloat16)
+    c_cpu = torch.randn(4, 11, dtype=torch.bfloat16)
+
+    with execution_mode.set_eager_mode(
+        execution_mode.EagerMode.DEFER_NEVER_AND_LAUNCH_BLOCKING
+    ):
+      a = a_cpu.to("tpu")
+      b = b_cpu.to("tpu")
+      c = c_cpu.to("tpu")
+
+      start_reqs = torch.tpu._get_cache_stats().num_cache_reqs
+      out_mixed = torch.cat([a, b])
+      mixed_reqs = torch.tpu._get_cache_stats().num_cache_reqs - start_reqs
+      self.assertEqual(mixed_reqs, 1)
+      self.assert_close(
+          golden_result=torch.cat([a_cpu, b_cpu]),
+          torch_tpu_result=out_mixed.cpu(),
+      )
+
+      out_f32 = torch.empty(9, 11, dtype=torch.float32, device="tpu")
+      start_reqs = torch.tpu._get_cache_stats().num_cache_reqs
+      torch.cat([b, c], out=out_f32)
+      out_reqs = torch.tpu._get_cache_stats().num_cache_reqs - start_reqs
+      self.assertEqual(out_reqs, 1)
+      self.assert_close(
+          golden_result=torch.cat([b_cpu, c_cpu]).to(torch.float32),
+          torch_tpu_result=out_f32.cpu(),
+      )
+
   def test_stack(self):
     def fn(device):
       s1 = torch.tensor(1.0, dtype=torch.float32, device=device)
