@@ -103,9 +103,9 @@ namespace torch_tpu {
 //
 //   2. Gather vs. Broadcast Lowering (Device Execution):
 //      Lowering uniform `repeat_interleave` via variable-length index selection
-//      (`BuildRepeatInterleaveShlo`: `CumSum` + $O(M \times N)$ comparison
-//      matrix + `Gather`) allocates large index buffers and executes indirect
-//      memory gathers on TPU VPU/HBM.
+//      (`BuildRepeatInterleaveShlo`: `CumSum` + `Scatter` + `CumSum` +
+//      `Gather`) allocates index buffers and executes indirect memory gathers
+//      on TPU VPU/HBM.
 //      By contrast, uniform repeats can be expressed purely as metadata
 //      transformations + native broadcast/reduction:
 //        - Forward:  `stablehlo.broadcast_in_dim` + `stablehlo.reshape`
@@ -137,49 +137,42 @@ namespace torch_tpu {
 namespace {
 
 // Lowers variable-length `repeat_interleave` (`repeats` is a 1D tensor of
-// per-element repeat counts) to StableHLO using cumulative sums, broadcasting
-// comparisons, and index gather.
+// per-element repeat counts) to StableHLO in O(M + N) time and memory using
+// two prefix sums, a scatter-add, and an index gather.
 //
 // Unlike uniform repeats, variable-length repeats cannot use `BroadcastInDim`
-// because each element $i$ along `dim` is repeated a different number of times
-// $R_i$, which would require a ragged/jagged intermediate dimension. Instead,
-// we construct the flat source-index mapping vector $I \in \mathbb{Z}^M$ of
-// length $M = \sum_i R_i$ on device and gather from `self`:
+// because each element `i` along `dim` is repeated a different number of times
+// `R_i`, which would require a ragged/jagged intermediate dimension. Instead,
+// we construct the flat source-index mapping vector of length `M = sum(R_i)`
+// on device and gather from `self`:
 //
 // Algorithm Walkthrough:
-//   Given `self = [A, B, C]`, `repeats = [2, 1, 3]`, `output_size = 6`:
+//   Given `self = [A, B, C]`, `repeats = [2, 0, 3]`, `output_size = 5`:
 //   1. Inclusive cumulative sum along axis 0:
-//        `cumsum = cumsum(repeats) = [2, 3, 6]`
-//   2. Exclusive cumulative sum (start offset of each element's output run):
-//        `cumsum_exclusive = cumsum - repeats = [0, 2, 3]`
-//   3. Compare output position `iota(M)` against start offsets via 2D broadcast
-//      greater-than-or-equal (`iota[M, 1] >= cumsum_exclusive[1, N]`):
-//        `iota_bcst`      = `[[0], [1], [2], [3], [4], [5]]` (shape `[6, 1]`)
-//        `cumsum_ex_bcst` = `[[0, 2, 3]]`                    (shape `[1, 3]`)
-//        `comp` (`[6, 3]`) =
-//          row 0 (pos 0 >= [0,2,3]): `[T, F, F]` -> sum = 1
-//          row 1 (pos 1 >= [0,2,3]): `[T, F, F]` -> sum = 1
-//          row 2 (pos 2 >= [0,2,3]): `[T, T, F]` -> sum = 2
-//          row 3 (pos 3 >= [0,2,3]): `[T, T, T]` -> sum = 3
-//          row 4 (pos 4 >= [0,2,3]): `[T, T, T]` -> sum = 3
-//          row 5 (pos 5 >= [0,2,3]): `[T, T, T]` -> sum = 3
-//   4. Convert boolean mask to `i64` and reduce-sum along axis 1 (`sum_indices`
-//      gives 1-based bucket indices `[1, 1, 2, 3, 3, 3]`), then subtract 1 for
-//      0-based gather indices:
-//        `indices = sum_indices - 1 = [0, 0, 1, 2, 2, 2]`
+//        `cumsum = cumsum(repeats) = [2, 2, 5]`
+//   2. Exclusive cumulative sum (start offset of each element's output run),
+//      clamped to `[0, output_size]`:
+//        `starts = clamp(0, cumsum - repeats, output_size) = [0, 2, 2]`
+//   3. Scatter-add `+1` at each start offset into a zero buffer of length
+//      `output_size + 1` (the extra sentinel slot absorbs starts `>= M`, such
+//      as trailing zero repeats):
+//        `marks = zeros(6).scatter_add(starts, 1) = [1, 0, 2, 0, 0, 0]`
+//      Consecutive zero-repeat entries share a start offset and accumulate
+//      there, so the next prefix sum skips them automatically.
+//   4. Slice off the sentinel slot (`marks[:output_size]`), run an inclusive
+//      cumulative sum to obtain 1-based source indices, and subtract 1:
+//        `indices = cumsum(marks[:5]) - 1 = [1, 1, 3, 3, 3] - 1`
+//        `        = [0, 0, 2, 2, 2]`
 //   5. Gather along `dim_val` using `BuildIndexSelectShlo`:
-//        `output = self.index_select(dim_val, indices) = [A, A, B, C, C, C]`
+//        `output = self.index_select(dim_val, indices) = [A, A, C, C, C]`
 //
 // Steps 1-4 live in `BuildRepeatInterleaveIndicesShlo`, which also lowers
 // `aten::repeat_interleave.Tensor` (the index vector alone, with no gather).
 absl::StatusOr<mlir::MlirOp> BuildRepeatInterleaveIndicesShlo(
     mlir::MlirOp repeats, const int64_t output_size) {
   auto& builder = repeats.getBuilder();
-  auto& op_builder = builder.getOpBuilder();
-  const auto i64_type = op_builder.getI64Type();
-
-  const mlir::RankedTensorType repeats_type = GetTensorTypeOrDie(repeats);
-  const int64_t r_size = repeats_type.getDimSize(0);
+  auto& ctx = builder.getContext();
+  const mlir::Type i64_type = builder.getOpBuilder().getI64Type();
 
   // Ensure `repeats` is i64 so cumulative sums and index arithmetic do not
   // overflow int32 on large tensors.
@@ -191,47 +184,43 @@ absl::StatusOr<mlir::MlirOp> BuildRepeatInterleaveIndicesShlo(
                       BuildCumsumShlo(0, std::nullopt, repeats_op));
 
   // Step 2: Compute exclusive cumulative sum (`cumsum_exclusive = cumsum -
-  // repeats`), representing the starting output index for each input element.
+  // repeats`), clamped to `[0, output_size]` so out-of-range starts (e.g.
+  // trailing zero repeats) land in the discarded sentinel slot `output_size`.
   auto cumsum_exclusive = mlir::stablehlo::Subtract(cumsum, repeats_op);
+  auto starts =
+      ClampLike(MakeConstantLike(cumsum_exclusive, 0), cumsum_exclusive,
+                MakeConstantLike(cumsum_exclusive, output_size));
 
-  // Step 3: Generate flat output positions `iota(M)` of shape `[output_size,
-  // 1]` and compare against `cumsum_exclusive` of shape `[1, r_size]`. Formula:
-  // `indices = (iota(M)[:, None] >= cumsum_exclusive[None, :]).sum(-1) - 1`
-  const auto iota_type =
-      mlir::makeTensorType(builder.getContext(), {output_size}, i64_type);
-  auto iota = mlir::stablehlo::Iota(builder, iota_type, 0);
+  // Step 3: Scatter-add `+1` at each start offset into `zeros(output_size +
+  // 1)`.
+  TT_ASSIGN_OR_RETURN(const int64_t marks_size,
+                      SafeAdd(output_size, int64_t{1}));
+  auto marks_init = MakeConstant(builder, 0, i64_type, {marks_size});
+  auto ones = MakeConstantLike(starts, 1);
+  auto scatter_builder = [i64_type](mlir::RegionBuilder& rb) {
+    mlir::stablehlo::buildReduceBody<mlir::stablehlo::AddOp>(
+        i64_type, rb.getRegion(), rb.getOpBuilder());
+  };
+  auto scatter_dimension_numbers =
+      mlir::stablehlo::ScatterDimensionNumbersAttr::get(
+          &ctx,
+          /*updateWindowDims=*/{},
+          /*insertedWindowDims=*/{0},
+          /*inputBatchingDims=*/{},
+          /*scatterIndicesBatchingDims=*/{},
+          /*scatterDimsToOperandDims=*/{0},
+          /*indexVectorDim=*/1);
+  auto marks = mlir::stablehlo::Scatter(
+      marks_init, starts, ones, scatter_builder, scatter_dimension_numbers)[0];
 
-  auto iota_reshaped = mlir::stablehlo::Reshape(iota, {output_size, 1});
-  auto cumsum_ex_reshaped =
-      mlir::stablehlo::Reshape(cumsum_exclusive, {1, r_size});
-
-  // Note: Broadcasting to `[output_size, r_size]` materializes an O(M * N)
-  // intermediate comparison matrix. For 1-element `repeats`, callers should
-  // always route to `BuildUniformRepeatInterleaveShlo` to avoid this cost.
-  TT_ASSIGN_OR_RETURN(auto iota_bcst,
-                      BroadcastIfNeeded(iota_reshaped, {output_size, r_size}));
-  TT_ASSIGN_OR_RETURN(
-      auto cumsum_bcst,
-      BroadcastIfNeeded(cumsum_ex_reshaped, {output_size, r_size}));
-
-  auto comp = mlir::stablehlo::Compare(
-      iota_bcst, cumsum_bcst, mlir::stablehlo::ComparisonDirection::GE);
-  auto comp_i64 = mlir::stablehlo::ConvertElementType(comp, i64_type);
-
-  // Step 4: Sum across axis 1 (`r_size`) to count how many start offsets are
-  // less than or equal to each output position `k`, yielding 1-based indices.
-  auto zero_init = MakeScalarConstant(builder, 0, i64_type);
-  auto sum_indices = mlir::stablehlo::Reduce(
-      builder, {comp_i64}, {zero_init},
-      [](mlir::RegionBuilder& rb) {
-        auto& body_builder = rb.getOpBuilder();
-        mlir::stablehlo::buildReduceBody<mlir::stablehlo::AddOp>(
-            body_builder.getI64Type(), rb.getRegion(), body_builder);
-      },
-      {1})[0];
-
-  // Convert 1-based counts to 0-based gather indices.
-  auto one_cst = MakeConstantLike(sum_indices, 1LL);
+  // Step 4: Drop the sentinel slot, run an inclusive cumulative sum to obtain
+  // 1-based source indices, and subtract 1 for 0-based gather indices.
+  auto marks_trimmed =
+      mlir::stablehlo::Slice(marks, /*startIndices=*/{0},
+                             /*limitIndices=*/{output_size}, /*strides=*/{1});
+  TT_ASSIGN_OR_RETURN(auto sum_indices,
+                      BuildCumsumShlo(0, std::nullopt, marks_trimmed));
+  auto one_cst = MakeConstantLike(sum_indices, 1);
   return mlir::stablehlo::Subtract(sum_indices, one_cst);
 }
 
@@ -260,10 +249,9 @@ absl::StatusOr<mlir::MlirOp> BuildRepeatInterleaveShlo(
 // Lowers `repeat_interleave` with uniform integer repeats (`repeats` is a
 // scalar integer) to StableHLO using `BroadcastInDim` and `Reshape`.
 //
-// Unlike variable-length `BuildRepeatInterleaveShlo` (which requires $O(M
-// \times N)$ comparison matrices and indirect index gathers), uniform repeats
-// can be expressed purely as a rank-(N+1) broadcast followed by a rank-N
-// reshape:
+// Unlike variable-length `BuildRepeatInterleaveShlo` (which requires prefix
+// scans, scatter, and indirect index gathers), uniform repeats can be
+// expressed purely as a rank-(N+1) broadcast followed by a rank-N reshape:
 //
 // Mathematical & Shape Transformation Walkthrough:
 //   Suppose `self` has shape `[B, T, H, D]` (rank 4), `dim = 2`, `repeats = R`.
@@ -728,8 +716,7 @@ at::Tensor DispatchUniformTensorRepeatInterleave(
 //   Passing a 1-element tensor (e.g., `repeats = torch.tensor([8])`) represents
 //   uniform repetition across all elements of `self`. Routing this through the
 //   general variable-length kernel (`BuildRepeatInterleaveShlo`) would perform
-//   an unnecessary `CumSum`, materialize an $O(M \times N)$ comparison matrix,
-//   and execute an indirect gather.
+//   unnecessary scans, a scatter, and an indirect gather.
 //   Instead, we intercept `repeats.numel() == 1` inside `TT_KERNEL`, extract
 //   the scalar repeat count (via `ComputeRepeatsSumAndMinOnHost` in eager mode,
 //   or `output_size / dim_size` when `output_size` is given during graph

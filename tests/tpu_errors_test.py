@@ -7513,6 +7513,22 @@ module {
       fn(t, repeats)
 
   @et.why_tpu_only(
+      "TorchTPU checks int64 overflow in SafeAdd when sizing the sentinel"
+      " scatter buffer for variable-length repeat_interleave."
+  )
+  def test_repeat_interleave_output_size_int64_max_overflow(self):
+    t = torch.empty((2, 0), dtype=torch.float32, device=et.device())
+    repeats = torch.tensor(
+        [(1 << 63) - 1, 0], dtype=torch.int64, device=et.device()
+    )
+    with et.assert_raises_message(
+        RuntimeError,
+        tpu="""repeat_interleave(): sum of 9223372036854775807 and 1 overflows as int64""",
+    ):
+      torch.repeat_interleave(t, repeats, dim=0)
+      torch.accelerator.synchronize()
+
+  @et.why_tpu_only(
       "TPU guards update_from against INT64_MAX overflow and validates dtype on"
       " empty tensors in random_()."
   )
